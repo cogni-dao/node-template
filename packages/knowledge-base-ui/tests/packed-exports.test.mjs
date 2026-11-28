@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -100,7 +101,7 @@ test("reject repository equality and host dependency escape", () => {
 test(
   "qualify packed UI with frozen public dependencies and source train",
   { timeout: 300000 },
-  () => {
+  async () => {
     const consumer = realpathSync(
       mkdtempSync(path.join(tmpdir(), "cogni-packed-consumer-"))
     );
@@ -131,8 +132,12 @@ test(
         ["knowledge-store", "@cogni/knowledge-store"],
         ["metrics", "@cogni-dao/metrics"],
         ["knowledge-base-ui", "@cogni-dao/knowledge-base-ui"],
+        ["ai-tools", "@cogni-dao/ai-tools"],
       ]) {
-        const archive = run(
+        const candidates = process.env.COGNI_PACKED_SOURCE_DIR ? readdirSync(process.env.COGNI_PACKED_SOURCE_DIR).filter((f) => f.startsWith(`cogni-dao-${pkg}-`) && f.endsWith(".tgz")) : [];
+        if (process.env.COGNI_PACKED_SOURCE_DIR) assert.equal(candidates.length, 1, `expected one ${pkg} pack`);
+        const sourceArchive = candidates.length ? path.join(process.env.COGNI_PACKED_SOURCE_DIR, candidates[0]) : undefined;
+        const archive = sourceArchive || run(
           "npm",
           [
             "pack",
@@ -152,13 +157,38 @@ test(
           "tar",
           [
             "-xzf",
-            path.join(consumer, archive),
+            path.isAbsolute(archive) ? archive : path.join(consumer, archive),
             "--strip-components=1",
             "-C",
             dest,
           ],
           consumer
         );
+        const reference = path.join(consumer, ".packed-reference", pkg);
+        mkdirSync(reference, { recursive: true });
+        run("tar", ["-xzf", path.isAbsolute(archive) ? archive : path.join(consumer, archive), "--strip-components=1", "-C", reference], consumer);
+        function comparePacked(dir, rel = "") {
+          for (const entry of readdirSync(path.join(dir, rel), { withFileTypes: true })) {
+            const next = path.join(rel, entry.name);
+            assert.ok(!entry.isSymbolicLink(), `unexpected archive symlink: ${next}`);
+            if (entry.isDirectory()) comparePacked(dir, next);
+            else { confined(consumer, path.join(dest, next)); assert.deepEqual(readFileSync(path.join(dest, next)), readFileSync(path.join(reference, next)), `${pkg}: packed bytes changed: ${next}`); }
+          }
+        }
+        comparePacked(reference);
+      }
+      for (const [legacy, canonical] of [["@cogni/work-items", "@cogni-dao/work-items"], ["@cogni/knowledge-store", "@cogni-dao/knowledge-store"]]) {
+        const src = path.join(consumer, "node_modules", legacy);
+        const dest = path.join(consumer, "node_modules", canonical);
+        cpSync(src, dest, { recursive: true });
+      }
+      for (const name of ["@cogni/work-items", "@cogni-dao/work-items", "@cogni/knowledge-store", "@cogni-dao/knowledge-store", "@cogni-dao/metrics", "@cogni-dao/knowledge-base-ui", "@cogni-dao/ai-tools"]) {
+        const dir = path.join(consumer, "node_modules", name);
+        const manifest = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8"));
+        for (const target of Object.values(manifest.exports || {})) {
+          const paths = typeof target === "string" ? [target] : Object.values(target).filter((v) => typeof v === "string");
+          for (const item of paths) { const file = path.resolve(dir, item); assert.ok(existsSync(file), `${name}: missing ${item}`); confined(consumer, file); }
+        }
       }
       const require = createRequire(path.join(consumer, "package.json"));
       const semver = require("semver");
@@ -171,9 +201,7 @@ test(
         const manifest = JSON.parse(
           readFileSync(path.join(dir, "package.json"), "utf8")
         );
-        for (const [name, range] of Object.entries(
-          manifest.peerDependencies || {}
-        )) {
+        for (const [name, range] of Object.entries({ ...manifest.dependencies, ...manifest.peerDependencies })) {
           let found;
           for (
             let p = dir;
@@ -191,13 +219,13 @@ test(
               break;
             }
           }
-          if (!found && manifest.peerDependenciesMeta?.[name]?.optional)
+          if (!found && (manifest.peerDependenciesMeta?.[name]?.optional || manifest.optionalDependencies?.[name]))
             continue;
           assert.ok(found, `${manifest.name}: missing peer ${name}@${range}`);
           confined(consumer, found);
           const dep = JSON.parse(readFileSync(found, "utf8"));
           assert.ok(
-            semver.satisfies(dep.version, range, { includePrerelease: true }),
+            (semver.validRange(range) && semver.satisfies(dep.version, range, { includePrerelease: true })),
             `${manifest.name}: incompatible peer ${name}@${dep.version}, expected ${range}`
           );
           peerClosure(path.dirname(found));
@@ -226,6 +254,7 @@ test(
         "@cogni/work-items",
         "@cogni/knowledge-store",
         "@cogni-dao/metrics",
+        "@cogni-dao/ai-tools",
       ]) {
         const manifest = JSON.parse(
           readFileSync(
@@ -253,6 +282,45 @@ test(
       const probe = `import { registerHooks } from 'node:module';\nimport { fileURLToPath } from 'node:url';\nimport { realpathSync } from 'node:fs';\nconst root = realpathSync(process.cwd()) + '/';\nregisterHooks({resolve(s,c,n){const r=n(s,c); if(r.url.startsWith('file:')&&!realpathSync(fileURLToPath(r.url)).startsWith(root)) throw Error('resolution escaped consumer: '+r.url); return r;}});\nfor(const e of ['', '/knowledge', '/goals', '/work-item', '/graph-3d', '/epochs']) await import('@cogni-dao/knowledge-base-ui'+e);\n`;
       writeFileSync(path.join(consumer, "probe.mjs"), probe);
       run("node", ["probe.mjs"], consumer);
+      const aiManifest = JSON.parse(readFileSync(path.join(consumer, "node_modules/@cogni-dao/ai-tools/package.json"), "utf8"));
+      const jsEntries = Object.entries(aiManifest.exports).filter(([, target]) => typeof target === "object" && typeof target.import === "string").map(([entry]) => entry === "." ? "@cogni-dao/ai-tools" : `@cogni-dao/ai-tools/${entry.slice(2)}`);
+      assert.ok(jsEntries.length > 0);
+      const browserSource = jsEntries.map((entry, i) => `import * as e${i} from ${JSON.stringify(entry)};`).join("\n") + `\nglobalThis.__packedExports = [${jsEntries.map((_, i) => `e${i}`).join(",")}];`;
+      writeFileSync(path.join(consumer, "ai-browser.mjs"), browserSource);
+      run(path.join(consumer, "node_modules/.bin/esbuild"), ["ai-browser.mjs", "--bundle", "--platform=browser", "--format=iife", "--outfile=ai-browser.js", "--metafile=ai-meta.json"], consumer);
+      const aiMeta = JSON.parse(readFileSync(path.join(consumer, "ai-meta.json"), "utf8"));
+      for (const input of Object.keys(aiMeta.inputs)) confined(consumer, path.resolve(consumer, input));
+      const { JSDOM } = require("jsdom");
+      const dom = new JSDOM("", { runScripts: "outside-only", url: "https://example.test/" });
+      dom.window.eval(readFileSync(path.join(consumer, "ai-browser.js"), "utf8"));
+      assert.equal(dom.window.__packedExports.length, jsEntries.length);
+      const probeAi = `import { registerHooks } from 'node:module';\nimport { fileURLToPath } from 'node:url';\nimport { realpathSync } from 'node:fs';\nconst root = realpathSync(process.cwd()) + '/';\nregisterHooks({resolve(s,c,n){const r=n(s,c);if(r.url.startsWith('file:')&&!realpathSync(fileURLToPath(r.url)).startsWith(root))throw Error('resolution escaped consumer: '+r.url);return r;}});\nconst keys=[];for(const e of ${JSON.stringify(jsEntries)}) {const m=await import(e);if(!Object.keys(m).length)throw Error('empty entry '+e);keys.push(Object.keys(m).sort())}console.log(JSON.stringify(keys));\n`;
+      writeFileSync(path.join(consumer, "ai-probe.mjs"), probeAi);
+      const nodeKeys = JSON.parse(run("node", ["ai-probe.mjs"], consumer));
+      for (let i = 0; i < nodeKeys.length; i++) assert.deepEqual(Object.keys(dom.window.__packedExports[i]).sort(), nodeKeys[i]);
+      const api = dom.window.__packedExports[0];
+      const source = { asOf: "2026-11-12T00:00:00.000Z", environment: "local", futureDiagnostic: { reason: "unknown" }, servedUnavailable: "source_failed", orphans: [], unbound: [], goals: [{ id: "goal-local", title: "Goal", evaluateAt: null, configurationError: false, hypotheses: [], moreHypotheses: false, hypothesesUnavailable: true, kpis: [{ binding: { metricId: "m", comparator: "gte", target: { value: 1, unit: "ratio" } }, metric: null, assessment: { status: "building", reason: "insufficient_history", value: null, unit: "ratio", observationId: null, observedAt: null, comparator: "gte", target: { value: 1, unit: "ratio" }, deadline: null, pace: { observed: null, needed: null } }, trend: { metricId: "m", unit: "ratio", from: "2026-11-12T00:00:00.000Z", to: "2026-11-12T00:00:00.000Z", step: "1d", buckets: [] }, recent: null, served: [] }] }] };
+      const before = structuredClone(source);
+      const nodeToolProbe = `import assert from 'node:assert/strict';\nimport { createMetricTools } from '@cogni-dao/ai-tools';\nconst source=${JSON.stringify(source)};const before=structuredClone(source);\nconst tool=createMetricTools(()=>undefined,{goalProgress:async()=>source}).tools.find(t=>t.contract.name==='core__goal_progress');\nassert.ok(tool);const compact=await tool.implementation.execute({});const full=await tool.implementation.execute({history:'full'});\nassert.equal(compact.historyMode,'none');assert.equal(compact.goals[0].kpis[0].trend,null);assert.deepEqual(compact.goals[0].kpis[0].assessment,source.goals[0].kpis[0].assessment);assert.deepEqual(compact.futureDiagnostic,source.futureDiagnostic);assert.equal(full.historyMode,'full');assert.deepEqual(full.goals,source.goals);assert.deepEqual(source,before);\n`;
+      writeFileSync(path.join(consumer, "node-tool-probe.mjs"), nodeToolProbe);
+      run("node", ["node-tool-probe.mjs"], consumer);
+      const tool = api.createMetricTools(() => undefined, { goalProgress: async () => source }).tools.find((t) => t.contract.name === "core__goal_progress");
+      assert.ok(tool);
+      const compact = await tool.implementation.execute({});
+      const fullResult = await tool.implementation.execute({ history: "full" });
+      assert.equal(compact.historyMode, "none");
+      assert.equal(compact.goals[0].kpis[0].trend, null);
+      assert.equal(compact.goals[0].kpis[0].recent, null);
+      assert.deepEqual(compact.goals[0].kpis[0].assessment, source.goals[0].kpis[0].assessment);
+      assert.deepEqual(compact.futureDiagnostic, source.futureDiagnostic);
+      assert.deepEqual(compact.orphans, source.orphans);
+      assert.deepEqual(fullResult.goals, source.goals);
+      assert.equal(fullResult.historyMode, "full");
+      assert.deepEqual(source, before);
+      const rootProgressProbe = `import { projectGoalsProgressHistory as root, MetricError as rootError } from '@cogni-dao/metrics';\nimport { projectGoalsProgressHistory as sub, readGoalsProgress } from '@cogni-dao/metrics/progress';\nimport { MetricError as contractError } from '@cogni-dao/metrics/contracts';\nif(root!==sub || rootError!==contractError || typeof readGoalsProgress!=='function') throw Error('metrics export mismatch');\n`;
+      writeFileSync(path.join(consumer, "metrics-probe.mjs"), rootProgressProbe);
+      run("node", ["metrics-probe.mjs"], consumer);
+      dom.window.close();
       const pkg = path.join(
         consumer,
         "node_modules/@cogni-dao/knowledge-base-ui"

@@ -20,6 +20,11 @@
       "import": "./dist/adapters/postgres.js",
       "default": "./dist/adapters/postgres.js"
     },
+    "./progress": {
+      "types": "./dist/progress.d.ts",
+      "import": "./dist/progress.js",
+      "default": "./dist/progress.js"
+    },
     "./contracts": {
       "types": "./dist/contracts.d.ts",
       "import": "./dist/contracts.js",
