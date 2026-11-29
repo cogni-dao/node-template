@@ -98,10 +98,27 @@ test("reject repository equality and host dependency escape", () => {
   }
 });
 
+function assertArchiveReplayAllowed(env) {
+  if (env.COGNI_PACKED_SOURCE_DIR && (Object.hasOwn(env, "CI") || Object.hasOwn(env, "GITHUB_ACTIONS"))) {
+    throw new Error("COGNI_PACKED_SOURCE_DIR is forbidden in CI");
+  }
+}
+
+test("reject archive replay in both CI environments before setup", () => {
+  for (const flag of ["CI", "GITHUB_ACTIONS"]) {
+    for (const value of ["true", "", "false"]) {
+      assert.throws(() => assertArchiveReplayAllowed({ COGNI_PACKED_SOURCE_DIR: "/old-packs", [flag]: value }), /forbidden in CI/);
+    }
+  }
+  assert.doesNotThrow(() => assertArchiveReplayAllowed({ COGNI_PACKED_SOURCE_DIR: "/local-packs" }));
+  assert.doesNotThrow(() => assertArchiveReplayAllowed({ CI: "true" }));
+});
+
 test(
   "qualify packed UI with frozen public dependencies and source train",
   { timeout: 300000 },
   async () => {
+    assertArchiveReplayAllowed(process.env);
     const consumer = realpathSync(
       mkdtempSync(path.join(tmpdir(), "cogni-packed-consumer-"))
     );
@@ -299,23 +316,44 @@ test(
       const nodeKeys = JSON.parse(run("node", ["ai-probe.mjs"], consumer));
       for (let i = 0; i < nodeKeys.length; i++) assert.deepEqual(Object.keys(dom.window.__packedExports[i]).sort(), nodeKeys[i]);
       const api = dom.window.__packedExports[0];
-      const source = { asOf: "2026-11-12T00:00:00.000Z", environment: "local", futureDiagnostic: { reason: "unknown" }, servedUnavailable: "source_failed", orphans: [], unbound: [], goals: [{ id: "goal-local", title: "Goal", evaluateAt: null, configurationError: false, hypotheses: [], moreHypotheses: false, hypothesesUnavailable: true, kpis: [{ binding: { metricId: "m", comparator: "gte", target: { value: 1, unit: "ratio" } }, metric: null, assessment: { status: "building", reason: "insufficient_history", value: null, unit: "ratio", observationId: null, observedAt: null, comparator: "gte", target: { value: 1, unit: "ratio" }, deadline: null, pace: { observed: null, needed: null } }, trend: { metricId: "m", unit: "ratio", from: "2026-11-12T00:00:00.000Z", to: "2026-11-12T00:00:00.000Z", step: "1d", buckets: [] }, recent: null, served: [] }] }] };
+      const at = "2026-11-12T00:00:00.000Z";
+      const id = "123e4567-e89b-42d3-a456-426614174000";
+      const target = { value: 1, unit: "ratio" };
+      const binding = { metricId: "measured", comparator: "gte", target };
+      const measured = { status: "on_track", reason: null, value: 2, unit: "ratio", observationId: id, observedAt: at, comparator: "gte", target, deadline: null, pace: { observed: 2, needed: 1 }, futureAssessment: "keep" };
+      const unknown = { status: "building", reason: "insufficient_history", value: null, unit: "ratio", observationId: null, observedAt: null, comparator: "gte", target, deadline: null, pace: { observed: null, needed: null } };
+      const latest = { viewState: "ok", value: 2, unit: "ratio", observedAt: at, reason: null };
+      const brief = { summary: "Counts useful work", justification: "Shows progress" };
+      const chart = { metricId: "measured", unit: "ratio", from: at, to: at, step: "1d", buckets: [{ start: at, end: at, status: "ok", value: 2, observationId: id }] };
+      const recent = { ...chart, step: "1h", futureChart: "keep" };
+      const source = {
+        asOf: at, environment: "local", futureDiagnostic: { reason: "unknown" },
+        stale: { reason: "fresh_read_failed", ageSeconds: 5 }, servedTruncated: true,
+        orphans: [{ metricId: "orphan", title: "Orphan", kpi: "other", reason: "serves_unknown_kpi", assessment: measured, latest, brief }],
+        unbound: [{ metric: { id: "unbound", title: "Unbound", calculatorId: "work.count@1", brief }, assessment: null, latest }],
+        goals: [{ id: "goal-local", title: "Goal", evaluateAt: null, configurationError: false, futureGoal: "keep", moreHypotheses: false, hypothesesUnavailable: false,
+          hypotheses: [{ id: "bet", title: "Bet", evaluateAt: null, predictions: [{ binding, baselineValue: 1, baselineAt: at, assessment: measured, viewState: "ok" }], outcome: { id: "outcome", title: "Outcome", supports: true } }],
+          kpis: [
+            { binding, metric: { id: "measured", title: "Measured", calculatorId: "work.count@1", cadenceSeconds: 3600, maxAgeSeconds: 7200, brief }, assessment: measured, viewState: "ok", trend: chart, recent, futureKpi: { note: "keep" }, served: [{ metric: { id: "served", title: "Served", calculatorId: "work.count@1", role: "input", brief }, assessment: measured, latest }] },
+            { binding: { ...binding, metricId: "unknown" }, metric: null, assessment: unknown, viewState: "unavailable", trend: null, recent: null, served: [] },
+          ],
+        }],
+      };
       const before = structuredClone(source);
-      const nodeToolProbe = `import assert from 'node:assert/strict';\nimport { createMetricTools } from '@cogni-dao/ai-tools';\nconst source=${JSON.stringify(source)};const before=structuredClone(source);\nconst tool=createMetricTools(()=>undefined,{goalProgress:async()=>source}).tools.find(t=>t.contract.name==='core__goal_progress');\nassert.ok(tool);const compact=await tool.implementation.execute({});const full=await tool.implementation.execute({history:'full'});\nassert.equal(compact.historyMode,'none');assert.equal(compact.goals[0].kpis[0].trend,null);assert.deepEqual(compact.goals[0].kpis[0].assessment,source.goals[0].kpis[0].assessment);assert.deepEqual(compact.futureDiagnostic,source.futureDiagnostic);assert.equal(full.historyMode,'full');assert.deepEqual(full.goals,source.goals);assert.deepEqual(source,before);\n`;
+      const expectedNone = structuredClone(source);
+      expectedNone.historyMode = "none";
+      expectedNone.goals[0].kpis[0].trend = null;
+      expectedNone.goals[0].kpis[0].recent = null;
+      const expectedFull = { ...structuredClone(source), historyMode: "full" };
+      const nodeToolProbe = `import assert from 'node:assert/strict';\nimport { createMetricTools } from '@cogni-dao/ai-tools';\nconst source=${JSON.stringify(source)};const before=structuredClone(source);const expectedNone=${JSON.stringify(expectedNone)};const expectedFull=${JSON.stringify(expectedFull)};\nconst tool=createMetricTools(()=>undefined,{goalProgress:async()=>source}).tools.find(t=>t.contract.name==='core__goal_progress');assert.ok(tool);\nassert.deepEqual(await tool.implementation.execute({}),expectedNone);assert.deepEqual(await tool.implementation.execute({history:'none'}),expectedNone);assert.deepEqual(await tool.implementation.execute({history:'full'}),expectedFull);assert.deepEqual(source,before);\n`;
       writeFileSync(path.join(consumer, "node-tool-probe.mjs"), nodeToolProbe);
       run("node", ["node-tool-probe.mjs"], consumer);
       const tool = api.createMetricTools(() => undefined, { goalProgress: async () => source }).tools.find((t) => t.contract.name === "core__goal_progress");
       assert.ok(tool);
-      const compact = await tool.implementation.execute({});
-      const fullResult = await tool.implementation.execute({ history: "full" });
-      assert.equal(compact.historyMode, "none");
-      assert.equal(compact.goals[0].kpis[0].trend, null);
-      assert.equal(compact.goals[0].kpis[0].recent, null);
-      assert.deepEqual(compact.goals[0].kpis[0].assessment, source.goals[0].kpis[0].assessment);
-      assert.deepEqual(compact.futureDiagnostic, source.futureDiagnostic);
-      assert.deepEqual(compact.orphans, source.orphans);
-      assert.deepEqual(fullResult.goals, source.goals);
-      assert.equal(fullResult.historyMode, "full");
+      const plain = (value) => JSON.parse(JSON.stringify(value));
+      assert.deepEqual(plain(await tool.implementation.execute({})), expectedNone);
+      assert.deepEqual(plain(await tool.implementation.execute({ history: "none" })), expectedNone);
+      assert.deepEqual(plain(await tool.implementation.execute({ history: "full" })), expectedFull);
       assert.deepEqual(source, before);
       const rootProgressProbe = `import { projectGoalsProgressHistory as root, MetricError as rootError } from '@cogni-dao/metrics';\nimport { projectGoalsProgressHistory as sub, readGoalsProgress } from '@cogni-dao/metrics/progress';\nimport { MetricError as contractError } from '@cogni-dao/metrics/contracts';\nif(root!==sub || rootError!==contractError || typeof readGoalsProgress!=='function') throw Error('metrics export mismatch');\n`;
       writeFileSync(path.join(consumer, "metrics-probe.mjs"), rootProgressProbe);
