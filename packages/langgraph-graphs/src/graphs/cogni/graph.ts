@@ -7,7 +7,7 @@ import { BaseLanguageModel } from "@langchain/core/language_models/base";
 import { SystemMessage, ToolMessage } from "@langchain/core/messages";
 import { RunnableLambda } from "@langchain/core/runnables";
 import { StructuredTool } from "@langchain/core/tools";
-import { Command, getConfig, StateSchema } from "@langchain/langgraph";
+import { Command, StateSchema } from "@langchain/langgraph";
 import {
 	type CompiledSubAgent,
 	CompositeBackend,
@@ -38,12 +38,10 @@ export class ChildBoundaryError extends Error {
 	}
 }
 
-import type { CreateReactAgentGraphOptions } from "../types";
+import type { CompiledAgentGraph, CreateReactAgentGraphOptions } from "../types";
 import {
 	composeCogniPrompt,
 	hostClockPrompt,
-	RUN_BUDGET_WRAP_UP_SHARE,
-	runBudgetPrompt,
 } from "./prompts";
 import { HubSkillBackend } from "./skill-backend";
 
@@ -71,24 +69,28 @@ export function cogniProfile(
 	};
 }
 
-/** Construct the shared core with a host-selected prompt and an explicit child registry. */
-export function createCogniProgram(
-	opts: CreateReactAgentGraphOptions & {
-		readonly childStatePolicy?: "messages-only";
-		readonly taskLimitExitBehavior?: "error" | "continue";
-		readonly children?: readonly {
-			readonly profile: AgentProfile;
-			readonly description: string;
-		}[];
-		readonly disableCheckpointer?: boolean;
-		/** Context tokens before history is summarized; a program whose evidence must survive raises it. */
-		readonly summarizationTokens?: number;
-		readonly guardedTools?: readonly StructuredTool[];
-		readonly profile?: AgentProfile;
-		/** Program-owned native middleware; never inherited by isolated readers. */
-		readonly programMiddleware?: readonly AnyAgentMiddleware[];
-	},
-) {
+export interface CogniProgramOptions extends CreateReactAgentGraphOptions {
+	readonly children?: readonly {
+		readonly profile: AgentProfile;
+		readonly description: string;
+	}[];
+	readonly childStatePolicy?: "messages-only";
+	readonly taskLimitExitBehavior?: "error" | "continue";
+	readonly disableCheckpointer?: boolean;
+	/** Context tokens before history is summarized; a program whose evidence must survive raises it. */
+	readonly summarizationTokens?: number;
+	readonly guardedTools?: readonly StructuredTool[];
+	readonly profile?: AgentProfile;
+	/** Program-owned native middleware; never inherited by isolated readers. */
+	readonly programMiddleware?: readonly AnyAgentMiddleware[];
+}
+
+/** Construct the shared core with a host-selected prompt and an explicit child registry. The declaration hides the deepagents types of `buildCogniProgram`. */
+export function createCogniProgram(opts: CogniProgramOptions): CompiledAgentGraph {
+	return buildCogniProgram(opts);
+}
+
+function buildCogniProgram(opts: CogniProgramOptions) {
 	if (opts.disableCheckpointer && opts.guardedTools?.length)
 		throw new Error("cogni_child_guarded_write_forbidden");
 	const model = opts.profile
@@ -142,7 +144,7 @@ export function createCogniProgram(
 			),
 			allowedChildProfiles: [],
 		};
-		const compiled = createCogniProgram({
+		const compiled = buildCogniProgram({
 			...opts,
 			profile,
 			children: [],
@@ -158,7 +160,7 @@ export function createCogniProgram(
 								throw new ChildBoundaryError("assignment_invalid");
 							const result = await compiled.invoke(
 								{ messages: state.messages as never },
-								{ ...config, recursionLimit: 30 },
+								config,
 							);
 							return {
 								messages: result.messages,
@@ -168,7 +170,7 @@ export function createCogniProgram(
 							};
 						},
 					)
-				: compiled.withConfig({ recursionLimit: 30 });
+				: compiled;
 		return {
 			name: profile.id,
 			description: child.description,
@@ -280,32 +282,6 @@ export function createCogniProgram(
 						}),
 					]
 				: []),
-			// Long runs end in a handoff, not a crash: past a share of the run's own step limit (the host's
-			// recursionLimit, the one owner of that bound), every model call is told to write what its evidence
-			// supports and hand off the rest. The harness adds no limit of its own.
-			createMiddleware({
-				name: "CogniRunBudget",
-				wrapModelCall: (request, handler) => {
-					let config: ReturnType<typeof getConfig> | undefined;
-					try {
-						config = getConfig();
-					} catch {
-						config = undefined;
-					}
-					const step = Number(config?.metadata?.langgraph_step);
-					const limit = config?.recursionLimit;
-					return typeof limit === "number" &&
-						Number.isFinite(step) &&
-						step >= limit * RUN_BUDGET_WRAP_UP_SHARE
-						? handler({
-								...request,
-								systemMessage: request.systemMessage.concat(
-									new SystemMessage({ content: runBudgetPrompt(step, limit) }),
-								),
-							})
-						: handler(request);
-				},
-			}),
 			// A leaf profile with no tools and no guarded writer gets none, not even built-in scratch or todo tools:
 			// a tool-less critic otherwise loops on write_todos instead of answering.
 			...(opts.profile &&

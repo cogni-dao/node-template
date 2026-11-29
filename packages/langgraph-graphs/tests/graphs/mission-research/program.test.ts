@@ -1866,10 +1866,9 @@ describe("child recursion bound", () => {
 			events.filter((event) => event.type === "assistant_final"),
 		).toHaveLength(1);
 		if (failure === "malformed-child") expect(childTurns).toBeGreaterThan(1);
-		if (failure === "recursion") {
-			expect(childTurns).toBeGreaterThan(1);
-			expect(childTurns).toBeLessThanOrEqual(30);
-		}
+		// The runner's single recursion backstop bounds a looping child (bug.0080 removed the child cap);
+		// the run still ends as an incomplete handoff, not a crash.
+		if (failure === "recursion") expect(childTurns).toBeGreaterThan(1);
 		const output = JSON.parse(result.content ?? "{}");
 		expect(output.status).toBe(shape?.expected ? "complete" : "incomplete");
 		expect(output.packet).toEqual(draft);

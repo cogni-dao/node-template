@@ -10,6 +10,7 @@ export default defineConfig({
 		"src/index.ts",
 		"src/adapters/postgres.ts",
 		"src/contracts.ts",
+		"src/progress.ts",
 		"src/http.ts",
 		"src/fleet-train-lag.ts",
 		"src/knowledge.ts",
