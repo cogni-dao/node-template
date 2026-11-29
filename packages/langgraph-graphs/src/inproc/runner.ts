@@ -31,6 +31,7 @@ import {
   DynamicStructuredTool,
   type StructuredToolInterface,
 } from "@langchain/core/tools";
+import type { convertToOpenAITool } from "@langchain/core/utils/function_calling";
 import {
   GraphRecursionError,
   InMemoryStore,
@@ -66,7 +67,7 @@ function mcpSpecsToLangChainTools(
       new DynamicStructuredTool({
         name: spec.name,
         description: spec.description,
-        // Passthrough schema — MCP tools validate internally via BoundToolRuntime
+        // Preserve the raw MCP wrapper's record parser; the host owns validation.
         schema: z.record(z.unknown()),
         func: async (args: Record<string, unknown>): Promise<string> => {
           const result = await toolExecFn(spec.name, args, undefined);
@@ -118,6 +119,13 @@ function extractAssistantContent(messages: BaseMessage[]): string {
 }
 
 /**
+ * The one runner step limit: a loop-safety backstop, not a work bound. Money is bounded by the caller's credits and
+ * context by the model window, so a long legitimate run (about 6 graph steps per model turn, 1000 is about 160 turns)
+ * is never what this stops. A run that reaches it ends with its program's step-limit report.
+ */
+export const RUN_STEP_LIMIT = 1000;
+
+/**
  * Create InProc graph runner.
  *
  * Generic runner that accepts a graph factory from the catalog.
@@ -147,6 +155,30 @@ export function createInProcGraphRunner<TTool = unknown>(
     systemPrompt,
     persistence,
   } = opts;
+
+  // CogniCompletionAdapter converts bound tools to OpenAI definitions before this
+  // boundary. Advertise the original ToolSpec without changing runtime parsing,
+  // policy ordering, or receipts in the host's toolRunner.
+  type ModelTool = ReturnType<typeof convertToOpenAITool>;
+  const complete = completionFn as CompletionFn<ModelTool>;
+  const specsByName = new Map(mcpToolSpecs?.map((spec) => [spec.name, spec]));
+  const completeWithSchemas: CompletionFn<ModelTool> = (params) =>
+    complete({
+      ...params,
+      ...(params.tools
+        ? {
+            tools: params.tools.map((tool) => {
+              const spec = specsByName.get(tool.function.name);
+              return spec
+                ? {
+                    ...tool,
+                    function: { ...tool.function, parameters: spec.inputSchema },
+                  }
+                : tool;
+            }),
+          }
+        : {}),
+    });
 
   // Host-injected persistence or fresh per-run memory; no restart guarantee.
   const checkpointer = persistence?.checkpointer ?? new MemorySaver();
@@ -187,6 +219,7 @@ export function createInProcGraphRunner<TTool = unknown>(
   const hooks = createGraph.createRunHooks?.({
     program: opts.program,
     origin: opts.sourceContext?.origin,
+    ...(opts.interactive !== undefined && { interactive: opts.interactive }),
   });
   const toolExecFn: ToolExecFn = async (name, args, toolCallId) => {
     const result = await executeTool(name, args, toolCallId);
@@ -354,7 +387,9 @@ export function createInProcGraphRunner<TTool = unknown>(
         }
         return runWithCogniExecContext(
           {
-            completionFn: completionFn as CompletionFn<unknown>,
+            completionFn: (
+              specsByName.size ? completeWithSchemas : completionFn
+            ) as CompletionFn<unknown>,
             tokenSink,
             toolExecFn,
           },
@@ -371,11 +406,8 @@ export function createInProcGraphRunner<TTool = unknown>(
                   ...request.configurable,
                   thread_id: threadId,
                 },
-                // A BACKSTOP against an infinite graph, never the real work bound — each
-                // graph self-limits (e.g. cogni's MAX_INVESTIGATE_STEPS). Must exceed any
-                // graph's budget: a gather round is 2 node visits, so this clears 2×the
-                // largest step cap with margin. Raise it with the caps, never below them.
-                recursionLimit: 100,
+                // The one hard ceiling of a run (RUN_STEP_LIMIT): a loop and money stop, never the work bound.
+                recursionLimit: RUN_STEP_LIMIT,
               },
             ),
         );
