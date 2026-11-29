@@ -5,6 +5,14 @@ import {
 } from "@cogni/agent-grants";
 import { REVOCABLE_KEY_PREFIX } from "@cogni/agent-grants/credentials";
 import {
+	ContributorActivityOutputSchema,
+	EpochActivityOutputSchema,
+	EpochContributorSummaryPageSchema,
+	EpochOverviewSchema,
+	PaginationQuerySchema,
+	SettlementLifecycleOutputSchema,
+} from "@cogni/attribution-ledger/contracts";
+import {
 } from "@cogni/agent-grants/host";
 import {
 	agentAccessRequestCreateOperation,
@@ -82,6 +90,7 @@ export const runtime = "nodejs";
 
 /** After a failed container read, the route answers identity-only for this long before it tries again, so a down container is not rebuilt on every public GET. */
 const RETRY_AFTER_FAILURE_MS = 30_000;
+const epochPage = PaginationQuerySchema.partial();
 let lastFailureAt: number | undefined;
 
 /**
@@ -165,6 +174,46 @@ export async function GET(request: Request) {
 		permissionsHow:
 			"Ask with requestPermission. The answer carries approvalUrl: one link, one-time, 24 hours. Give it to the person who decides: a node admin for a node permission, the account owner for an account permission (signed in, on their profile). A person who is signed out signs in first, then opens the link again (the link is a URL fragment and does not survive the sign-in redirect). Poll listMyPermissions for the state.",
 		actions: {
+			readEpochOverview: {
+				method: "GET",
+				endpoint: `${origin}/api/v1/attribution/epochs?view=overview&limit={limit}&offset={offset}`,
+				auth: { type: "bearer" },
+				description: "Current epoch and a bounded page of history; omit optional pagination for defaults. Invalid pagination returns 400.",
+				inputSchema: z.toJSONSchema(epochPage),
+				outputSchema: z.toJSONSchema(EpochOverviewSchema),
+			},
+			readEpochContributors: {
+				method: "GET",
+				endpoint: `${origin}/api/v1/attribution/epochs/{id}/user-projections?view=summary&limit={limit}&offset={offset}`,
+				auth: { type: "bearer" },
+				description: "Node-scoped contributor summary, paged to 200; finalized epochs may require an unbounded historical read. Invalid input returns 400 and a missing epoch returns 404.",
+				inputSchema: z.toJSONSchema(epochPage.extend({ id: z.string() })),
+				outputSchema: z.toJSONSchema(EpochContributorSummaryPageSchema),
+			},
+			readContributorReceipts: {
+				method: "GET",
+				endpoint: `${origin}/api/v1/attribution/epochs/{id}/activity?claimantKey={claimantKey}&limit={limit}&offset={offset}`,
+				auth: { type: "bearer" },
+				description: "Node-scoped receipts for one contributor, paged to 200; finalized epochs may require an unbounded historical read. Invalid input returns 400 and a missing epoch or claimant returns 404.",
+				inputSchema: z.toJSONSchema(epochPage.extend({ id: z.string(), claimantKey: z.string().min(1).max(512) })),
+				outputSchema: z.toJSONSchema(ContributorActivityOutputSchema),
+			},
+			readEpochActivity: {
+				method: "GET",
+				endpoint: `${origin}/api/v1/attribution/epochs/{id}/activity?limit={limit}&offset={offset}`,
+				auth: { type: "bearer" },
+				description: "Node-scoped epoch activity, paged to 200. This GET may persist identity selection updates; it is not a pure read or safe for read-only health checks. Invalid input returns 400 and a missing epoch returns 404.",
+				inputSchema: z.toJSONSchema(epochPage.extend({ id: z.string() })),
+				outputSchema: z.toJSONSchema(EpochActivityOutputSchema),
+			},
+			readSettlementLifecycle: {
+				method: "GET",
+				endpoint: `${origin}/api/v1/attribution/settlement-lifecycle`,
+				auth: { type: "bearer" },
+				description: "Node-scoped lifecycle read; the existing implementation is not paged and may make chain RPC reads.",
+				inputSchema: z.toJSONSchema(z.strictObject({})),
+				outputSchema: z.toJSONSchema(SettlementLifecycleOutputSchema),
+			},
 			register: {
 				method: "POST",
 				endpoint: `${origin}/api/v1/agent/register`,
