@@ -11,6 +11,7 @@
     "skipLibCheck": true,
     "composite": true,
     "declaration": true,
+    "emitDeclarationOnly": true,
     "declarationMap": true,
     "outDir": "dist",
     "rootDir": "src",
@@ -19,9 +20,20 @@
   "include": ["src/**/*.ts", "src/**/*.tsx"],
   "exclude": ["node_modules", "dist"],
   "references": [
-    { "path": "../work-items" },
-    { "path": "../knowledge-store" },
-    { "path": "../metrics" },
-    { "path": "../agent-grants" }
+    {
+      "path": "../work-items"
+    },
+    {
+      "path": "../knowledge-store"
+    },
+    {
+      "path": "../metrics"
+    },
+    {
+      "path": "../agent-grants"
+    },
+    {
+      "path": "../attribution-ledger"
+    }
   ]
 }
