@@ -194,7 +194,7 @@ export async function GET(request: Request) {
 				method: "GET",
 				endpoint: `${origin}/api/v1/attribution/epochs/{id}/activity?claimantKey={claimantKey}&limit={limit}&offset={offset}`,
 				auth: { type: "bearer" },
-				description: "Node-scoped receipts for one contributor, paged to 200; finalized epochs may require an unbounded historical read. Invalid input returns 400 and a missing epoch or claimant returns 404.",
+				description: "Node-scoped receipts for one contributor, paged to 200; finalized epochs may require an unbounded historical read. Invalid input returns 400; a missing epoch or a missing finalized claimant returns 404. An unknown claimant in an open or review epoch returns an empty page.",
 				inputSchema: z.toJSONSchema(epochPage.extend({ id: z.string(), claimantKey: z.string().min(1).max(512) })),
 				outputSchema: z.toJSONSchema(ContributorActivityOutputSchema),
 			},
