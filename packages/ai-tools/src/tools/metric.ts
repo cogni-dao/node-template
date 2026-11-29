@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 /** Thin node tool bindings over shared contracts. No calculator logic. */
-import {
-	type MetricService,
-	projectGoalsProgressHistory,
-} from "@cogni-dao/metrics";
+import type { MetricService } from "@cogni-dao/metrics";
+import { projectGoalsProgressHistory } from "@cogni-dao/metrics/progress";
 import {
 	type GoalsProgress,
 	type GoalsProgressReadInput,
