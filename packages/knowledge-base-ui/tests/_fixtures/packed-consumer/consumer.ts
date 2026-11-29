@@ -55,3 +55,7 @@ type Entries = [
 ];
 export type { Entries };
 export { client };
+
+import type * as AiTools from "@cogni-dao/ai-tools";
+import type * as MetricsProgress from "@cogni-dao/metrics/progress";
+export type PackedBrowserContracts = [typeof AiTools, typeof MetricsProgress];
