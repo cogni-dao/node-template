@@ -1,0 +1,509 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@tests/component/db/node-migrator`
+ * Purpose: Falsify the published `@cogni-dao/node-migrator` against a real PostgreSQL with provisioned-style roles: prefix check, refuse/report/reset modes, the T1 app-owned wipe, accepted hashes, the allocation guard and the V1 receipt.
+ * Scope: In-process `runMigrations` on disposable databases, with a synthetic two-migration journal per build; not the operator's own migrator (agent-credentials-migrator.int.test.ts) and not drizzle-kit.
+ * Invariants: Grants and default privileges survive a reset; a prefix ledger never resets; reset is candidate-a only; only database_recovery_probe() is a tolerated foreign object.
+ * Side-effects: IO (CI-only testcontainers, temporary fixture folders).
+ * Links: https://cognidao.org/work/items/story.5036, packages/node-migrator/src/run.ts
+ */
+
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  PostgreSqlContainer,
+  type StartedPostgreSqlContainer,
+} from "@testcontainers/postgresql";
+import postgres, { type Sql } from "postgres";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import {
+  RECEIPT_MARKER,
+  RESET_MARKER,
+  type RunMigrationsResult,
+  runMigrations,
+} from "@cogni-dao/node-migrator";
+
+const NODE = "nodex";
+const BASE = 1_700_000_000_000;
+const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+
+type Build = { tag: string; sql: string; when: number }[];
+
+const BASE_MIGRATION = {
+  tag: "0000_base",
+  sql: "CREATE TABLE public.base_t (id integer);",
+  when: BASE,
+};
+/** Build A: a PR's unmerged migration is applied here. */
+const FEATURE_A = {
+  tag: "0001_feature_a",
+  sql: "CREATE TABLE public.feature_a (id integer);",
+  when: BASE + 1_000,
+};
+const BUILD_A: Build = [BASE_MIGRATION, FEATURE_A];
+/** Build B: main, which does not have A's migration and has its own. */
+const BUILD_B: Build = [
+  BASE_MIGRATION,
+  {
+    tag: "0001_feature_b",
+    sql: "CREATE TABLE public.feature_b (id integer);",
+    when: BASE + 2_000,
+  },
+];
+
+type Fixture = { admin: Sql; name: string; url: string };
+type Run = { result?: RunMigrationsResult; error?: unknown; out: string[] };
+
+describe("@cogni-dao/node-migrator", { timeout: 30_000 }, () => {
+  let container: StartedPostgreSqlContainer;
+  let control: Sql;
+  let temp: string;
+  let serial = 0;
+  const clients = new Set<Sql>();
+
+  beforeAll(async () => {
+    temp = await mkdtemp(join(tmpdir(), "node-migrator-"));
+    container = await new PostgreSqlContainer("postgres:15-alpine").start();
+    control = postgres(container.getConnectionUri(), { max: 1 });
+    // provision.sh shape: the migrator logs in as migration_<node> and SET ROLEs to app_<node>.
+    await control.unsafe(
+      `CREATE ROLE app_${NODE} LOGIN PASSWORD 'fixture' NOSUPERUSER NOBYPASSRLS`
+    );
+    await control.unsafe(
+      `CREATE ROLE migration_${NODE} LOGIN PASSWORD 'fixture' NOSUPERUSER NOBYPASSRLS IN ROLE app_${NODE}`
+    );
+    await control.unsafe(
+      `CREATE ROLE service_${NODE} LOGIN PASSWORD 'fixture' NOSUPERUSER BYPASSRLS`
+    );
+  }, 90_000);
+
+  afterAll(async () => {
+    await Promise.all([...clients].map((c) => c.end({ timeout: 1 })));
+    await control?.end({ timeout: 1 });
+    await container?.stop();
+    if (temp) await rm(temp, { recursive: true, force: true });
+  }, 60_000);
+
+  async function folder(
+    build: Build,
+    extra: { acceptedHashes?: unknown } = {}
+  ): Promise<string> {
+    const dir = join(temp, `m${++serial}`);
+    await mkdir(join(dir, "meta"), { recursive: true });
+    for (const m of build) await writeFile(join(dir, `${m.tag}.sql`), m.sql);
+    await writeFile(
+      join(dir, "meta", "_journal.json"),
+      JSON.stringify({
+        version: "7",
+        dialect: "postgresql",
+        entries: build.map((m, idx) => ({
+          idx,
+          version: "7",
+          when: m.when,
+          tag: m.tag,
+          breakpoints: true,
+        })),
+      })
+    );
+    if (extra.acceptedHashes !== undefined)
+      await writeFile(
+        join(dir, "meta", "accepted-hashes.json"),
+        JSON.stringify(extra.acceptedHashes)
+      );
+    return dir;
+  }
+
+  async function fixture(): Promise<Fixture> {
+    const name = `nm_${++serial}`;
+    await control.unsafe(`CREATE DATABASE "${name}" OWNER app_${NODE}`);
+    await control.unsafe(
+      `ALTER ROLE migration_${NODE} IN DATABASE "${name}" SET role = 'app_${NODE}'`
+    );
+    const url = new URL(container.getConnectionUri());
+    url.pathname = `/${name}`;
+    const admin = postgres(url.toString(), { max: 1 });
+    clients.add(admin);
+    await admin.unsafe(
+      `ALTER DEFAULT PRIVILEGES FOR ROLE app_${NODE} IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO service_${NODE}`
+    );
+    url.username = `migration_${NODE}`;
+    url.password = "fixture";
+    return { admin, name, url: url.toString() };
+  }
+
+  async function run(
+    f: Fixture,
+    migrationsFolder: string,
+    env: Record<string, string> = {}
+  ): Promise<Run> {
+    const out: string[] = [];
+    try {
+      const result = await runMigrations({
+        databaseUrl: f.url,
+        migrationsFolder,
+        nodeName: NODE,
+        env,
+        log: (line) => out.push(line),
+        error: (line) => out.push(line),
+        exitOnSessionLoss: false,
+      });
+      return { result, out };
+    } catch (error) {
+      return { error, out };
+    }
+  }
+
+  // Design v12 (explicit-only): no mode resets; only a request id on candidate-a does.
+  const CANDIDATE = { DEPLOY_ENVIRONMENT: "candidate-a" };
+  const asked = (id: string, extra: Record<string, string> = {}) => ({
+    ...CANDIDATE,
+    MIGRATION_RESET_REQUEST_ID: id,
+    ...extra,
+  });
+  const lines = (r: Run, marker: string) =>
+    r.out
+      .filter((l) => l.startsWith(`${marker} `))
+      .map((l) => JSON.parse(l.slice(marker.length + 1)));
+  const codeOf = (r: Run) => (r.error as { code?: string } | undefined)?.code;
+  const exists = async (f: Fixture, table: string) =>
+    (await f.admin`SELECT to_regclass(${`public.${table}`}) AS t`)[0]?.t !==
+    null;
+
+  /** Apply build A, then add an object the journal does not declare. */
+  async function appliedA(f: Fixture) {
+    const first = await run(f, await folder(BUILD_A));
+    expect(first.error).toBeUndefined();
+    await f.admin.unsafe(
+      `CREATE TABLE public.fixture_marker (id integer); ALTER TABLE public.fixture_marker OWNER TO app_${NODE}`
+    );
+  }
+
+  it("applies a fresh database and prints the V1 receipt with the reset capability", async () => {
+    const f = await fixture();
+    const r = await run(f, await folder(BUILD_A));
+    expect(r.error).toBeUndefined();
+    expect(r.result?.reset).toBe(false);
+    expect(lines(r, RESET_MARKER)).toEqual([]);
+    const [receipt] = lines(r, RECEIPT_MARKER);
+    expect(receipt).toMatchObject({
+      node: NODE,
+      declared: ["0000_base", "0001_feature_a"],
+      capabilities: ["reset"],
+    });
+    expect(receipt.applied.map((e: { tag: string }) => e.tag)).toEqual(
+      receipt.declared
+    );
+  });
+
+  it("a requested reset over a divergent candidate-a ledger keeps grants and prints one reset line", async () => {
+    const f = await fixture();
+    await appliedA(f);
+    const b = await run(f, await folder(BUILD_B), asked("req-d"));
+    expect(b.error).toBeUndefined();
+    expect(b.result?.reset).toBe(true);
+    expect(lines(b, RESET_MARKER)).toEqual([
+      {
+        node: NODE,
+        reason: "requested",
+        firstDivergentIndex: 1,
+        requestId: "req-d",
+        abandonedAllocations: [],
+      },
+    ]);
+    expect(await exists(f, "feature_a")).toBe(false);
+    expect(await exists(f, "fixture_marker")).toBe(false);
+    expect(await exists(f, "feature_b")).toBe(true);
+    const [receipt] = lines(b, RECEIPT_MARKER);
+    expect(receipt.applied.map((e: { tag: string }) => e.tag)).toEqual([
+      "0000_base",
+      "0001_feature_b",
+    ]);
+    // schema public stayed: provisioned default privileges re-grant on the rebuilt tables.
+    expect(
+      await f.admin.unsafe(
+        `SELECT has_table_privilege('service_${NODE}','public.feature_b','SELECT') AS granted`
+      )
+    ).toEqual([{ granted: true }]);
+    expect(
+      await f.admin`SELECT count(*)::int AS n FROM pg_default_acl a JOIN pg_roles r ON r.oid=a.defaclrole WHERE r.rolname=${`app_${NODE}`} AND a.defaclnamespace='public'::regnamespace`
+    ).toEqual([{ n: 1 }]);
+  });
+
+  it("does not reset a prefix ledger or a repeat run", async () => {
+    const f = await fixture();
+    await appliedA(f);
+    const again = await run(f, await folder(BUILD_A), CANDIDATE);
+    expect(again.error).toBeUndefined();
+    expect(again.result?.reset).toBe(false);
+    expect(lines(again, RESET_MARKER)).toEqual([]);
+    expect(await exists(f, "fixture_marker")).toBe(true);
+    // A ledger SHORTER than the journal (an older database meeting a newer build) is the prefix case.
+    const g = await fixture();
+    const base = await run(g, await folder([BASE_MIGRATION]));
+    expect(base.error).toBeUndefined();
+    const forward = await run(g, await folder(BUILD_A), CANDIDATE);
+    expect(forward.error).toBeUndefined();
+    expect(lines(forward, RESET_MARKER)).toEqual([]);
+    expect(await exists(g, "feature_a")).toBe(true);
+  });
+
+  it("never resets without a request: unknown mode or the retired reset mode refuses, changing nothing", async () => {
+    const f = await fixture();
+    await appliedA(f);
+    const b = await folder(BUILD_B);
+    for (const env of [
+      { MIGRATION_DIVERGENCE: "bogus", DEPLOY_ENVIRONMENT: "candidate-a" },
+      { MIGRATION_DIVERGENCE: "reset", DEPLOY_ENVIRONMENT: "candidate-a" },
+      { MIGRATION_DIVERGENCE: "reset", DEPLOY_ENVIRONMENT: "preview" },
+      { MIGRATION_DIVERGENCE: "reset" },
+    ]) {
+      const r = await run(f, b, env);
+      expect(codeOf(r), JSON.stringify(env)).toBe("migration_history_unknown");
+      expect(lines(r, RESET_MARKER)).toEqual([]);
+      expect(await exists(f, "fixture_marker")).toBe(true);
+      expect(await exists(f, "feature_a")).toBe(true);
+    }
+  });
+
+  it("treats an unset or empty mode as report: warns, never wipes, and continues like today", async () => {
+    for (const env of [
+      {},
+      { MIGRATION_DIVERGENCE: "" },
+      { DEPLOY_ENVIRONMENT: "candidate-a" },
+    ]) {
+      const f = await fixture();
+      await appliedA(f);
+      const r = await run(f, await folder(BUILD_B), env);
+      expect(r.error, JSON.stringify(env)).toBeUndefined();
+      expect(r.out.join("\n")).toContain(
+        "WARN(nodex): migration_history_unknown mode=report"
+      );
+      expect(lines(r, RESET_MARKER)).toEqual([]);
+      expect(await exists(f, "fixture_marker")).toBe(true);
+    }
+  });
+
+  it("reports and continues in report mode without wiping", async () => {
+    const f = await fixture();
+    await appliedA(f);
+    const r = await run(f, await folder(BUILD_B), {
+      MIGRATION_DIVERGENCE: "report",
+      DEPLOY_ENVIRONMENT: "production",
+    });
+    expect(r.error).toBeUndefined();
+    expect(r.out.join("\n")).toContain(
+      "migration_history_unknown mode=report env=production firstDivergentIndex=1"
+    );
+    expect(lines(r, RESET_MARKER)).toEqual([]);
+    expect(await exists(f, "fixture_marker")).toBe(true);
+  });
+
+  it("skips only the provisioned recovery probe and refuses any other foreign-owned object", async () => {
+    const f = await fixture();
+    await appliedA(f);
+    await f.admin.unsafe(
+      "CREATE FUNCTION public.database_recovery_probe() RETURNS integer LANGUAGE sql AS 'SELECT 1'"
+    );
+    const reset = await run(f, await folder(BUILD_B), asked("req-f1"));
+    expect(reset.error).toBeUndefined();
+    expect(
+      await f.admin`SELECT pg_get_userbyid(proowner) AS owner FROM pg_proc WHERE proname='database_recovery_probe'`
+    ).toEqual([{ owner: container.getUsername() }]);
+    expect(await exists(f, "fixture_marker")).toBe(false);
+
+    // Diverge again: B's ledger against A's journal, plus a table nobody app-owns.
+    await f.admin.unsafe(
+      `CREATE TABLE public.fixture_marker (id integer); ALTER TABLE public.fixture_marker OWNER TO app_${NODE}; CREATE TABLE public.foreign_owned (id integer)`
+    );
+    const refused = await run(f, await folder(BUILD_A), asked("req-f2"));
+    expect(codeOf(refused)).toBe("migration_reset_foreign_owner");
+    expect(lines(refused, RESET_MARKER)).toEqual([]);
+    expect(await exists(f, "fixture_marker")).toBe(true);
+  });
+
+  it("a requested reset abandons open test-fleet allocations when the node has the table, and lists them", async () => {
+    const f = await fixture();
+    await appliedA(f);
+    await f.admin.unsafe(
+      `CREATE TABLE public.akash_tx_allocations (wallet_scope text, cogni_key text, external_name text, state text, created_at timestamptz DEFAULT now()); ALTER TABLE public.akash_tx_allocations OWNER TO app_${NODE}`
+    );
+    const wallet = `akash-console:akash1${"a".repeat(38)}`;
+    await f.admin`INSERT INTO akash_tx_allocations(wallet_scope,cogni_key,external_name,state) VALUES (${wallet},${`nd:${randomUUID()}`},'dseq-777','allocated')`;
+    const b = await folder(BUILD_B);
+
+    const allowed = await run(f, b, asked("req-a"));
+    expect(allowed.error).toBeUndefined();
+    const [reset] = lines(allowed, RESET_MARKER);
+    expect(reset.abandonedAllocations).toEqual([
+      {
+        walletScope: wallet,
+        cogniKey: expect.any(String),
+        externalName: "dseq-777",
+      },
+    ]);
+    expect(await exists(f, "akash_tx_allocations")).toBe(false);
+    expect(await exists(f, "feature_b")).toBe(true);
+  });
+
+  it("accepts an earlier hash named in migrations/meta/accepted-hashes.json, and only there", async () => {
+    const f = await fixture();
+    await appliedA(f);
+    // The same migration, edited only in a comment: its hash differs from the applied one.
+    const edited: Build = [
+      BASE_MIGRATION,
+      { ...FEATURE_A, sql: `-- reworded\n${FEATURE_A.sql}` },
+    ];
+    const refused = await run(f, await folder(edited), {
+      MIGRATION_DIVERGENCE: "refuse",
+    });
+    expect(codeOf(refused)).toBe("migration_history_unknown");
+
+    const accepted = await folder(edited, {
+      acceptedHashes: {
+        accepted: [{ when: FEATURE_A.when, hashes: [sha(FEATURE_A.sql)] }],
+      },
+    });
+    const ok = await run(f, accepted);
+    expect(ok.error).toBeUndefined();
+    expect(lines(ok, RESET_MARKER)).toEqual([]);
+
+    const bad = await run(
+      f,
+      await folder(edited, {
+        acceptedHashes: { accepted: [{ when: 5, hashes: ["x"] }] },
+      })
+    );
+    expect(codeOf(bad)).toBe("migration_accepted_hashes_invalid");
+  });
+
+  // MIGRATION_RESET_REQUEST_ID (the operator's reset verb): one wipe per distinct id, candidate-a only.
+  const markerOf = async (f: Fixture) =>
+    (await f.admin.unsafe("SELECT request_id FROM drizzle.__cogni_reset_marker"))[0]
+      ?.request_id;
+  const addMarkerTable = (f: Fixture) =>
+    f.admin.unsafe(
+      `CREATE TABLE public.fixture_marker (id integer); ALTER TABLE public.fixture_marker OWNER TO app_${NODE}`
+    );
+
+  it("a requested reset wipes a prefix ledger once per id: the same id twice wipes once, a new id wipes again", async () => {
+    const f = await fixture();
+    await appliedA(f);
+    const a = await folder(BUILD_A);
+
+    const first = await run(f, a, asked("req-1"));
+    expect(first.error).toBeUndefined();
+    expect(first.result?.reset).toBe(true);
+    expect(lines(first, RESET_MARKER)).toEqual([
+      {
+        node: NODE,
+        reason: "requested",
+        firstDivergentIndex: null,
+        requestId: "req-1",
+        abandonedAllocations: [],
+      },
+    ]);
+    expect(await exists(f, "fixture_marker")).toBe(false);
+    expect(await exists(f, "feature_a")).toBe(true);
+    expect(await markerOf(f)).toBe("req-1");
+
+    // A restart of the same release: same id, no wipe.
+    await addMarkerTable(f);
+    const again = await run(f, a, asked("req-1"));
+    expect(again.error).toBeUndefined();
+    expect(again.result?.reset).toBe(false);
+    expect(lines(again, RESET_MARKER)).toEqual([]);
+    expect(await exists(f, "fixture_marker")).toBe(true);
+
+    // A new reset release: new id, one more wipe.
+    const next = await run(f, a, asked("req-2"));
+    expect(next.error).toBeUndefined();
+    expect(lines(next, RESET_MARKER)).toHaveLength(1);
+    expect(lines(next, RESET_MARKER)[0]).toMatchObject({
+      reason: "requested",
+      requestId: "req-2",
+    });
+    expect(await exists(f, "fixture_marker")).toBe(false);
+    expect(await markerOf(f)).toBe("req-2");
+    const [receipt] = lines(next, RECEIPT_MARKER);
+    expect(receipt.applied.map((e: { tag: string }) => e.tag)).toEqual(
+      receipt.declared
+    );
+  });
+
+  it("ignores the request id outside candidate-a, changing nothing", async () => {
+    const f = await fixture();
+    await appliedA(f);
+    const a = await folder(BUILD_A);
+    for (const env of [
+      asked("req-1", { DEPLOY_ENVIRONMENT: "preview" }),
+      asked("req-1", { DEPLOY_ENVIRONMENT: "production" }),
+      { MIGRATION_RESET_REQUEST_ID: "req-1" },
+    ]) {
+      const r = await run(f, a, env);
+      expect(r.error, JSON.stringify(env)).toBeUndefined();
+      expect(lines(r, RESET_MARKER)).toEqual([]);
+      expect(await exists(f, "fixture_marker")).toBe(true);
+    }
+    expect(
+      await f.admin.unsafe("SELECT to_regclass('drizzle.__cogni_reset_marker') AS t")
+    ).toEqual([{ t: null }]);
+  });
+
+  it("converges after a crash between T1 and T2, with the marker present or absent", async () => {
+    // Marker present, ledger gone: T1 committed, T2 never ran. Same id: no wipe, migrate from zero.
+    const f = await fixture();
+    await f.admin.unsafe(
+      `CREATE SCHEMA drizzle AUTHORIZATION app_${NODE}; CREATE TABLE drizzle.__cogni_reset_marker (singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton), request_id text NOT NULL); ALTER TABLE drizzle.__cogni_reset_marker OWNER TO app_${NODE}; INSERT INTO drizzle.__cogni_reset_marker (request_id) VALUES ('req-9')`
+    );
+    const resumed = await run(f, await folder(BUILD_A), asked("req-9"));
+    expect(resumed.error).toBeUndefined();
+    expect(lines(resumed, RESET_MARKER)).toEqual([]);
+    expect(await exists(f, "feature_a")).toBe(true);
+    expect(await markerOf(f)).toBe("req-9");
+
+    // Marker absent on a fresh database: the request resets (a no-op wipe), stamps and migrates.
+    const g = await fixture();
+    const fresh = await run(g, await folder(BUILD_A), asked("req-9"));
+    expect(fresh.error).toBeUndefined();
+    expect(lines(fresh, RESET_MARKER)[0]).toMatchObject({
+      reason: "requested",
+      requestId: "req-9",
+    });
+    expect(await exists(g, "feature_a")).toBe(true);
+    expect(await markerOf(g)).toBe("req-9");
+  });
+
+  it("the same id over a divergent ledger is no new request: it refuses and wipes nothing", async () => {
+    const f = await fixture();
+    await appliedA(f);
+    const first = await run(f, await folder(BUILD_A), asked("req-1"));
+    expect(first.error).toBeUndefined();
+    await addMarkerTable(f);
+    await f.admin.unsafe(
+      `INSERT INTO drizzle.__drizzle_migrations (hash, created_at) VALUES ('${"0".repeat(64)}', ${BASE + 5_000})`
+    );
+    const r = await run(
+      f,
+      await folder(BUILD_B),
+      asked("req-1", { MIGRATION_DIVERGENCE: "refuse" })
+    );
+    expect(codeOf(r)).toBe("migration_history_unknown");
+    expect(lines(r, RESET_MARKER)).toEqual([]);
+    expect(await exists(f, "fixture_marker")).toBe(true);
+    expect(await markerOf(f)).toBe("req-1");
+  });
+
+  it("refuses a request id that is not a plain token, changing nothing", async () => {
+    const f = await fixture();
+    await appliedA(f);
+    const r = await run(f, await folder(BUILD_A), asked("a'; DROP TABLE x"));
+    expect(codeOf(r)).toBe("migration_reset_request_invalid");
+    expect(lines(r, RESET_MARKER)).toEqual([]);
+    expect(await exists(f, "fixture_marker")).toBe(true);
+  });
+});
