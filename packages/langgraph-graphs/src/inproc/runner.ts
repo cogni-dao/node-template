@@ -27,9 +27,9 @@ import {
   type ToolSpec,
 } from "@cogni/ai-core";
 import type { BaseMessage } from "@langchain/core/messages";
-import {
-  DynamicStructuredTool,
-  type StructuredToolInterface,
+import type {
+  StructuredToolInterface,
+  ToolRunnableConfig,
 } from "@langchain/core/tools";
 import type { convertToOpenAITool } from "@langchain/core/utils/function_calling";
 import {
@@ -52,6 +52,7 @@ import {
   toBaseMessage,
   toLangChainToolsCaptured,
 } from "../runtime/core";
+import { createToolRunnerTool } from "../runtime/core/langchain-tools";
 import type { HostCompletionCode, RemoteSourceEvent } from "./provider/types";
 import type { GraphResult, InProcRunnerOptions } from "./types";
 
@@ -65,13 +66,21 @@ function mcpSpecsToLangChainTools(
 ): StructuredToolInterface[] {
   return specs.map(
     (spec) =>
-      new DynamicStructuredTool({
+      createToolRunnerTool({
         name: spec.name,
         description: spec.description,
         // Preserve the raw MCP wrapper's record parser; the host owns validation.
         schema: z.record(z.unknown()),
-        func: async (args: Record<string, unknown>): Promise<string> => {
-          const result = await toolExecFn(spec.name, args, undefined);
+        func: async (
+          args: unknown,
+          _manager?: unknown,
+          config?: ToolRunnableConfig,
+        ): Promise<string> => {
+          const result = await toolExecFn(
+            spec.name,
+            args,
+            config?.toolCall?.id,
+          );
           if (!result.ok) {
             return JSON.stringify({
               error: result.receipt?.code ?? result.errorCode,

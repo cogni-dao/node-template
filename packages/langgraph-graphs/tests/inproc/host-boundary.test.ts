@@ -11,6 +11,7 @@ import {
   toBoundToolRuntime,
 } from "@cogni/ai-tools";
 import { AIMessage, HumanMessage } from "@langchain/core/messages";
+import { convertToOpenAITool } from "@langchain/core/utils/function_calling";
 import { describe, expect, it, vi } from "vitest";
 import type { CatalogEntry } from "../../src/catalog";
 import { createLangGraphInProcProvider } from "../../src/inproc/provider/provider";
@@ -23,6 +24,7 @@ import type {
   RunScope,
 } from "../../src/inproc/provider/types";
 import type { CreateGraphFn, CreateGraphOptions } from "../../src/inproc/types";
+import { CogniCompletionAdapter } from "../../src/runtime/cogni/completion-adapter";
 import { getCogniExecContext } from "../../src/runtime/cogni/exec-context";
 import { deniedStore } from "../packed-consumer/grants";
 
@@ -61,7 +63,7 @@ function setup() {
   const effects = vi.fn(async () => {
     order.push("effect");
     if (receipt) throw Object.assign(new Error("product refused"), { receipt });
-    return { timestamp: "2026-11-30T00:00:00Z", unix: 1795996800 };
+    return { currentTime: "2026-11-30T00:00:00Z" };
   });
   const store: AgentGrantsStore = {
     ...deniedStore,
@@ -204,9 +206,24 @@ describe("provider host composition", () => {
     const t = setup();
     t.setAction(async (o) => {
       await pay(o);
-      const exec = getCogniExecContext().toolExecFn;
-      await exec(READ, "malformed", "model-call");
-      await exec(READ, {}); // prevented before another host check or effect
+      const tool = o.tools.find((tool) => tool.name === READ);
+      if (!tool) throw new Error("wrapper missing");
+      // This is the actual wrapper given to the model, including its advertised
+      // schema. A direct ToolExecFn call would miss LangChain's validation seam.
+      expect(convertToOpenAITool(tool).function.parameters).toMatchObject({
+        type: "object",
+        additionalProperties: false,
+      });
+      await tool.invoke(
+        {
+          type: "tool_call",
+          name: READ,
+          id: "model-call",
+          args: { malformed: true },
+        },
+        { configurable: { toolIds: [READ] } },
+      );
+      await tool.invoke({}, { configurable: { toolIds: [READ] } });
     });
     const authorizeTool: NonNullable<InProcProviderDeps["authorizeTool"]> =
       vi.fn(async (call) => {
@@ -246,6 +263,128 @@ describe("provider host composition", () => {
     expect(r.events.filter((e) => e.type === "done")).toHaveLength(1);
     expect(JSON.parse(r.final.content ?? "")).toEqual(r.final.structuredOutput);
   });
+
+  it("forwards genuine valid-call IDs and validates original wrapper input only after host allow", async () => {
+    const t = setup();
+    const ids: string[] = [];
+    const original: unknown[] = [];
+    const runtime = t.deps.tools.getBoundTool(READ);
+    if (!runtime) throw new Error("fixture runtime absent");
+    const tools = {
+      ...t.deps.tools,
+      getBoundTool: (id: string) =>
+        id === READ
+          ? {
+              ...runtime,
+              validateInput: (args: unknown) => {
+                original.push(args);
+                return runtime.validateInput(args);
+              },
+            }
+          : t.deps.tools.getBoundTool(id),
+    };
+    t.setAction(async (o) => {
+      const tool = o.tools.find((tool) => tool.name === READ);
+      if (!tool) throw new Error("wrapper missing");
+      for (const [id, args] of [
+        ["invalid-original", { malformed: true }],
+        ["genuine-valid", {}],
+      ] as const) {
+        const result = await tool.invoke(
+          { type: "tool_call", name: READ, id, args },
+          { configurable: { toolIds: [READ] } },
+        );
+        expect(result).toMatchObject({ tool_call_id: id });
+      }
+    });
+    const r = await t.run({
+      ...t.deps,
+      tools,
+      authorizeTool: async (call) => {
+        t.order.push("host");
+        ids.push(call.toolCallId);
+        return { decision: "allow" };
+      },
+    });
+    expect(ids).toEqual(["invalid-original", "genuine-valid"]);
+    expect(original).toEqual([{ malformed: true }, {}]);
+    expect(t.order).toEqual(["host", "validate", "host", "validate", "effect"]);
+    expect(t.effects).toHaveBeenCalledOnce();
+    expect(r.events.filter((e) => e.type === "tool_call_start")).toHaveLength(
+      1,
+    );
+    expect(r.events.find((e) => e.type === "tool_call_result")).toMatchObject({
+      toolCallId: "invalid-original",
+      isError: true,
+    });
+    expect(r.final.ok).toBe(true);
+  });
+
+  for (const cancel of ["denial", "caller"] as const) {
+    it(`does not start billing after paused child admission (${cancel})`, async () => {
+      const t = setup();
+      let entered!: () => void;
+      let release!: (allowed: boolean) => void;
+      const admission = new Promise<boolean>((resolve) => {
+        release = resolve;
+      });
+      const paused = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const caller = new AbortController();
+      t.setAction(async (o) => {
+        await pay(o); // Preserve genuine usage collected before the race.
+        if (!(o.llm instanceof CogniCompletionAdapter))
+          throw new Error("shared model missing");
+        const drain = o.llm
+          .withModel("deepseek-v4-flash")
+          .invoke("queued child");
+        // Observe rejection immediately, including a result that settles before release.
+        const settled = Promise.allSettled([drain]);
+        await paused;
+        if (cancel === "denial")
+          await getCogniExecContext().toolExecFn(READ, {}, "denier");
+        else caller.abort(new DOMException("caller cancelled", "AbortError"));
+        release(true);
+        const [result] = await settled;
+        if (result?.status === "rejected") throw result.reason;
+      });
+      const r = await t.run({
+        ...t.deps,
+        scope: {
+          current: () => ({
+            ...t.deps.scope.current(),
+            abortSignal: caller.signal,
+          }),
+        },
+        isChildModelAllowed: async () => {
+          entered();
+          return admission;
+        },
+        authorizeTool: async () => ({
+          decision: "deny",
+          code: "policy_denied",
+        }),
+      });
+      expect(t.complete).toHaveBeenCalledTimes(1);
+      expect(t.effects).not.toHaveBeenCalled();
+      expect(r.final.usage).toEqual({ promptTokens: 11, completionTokens: 7 });
+      expect(r.events.filter((e) => e.type === "done")).toHaveLength(1);
+      if (cancel === "denial") {
+        expect(r.final.structuredOutput).toMatchObject({
+          receipt: { code: "policy_denied" },
+        });
+        expect(
+          r.events.filter((e) => e.type === "assistant_final"),
+        ).toHaveLength(1);
+      } else {
+        expect(r.final).toMatchObject({ ok: false, error: "aborted" });
+        expect(
+          r.events.filter((e) => e.type === "assistant_final"),
+        ).toHaveLength(0);
+      }
+    });
+  }
 
   it("uses generated IDs and fails closed when the host callback throws", async () => {
     const t = setup();
@@ -498,6 +637,9 @@ describe("provider host composition", () => {
     "rate_limit",
     "policy_denied",
     "authz_unavailable",
+    "authz_denied",
+    "remote_access_requested",
+    "remote_policy_denied",
     "remote_unavailable",
     "forged",
   ] as const) {

@@ -22,6 +22,7 @@ import {
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import { prepareHostSources } from "./prepare-packed-host-sources.mjs";
 
 const publicOnly = process.argv.includes("--public-only");
 const pkg = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -84,9 +85,10 @@ const version = JSON.parse(
 ).version;
 const graphPack = `cogni-dao-langgraph-graphs-${version}.tgz`;
 const suppliedPack = process.env.COGNI_GRAPHS_TARBALL;
-if (suppliedPack)
-  cpSync(resolve(suppliedPack), join(output, "packs", graphPack));
-else run("pnpm", ["pack", "--pack-destination", join(output, "packs")], pkg);
+if (suppliedPack) {
+  if (resolve(suppliedPack) !== join(output, "packs", graphPack))
+    cpSync(resolve(suppliedPack), join(output, "packs", graphPack));
+} else run("pnpm", ["pack", "--pack-destination", join(output, "packs")], pkg);
 const packedManifest = JSON.parse(
   run("tar", [
     "-xOf",
@@ -213,6 +215,33 @@ run("node", [
   "-e",
   'await import("@cogni/langgraph-graphs"); await import("@cogni/langgraph-graphs/inproc"); await import("@cogni/langgraph-graphs/runtime"); await import("@cogni/langgraph-graphs/graphs"); console.log("plain Node public imports passed")',
 ]);
+if (priorAsset)
+  run("node", [
+    "--input-type=module",
+    "-e",
+    `
+    import assert from "node:assert/strict";
+    import { createLangGraphInProcProvider as before } from "@cogni/prior-langgraph-graphs/inproc";
+    import { createLangGraphInProcProvider as after } from "@cogni/langgraph-graphs/inproc";
+    const unexpected = () => { throw new Error("ordinary no-model consumer reached IO"); };
+    const deps = {
+      catalog: { ordinary: {displayName: "Ordinary", description: "unchanged caller", toolIds: [], graphFactory: () => ({invoke: async () => ({messages: []})})} },
+      completion: {executeCompletionUnit: unexpected},
+      tools: {getBoundTool: () => undefined, hasToolId: () => false, listToolSpecs: () => []},
+      toolBundle: [], scope: {current: () => ({accountId: "payer", subjectUserId: "caller", runAs: (_identity, fn) => fn()})},
+      log: {debug() {}, info() {}, warn() {}, error() {}},
+    };
+    const outcomes = [];
+    for (const create of [before, after]) {
+      const result = create(deps).runGraph({runId: "ordinary", graphId: "langgraph:ordinary", messages: [], modelRef: {providerKey: "platform", modelId: "model"}});
+      const events = []; for await (const event of result.stream) events.push(event);
+      outcomes.push({events, final: await result.final});
+    }
+    assert.equal(outcomes[1].final.ok, true);
+    assert.deepEqual(outcomes[1], outcomes[0]);
+    console.log("ordinary 0.12.1 consumer without new options retained runtime behavior");
+  `,
+  ]);
 
 if (publicOnly) {
   console.log(
@@ -434,8 +463,10 @@ for (const [name, file] of [
   ["grants.ts", "grants.ts"],
   ["operator.ts", "operator.ts"],
   ["beacon.ts", "beacon.ts"],
+  ["operator-sources.ts", "operator-sources.ts"],
 ])
   cpSync(join(pkg, "tests/packed-consumer", name), join(output, file));
+prepareHostSources(operator, output);
 // Beacon's actual account-target runtime is retained verbatim in an exported scratch helper.
 cpSync(join(beacon, "packages/ai-tools/src"), join(output, "beacon-tools"), {
   recursive: true,
@@ -508,7 +539,7 @@ writeFileSync(
         baseUrl: ".",
         paths,
       },
-      files: ["operator.ts", "beacon.ts"],
+      files: ["operator.ts", "beacon.ts", "operator-sources.ts"],
     },
     null,
     2,
@@ -520,6 +551,14 @@ console.log(
 );
 console.log(
   run("npx", ["tsx", "--tsconfig", "tsconfig.json", "beacon.ts"]).trim(),
+);
+console.log(
+  run("npx", [
+    "tsx",
+    "--tsconfig",
+    "tsconfig.json",
+    "operator-sources.ts",
+  ]).trim(),
 );
 console.log(
   `packed public declarations/imports and pinned host fixtures passed: ${output}`,

@@ -143,11 +143,14 @@ export function createLangGraphInProcProvider<TTool = unknown>(
   function createCompletionFn(
     req: GraphRunRequest,
     modelCallMask: { readonly on: boolean },
+    runSignal: AbortSignal,
+    beforeStart: () => void,
   ): CompletionFn<TTool> {
     const { runId, graphId } = req;
     const attempt = 0; // P0_ATTEMPT_FREEZE
     return (params) => {
       const result = (async () => {
+        runSignal.throwIfAborted();
         if (
           params.model !== req.modelRef.modelId &&
           (params.model !== CHILD_MODEL_ID ||
@@ -155,6 +158,11 @@ export function createLangGraphInProcProvider<TTool = unknown>(
             !(await deps.isChildModelAllowed(params.model)))
         )
           throw new Error("cogni_child_model_not_authorized");
+        // Admission may have awaited host policy while another tool denied the
+        // run. Recheck cancellation at the actual billed-call boundary.
+        params.abortSignal?.throwIfAborted();
+        runSignal.throwIfAborted();
+        beforeStart();
         return deps.completion.executeCompletionUnit({
           messages: params.messages as GraphRunRequest["messages"],
           model: params.model,
@@ -179,7 +187,28 @@ export function createLangGraphInProcProvider<TTool = unknown>(
         completeStream = resolve;
       });
       const unitFinal = result.then((unit) => unit.final);
-      void unitFinal.catch(() => undefined);
+      const final = unitFinal.then(async (r) => {
+        await streamed;
+        if (invalid || (streamCode !== undefined && (r.ok || streamCode !== r.error)))
+          return { ok: false, error: "internal" };
+        if (!r.ok) {
+          const code: unknown = r.error;
+          return {
+            ok: false,
+            error: isAiExecutionErrorCode(code) || code === "provider_unfunded" ? code : "internal",
+          };
+        }
+        return {
+          ok: true,
+          content: r.content ?? "",
+          ...(r.toolCalls && { toolCalls: r.toolCalls }),
+          ...(r.usage && { usage: r.usage }),
+          ...(r.finishReason && { finishReason: r.finishReason }),
+        };
+      });
+      // A stream consumer can throw before awaiting final. Observe the rejection
+      // without changing it: callers still receive the original failure.
+      void final.catch(() => undefined);
       return {
         stream: (async function* () {
           try {
@@ -198,26 +227,7 @@ export function createLangGraphInProcProvider<TTool = unknown>(
             completeStream();
           }
         })(),
-        final: unitFinal.then(async (r) => {
-          await streamed;
-          if (invalid || (streamCode !== undefined && (r.ok || streamCode !== r.error)))
-            return { ok: false, error: "internal" };
-          if (!r.ok) {
-            const code: unknown = r.error;
-            return {
-              ok: false,
-              error:
-                isAiExecutionErrorCode(code) || code === "provider_unfunded" ? code : "internal",
-            };
-          }
-          return {
-            ok: true,
-            content: r.content ?? "",
-            ...(r.toolCalls && { toolCalls: r.toolCalls }),
-            ...(r.usage && { usage: r.usage }),
-            ...(r.finishReason && { finishReason: r.finishReason }),
-          };
-        }),
+        final,
       };
     };
   }
@@ -382,7 +392,6 @@ export function createLangGraphInProcProvider<TTool = unknown>(
 
     // Run-scoped mask flag: set once the offered tools are known (below), read on every model call.
     const modelCallMask = { on: false };
-    const completionFn = createCompletionFn(req, modelCallMask);
 
     // P0 Contract: undefined => catalog default, [] => deny-all, [...] => exact
     const catalogToolIds = entry.toolIds;
@@ -744,11 +753,9 @@ export function createLangGraphInProcProvider<TTool = unknown>(
           };
         }
       }
-      const countedCompletionFn: typeof completionFn = (params) => {
-        if (terminal) throw runAbort.signal.reason;
+      const countedCompletionFn = createCompletionFn(req, modelCallMask, runAbort.signal, () => {
         modelCalls += 1;
-        return completionFn(params);
-      };
+      });
 
       // Tool execution function factory. The policy allowlist covers native and MCP tool ids.
       const createToolExecFn = (emit: (e: AiEvent) => void): ToolExecFn => {

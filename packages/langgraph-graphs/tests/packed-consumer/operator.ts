@@ -54,9 +54,11 @@ import { LANGGRAPH_CATALOG as owned } from "./operator/nodes/operator/graphs/src
 import { BillingEnrichmentGraphExecutorDecorator } from "./operator/packages/graph-execution-host/src/decorators/billing-enrichment.decorator";
 import { InternalGraphRunOutputSchema } from "./operator/packages/node-contracts/src/graphs.run.internal.v1.contract";
 import { hostPolicy } from "./policy";
-import { boundStructuredOutput, cachedRunResponse } from "./route";
+import { boundStructuredOutput } from "./route";
+import { replay } from "./replay-branches";
+import { persist, facadeEvents, transportedEvents } from "./lifecycle";
 
-const source: SourceContext = {
+export const source: SourceContext = {
   nodeId: "reviewed",
   origin: "https://reviewed.example",
   mission: {
@@ -210,7 +212,7 @@ const deps: InProcCompletionUnitDeps = {
   langfuse: undefined,
   nodeId: "operator-host",
 };
-const scope: ExecutionScope = {
+export const scope: ExecutionScope = {
   nodeId: "operator-host",
   principalId: "initial",
   actorUserId: "requester",
@@ -229,6 +231,9 @@ const scope: ExecutionScope = {
 };
 const seen: CompletionStreamParams[] = [];
 let replies: CompletionFinalResult[] = [];
+export function scriptReplies(...values: CompletionFinalResult[]) {
+  replies = values;
+}
 const billed = new InProcCompletionUnitAdapter(deps, async (p) => {
   seen.push(p);
   const final = replies.shift();
@@ -357,7 +362,7 @@ class RecordingAuthorization extends FakeAuthorizationAdapter {
   }
 }
 const authorization = new RecordingAuthorization();
-const host: RemoteSourceDeps<LlmToolDefinition> = {
+export const host: RemoteSourceDeps<LlmToolDefinition> = {
   catalog,
   completion,
   toolBundle: policyBundle,
@@ -405,7 +410,7 @@ const provider = createLangGraphInProcProvider(host);
 // Actual host decorator and GraphExecutorPort retain their existing, broader error schema.
 const decorated: GraphExecutorPort =
   new BillingEnrichmentGraphExecutorDecorator(provider, scope.billing);
-const success = (
+export const success = (
   content: string,
   toolCalls?: NonNullable<
     Extract<CompletionFinalResult, { ok: true }>["toolCalls"]
@@ -420,7 +425,11 @@ const success = (
   usage: { promptTokens: 11, completionTokens: 7 },
   ...(toolCalls ? { toolCalls } : {}),
 });
-async function run(graph = "pr-review", h = host) {
+async function run(
+  graph = "pr-review",
+  h = host,
+  options: { toolIds?: readonly string[]; unattended?: boolean } = {},
+) {
   const r = runInScope(scope, () =>
     new BillingEnrichmentGraphExecutorDecorator(
       createLangGraphInProcProvider(h),
@@ -431,6 +440,7 @@ async function run(graph = "pr-review", h = host) {
         graphId: `langgraph:${graph}`,
         modelRef: { providerKey: "platform", modelId: "model" },
         messages: [{ role: "user", content: "Review the selected source" }],
+        ...(options.toolIds ? { toolIds: options.toolIds } : {}),
         ...(graph === "pr-review"
           ? {
               responseFormat: {
@@ -445,7 +455,10 @@ async function run(graph = "pr-review", h = host) {
             }
           : {}),
       },
-      { requestId: "request" },
+      {
+        requestId: "request",
+        ...(options.unattended ? { unattended: true } : {}),
+      },
     ),
   );
   const events: AiEvent[] = [];
@@ -462,11 +475,19 @@ for (const code of ["provider_unfunded", "rate_limit"] as const) {
   );
   assert.equal(r.events.filter((e) => e.type === "done").length, 1);
   assert.equal(assembleAssistantMessage("run", r.events), null);
-  const persisted = { runId: "run", traceId: null, ok: false, errorCode: code };
-  for (const branch of ["idempotency", "claim-race"]) {
-    const replay = cachedRunResponse(persisted);
-    assert.equal(InternalGraphRunOutputSchema.parse(replay).ok, false, branch);
-    assert.equal(replay.ok ? undefined : replay.error, code);
+  const persisted = await persist(r.final, r.events);
+  assert.ok(persisted.saved);
+  assert.equal(persisted.thread.length, 0);
+  assert.deepEqual(
+    await facadeEvents(await transportedEvents(r.final, r.events)),
+    { ok: false, requestId: "lifecycle", error: code },
+  );
+  for (const branch of ["idempotency", "claim-race"] as const) {
+    const response = InternalGraphRunOutputSchema.parse(
+      (await replay(branch, persisted.saved)).body,
+    );
+    assert.equal(response.ok, false, branch);
+    assert.equal(response.ok ? undefined : response.error, code);
   }
 }
 const before = seen.length;
@@ -540,18 +561,88 @@ for (const graph of ["cogni", "work-prioritizer"]) {
   const text = msg?.parts.find((p) => p.type === "text");
   assert.ok(text && "text" in text);
   assert.deepEqual(JSON.parse(text.text), output);
-  for (const branch of ["idempotency", "claim-race"])
+  const stored = await persist(r.final, r.events);
+  assert.ok(stored.saved);
+  for (const branch of ["idempotency", "claim-race"] as const)
     assert.deepEqual(
-      cachedRunResponse({
-        runId: "run",
-        traceId: null,
-        ok: true,
-        errorCode: null,
-        structuredOutput: output,
-      }).structuredOutput,
+      InternalGraphRunOutputSchema.parse(
+        (await replay(branch, stored.saved)).body,
+      ).structuredOutput,
       output,
       branch,
     );
+}
+for (const graph of ["cogni", "work-prioritizer"]) {
+  const entry = catalog[graph];
+  if (!entry) throw new Error("actual required-writer factory absent");
+  for (const mode of [
+    "denied",
+    "unavailable",
+    "runtime",
+    "omission",
+  ] as const) {
+    for (const unattended of [false, true]) {
+      let constructors = 0;
+      const beforeModels = seen.length,
+        beforeEffects = effects.length;
+      const h: RemoteSourceDeps<LlmToolDefinition> = {
+        ...host,
+        catalog: {
+          [graph]: {
+            ...entry,
+            graphFactory: (o) => {
+              constructors++;
+              return entry.graphFactory(o);
+            },
+          },
+        },
+        tools:
+          mode === "runtime"
+            ? {
+                ...host.tools,
+                getBoundTool: (id) =>
+                  id === "core__edo_decide"
+                    ? undefined
+                    : host.tools.getBoundTool(id),
+              }
+            : host.tools,
+        authority: {
+          ...requiredAuthority,
+          guardDeps: {
+            ...requiredAuthority.guardDeps,
+            withStore:
+              mode === "unavailable"
+                ? async () => {
+                    throw new Error("writer credential service unavailable");
+                  }
+                : requiredAuthority.guardDeps.withStore,
+          },
+        },
+      };
+      if (mode === "denied") roleLive = false;
+      const r = await run(graph, h, {
+        unattended,
+        ...(mode === "omission" ? { toolIds: ["core__goal_list"] } : {}),
+      });
+      roleLive = true;
+      assert.equal(constructors, 0);
+      assert.equal(seen.length, beforeModels);
+      assert.equal(effects.length, beforeEffects);
+      assert.equal(
+        r.events.filter((e) => e.type === "assistant_final").length,
+        1,
+      );
+      assert.equal(r.events.filter((e) => e.type === "done").length, 1);
+      assert.deepEqual(r.final.structuredOutput?.receipt, {
+        code:
+          mode === "unavailable" || mode === "runtime"
+            ? "authz_unavailable"
+            : "policy_denied",
+        retryable: false,
+        lookup: { tool: "core__edo_decide", scope: "edo:write" },
+      });
+    }
+  }
 }
 // Real mission factories gather goals, enter their separate decision phase and file the actual writer.
 const call = (id: string, name: string, args: object) => ({
@@ -596,12 +687,18 @@ assert.equal(fgaCalls.length, 0); // node.collaborate stays code-only
 
 // Host FGA uses acting principal plus subject delegation, the reviewed node, and actual call IDs.
 const codeId = "core__node_code_read";
-const probeFactory: CreateGraphFn = () => ({
+const probeFactory: CreateGraphFn = (o) => ({
   invoke: async () => {
-    await getCogniExecContext().toolExecFn(
-      codeId,
-      { path: "file.ts" },
-      "flight-call",
+    const tool = o.tools.find((t) => t.name === codeId);
+    if (!tool) throw new Error("actual supplied wrapper missing");
+    await tool.invoke(
+      {
+        type: "tool_call",
+        name: codeId,
+        args: { path: "file.ts" },
+        id: "flight-call",
+      },
+      { configurable: { toolIds: [codeId] } },
     );
     return { messages: [new AIMessage("read completed")] };
   },
@@ -735,6 +832,7 @@ function ordinaryTypecheck(d: typeof ordinaryDeps) {
 }
 void ordinaryTypecheck;
 void decorated;
+roleLive = true;
 console.log(
   "actual Operator catalog/factories/billed adapter/decorator/route persistence qualified",
 );
