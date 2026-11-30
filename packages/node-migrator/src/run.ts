@@ -54,7 +54,7 @@ export interface RunMigrationsOptions {
   readonly databaseUrl: string;
   readonly migrationsFolder: string;
   readonly nodeName: string;
-  /** The process environment, passed in: `MIGRATION_DIVERGENCE`, `DEPLOY_ENVIRONMENT`, `MIGRATION_RESET_ABANDON_ALLOCATIONS`. */
+  /** The process environment, passed in: `MIGRATION_DIVERGENCE`, `DEPLOY_ENVIRONMENT`, `MIGRATION_RESET_REQUEST_ID` (the request carries the test-fleet lease authority). */
   readonly env?: Readonly<Record<string, string | undefined>>;
   /** Stdout and stderr sinks. Default: console. */
   readonly log?: (line: string) => void;
@@ -360,17 +360,18 @@ export async function runMigrations(
     locked = true;
     try {
       const index = await detectDivergence(sql, migrationsFolder);
-      if (index !== null && mode === "refuse") {
-        error(
-          `ERROR(${nodeName}): migration_history_unknown mode=refuse env=${deployEnvironment} firstDivergentIndex=${index}`
-        );
-      }
       // EXPLICIT_ONLY: a reset request (candidate-a only) is the one reset trigger; elsewhere it is ignored.
       const requestId = resetRequestFor(
         env.MIGRATION_RESET_REQUEST_ID,
         env.DEPLOY_ENVIRONMENT?.trim()
       );
       const markerId = requestId === null ? null : await readResetMarker(sql);
+      // Logged only when the refusal is real: a pending request resets instead.
+      const requested = requestId !== null && requestId !== markerId;
+      if (index !== null && mode === "refuse" && !requested)
+        error(
+          `ERROR(${nodeName}): migration_history_unknown mode=refuse env=${deployEnvironment} firstDivergentIndex=${index}`
+        );
       const plan = planDivergence({ mode, index, requestId, markerId });
       if (plan.action === "report") {
         error(
