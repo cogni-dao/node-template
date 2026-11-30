@@ -187,7 +187,7 @@ const createCatalogCogniGraph = createCogniGraphFactoryFor(() => NODE_LANGGRAPH_
  * Operator lifecycle graphs (PR review and management) are operator services, not node graphs.
  */
 export const NODE_LANGGRAPH_CATALOG = {
-  "mission-research": { displayName: "Mission Research", description: "Researches mission questions and proposes sourced knowledge", principal: NODE_AI_PRINCIPAL, toolIds: MISSION_RESEARCH_TOOL_IDS, graphFactory: createMissionResearchGraph, program: "mission-research", report: { event: "ai.mission_research.cycle", echoToStream: false } },
+  "mission-research": { displayName: "Mission Research", description: "Researches mission questions and proposes sourced knowledge", principal: NODE_AI_PRINCIPAL, toolIds: MISSION_RESEARCH_TOOL_IDS, graphFactory: createMissionResearchGraph, program: "mission-research", report: { event: "ai.mission_research.cycle", echoToStream: false }, listed: false },
   /**
    * Work Prioritizer (story.5108 / story.5116) — every node runs it: a node schedules
    * `langgraph:work-prioritizer` in its own repo-spec, and a node with no approved goals changes
