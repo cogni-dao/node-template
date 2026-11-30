@@ -9,6 +9,21 @@ BEGIN
 	END IF;
 END
 $$;--> statement-breakpoint
+-- CANDIDATE_REPAIR (task.0181, CEO-authorized deploys 2026-11-29): candidate-a's shared DB holds an "org_connections" table from the unmerged prototype PR #435
+-- (story.0038 connect-from-home, its 0048_org_connections.sql: org_user_id PK, issuer, cap, seq). That shape has an "issuer" column; this feature's table does not.
+-- Provenance is known and the rows are test data, so the prototype table and its indexes are renamed with a _pr435 suffix (nothing dropped). No production or fork DB
+-- ever ran #435, so the condition is false there and this block does nothing.
+DO $$
+DECLARE r record;
+BEGIN
+	IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'org_connections' AND column_name = 'issuer') THEN
+		ALTER TABLE "org_connections" RENAME TO "org_connections_pr435";
+		FOR r IN SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'org_connections_pr435' LOOP
+			EXECUTE format('ALTER INDEX %I RENAME TO %I', r.indexname, r.indexname || '_pr435');
+		END LOOP;
+	END IF;
+END
+$$;--> statement-breakpoint
 CREATE TABLE "org_accounts" (
 	"org_user_id" text PRIMARY KEY NOT NULL,
 	"billing_account_id" text NOT NULL,
