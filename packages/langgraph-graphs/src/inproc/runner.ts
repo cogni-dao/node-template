@@ -45,13 +45,14 @@ import {
   type CompletionFn,
   runWithCogniExecContext,
 } from "../runtime/cogni";
+import { isProviderUnfundedError } from "../runtime/cogni/completion-errors";
 import {
   AsyncQueue,
   type ToolExecFn,
   toBaseMessage,
   toLangChainToolsCaptured,
 } from "../runtime/core";
-
+import type { HostCompletionCode, RemoteSourceEvent } from "./provider/types";
 import type { GraphResult, InProcRunnerOptions } from "./types";
 
 /**
@@ -139,10 +140,19 @@ export const RUN_STEP_LIMIT = 1000;
  * @returns { stream, final } - AsyncIterable of events and Promise of result
  */
 export function createInProcGraphRunner<TTool = unknown>(
-  opts: InProcRunnerOptions<TTool>,
+  opts: InProcRunnerOptions<TTool> & { readonly hostCompletion: true },
 ): {
-  stream: AsyncIterable<AiEvent>;
-  final: Promise<GraphResult>;
+  stream: AsyncIterable<RemoteSourceEvent>;
+  final: Promise<GraphResult<HostCompletionCode>>;
+};
+export function createInProcGraphRunner<TTool = unknown>(
+  opts: InProcRunnerOptions<TTool>,
+): { stream: AsyncIterable<AiEvent>; final: Promise<GraphResult> };
+export function createInProcGraphRunner<TTool = unknown>(
+  opts: InProcRunnerOptions<TTool> & { readonly hostCompletion?: true },
+): {
+  stream: AsyncIterable<RemoteSourceEvent>;
+  final: Promise<GraphResult<HostCompletionCode>>;
 } {
   const {
     createGraph,
@@ -172,7 +182,10 @@ export function createInProcGraphRunner<TTool = unknown>(
               return spec
                 ? {
                     ...tool,
-                    function: { ...tool.function, parameters: spec.inputSchema },
+                    function: {
+                      ...tool.function,
+                      parameters: spec.inputSchema,
+                    },
                   }
                 : tool;
             }),
@@ -185,7 +198,7 @@ export function createInProcGraphRunner<TTool = unknown>(
   const store = persistence?.store ?? new InMemoryStore();
 
   // SINGLE_QUEUE_PER_RUN: Runner creates queue, all events flow here
-  const queue = new AsyncQueue<AiEvent>();
+  const queue = new AsyncQueue<RemoteSourceEvent>();
 
   // Per-run usage aggregation (concurrency-safe: one runner per run)
   // Accumulated from usage_report events, not LLM instance
@@ -194,7 +207,7 @@ export function createInProcGraphRunner<TTool = unknown>(
     completionTokens: number;
   } | null = null;
 
-  const emit = (e: AiEvent): void => {
+  const emit = (e: RemoteSourceEvent): void => {
     // Aggregate usage from usage_report events (per USAGE_AGGREGATION_PER_RUN)
     if (e.type === "usage_report" && e.fact?.inputTokens !== undefined) {
       if (collectedUsage === null) {
@@ -367,7 +380,7 @@ export function createInProcGraphRunner<TTool = unknown>(
     store,
   });
 
-  const final = (async (): Promise<GraphResult> => {
+  const final = (async (): Promise<GraphResult<HostCompletionCode>> => {
     try {
       const messages = request.messages.map(toBaseMessage);
 
@@ -387,9 +400,9 @@ export function createInProcGraphRunner<TTool = unknown>(
         }
         return runWithCogniExecContext(
           {
-            completionFn: (
-              specsByName.size ? completeWithSchemas : completionFn
-            ) as CompletionFn<unknown>,
+            completionFn: (specsByName.size
+              ? completeWithSchemas
+              : completionFn) as CompletionFn<unknown>,
             tokenSink,
             toolExecFn,
           },
@@ -489,7 +502,9 @@ export function createInProcGraphRunner<TTool = unknown>(
             signal.reason.code === "timeout"
             ? "timeout"
             : "aborted"
-          : normalizeErrorToExecutionCode(cause);
+          : opts.hostCompletion && isProviderUnfundedError(cause)
+            ? "provider_unfunded"
+            : normalizeErrorToExecutionCode(cause);
 
       // Capture error message for logging at adapter boundary (not sent to clients)
       const errorMessage =
@@ -502,7 +517,13 @@ export function createInProcGraphRunner<TTool = unknown>(
       // Per GRAPH_FINALIZATION_ONCE: always emit done as final event
       emit({ type: "done" });
 
-      return { ok: false, error: code, errorMessage };
+      return {
+        ok: false,
+        error: code,
+        errorMessage,
+        ...(signal?.aborted && cancelled ? { terminalAbort: true } : {}),
+        ...(collectedUsage !== null && { usage: collectedUsage }),
+      };
     } finally {
       queue.close();
     }

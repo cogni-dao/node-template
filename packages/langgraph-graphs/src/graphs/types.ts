@@ -73,6 +73,11 @@ export interface CreateReactAgentGraphOptions {
   readonly sourceContext?: {
     readonly nodeId: string;
     readonly origin?: string;
+    readonly architect?: {
+      readonly id: string;
+      readonly content: string;
+      readonly sourceRef: string;
+    };
     readonly mission?: {
       readonly content: string;
       readonly sourceRef: string;

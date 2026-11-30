@@ -35,11 +35,16 @@ import type { BaseMessage } from "@langchain/core/messages";
 import { AIMessageChunk, SystemMessage } from "@langchain/core/messages";
 import type { ChatResult } from "@langchain/core/outputs";
 import type { RunnableConfig } from "@langchain/core/runnables";
-import { ensureConfig, type Runnable, RunnableLambda } from "@langchain/core/runnables";
+import {
+  ensureConfig,
+  type Runnable,
+  RunnableLambda,
+} from "@langchain/core/runnables";
 import { convertToOpenAITool } from "@langchain/core/utils/function_calling";
 import type { SerializableSchema } from "@langchain/core/utils/standard_schema";
 import type { InteropZodType } from "@langchain/core/utils/types";
 import { fromBaseMessage, type Message } from "../core/message-converters";
+import { ProviderUnfundedError } from "./completion-errors";
 import { getCogniExecContext } from "./exec-context";
 
 /** OpenAI tool format - matches LlmToolDefinition in ports */
@@ -56,6 +61,7 @@ export type CompletionFn<TTool = unknown> = (params: {
   model: string;
   tools?: readonly TTool[];
   toolChoice?: CompletionToolChoice;
+  maxTokens?: number;
   abortSignal?: AbortSignal;
 }) => {
   /** Stream of AiEvents (text_delta, usage_report) */
@@ -140,6 +146,7 @@ interface CogniCompletionAdapterConfig {
   readonly signal?: AbortSignal;
   readonly rejectEmpty?: boolean;
   readonly tierSibling?: boolean;
+  readonly maxTokens?: number;
 }
 
 /** A real SDK chat model; all provider work still uses the billed CompletionFn. */
@@ -185,6 +192,11 @@ export class CogniCompletionAdapter extends BaseChatModel {
     });
   }
 
+  /** Bind a graph's per-call output limit while retaining the billed execution path. */
+  withMaxTokens(maxTokens: number): CogniCompletionAdapter {
+    return new CogniCompletionAdapter({ ...this.binding, maxTokens });
+  }
+
   override async invoke(
     input: BaseLanguageModelInput,
     config?: CogniCompletionConfig,
@@ -219,6 +231,9 @@ export class CogniCompletionAdapter extends BaseChatModel {
     const { stream, final } = completionFn({
       messages: messages.map(fromBaseMessage),
       model,
+      ...(this.binding.maxTokens !== undefined
+        ? { maxTokens: this.binding.maxTokens }
+        : {}),
       ...(this.binding.signal || options.signal
         ? { abortSignal: this.binding.signal ?? options.signal }
         : {}),
@@ -237,6 +252,8 @@ export class CogniCompletionAdapter extends BaseChatModel {
     }
     const result = await final;
     if (!result.ok) {
+      if (result.error === "provider_unfunded")
+        throw new ProviderUnfundedError();
       const code =
         result.error && isAiExecutionErrorCode(result.error)
           ? result.error
@@ -268,7 +285,10 @@ export class CogniCompletionAdapter extends BaseChatModel {
           throw new Error(`missing toolCall function.name at index ${i}`);
         let args: Record<string, unknown>;
         try {
-          args = JSON.parse(tc.function.arguments || "{}") as Record<string, unknown>;
+          args = JSON.parse(tc.function.arguments || "{}") as Record<
+            string,
+            unknown
+          >;
         } catch (error) {
           if (!(error instanceof SyntaxError)) throw error;
           throw new InvalidCompletionError("malformed_tool_arguments", error);

@@ -27,12 +27,23 @@ export type {
   CompletionUnitFinal,
   CompletionUnitParams,
   CompletionUnitPort,
+  HostCompletionCode,
+  HostCompletionEvent,
+  HostCompletionPort,
+  HostDeclaredCode,
+  HostToolAuthorization,
   InProcProviderDeps,
   Persistence,
   ProviderLogger,
+  RemoteSourceCode,
+  RemoteSourceDeps,
+  RemoteSourceEvent,
+  RemoteSourceExecutor,
+  RemoteSourceFinal,
   RunScope,
   RunScopePort,
   SourceContext,
+  SourceContextFailure,
 } from "./provider/types";
 // Runner
 export { createInProcGraphRunner } from "./runner";
