@@ -1,14 +1,14 @@
 {
-  "_comment": "Shared fixtures: the package unit test and the operator-twin parity test (tests/packages/node-migrator/parity.test.ts) run THESE cases through both implementations. firstDivergentIndex's third arg is {when: [hashes]} and becomes a Map<number, Set<string>>. `returns` is the operator twin's outcome; `packageReturns`, when present, is the PACKAGE's documented different default (unset or empty MIGRATION_DIVERGENCE is report in the package, refuse in the operator twin). `packageOnly` cases exercise the reset-request path, which the operator twin does not have; a twin parity run skips them.",
+  "_comment": "Shared fixtures: the package unit test and the operator-twin parity test (tests/packages/node-migrator/parity.test.ts) run THESE cases through both implementations. firstDivergentIndex's third arg is {when: [hashes]} and becomes a Map<number, Set<string>>. `returns` is the operator twin's outcome; `packageReturns`, when present, is the PACKAGE's documented different default (unset or empty MIGRATION_DIVERGENCE is report in the package, refuse in the operator twin). `packageOnly` cases exercise the reset-request-id path (the operator twin reads a request row instead); a twin parity run skips them. Design v12: divergence alone never resets; only a request does, in any mode.",
   "cases": [
     {
-      "name": "reset on candidate-a",
+      "name": "the retired reset is refuse on candidate-a too (explicit-only)",
       "fn": "resolveDivergenceMode",
       "args": [
         "reset",
         "candidate-a"
       ],
-      "returns": "reset"
+      "returns": "refuse"
     },
     {
       "name": "reset on preview is refuse",
@@ -398,7 +398,7 @@
       }
     },
     {
-      "name": "prefix never plans a reset (reset)",
+      "name": "prefix never plans a reset (retired reset mode)",
       "fn": "planDivergence",
       "args": [
         {
@@ -436,7 +436,7 @@
       }
     },
     {
-      "name": "divergent + reset plans the wipe",
+      "name": "divergence alone never resets: the retired reset mode refuses",
       "fn": "planDivergence",
       "args": [
         {
@@ -444,18 +444,7 @@
           "index": 4
         }
       ],
-      "returns": {
-        "action": "reset",
-        "firstDivergentIndex": 4,
-        "wipe": {
-          "keepSchema": "public",
-          "dropSchemas": [
-            "drizzle"
-          ],
-          "lockTimeout": "30s",
-          "maxTries": 3
-        }
-      }
+      "throws": "migration_history_unknown"
     },
     {
       "name": "no open allocations",
@@ -738,7 +727,7 @@
       "fn": "planDivergence",
       "args": [
         {
-          "mode": "reset",
+          "mode": "refuse",
           "index": null,
           "requestId": "r1",
           "markerId": null
@@ -764,7 +753,7 @@
       "fn": "planDivergence",
       "args": [
         {
-          "mode": "reset",
+          "mode": "refuse",
           "index": null,
           "requestId": "r2",
           "markerId": "r1"
@@ -790,7 +779,7 @@
       "fn": "planDivergence",
       "args": [
         {
-          "mode": "reset",
+          "mode": "refuse",
           "index": null,
           "requestId": "r1",
           "markerId": "r1"
@@ -802,36 +791,25 @@
       }
     },
     {
-      "name": "the same request id over a divergent ledger is an ordinary divergent reset",
+      "name": "the same request id over a divergent ledger is no new request: refuse",
       "fn": "planDivergence",
       "args": [
         {
-          "mode": "reset",
+          "mode": "refuse",
           "index": 2,
           "requestId": "r1",
           "markerId": "r1"
         }
       ],
       "packageOnly": true,
-      "returns": {
-        "action": "reset",
-        "firstDivergentIndex": 2,
-        "wipe": {
-          "keepSchema": "public",
-          "dropSchemas": [
-            "drizzle"
-          ],
-          "lockTimeout": "30s",
-          "maxTries": 3
-        }
-      }
+      "throws": "migration_history_unknown"
     },
     {
       "name": "a new request id over a divergent ledger is one requested reset",
       "fn": "planDivergence",
       "args": [
         {
-          "mode": "reset",
+          "mode": "refuse",
           "index": 2,
           "requestId": "r2",
           "markerId": "r1"
@@ -853,7 +831,7 @@
       }
     },
     {
-      "name": "a request id is ignored in report mode",
+      "name": "a request id resets in report mode too (the request is the trigger)",
       "fn": "planDivergence",
       "args": [
         {
@@ -865,11 +843,21 @@
       ],
       "packageOnly": true,
       "returns": {
-        "action": "none"
+        "action": "reset",
+        "firstDivergentIndex": null,
+        "requestId": "r1",
+        "wipe": {
+          "keepSchema": "public",
+          "dropSchemas": [
+            "drizzle"
+          ],
+          "lockTimeout": "30s",
+          "maxTries": 3
+        }
       }
     },
     {
-      "name": "a request id is ignored in refuse mode over a prefix ledger",
+      "name": "a request id resets in refuse mode over a prefix ledger",
       "fn": "planDivergence",
       "args": [
         {
@@ -881,11 +869,21 @@
       ],
       "packageOnly": true,
       "returns": {
-        "action": "none"
+        "action": "reset",
+        "firstDivergentIndex": null,
+        "requestId": "r1",
+        "wipe": {
+          "keepSchema": "public",
+          "dropSchemas": [
+            "drizzle"
+          ],
+          "lockTimeout": "30s",
+          "maxTries": 3
+        }
       }
     },
     {
-      "name": "a request id does not soften refuse over a divergent ledger",
+      "name": "a request id resets a divergent ledger in refuse mode (explicit reset)",
       "fn": "planDivergence",
       "args": [
         {
@@ -896,7 +894,19 @@
         }
       ],
       "packageOnly": true,
-      "throws": "migration_history_unknown"
+      "returns": {
+        "action": "reset",
+        "firstDivergentIndex": 1,
+        "requestId": "r1",
+        "wipe": {
+          "keepSchema": "public",
+          "dropSchemas": [
+            "drizzle"
+          ],
+          "lockTimeout": "30s",
+          "maxTries": 3
+        }
+      }
     },
     {
       "name": "unset request id is none",

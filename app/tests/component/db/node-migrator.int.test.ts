@@ -158,10 +158,13 @@ describe("@cogni-dao/node-migrator", { timeout: 30_000 }, () => {
     }
   }
 
-  const RESET = {
-    MIGRATION_DIVERGENCE: "reset",
-    DEPLOY_ENVIRONMENT: "candidate-a",
-  };
+  // Design v12 (explicit-only): no mode resets; only a request id on candidate-a does.
+  const CANDIDATE = { DEPLOY_ENVIRONMENT: "candidate-a" };
+  const asked = (id: string, extra: Record<string, string> = {}) => ({
+    ...CANDIDATE,
+    MIGRATION_RESET_REQUEST_ID: id,
+    ...extra,
+  });
   const lines = (r: Run, marker: string) =>
     r.out
       .filter((l) => l.startsWith(`${marker} `))
@@ -197,17 +200,18 @@ describe("@cogni-dao/node-migrator", { timeout: 30_000 }, () => {
     );
   });
 
-  it("resets a divergent candidate-a ledger, keeps grants, and prints one reset line", async () => {
+  it("a requested reset over a divergent candidate-a ledger keeps grants and prints one reset line", async () => {
     const f = await fixture();
     await appliedA(f);
-    const b = await run(f, await folder(BUILD_B), RESET);
+    const b = await run(f, await folder(BUILD_B), asked("req-d"));
     expect(b.error).toBeUndefined();
     expect(b.result?.reset).toBe(true);
     expect(lines(b, RESET_MARKER)).toEqual([
       {
         node: NODE,
-        reason: "divergent",
+        reason: "requested",
         firstDivergentIndex: 1,
+        requestId: "req-d",
         abandonedAllocations: [],
       },
     ]);
@@ -233,7 +237,7 @@ describe("@cogni-dao/node-migrator", { timeout: 30_000 }, () => {
   it("does not reset a prefix ledger or a repeat run", async () => {
     const f = await fixture();
     await appliedA(f);
-    const again = await run(f, await folder(BUILD_A), RESET);
+    const again = await run(f, await folder(BUILD_A), CANDIDATE);
     expect(again.error).toBeUndefined();
     expect(again.result?.reset).toBe(false);
     expect(lines(again, RESET_MARKER)).toEqual([]);
@@ -242,20 +246,20 @@ describe("@cogni-dao/node-migrator", { timeout: 30_000 }, () => {
     const g = await fixture();
     const base = await run(g, await folder([BASE_MIGRATION]));
     expect(base.error).toBeUndefined();
-    const forward = await run(g, await folder(BUILD_A), RESET);
+    const forward = await run(g, await folder(BUILD_A), CANDIDATE);
     expect(forward.error).toBeUndefined();
     expect(lines(forward, RESET_MARKER)).toEqual([]);
     expect(await exists(g, "feature_a")).toBe(true);
   });
 
-  it("refuses a divergent ledger in an unknown mode and for reset outside candidate-a, changing nothing", async () => {
+  it("never resets without a request: unknown mode or the retired reset mode refuses, changing nothing", async () => {
     const f = await fixture();
     await appliedA(f);
     const b = await folder(BUILD_B);
     for (const env of [
       { MIGRATION_DIVERGENCE: "bogus", DEPLOY_ENVIRONMENT: "candidate-a" },
+      { MIGRATION_DIVERGENCE: "reset", DEPLOY_ENVIRONMENT: "candidate-a" },
       { MIGRATION_DIVERGENCE: "reset", DEPLOY_ENVIRONMENT: "preview" },
-      { MIGRATION_DIVERGENCE: "reset", DEPLOY_ENVIRONMENT: "production" },
       { MIGRATION_DIVERGENCE: "reset" },
     ]) {
       const r = await run(f, b, env);
@@ -305,7 +309,7 @@ describe("@cogni-dao/node-migrator", { timeout: 30_000 }, () => {
     await f.admin.unsafe(
       "CREATE FUNCTION public.database_recovery_probe() RETURNS integer LANGUAGE sql AS 'SELECT 1'"
     );
-    const reset = await run(f, await folder(BUILD_B), RESET);
+    const reset = await run(f, await folder(BUILD_B), asked("req-f1"));
     expect(reset.error).toBeUndefined();
     expect(
       await f.admin`SELECT pg_get_userbyid(proowner) AS owner FROM pg_proc WHERE proname='database_recovery_probe'`
@@ -316,13 +320,13 @@ describe("@cogni-dao/node-migrator", { timeout: 30_000 }, () => {
     await f.admin.unsafe(
       `CREATE TABLE public.fixture_marker (id integer); ALTER TABLE public.fixture_marker OWNER TO app_${NODE}; CREATE TABLE public.foreign_owned (id integer)`
     );
-    const refused = await run(f, await folder(BUILD_A), RESET);
+    const refused = await run(f, await folder(BUILD_A), asked("req-f2"));
     expect(codeOf(refused)).toBe("migration_reset_foreign_owner");
     expect(lines(refused, RESET_MARKER)).toEqual([]);
     expect(await exists(f, "fixture_marker")).toBe(true);
   });
 
-  it("guards open paid allocations only when the node has the table", async () => {
+  it("a requested reset abandons open test-fleet allocations when the node has the table, and lists them", async () => {
     const f = await fixture();
     await appliedA(f);
     await f.admin.unsafe(
@@ -332,14 +336,7 @@ describe("@cogni-dao/node-migrator", { timeout: 30_000 }, () => {
     await f.admin`INSERT INTO akash_tx_allocations(wallet_scope,cogni_key,external_name,state) VALUES (${wallet},${`nd:${randomUUID()}`},'dseq-777','allocated')`;
     const b = await folder(BUILD_B);
 
-    const blocked = await run(f, b, RESET);
-    expect(codeOf(blocked)).toBe("migration_reset_open_allocations");
-    expect(await exists(f, "fixture_marker")).toBe(true);
-
-    const allowed = await run(f, b, {
-      ...RESET,
-      MIGRATION_RESET_ABANDON_ALLOCATIONS: "test-fleet",
-    });
+    const allowed = await run(f, b, asked("req-a"));
     expect(allowed.error).toBeUndefined();
     const [reset] = lines(allowed, RESET_MARKER);
     expect(reset.abandonedAllocations).toEqual([
@@ -385,11 +382,6 @@ describe("@cogni-dao/node-migrator", { timeout: 30_000 }, () => {
   });
 
   // MIGRATION_RESET_REQUEST_ID (the operator's reset verb): one wipe per distinct id, candidate-a only.
-  const asked = (id: string, extra: Record<string, string> = {}) => ({
-    ...RESET,
-    MIGRATION_RESET_REQUEST_ID: id,
-    ...extra,
-  });
   const markerOf = async (f: Fixture) =>
     (await f.admin.unsafe("SELECT request_id FROM drizzle.__cogni_reset_marker"))[0]
       ?.request_id;
@@ -443,19 +435,14 @@ describe("@cogni-dao/node-migrator", { timeout: 30_000 }, () => {
     );
   });
 
-  it("ignores the request id outside candidate-a and outside reset mode, changing nothing", async () => {
+  it("ignores the request id outside candidate-a, changing nothing", async () => {
     const f = await fixture();
     await appliedA(f);
     const a = await folder(BUILD_A);
     for (const env of [
       asked("req-1", { DEPLOY_ENVIRONMENT: "preview" }),
       asked("req-1", { DEPLOY_ENVIRONMENT: "production" }),
-      { DEPLOY_ENVIRONMENT: "candidate-a", MIGRATION_RESET_REQUEST_ID: "req-1" },
-      {
-        MIGRATION_DIVERGENCE: "report",
-        DEPLOY_ENVIRONMENT: "candidate-a",
-        MIGRATION_RESET_REQUEST_ID: "req-1",
-      },
+      { MIGRATION_RESET_REQUEST_ID: "req-1" },
     ]) {
       const r = await run(f, a, env);
       expect(r.error, JSON.stringify(env)).toBeUndefined();
@@ -491,7 +478,7 @@ describe("@cogni-dao/node-migrator", { timeout: 30_000 }, () => {
     expect(await markerOf(g)).toBe("req-9");
   });
 
-  it("keeps an ordinary divergent reset divergent under the same id, and stamps the marker again", async () => {
+  it("the same id over a divergent ledger is no new request: it refuses and wipes nothing", async () => {
     const f = await fixture();
     await appliedA(f);
     const first = await run(f, await folder(BUILD_A), asked("req-1"));
@@ -500,13 +487,14 @@ describe("@cogni-dao/node-migrator", { timeout: 30_000 }, () => {
     await f.admin.unsafe(
       `INSERT INTO drizzle.__drizzle_migrations (hash, created_at) VALUES ('${"0".repeat(64)}', ${BASE + 5_000})`
     );
-    const r = await run(f, await folder(BUILD_B), asked("req-1"));
-    expect(r.error).toBeUndefined();
-    const [reset] = lines(r, RESET_MARKER);
-    expect(reset).toMatchObject({ reason: "divergent" });
-    expect(reset).not.toHaveProperty("requestId");
-    expect(await exists(f, "fixture_marker")).toBe(false);
-    expect(await exists(f, "feature_b")).toBe(true);
+    const r = await run(
+      f,
+      await folder(BUILD_B),
+      asked("req-1", { MIGRATION_DIVERGENCE: "refuse" })
+    );
+    expect(codeOf(r)).toBe("migration_history_unknown");
+    expect(lines(r, RESET_MARKER)).toEqual([]);
+    expect(await exists(f, "fixture_marker")).toBe(true);
     expect(await markerOf(f)).toBe("req-1");
   });
 

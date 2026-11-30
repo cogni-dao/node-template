@@ -7,7 +7,7 @@
  * Scope: Pure functions only; does not do IO, hold a database client or read process.env. `run.ts` owns every effect.
  * Invariants:
  *   - PREFIX_NEVER_RESETS: a prefix ledger, even an empty one, is never divergent.
- *   - RESET_IS_CANDIDATE_A_ONLY: reset (and a request id) needs DEPLOY_ENVIRONMENT=candidate-a; unset means report, unknown means refuse.
+ *   - EXPLICIT_ONLY (design v12): the modes are report and refuse; unset means report, anything else (the retired `reset` included) means refuse. Only a reset request id resets, and only on DEPLOY_ENVIRONMENT=candidate-a.
  *   - WIPE_IS_PER_OBJECT: one DROP per app-owned object, never DROP OWNED; only database_recovery_probe() may be foreign.
  * Side-effects: none
  * Notes: scripts/db/migration-divergence.mjs is the operator's pinned twin; tests/packages/node-migrator/parity.test.ts runs shared fixtures.
@@ -15,13 +15,9 @@
  * @public
  */
 
-export type DivergenceMode = "refuse" | "report" | "reset";
+export type DivergenceMode = "refuse" | "report";
 
-export const DIVERGENCE_MODES: readonly DivergenceMode[] = [
-  "refuse",
-  "report",
-  "reset",
-];
+export const DIVERGENCE_MODES: readonly DivergenceMode[] = ["refuse", "report"];
 export const RESET_ENVIRONMENT = "candidate-a";
 export const ABANDON_ALLOCATIONS_BINDING = "test-fleet";
 export const OPEN_ALLOCATION_STATES = ["preparing", "allocated"];
@@ -70,8 +66,8 @@ export type DivergencePlan =
       /** Null when the reset was requested over a ledger that is a prefix of the journal. */
       readonly firstDivergentIndex: number | null;
       readonly wipe: WipePlan;
-      /** Present only for a requested reset (`MIGRATION_RESET_REQUEST_ID` differing from the stored marker). */
-      readonly requestId?: string;
+      /** The request (`MIGRATION_RESET_REQUEST_ID` differing from the stored marker): the only reset trigger. */
+      readonly requestId: string;
     };
 
 /** An Error whose `code` is the only thing a diagnostic line may print. */
@@ -81,18 +77,20 @@ export function refuse(code: string): Error & { code: string } {
 
 /**
  * Unset or empty is `report` (Phase A: log `migration_history_unknown` and continue, today's behavior
- * for a node whose drizzle tolerates the divergence, bug.5415). An unknown non-empty value, or `reset`
- * outside candidate-a, fails closed to `refuse`. The operator's pinned twin keeps `refuse` for unset.
+ * for a node whose drizzle tolerates the divergence, bug.5415). Any other value, including the retired
+ * `reset`, fails closed to `refuse`. The operator's pinned twin keeps `refuse` for unset.
  */
-export function resolveDivergenceMode(
-  raw: string | undefined,
-  deployEnvironment: string | undefined
-): DivergenceMode {
+export function resolveDivergenceMode(raw: string | undefined): DivergenceMode {
   const mode = typeof raw === "string" ? raw.trim() : "";
-  if (mode === "" || mode === "report") return "report";
-  if (mode === "reset" && deployEnvironment === RESET_ENVIRONMENT)
-    return "reset";
-  return "refuse";
+  return mode === "" || mode === "report" ? "report" : "refuse";
+}
+
+/** The request id is honored only on candidate-a; elsewhere it is ignored. */
+export function resetRequestFor(
+  raw: string | null | undefined,
+  deployEnvironment: string | undefined
+): string | null {
+  return deployEnvironment === RESET_ENVIRONMENT ? parseResetRequestId(raw) : null;
 }
 
 /**
@@ -136,7 +134,7 @@ const REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 /**
  * The reset request id the operator stamps on a reset release (`MIGRATION_RESET_REQUEST_ID`).
  * Unset or blank is null. A value that is not a plain token refuses, so a request is never silently
- * ignored (and the id is safe to print and to store). Callers read it only in `reset` mode.
+ * ignored (and the id is safe to print and to store). Callers read it through `resetRequestFor`.
  */
 export function parseResetRequestId(raw: string | null | undefined): string | null {
   const id = typeof raw === "string" ? raw.trim() : "";
@@ -147,10 +145,9 @@ export function parseResetRequestId(raw: string | null | undefined): string | nu
 
 /**
  * The decision. `index` is `firstDivergentIndex`'s result.
- * reset mode with a request id that differs from the stored marker -> the wipe plan, even over a
- * prefix ledger (a requested reset); otherwise prefix -> none; divergent + refuse -> throws
- * migration_history_unknown; divergent + report -> report; divergent + reset -> the wipe plan.
- * `requestId` and `markerId` matter only in `reset` mode: elsewhere a request is ignored.
+ * A request id that differs from the stored marker -> the wipe plan, even over a prefix ledger (a
+ * requested reset); otherwise prefix -> none; divergent + report -> report; divergent + refuse ->
+ * throws migration_history_unknown. Divergence alone never resets (EXPLICIT_ONLY).
  */
 export function planDivergence({
   mode,
@@ -163,7 +160,7 @@ export function planDivergence({
   requestId?: string | null;
   markerId?: string | null;
 }): DivergencePlan {
-  if (mode === "reset" && requestId !== null && requestId !== markerId)
+  if (requestId !== null && requestId !== markerId)
     return {
       action: "reset",
       firstDivergentIndex: index,
@@ -173,12 +170,6 @@ export function planDivergence({
   if (index === null) return { action: "none" };
   if (mode === "report")
     return { action: "report", firstDivergentIndex: index };
-  if (mode === "reset")
-    return {
-      action: "reset",
-      firstDivergentIndex: index,
-      wipe: RESET_WIPE,
-    };
   throw refuse("migration_history_unknown");
 }
 

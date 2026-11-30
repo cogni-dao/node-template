@@ -27,16 +27,17 @@ import { migrate } from "drizzle-orm/postgres-js/migrator";
 import postgres from "postgres";
 
 import {
+  ABANDON_ALLOCATIONS_BINDING,
   firstDivergentIndex,
   type LedgerRow,
   OPEN_ALLOCATION_STATES,
   type OpenAllocation,
   parseAcceptedHashes,
-  parseResetRequestId,
   planAllocations,
   planDivergence,
   planWipe,
   refuse,
+  resetRequestFor,
   resolveDivergenceMode,
   type WipeObject,
   withWipeRetries,
@@ -332,10 +333,7 @@ export async function runMigrations(
   const env = options.env ?? {};
   const log = options.log ?? ((line: string) => console.log(line));
   const error = options.error ?? ((line: string) => console.error(line));
-  const mode = resolveDivergenceMode(
-    env.MIGRATION_DIVERGENCE,
-    env.DEPLOY_ENVIRONMENT?.trim()
-  );
+  const mode = resolveDivergenceMode(env.MIGRATION_DIVERGENCE);
   const deployEnvironment = env.DEPLOY_ENVIRONMENT?.trim() || "unknown";
   const t0 = Date.now();
 
@@ -367,11 +365,11 @@ export async function runMigrations(
           `ERROR(${nodeName}): migration_history_unknown mode=refuse env=${deployEnvironment} firstDivergentIndex=${index}`
         );
       }
-      // A reset request is honored only in reset mode (candidate-a); elsewhere the id is ignored.
-      const requestId =
-        mode === "reset"
-          ? parseResetRequestId(env.MIGRATION_RESET_REQUEST_ID)
-          : null;
+      // EXPLICIT_ONLY: a reset request (candidate-a only) is the one reset trigger; elsewhere it is ignored.
+      const requestId = resetRequestFor(
+        env.MIGRATION_RESET_REQUEST_ID,
+        env.DEPLOY_ENVIRONMENT?.trim()
+      );
       const markerId = requestId === null ? null : await readResetMarker(sql);
       const plan = planDivergence({ mode, index, requestId, markerId });
       if (plan.action === "report") {
@@ -379,10 +377,11 @@ export async function runMigrations(
           `WARN(${nodeName}): migration_history_unknown mode=report env=${deployEnvironment} firstDivergentIndex=${plan.firstDivergentIndex}`
         );
       } else if (plan.action === "reset") {
+        // The request is the authority to abandon test-fleet leases (operator parity, design v12).
         const abandoned = await wipeOwnedObjects(
           sql,
           plan.wipe,
-          env.MIGRATION_RESET_ABANDON_ALLOCATIONS,
+          ABANDON_ALLOCATIONS_BINDING,
           requestId
         );
         // Printed once, right after the wipe commits, so a reset is evidenced even if T2 fails.

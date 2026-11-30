@@ -5,7 +5,7 @@
  * Module: `@cogni-dao/node-migrator/tests/divergence`
  * Purpose: Pin the pure decisions of the node migrator: the shared fixture cases, retries, accepted-hashes parsing and the receipt and reset line shapes.
  * Scope: Pure functions of ./src; does not touch a database or process env.
- * Invariants: PREFIX_NEVER_RESETS; reset only on candidate-a; the V1 receipt advertises capabilities reset.
+ * Invariants: PREFIX_NEVER_RESETS; EXPLICIT_ONLY (only a candidate-a request resets); the V1 receipt advertises capabilities reset.
  * Side-effects: none
  * Links: https://cognidao.org/work/items/story.5036, ./fixtures/divergence-cases.json
  * @internal
@@ -22,15 +22,22 @@ describe("shared divergence fixtures", () => {
       expect(runCase(pkg, c)).toEqual(expected(c, "package"));
     });
 
-  it("treats unset or empty MIGRATION_DIVERGENCE as report, but reset still needs candidate-a", () => {
-    for (const env of [undefined, "candidate-a", "preview", "production"]) {
-      expect(pkg.resolveDivergenceMode(undefined, env)).toBe("report");
-      expect(pkg.resolveDivergenceMode("", env)).toBe("report");
-      expect(pkg.resolveDivergenceMode("   ", env)).toBe("report");
-    }
-    expect(pkg.resolveDivergenceMode("reset", "preview")).toBe("refuse");
-    expect(pkg.resolveDivergenceMode("reset", undefined)).toBe("refuse");
-    expect(pkg.resolveDivergenceMode("bogus", "candidate-a")).toBe("refuse");
+  it("treats unset or empty MIGRATION_DIVERGENCE as report; the retired reset and anything else are refuse", () => {
+    expect(pkg.resolveDivergenceMode(undefined)).toBe("report");
+    expect(pkg.resolveDivergenceMode("")).toBe("report");
+    expect(pkg.resolveDivergenceMode("   ")).toBe("report");
+    for (const raw of ["reset", "bogus", "RESET"])
+      expect(pkg.resolveDivergenceMode(raw)).toBe("refuse");
+  });
+
+  it("honors a reset request only on candidate-a (explicit-only, design v12)", () => {
+    expect(pkg.resetRequestFor("req-1", "candidate-a")).toBe("req-1");
+    for (const env of ["preview", "production", undefined])
+      expect(pkg.resetRequestFor("req-1", env)).toBeNull();
+    expect(pkg.resetRequestFor("", "candidate-a")).toBeNull();
+    expect(() => pkg.resetRequestFor("bad id!", "candidate-a")).toThrow(
+      "migration_reset_request_invalid"
+    );
   });
 
   it("carries the reset-request cases, which only the package has", () => {
@@ -171,17 +178,19 @@ describe("line formats", () => {
     });
   });
 
-  it("the reset line carries node, reason, index and abandoned allocations", () => {
+  it("the reset line over a divergent ledger is still requested: node, index, request id, allocations", () => {
     const line = pkg.formatResetLine({
       node: "poly",
       firstDivergentIndex: 4,
+      requestId: "r2",
       abandonedAllocations: [],
     });
     expect(line.startsWith("COGNI_MIGRATION_RESET_V1 ")).toBe(true);
     expect(JSON.parse(line.slice("COGNI_MIGRATION_RESET_V1 ".length))).toEqual({
       node: "poly",
-      reason: "divergent",
+      reason: "requested",
       firstDivergentIndex: 4,
+      requestId: "r2",
       abandonedAllocations: [],
     });
   });
