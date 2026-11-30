@@ -9,14 +9,19 @@ BEGIN
 	END IF;
 END
 $$;--> statement-breakpoint
--- CANDIDATE_REPAIR (task.0181, CEO-authorized deploys 2026-11-29): candidate-a's shared DB holds an "org_connections" table from the unmerged prototype PR #435
--- (story.0038 connect-from-home, its 0048_org_connections.sql: org_user_id PK, issuer, cap, seq). That shape has an "issuer" column; this feature's table does not.
--- Provenance is known and the rows are test data, so the prototype table and its indexes are renamed with a _pr435 suffix (nothing dropped). No production or fork DB
--- ever ran #435, so the condition is false there and this block does nothing.
+-- CANDIDATE_REPAIR (task.0181; node-schema-update-contract failure mode 6). candidate-a's shared DB holds an "org_connections" table from the unmerged prototype PR #435
+-- (story.0038 connect-from-home, 0048_org_connections.sql: org_user_id PK, billing_account_id, issuer, status, suspended, cap, seq). Evidence: candidate-a's
+-- migration receipt (Loki, release 16181962, 2026-11-26) lists ledger rows unknown:1795053141693, unknown:1795053143607 and unknown:1795053145518, which equal the
+-- journal `when` of #435's 0048_org_connections, 0049_outbound_connections and 0050_charge_receipts_account_charged_idx; the 2026-11-30 flight of #476 failed with
+-- `relation "org_connections" already exists`. Approval: the CEO directed this rollout and authorized its candidate deploys (session 2026-11-29/30, story.0082).
+-- The prototype table and its indexes are renamed with a _pr435 suffix; nothing is dropped. The guard matches #435's exact column set, so production and forks
+-- (which never ran #435) and any DB that already holds this feature's table skip the block.
 DO $$
 DECLARE r record;
 BEGIN
-	IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'org_connections' AND column_name = 'issuer') THEN
+	IF (SELECT count(*) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = current_schema() AND c.relname = 'org_connections' AND a.attnum > 0 AND NOT a.attisdropped
+			AND a.attname IN ('org_user_id', 'billing_account_id', 'issuer', 'status', 'suspended', 'cap', 'seq')) = 7 THEN
 		ALTER TABLE "org_connections" RENAME TO "org_connections_pr435";
 		FOR r IN SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'org_connections_pr435' LOOP
 			EXECUTE format('ALTER INDEX %I RENAME TO %I', r.indexname, r.indexname || '_pr435');
