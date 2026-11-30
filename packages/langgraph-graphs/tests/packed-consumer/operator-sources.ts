@@ -4,7 +4,7 @@
 /** Actual pinned loaders/scoped readers and both route blocks; only IO is fake. */
 import assert from "node:assert/strict";
 import {
-  CORE_TOOL_BUNDLE,
+  CORE_TOOL_BUNDLE as sharedBundle,
   type CatalogBoundTool as SharedTool,
   toBoundToolRuntime,
 } from "@cogni/ai-tools";
@@ -23,6 +23,7 @@ import {
 import { AIMessage } from "@langchain/core/messages";
 import type { KnowledgeCapability } from "@operator/ai-tools";
 import {
+  CORE_TOOL_BUNDLE as hostBundle,
   createKnowledgeIndexImplementation,
   createKnowledgeReadImplementation,
   knowledgeIndexContract,
@@ -174,6 +175,13 @@ const indexImplementation = createKnowledgeIndexImplementation({
 });
 const implementations = new Map<string, (input: unknown) => Promise<unknown>>([
   [
+    "core__work_item_read",
+    async () => {
+      localWork++;
+      return { item: null };
+    },
+  ],
+  [
     "core__knowledge_read",
     (input) => readImplementation.execute(knowledgeReadContract.inputSchema.parse(input)),
   ],
@@ -186,13 +194,21 @@ const implementations = new Map<string, (input: unknown) => Promise<unknown>>([
     (input) => indexImplementation.execute(knowledgeIndexContract.inputSchema.parse(input)),
   ],
 ]);
-const bundle: SharedTool[] = CORE_TOOL_BUNDLE.filter((t) =>
-  implementations.has(t.contract.name),
-).map((t) => {
-  const implementation = implementations.get(t.contract.name);
-  if (!implementation) throw new Error("actual reader missing");
-  return { contract: t.contract, implementation: { execute: implementation } };
-});
+const bundle: SharedTool[] = hostBundle
+  .filter((t) => implementations.has(t.contract.name))
+  .map((t) => {
+    const implementation = implementations.get(t.contract.name);
+    if (!implementation) throw new Error("actual reader missing");
+    // The host already binds the released search implementation. Pair it with
+    // its released schema so validation retains that implementation's source links.
+    const released = sharedBundle.find((s) => s.contract.name === t.contract.name);
+    if (t.contract.name === "core__knowledge_search") {
+      if (!released) throw new Error("released search contract absent");
+      return { contract: released.contract, implementation: { execute: implementation } };
+    }
+    const { requires: _hostAction, ...contract } = t.contract;
+    return { contract, implementation: { execute: implementation } };
+  });
 const runtimes = new Map(bundle.map((t) => [t.contract.name, toBoundToolRuntime(t)]));
 let constructed = 0;
 let localWork = 0;
@@ -207,7 +223,7 @@ async function runSource(
   const allowed = subjectToolIds(
     { codeSubject: selected ? { ...subject, nodeId: selected } : undefined },
     "operator-host",
-    ["core__work_item_read", ...runtimes.keys()],
+    [...runtimes.keys()],
   );
   const d: RemoteSourceDeps = {
     ...host,
@@ -240,30 +256,8 @@ async function runSource(
       denied ? { decision: "deny", code: "authz_denied" } : { decision: "allow" },
     toolBundle: bundle,
     tools: {
-      getBoundTool: (id) =>
-        id === "core__work_item_read"
-          ? {
-              id,
-              effect: "read_only",
-              requiresConnection: false,
-              capabilities: [],
-              spec: {
-                name: id,
-                description: "local only",
-                inputSchema: {},
-                effect: "read_only",
-                redaction: { mode: "top_level_only", allowlist: [] },
-              },
-              validateInput: (a) => a,
-              validateOutput: (a) => a,
-              redact: (a) => a,
-              exec: async () => {
-                localWork++;
-                return {};
-              },
-            }
-          : runtimes.get(id),
-      hasToolId: (id) => id === "core__work_item_read" || runtimes.has(id),
+      getBoundTool: (id) => runtimes.get(id),
+      hasToolId: (id) => runtimes.has(id),
       listToolSpecs: () => [...runtimes.values()].map((t) => t.spec),
     },
     sourceContext: load,
@@ -393,7 +387,7 @@ const readers: CreateGraphFn = (o) => ({
       ["core__knowledge_index", {}],
     ] as const) {
       const tool = o.tools.find((t) => t.name === name);
-      assert.ok(tool);
+      assert.ok(tool, `actual supplied reader absent: ${name}`);
       const message = await tool.invoke(
         { type: "tool_call", name, args, id: name },
         { configurable: { toolIds: [...runtimes.keys()] } },
@@ -409,10 +403,13 @@ const readers: CreateGraphFn = (o) => ({
     return { messages: [new AIMessage("read scoped sources")] };
   },
 });
-await runSource(load, readers);
+const beforeReaders = remoteCalls.length;
+assert.equal((await runSource(load, readers)).final.ok, true);
 assert.equal(localReads, 0);
 assert.ok(
-  remoteCalls.includes("search") && remoteCalls.includes("get") && remoteCalls.includes("index"),
+  remoteCalls.slice(beforeReaders).includes("search") &&
+    remoteCalls.slice(beforeReaders).includes("get") &&
+    remoteCalls.slice(beforeReaders).includes("index"),
 );
 for (const mode of ["unknown", "missing", "refused"] as const) {
   selected = mode === "unknown" ? "unknown" : "reviewed";
@@ -472,7 +469,22 @@ for (const control of [undefined, "operator-host"]) {
       },
       { hostArchitect: true },
     );
-  await runSource(self, readers);
+  const beforeWork = localWork;
+  const localResult = await runSource(self, (o) => ({
+    invoke: async () => {
+      const work = o.tools.find((t) => t.name === "core__work_item_read");
+      assert.ok(work);
+      const result = await work.invoke(
+        { type: "tool_call", name: work.name, id: "local-self-read", args: { id: "task.1" } },
+        { configurable: { toolIds: [work.name] } },
+      );
+      assert.ok(result && typeof result === "object" && "content" in result);
+      assert.equal(result.content, '{"item":null}');
+      return readers(o).invoke({ messages: [] });
+    },
+  }));
+  assert.equal(localResult.final.ok, true);
+  assert.equal(localWork, beforeWork + 1);
   assert.equal(observed?.architect?.content, "Self architect");
 }
 assert.ok(localReads > 0);
