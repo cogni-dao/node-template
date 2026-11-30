@@ -10,18 +10,20 @@ BEGIN
 END
 $$;--> statement-breakpoint
 -- CANDIDATE_REPAIR (task.0181; node-schema-update-contract failure mode 6). candidate-a's shared DB holds an "org_connections" table from the unmerged prototype PR #435
--- (story.0038 connect-from-home, 0048_org_connections.sql: org_user_id PK, billing_account_id, issuer, status, suspended, cap, seq). Evidence: candidate-a's
--- migration receipt (Loki, release 16181962, 2026-11-26) lists ledger rows unknown:1795053141693, unknown:1795053143607 and unknown:1795053145518, which equal the
--- journal `when` of #435's 0048_org_connections, 0049_outbound_connections and 0050_charge_receipts_account_charged_idx; the 2026-11-30 flight of #476 failed with
--- `relation "org_connections" already exists`. Approval: the CEO directed this rollout and authorized its candidate deploys (session 2026-11-29/30, story.0082).
--- The prototype table and its indexes are renamed with a _pr435 suffix; nothing is dropped. The guard matches #435's exact column set, so production and forks
--- (which never ran #435) and any DB that already holds this feature's table skip the block.
+-- (story.0038 connect-from-home): https://github.com/cogni-dao/node-template/blob/7b2ea71f1a393b2b2dbf887a68ce6820045e5aba/app/src/adapters/server/db/migrations/0048_org_connections.sql
+-- Evidence: candidate-a's migration receipt (Loki, node-template candidate-a, release 16181962, 2026-11-26) lists ledger rows unknown:1795053141693,
+-- unknown:1795053143607 and unknown:1795053145518, equal to the journal `when` of #435's 0048-0050
+-- (https://github.com/cogni-dao/node-template/blob/7b2ea71f1a393b2b2dbf887a68ce6820045e5aba/app/src/adapters/server/db/migrations/meta/_journal.json); the 2026-11-30 flight of #476 failed on it
+-- (https://github.com/cogni-dao/node-template/pull/476#issuecomment-7273349414). Row count: agents have no read path to candidate-a's DB; the table exists only there.
+-- Approval: the CEO's approval of this rename is recorded on story.0082 (https://node-template.cognidao.org/work/items/story.0082, history 2026-11-30).
+-- The table and its indexes are renamed with a _pr435 suffix; nothing is dropped. The guard requires #435's exact shape (these nine columns and no others), so
+-- production and forks (which never ran #435) and any DB holding this feature's table skip the block.
 DO $$
 DECLARE r record;
 BEGIN
-	IF (SELECT count(*) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE n.nspname = current_schema() AND c.relname = 'org_connections' AND a.attnum > 0 AND NOT a.attisdropped
-			AND a.attname IN ('org_user_id', 'billing_account_id', 'issuer', 'status', 'suspended', 'cap', 'seq')) = 7 THEN
+	IF (SELECT array_agg(a.attname::text ORDER BY a.attname::text) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = current_schema() AND c.relname = 'org_connections' AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped)
+		= ARRAY['billing_account_id', 'cap', 'created_at', 'issuer', 'org_user_id', 'seq', 'status', 'suspended', 'updated_at'] THEN
 		ALTER TABLE "org_connections" RENAME TO "org_connections_pr435";
 		FOR r IN SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'org_connections_pr435' LOOP
 			EXECUTE format('ALTER INDEX %I RENAME TO %I', r.indexname, r.indexname || '_pr435');
