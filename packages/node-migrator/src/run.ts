@@ -8,7 +8,7 @@
  * Invariants:
  *   - ONE_SESSION_OWNS_THE_LOCK: one connection holds the advisory lock; losing it exits before any queued work reconnects.
  *   - REPORT_IS_DEFAULT: unset mode logs `migration_history_unknown` and continues; an unknown mode refuses; reset is candidate-a only.
- *   - RESET_IS_TWO_TRANSACTIONS: T1 wipes the app-owned objects (and schema drizzle); T2 is the normal `migrate()`. A crash between them leaves an empty ledger, which the next start migrates from zero.
+ *   - RESET_IS_TWO_TRANSACTIONS: T1 wipes app-owned objects and schema drizzle, and stamps the request marker; T2 is the normal `migrate()`. A crash between them converges.
  *   - ALLOCATION_GUARD_IS_OPTIONAL: a node with no `akash_tx_allocations` table has nothing to guard.
  *   - DIAGNOSTICS_CARRY_ONLY_A_CODE: driver errors can carry SQL and parameters, so a failure prints a code, never its message.
  * Side-effects: IO (Postgres connect, advisory lock, catalog reads, DROPs in reset, migrate, ledger read, stdout)
@@ -32,6 +32,7 @@ import {
   OPEN_ALLOCATION_STATES,
   type OpenAllocation,
   parseAcceptedHashes,
+  parseResetRequestId,
   planAllocations,
   planDivergence,
   planWipe,
@@ -212,17 +213,36 @@ async function readWipeObjects(tx: Tx): Promise<WipeObject[]> {
   return rows as unknown as WipeObject[];
 }
 
+/** The single-row table recording the last reset request this database honored. */
+export const RESET_MARKER_TABLE = "drizzle.__cogni_reset_marker";
+
+/** The stored request id, or null when the table is absent (never reset by request) or empty. */
+async function readResetMarker(client: Sql): Promise<string | null> {
+  const [present] = await client`
+    SELECT pg_catalog.to_regclass(${RESET_MARKER_TABLE}) IS NOT NULL AS present`;
+  if (!present?.present) return null;
+  const rows = await client.unsafe(
+    `SELECT request_id FROM ${RESET_MARKER_TABLE} LIMIT 1`
+  );
+  const id = rows[0]?.request_id;
+  return typeof id === "string" ? id : null;
+}
+
 /**
  * T1. One transaction under the advisory lock: lock_timeout 30s, at most 3 tries. Plans the drops
  * (a foreign owner refuses before any lock or DROP), locks and reads the open allocations
  * (refusing unless the test-fleet binding is set), then drops each app-owned object by name
  * (never DROP OWNED BY: that would erase grants and default privileges) and schema drizzle;
- * schema public stays. Returns the abandoned allocations of the committed attempt.
+ * schema public stays. When a request id is set, the same transaction recreates schema drizzle with
+ * the single-row marker holding it, so wipe and marker commit or roll back together: a restart of the
+ * same release finds the marker and never re-wipes, and a crash after T1 leaves an empty ledger that the
+ * next start migrates from zero. Returns the abandoned allocations of the committed attempt.
  */
 async function wipeOwnedObjects(
   client: Sql,
   wipe: { lockTimeout: string; maxTries: number },
-  abandonBinding: string | undefined
+  abandonBinding: string | undefined,
+  requestId: string | null
 ): Promise<OpenAllocation[]> {
   return await withWipeRetries(
     () =>
@@ -238,6 +258,16 @@ async function wipeOwnedObjects(
           abandonBinding
         );
         for (const statement of statements) await tx.unsafe(statement);
+        if (requestId !== null) {
+          await tx.unsafe("CREATE SCHEMA IF NOT EXISTS drizzle");
+          await tx.unsafe(
+            `CREATE TABLE IF NOT EXISTS ${RESET_MARKER_TABLE} (singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton), request_id text NOT NULL)`
+          );
+          await tx.unsafe(
+            `INSERT INTO ${RESET_MARKER_TABLE} (request_id) VALUES ($1) ON CONFLICT (singleton) DO UPDATE SET request_id = EXCLUDED.request_id`,
+            [requestId]
+          );
+        }
         return abandoned;
       }) as Promise<OpenAllocation[]>,
     { maxTries: wipe.maxTries }
@@ -337,7 +367,13 @@ export async function runMigrations(
           `ERROR(${nodeName}): migration_history_unknown mode=refuse env=${deployEnvironment} firstDivergentIndex=${index}`
         );
       }
-      const plan = planDivergence({ mode, index });
+      // A reset request is honored only in reset mode (candidate-a); elsewhere the id is ignored.
+      const requestId =
+        mode === "reset"
+          ? parseResetRequestId(env.MIGRATION_RESET_REQUEST_ID)
+          : null;
+      const markerId = requestId === null ? null : await readResetMarker(sql);
+      const plan = planDivergence({ mode, index, requestId, markerId });
       if (plan.action === "report") {
         error(
           `WARN(${nodeName}): migration_history_unknown mode=report env=${deployEnvironment} firstDivergentIndex=${plan.firstDivergentIndex}`
@@ -346,13 +382,15 @@ export async function runMigrations(
         const abandoned = await wipeOwnedObjects(
           sql,
           plan.wipe,
-          env.MIGRATION_RESET_ABANDON_ALLOCATIONS
+          env.MIGRATION_RESET_ABANDON_ALLOCATIONS,
+          requestId
         );
         // Printed once, right after the wipe commits, so a reset is evidenced even if T2 fails.
         log(
           formatResetLine({
             node: nodeName,
             firstDivergentIndex: plan.firstDivergentIndex,
+            requestId: plan.requestId,
             abandonedAllocations: abandoned,
           })
         );

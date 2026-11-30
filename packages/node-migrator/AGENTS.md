@@ -50,18 +50,19 @@ The one node Postgres migrator, published as `@cogni-dao/node-migrator` so a sov
 - **Modes** (`MIGRATION_DIVERGENCE`): **unset or empty is `report`** (design Phase A): a non-prefix ledger logs `WARN migration_history_unknown mode=report env=<env> firstDivergentIndex=<n>` and the migrator continues exactly as a per-fork migrator does today, so adopting the shim never crash-loops a node whose drizzle tolerates the divergence (bug.5415). `refuse` (explicit) and any unknown non-empty value fail `migration_history_unknown`. `reset` wipes and re-migrates, honored only when `DEPLOY_ENVIRONMENT=candidate-a`; elsewhere it resolves to `refuse`. The operator's own migrator keeps `refuse` as its default, so its pinned twin differs for unset/empty, and the parity fixtures declare that one difference (`packageReturns`).
 - **Accepted hashes:** `migrations/meta/accepted-hashes.json`, `{"accepted":[{"when":<journal when>,"tag":"<optional>","hashes":["<64 hex>"]}]}`. Absent means none. A slot the journal does not declare, a bad hash or a duplicate slot refuses `migration_accepted_hashes_invalid`.
 - **Reset (T1):** under the lock, `lock_timeout` 30 s, at most 3 tries, one DROP per object the app role owns in `public`, then schema `drizzle`. Never `DROP OWNED BY`; schema `public` stays, so grants and default privileges survive. Skips only `public.database_recovery_probe()`; any other foreign owner refuses `migration_reset_foreign_owner`. T2 is the normal `migrate()`.
+- **Requested reset (design point 9):** in `reset` mode, when `MIGRATION_RESET_REQUEST_ID` (a plain token, the operator's reset release id; anything else refuses `migration_reset_request_invalid`) differs from the stored marker, T1 runs even over a prefix ledger. The marker is the single-row table `drizzle.__cogni_reset_marker(singleton, request_id)`. T1 recreates schema `drizzle` and stamps the id in the same transaction as the wipe, so wipe and marker commit together: a restart of the same release finds the marker and never re-wipes, a new id wipes again, and a crash between T1 and T2 leaves an empty ledger that the next start migrates from zero. The reset line then reads `{reason: "requested", requestId, firstDivergentIndex: null | n}`. Outside `reset` mode, and so outside candidate-a, the id is ignored. A divergent ledger under an id the marker already holds is an ordinary `divergent` reset (the marker is stamped again).
 - **Allocation guard:** a table `akash_tx_allocations` with open rows (`preparing`, `allocated`) refuses `migration_reset_open_allocations` unless `MIGRATION_RESET_ABANDON_ALLOCATIONS=test-fleet`. A node without the table has nothing to guard.
 
 ## Responsibilities
 
 - This directory **does**: ledger-versus-journal prefix check, the refuse/report/reset modes, the T1 app-owned wipe, drizzle `migrate()` under an advisory lock, the V1 receipt and reset lines
-- This directory **does not**: migrate Doltgres, seed data, reconcile Temporal schedules, read a request id, or decide which environment gets which mode (the operator binding does)
+- This directory **does not**: migrate Doltgres, seed data, reconcile Temporal schedules, or decide which environment gets which mode (the operator binding does)
 
 ## Invariants
 
 - This package is the canonical copy. The operator keeps a pinned twin of the pure functions (`scripts/db/migration-divergence.mjs` in cogni-dao/cogni); its `tests/packages/node-migrator/parity.test.ts` runs `tests/fixtures/divergence-cases.json` through both. Change the fixtures here and in the twin together.
 - No new boot failure by default: unset is `report`, and enforcement (`refuse`) is a binding the operator writes after Phase A is clean; `reset` never leaves candidate-a.
-- Not in scope: Doltgres, seeds, Temporal schedule reconciliation, the explicit reset request id.
+- Not in scope: Doltgres, seeds, Temporal schedule reconciliation.
 
 ## Notes
 

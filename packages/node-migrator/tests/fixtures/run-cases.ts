@@ -21,6 +21,8 @@ export interface DivergenceCase {
   readonly returns?: unknown;
   /** The package's outcome where it documents a different default than the operator twin. */
   readonly packageReturns?: unknown;
+  /** Exercises behavior only the package has (the reset request); a twin parity run skips it. */
+  readonly packageOnly?: boolean;
   readonly throws?: string;
 }
 

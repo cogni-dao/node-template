@@ -33,6 +33,10 @@ describe("shared divergence fixtures", () => {
     expect(pkg.resolveDivergenceMode("bogus", "candidate-a")).toBe("refuse");
   });
 
+  it("carries the reset-request cases, which only the package has", () => {
+    expect(cases.filter((c) => c.packageOnly).length).toBeGreaterThan(10);
+  });
+
   it("never emits a DROP OWNED or a drop of schema public", () => {
     for (const c of cases.filter((x) => x.fn === "planWipe")) {
       const outcome = runCase(pkg, c);
@@ -148,6 +152,22 @@ describe("line formats", () => {
       declared: ["0000_a"],
       applied: [{ tag: "0000_a", hash: "h", appliedAtMs: 1 }],
       capabilities: ["reset"],
+    });
+  });
+
+  it("a requested reset line carries reason requested, the request id and a null index over a prefix ledger", () => {
+    const line = pkg.formatResetLine({
+      node: "poly",
+      firstDivergentIndex: null,
+      requestId: "r1",
+      abandonedAllocations: [],
+    });
+    expect(JSON.parse(line.slice("COGNI_MIGRATION_RESET_V1 ".length))).toEqual({
+      node: "poly",
+      reason: "requested",
+      firstDivergentIndex: null,
+      requestId: "r1",
+      abandonedAllocations: [],
     });
   });
 

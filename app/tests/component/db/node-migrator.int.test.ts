@@ -383,4 +383,139 @@ describe("@cogni-dao/node-migrator", { timeout: 30_000 }, () => {
     );
     expect(codeOf(bad)).toBe("migration_accepted_hashes_invalid");
   });
+
+  // MIGRATION_RESET_REQUEST_ID (the operator's reset verb): one wipe per distinct id, candidate-a only.
+  const asked = (id: string, extra: Record<string, string> = {}) => ({
+    ...RESET,
+    MIGRATION_RESET_REQUEST_ID: id,
+    ...extra,
+  });
+  const markerOf = async (f: Fixture) =>
+    (await f.admin.unsafe("SELECT request_id FROM drizzle.__cogni_reset_marker"))[0]
+      ?.request_id;
+  const addMarkerTable = (f: Fixture) =>
+    f.admin.unsafe(
+      `CREATE TABLE public.fixture_marker (id integer); ALTER TABLE public.fixture_marker OWNER TO app_${NODE}`
+    );
+
+  it("a requested reset wipes a prefix ledger once per id: the same id twice wipes once, a new id wipes again", async () => {
+    const f = await fixture();
+    await appliedA(f);
+    const a = await folder(BUILD_A);
+
+    const first = await run(f, a, asked("req-1"));
+    expect(first.error).toBeUndefined();
+    expect(first.result?.reset).toBe(true);
+    expect(lines(first, RESET_MARKER)).toEqual([
+      {
+        node: NODE,
+        reason: "requested",
+        firstDivergentIndex: null,
+        requestId: "req-1",
+        abandonedAllocations: [],
+      },
+    ]);
+    expect(await exists(f, "fixture_marker")).toBe(false);
+    expect(await exists(f, "feature_a")).toBe(true);
+    expect(await markerOf(f)).toBe("req-1");
+
+    // A restart of the same release: same id, no wipe.
+    await addMarkerTable(f);
+    const again = await run(f, a, asked("req-1"));
+    expect(again.error).toBeUndefined();
+    expect(again.result?.reset).toBe(false);
+    expect(lines(again, RESET_MARKER)).toEqual([]);
+    expect(await exists(f, "fixture_marker")).toBe(true);
+
+    // A new reset release: new id, one more wipe.
+    const next = await run(f, a, asked("req-2"));
+    expect(next.error).toBeUndefined();
+    expect(lines(next, RESET_MARKER)).toHaveLength(1);
+    expect(lines(next, RESET_MARKER)[0]).toMatchObject({
+      reason: "requested",
+      requestId: "req-2",
+    });
+    expect(await exists(f, "fixture_marker")).toBe(false);
+    expect(await markerOf(f)).toBe("req-2");
+    const [receipt] = lines(next, RECEIPT_MARKER);
+    expect(receipt.applied.map((e: { tag: string }) => e.tag)).toEqual(
+      receipt.declared
+    );
+  });
+
+  it("ignores the request id outside candidate-a and outside reset mode, changing nothing", async () => {
+    const f = await fixture();
+    await appliedA(f);
+    const a = await folder(BUILD_A);
+    for (const env of [
+      asked("req-1", { DEPLOY_ENVIRONMENT: "preview" }),
+      asked("req-1", { DEPLOY_ENVIRONMENT: "production" }),
+      { DEPLOY_ENVIRONMENT: "candidate-a", MIGRATION_RESET_REQUEST_ID: "req-1" },
+      {
+        MIGRATION_DIVERGENCE: "report",
+        DEPLOY_ENVIRONMENT: "candidate-a",
+        MIGRATION_RESET_REQUEST_ID: "req-1",
+      },
+    ]) {
+      const r = await run(f, a, env);
+      expect(r.error, JSON.stringify(env)).toBeUndefined();
+      expect(lines(r, RESET_MARKER)).toEqual([]);
+      expect(await exists(f, "fixture_marker")).toBe(true);
+    }
+    expect(
+      await f.admin.unsafe("SELECT to_regclass('drizzle.__cogni_reset_marker') AS t")
+    ).toEqual([{ t: null }]);
+  });
+
+  it("converges after a crash between T1 and T2, with the marker present or absent", async () => {
+    // Marker present, ledger gone: T1 committed, T2 never ran. Same id: no wipe, migrate from zero.
+    const f = await fixture();
+    await f.admin.unsafe(
+      `CREATE SCHEMA drizzle AUTHORIZATION app_${NODE}; CREATE TABLE drizzle.__cogni_reset_marker (singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton), request_id text NOT NULL); ALTER TABLE drizzle.__cogni_reset_marker OWNER TO app_${NODE}; INSERT INTO drizzle.__cogni_reset_marker (request_id) VALUES ('req-9')`
+    );
+    const resumed = await run(f, await folder(BUILD_A), asked("req-9"));
+    expect(resumed.error).toBeUndefined();
+    expect(lines(resumed, RESET_MARKER)).toEqual([]);
+    expect(await exists(f, "feature_a")).toBe(true);
+    expect(await markerOf(f)).toBe("req-9");
+
+    // Marker absent on a fresh database: the request resets (a no-op wipe), stamps and migrates.
+    const g = await fixture();
+    const fresh = await run(g, await folder(BUILD_A), asked("req-9"));
+    expect(fresh.error).toBeUndefined();
+    expect(lines(fresh, RESET_MARKER)[0]).toMatchObject({
+      reason: "requested",
+      requestId: "req-9",
+    });
+    expect(await exists(g, "feature_a")).toBe(true);
+    expect(await markerOf(g)).toBe("req-9");
+  });
+
+  it("keeps an ordinary divergent reset divergent under the same id, and stamps the marker again", async () => {
+    const f = await fixture();
+    await appliedA(f);
+    const first = await run(f, await folder(BUILD_A), asked("req-1"));
+    expect(first.error).toBeUndefined();
+    await addMarkerTable(f);
+    await f.admin.unsafe(
+      `INSERT INTO drizzle.__drizzle_migrations (hash, created_at) VALUES ('${"0".repeat(64)}', ${BASE + 5_000})`
+    );
+    const r = await run(f, await folder(BUILD_B), asked("req-1"));
+    expect(r.error).toBeUndefined();
+    const [reset] = lines(r, RESET_MARKER);
+    expect(reset).toMatchObject({ reason: "divergent" });
+    expect(reset).not.toHaveProperty("requestId");
+    expect(await exists(f, "fixture_marker")).toBe(false);
+    expect(await exists(f, "feature_b")).toBe(true);
+    expect(await markerOf(f)).toBe("req-1");
+  });
+
+  it("refuses a request id that is not a plain token, changing nothing", async () => {
+    const f = await fixture();
+    await appliedA(f);
+    const r = await run(f, await folder(BUILD_A), asked("a'; DROP TABLE x"));
+    expect(codeOf(r)).toBe("migration_reset_request_invalid");
+    expect(lines(r, RESET_MARKER)).toEqual([]);
+    expect(await exists(f, "fixture_marker")).toBe(true);
+  });
 });

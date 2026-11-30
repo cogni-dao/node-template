@@ -7,7 +7,7 @@
  * Scope: Pure functions only; does not do IO, hold a database client or read process.env. `run.ts` owns every effect.
  * Invariants:
  *   - PREFIX_NEVER_RESETS: a prefix ledger, even an empty one, is never divergent.
- *   - RESET_IS_CANDIDATE_A_ONLY: reset needs DEPLOY_ENVIRONMENT=candidate-a; unset means report, an unknown mode means refuse.
+ *   - RESET_IS_CANDIDATE_A_ONLY: reset (and a request id) needs DEPLOY_ENVIRONMENT=candidate-a; unset means report, unknown means refuse.
  *   - WIPE_IS_PER_OBJECT: one DROP per app-owned object, never DROP OWNED; only database_recovery_probe() may be foreign.
  * Side-effects: none
  * Notes: scripts/db/migration-divergence.mjs is the operator's pinned twin; tests/packages/node-migrator/parity.test.ts runs shared fixtures.
@@ -67,8 +67,11 @@ export type DivergencePlan =
   | { readonly action: "report"; readonly firstDivergentIndex: number }
   | {
       readonly action: "reset";
-      readonly firstDivergentIndex: number;
+      /** Null when the reset was requested over a ledger that is a prefix of the journal. */
+      readonly firstDivergentIndex: number | null;
       readonly wipe: WipePlan;
+      /** Present only for a requested reset (`MIGRATION_RESET_REQUEST_ID` differing from the stored marker). */
+      readonly requestId?: string;
     };
 
 /** An Error whose `code` is the only thing a diagnostic line may print. */
@@ -121,18 +124,52 @@ export function firstDivergentIndex(
   return null;
 }
 
+const RESET_WIPE: WipePlan = {
+  keepSchema: "public",
+  dropSchemas: ["drizzle"],
+  lockTimeout: WIPE_LOCK_TIMEOUT,
+  maxTries: WIPE_MAX_TRIES,
+};
+
+const REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+/**
+ * The reset request id the operator stamps on a reset release (`MIGRATION_RESET_REQUEST_ID`).
+ * Unset or blank is null. A value that is not a plain token refuses, so a request is never silently
+ * ignored (and the id is safe to print and to store). Callers read it only in `reset` mode.
+ */
+export function parseResetRequestId(raw: string | null | undefined): string | null {
+  const id = typeof raw === "string" ? raw.trim() : "";
+  if (id === "") return null;
+  if (!REQUEST_ID.test(id)) throw refuse("migration_reset_request_invalid");
+  return id;
+}
+
 /**
  * The decision. `index` is `firstDivergentIndex`'s result.
- * prefix -> none; divergent + refuse -> throws migration_history_unknown;
- * divergent + report -> report; divergent + reset -> the wipe plan.
+ * reset mode with a request id that differs from the stored marker -> the wipe plan, even over a
+ * prefix ledger (a requested reset); otherwise prefix -> none; divergent + refuse -> throws
+ * migration_history_unknown; divergent + report -> report; divergent + reset -> the wipe plan.
+ * `requestId` and `markerId` matter only in `reset` mode: elsewhere a request is ignored.
  */
 export function planDivergence({
   mode,
   index,
+  requestId = null,
+  markerId = null,
 }: {
   mode: DivergenceMode;
   index: number | null;
+  requestId?: string | null;
+  markerId?: string | null;
 }): DivergencePlan {
+  if (mode === "reset" && requestId !== null && requestId !== markerId)
+    return {
+      action: "reset",
+      firstDivergentIndex: index,
+      requestId,
+      wipe: RESET_WIPE,
+    };
   if (index === null) return { action: "none" };
   if (mode === "report")
     return { action: "report", firstDivergentIndex: index };
@@ -140,12 +177,7 @@ export function planDivergence({
     return {
       action: "reset",
       firstDivergentIndex: index,
-      wipe: {
-        keepSchema: "public",
-        dropSchemas: ["drizzle"],
-        lockTimeout: WIPE_LOCK_TIMEOUT,
-        maxTries: WIPE_MAX_TRIES,
-      },
+      wipe: RESET_WIPE,
     };
   throw refuse("migration_history_unknown");
 }

@@ -40,15 +40,21 @@ export function formatReceiptLine(input: {
   })}`;
 }
 
+/**
+ * `reason` is `divergent` unless a reset request id drove the wipe (`requested`, which also carries
+ * `requestId`). `firstDivergentIndex` is null when a requested reset ran over a prefix ledger.
+ */
 export function formatResetLine(input: {
   node: string;
-  firstDivergentIndex: number;
+  firstDivergentIndex: number | null;
+  requestId?: string;
   abandonedAllocations: readonly OpenAllocation[];
 }): string {
   return `${RESET_MARKER} ${JSON.stringify({
     node: input.node,
-    reason: "divergent",
+    reason: input.requestId === undefined ? "divergent" : "requested",
     firstDivergentIndex: input.firstDivergentIndex,
+    ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
     abandonedAllocations: input.abandonedAllocations,
   })}`;
 }

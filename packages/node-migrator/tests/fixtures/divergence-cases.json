@@ -1,80 +1,116 @@
 {
-  "_comment": "Shared fixtures: the package unit test and the operator-twin parity test (tests/packages/node-migrator/parity.test.ts) run THESE cases through both implementations. firstDivergentIndex's third arg is {when: [hashes]} and becomes a Map<number, Set<string>>. `returns` is the operator twin's outcome; `packageReturns`, when present, is the PACKAGE's documented different default (unset or empty MIGRATION_DIVERGENCE is report in the package, refuse in the operator twin).",
+  "_comment": "Shared fixtures: the package unit test and the operator-twin parity test (tests/packages/node-migrator/parity.test.ts) run THESE cases through both implementations. firstDivergentIndex's third arg is {when: [hashes]} and becomes a Map<number, Set<string>>. `returns` is the operator twin's outcome; `packageReturns`, when present, is the PACKAGE's documented different default (unset or empty MIGRATION_DIVERGENCE is report in the package, refuse in the operator twin). `packageOnly` cases exercise the reset-request path, which the operator twin does not have; a twin parity run skips them.",
   "cases": [
     {
       "name": "reset on candidate-a",
       "fn": "resolveDivergenceMode",
-      "args": ["reset", "candidate-a"],
+      "args": [
+        "reset",
+        "candidate-a"
+      ],
       "returns": "reset"
     },
     {
       "name": "reset on preview is refuse",
       "fn": "resolveDivergenceMode",
-      "args": ["reset", "preview"],
+      "args": [
+        "reset",
+        "preview"
+      ],
       "returns": "refuse"
     },
     {
       "name": "reset on production is refuse",
       "fn": "resolveDivergenceMode",
-      "args": ["reset", "production"],
+      "args": [
+        "reset",
+        "production"
+      ],
       "returns": "refuse"
     },
     {
       "name": "reset with no env is refuse",
       "fn": "resolveDivergenceMode",
-      "args": ["reset", null],
+      "args": [
+        "reset",
+        null
+      ],
       "returns": "refuse"
     },
     {
       "name": "report honored everywhere",
       "fn": "resolveDivergenceMode",
-      "args": ["report", "production"],
+      "args": [
+        "report",
+        "production"
+      ],
       "returns": "report"
     },
     {
       "name": "report padded",
       "fn": "resolveDivergenceMode",
-      "args": [" report ", "preview"],
+      "args": [
+        " report ",
+        "preview"
+      ],
       "returns": "report"
     },
     {
       "name": "unset is refuse in the twin, report in the package",
       "fn": "resolveDivergenceMode",
-      "args": [null, "candidate-a"],
+      "args": [
+        null,
+        "candidate-a"
+      ],
       "returns": "refuse",
       "packageReturns": "report"
     },
     {
       "name": "unset on preview differs the same way",
       "fn": "resolveDivergenceMode",
-      "args": [null, "preview"],
+      "args": [
+        null,
+        "preview"
+      ],
       "returns": "refuse",
       "packageReturns": "report"
     },
     {
       "name": "whitespace-only differs the same way",
       "fn": "resolveDivergenceMode",
-      "args": ["  ", "production"],
+      "args": [
+        "  ",
+        "production"
+      ],
       "returns": "refuse",
       "packageReturns": "report"
     },
     {
       "name": "empty is refuse in the twin, report in the package",
       "fn": "resolveDivergenceMode",
-      "args": ["", "candidate-a"],
+      "args": [
+        "",
+        "candidate-a"
+      ],
       "returns": "refuse",
       "packageReturns": "report"
     },
     {
       "name": "reset-always is not a mode here",
       "fn": "resolveDivergenceMode",
-      "args": ["reset-always", "candidate-a"],
+      "args": [
+        "reset-always",
+        "candidate-a"
+      ],
       "returns": "refuse"
     },
     {
       "name": "mode is case sensitive",
       "fn": "resolveDivergenceMode",
-      "args": ["RESET", "candidate-a"],
+      "args": [
+        "RESET",
+        "candidate-a"
+      ],
       "returns": "refuse"
     },
     {
@@ -260,7 +296,9 @@
           }
         ],
         {
-          "2": ["b2"]
+          "2": [
+            "b2"
+          ]
         }
       ],
       "returns": null
@@ -290,7 +328,9 @@
           }
         ],
         {
-          "2": ["b2"]
+          "2": [
+            "b2"
+          ]
         }
       ],
       "returns": 0
@@ -324,7 +364,9 @@
           }
         ],
         {
-          "2": ["b2"]
+          "2": [
+            "b2"
+          ]
         }
       ],
       "returns": 1
@@ -407,7 +449,9 @@
         "firstDivergentIndex": 4,
         "wipe": {
           "keepSchema": "public",
-          "dropSchemas": ["drizzle"],
+          "dropSchemas": [
+            "drizzle"
+          ],
           "lockTimeout": "30s",
           "maxTries": 3
         }
@@ -416,7 +460,10 @@
     {
       "name": "no open allocations",
       "fn": "planAllocations",
-      "args": [[], null],
+      "args": [
+        [],
+        null
+      ],
       "returns": []
     },
     {
@@ -568,7 +615,9 @@
         ],
         "app_x"
       ],
-      "returns": ["DROP TABLE IF EXISTS public.\"t\" CASCADE"]
+      "returns": [
+        "DROP TABLE IF EXISTS public.\"t\" CASCADE"
+      ]
     },
     {
       "name": "the probe name with arguments is foreign",
@@ -648,7 +697,10 @@
     {
       "name": "an empty database plans nothing",
       "fn": "planWipe",
-      "args": [[], "app_x"],
+      "args": [
+        [],
+        "app_x"
+      ],
       "returns": []
     },
     {
@@ -680,6 +732,225 @@
         }
       ],
       "returns": false
+    },
+    {
+      "name": "request id over a prefix ledger plans a requested reset",
+      "fn": "planDivergence",
+      "args": [
+        {
+          "mode": "reset",
+          "index": null,
+          "requestId": "r1",
+          "markerId": null
+        }
+      ],
+      "packageOnly": true,
+      "returns": {
+        "action": "reset",
+        "firstDivergentIndex": null,
+        "requestId": "r1",
+        "wipe": {
+          "keepSchema": "public",
+          "dropSchemas": [
+            "drizzle"
+          ],
+          "lockTimeout": "30s",
+          "maxTries": 3
+        }
+      }
+    },
+    {
+      "name": "a new request id differing from the marker plans a requested reset",
+      "fn": "planDivergence",
+      "args": [
+        {
+          "mode": "reset",
+          "index": null,
+          "requestId": "r2",
+          "markerId": "r1"
+        }
+      ],
+      "packageOnly": true,
+      "returns": {
+        "action": "reset",
+        "firstDivergentIndex": null,
+        "requestId": "r2",
+        "wipe": {
+          "keepSchema": "public",
+          "dropSchemas": [
+            "drizzle"
+          ],
+          "lockTimeout": "30s",
+          "maxTries": 3
+        }
+      }
+    },
+    {
+      "name": "the same request id as the marker over a prefix ledger does nothing",
+      "fn": "planDivergence",
+      "args": [
+        {
+          "mode": "reset",
+          "index": null,
+          "requestId": "r1",
+          "markerId": "r1"
+        }
+      ],
+      "packageOnly": true,
+      "returns": {
+        "action": "none"
+      }
+    },
+    {
+      "name": "the same request id over a divergent ledger is an ordinary divergent reset",
+      "fn": "planDivergence",
+      "args": [
+        {
+          "mode": "reset",
+          "index": 2,
+          "requestId": "r1",
+          "markerId": "r1"
+        }
+      ],
+      "packageOnly": true,
+      "returns": {
+        "action": "reset",
+        "firstDivergentIndex": 2,
+        "wipe": {
+          "keepSchema": "public",
+          "dropSchemas": [
+            "drizzle"
+          ],
+          "lockTimeout": "30s",
+          "maxTries": 3
+        }
+      }
+    },
+    {
+      "name": "a new request id over a divergent ledger is one requested reset",
+      "fn": "planDivergence",
+      "args": [
+        {
+          "mode": "reset",
+          "index": 2,
+          "requestId": "r2",
+          "markerId": "r1"
+        }
+      ],
+      "packageOnly": true,
+      "returns": {
+        "action": "reset",
+        "firstDivergentIndex": 2,
+        "requestId": "r2",
+        "wipe": {
+          "keepSchema": "public",
+          "dropSchemas": [
+            "drizzle"
+          ],
+          "lockTimeout": "30s",
+          "maxTries": 3
+        }
+      }
+    },
+    {
+      "name": "a request id is ignored in report mode",
+      "fn": "planDivergence",
+      "args": [
+        {
+          "mode": "report",
+          "index": null,
+          "requestId": "r1",
+          "markerId": null
+        }
+      ],
+      "packageOnly": true,
+      "returns": {
+        "action": "none"
+      }
+    },
+    {
+      "name": "a request id is ignored in refuse mode over a prefix ledger",
+      "fn": "planDivergence",
+      "args": [
+        {
+          "mode": "refuse",
+          "index": null,
+          "requestId": "r1",
+          "markerId": null
+        }
+      ],
+      "packageOnly": true,
+      "returns": {
+        "action": "none"
+      }
+    },
+    {
+      "name": "a request id does not soften refuse over a divergent ledger",
+      "fn": "planDivergence",
+      "args": [
+        {
+          "mode": "refuse",
+          "index": 1,
+          "requestId": "r1",
+          "markerId": null
+        }
+      ],
+      "packageOnly": true,
+      "throws": "migration_history_unknown"
+    },
+    {
+      "name": "unset request id is none",
+      "fn": "parseResetRequestId",
+      "args": [
+        null
+      ],
+      "returns": null,
+      "packageOnly": true
+    },
+    {
+      "name": "blank request id is none",
+      "fn": "parseResetRequestId",
+      "args": [
+        "   "
+      ],
+      "returns": null,
+      "packageOnly": true
+    },
+    {
+      "name": "a release uuid is a valid request id",
+      "fn": "parseResetRequestId",
+      "args": [
+        " 6f1c2d3e-0a9b-4c5d-8e7f-123456789abc "
+      ],
+      "returns": "6f1c2d3e-0a9b-4c5d-8e7f-123456789abc",
+      "packageOnly": true
+    },
+    {
+      "name": "a request id with a quote refuses",
+      "fn": "parseResetRequestId",
+      "args": [
+        "a'b"
+      ],
+      "throws": "migration_reset_request_invalid",
+      "packageOnly": true
+    },
+    {
+      "name": "a request id with whitespace inside refuses",
+      "fn": "parseResetRequestId",
+      "args": [
+        "a b"
+      ],
+      "throws": "migration_reset_request_invalid",
+      "packageOnly": true
+    },
+    {
+      "name": "an overlong request id refuses",
+      "fn": "parseResetRequestId",
+      "args": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      "throws": "migration_reset_request_invalid",
+      "packageOnly": true
     }
   ]
 }
