@@ -121,7 +121,9 @@ describe("renderBundleMarkdown", () => {
 	});
 
 	it("leads the invariants with grounding in node knowledge", () => {
-		expect(SESSION_BOOTSTRAP_INVARIANTS[0]).toMatch(/^GROUND\. Never act on intuition\./);
+		expect(SESSION_BOOTSTRAP_INVARIANTS[0]).toMatch(/^GROUND\. You will not remember this session\./);
+		expect(SESSION_BOOTSTRAP_INVARIANTS[0]).toContain("knowledge-greenfield-flow");
+		expect(SESSION_BOOTSTRAP_INVARIANTS[0]).toContain("knowledge-contribution-flow");
 		expect(SESSION_BOOTSTRAP_INVARIANTS[0]).toContain("node-template-architect");
 		expect(SESSION_BOOTSTRAP_INVARIANTS[0]).toContain("write or refine that guide first");
 		expect(SESSION_BOOTSTRAP_INVARIANTS[0]).toContain("goals, their KPIs");
