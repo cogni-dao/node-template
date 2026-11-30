@@ -5,11 +5,16 @@ import { z } from "zod";
 
 const text = z.string().trim().min(1);
 const Source = z.object({ url: z.string().url() }).strict();
+/** The exact words a claim relies on, from one of its cited sources. */
+const Quote = z
+	.object({ url: z.string().url(), text: z.string().trim().min(12).max(600) })
+	.strict();
 const Claim = z
 	.object({
 		id: text,
 		content: text,
 		sourceUrls: z.array(z.string().url()).min(1),
+		quotes: z.array(Quote).optional(),
 	})
 	.strict();
 const Atom = z
@@ -23,6 +28,7 @@ const Atom = z
 		relationships: z.array(text),
 		ownerId: z.string().nullable(),
 		sourceUrls: z.array(z.string().url()).min(1),
+		quotes: z.array(Quote).optional(),
 	})
 	.strict();
 const PartialPacket = z
@@ -136,6 +142,8 @@ export const readDraft = (raw: string): unknown => {
 	}
 	return { ...draft, sources: [...urls].map((url) => ({ url })) };
 };
+/** Whitespace- and case-insensitive text, so a quote matches its passage despite reflowed lines. */
+const squash = (value: string) => value.replace(/\s+/g, " ").trim().toLowerCase();
 const size = (v: unknown) => new TextEncoder().encode(JSON.stringify(v)).length;
 /** One run's receipts; never reuse an instance across runs. */
 export class ResearchReceipts {
@@ -259,10 +267,23 @@ export class ResearchReceipts {
 		for (const url of urls)
 			if (!this.sources.has(url))
 				found.push(`source ${url} was not observed this run`);
-		for (const item of [...draft.atoms, ...draft.principles])
+		for (const item of [...draft.atoms, ...draft.principles]) {
 			for (const url of item.sourceUrls)
 				if (!urls.has(url) || !this.sources.has(url))
 					found.push(`${item.id} cites ${url}, which is not an observed listed source`);
+			// Code checks the predictable part of support: the quoted words are really in a cited passage.
+			if (!item.quotes?.length)
+				found.push(`${item.id} has no quote from a cited source`);
+			for (const quote of item.quotes ?? []) {
+				const passage = this.sources.get(quote.url);
+				if (!item.sourceUrls.includes(quote.url) || passage === undefined)
+					found.push(`${item.id} quotes ${quote.url}, which it does not cite or was not observed`);
+				else if (!squash(passage).includes(squash(quote.text)))
+					found.push(
+						`${item.id} quote "${quote.text.slice(0, 80)}" is not in the passage read from ${quote.url}`,
+					);
+			}
+		}
 		for (const atom of draft.atoms) {
 			if (!this.domains.has(atom.domain))
 				found.push(`atom ${atom.id} uses domain ${atom.domain}, which is not eligible`);

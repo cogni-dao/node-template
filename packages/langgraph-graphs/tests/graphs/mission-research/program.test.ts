@@ -31,7 +31,7 @@ const withBootstrap =
 				ok: true,
 				value: {
 					mode: "get",
-					entries: [{ id, domain: "meta", content: "method" }],
+					entries: [{ id, domain: "meta", content: "method: an observed evidence passage" }],
 				},
 			};
 		return exec(name, args, toolCallId);
@@ -505,7 +505,7 @@ describe("native child isolation", () => {
 					results: [
 						{
 							url,
-							rawContent: "retained passage",
+							rawContent: "retained passage: an observed evidence passage",
 							rawContentState: "available",
 						},
 					],
@@ -568,10 +568,10 @@ describe("native child isolation", () => {
 					content: "claim",
 					relationships: [],
 					ownerId: null,
-					sourceUrls: [url],
+					sourceUrls: [url], quotes: [{ url: url, text: "an observed evidence passage" }],
 				},
 			],
-			principles: [{ id: "p", content: "claim", sourceUrls: [url] }],
+			principles: [{ id: "p", content: "claim", sourceUrls: [url], quotes: [{ url: url, text: "an observed evidence passage" }] }],
 			contradictions: [],
 			unknowns: [],
 			critiqueResolutions: [],
@@ -679,7 +679,7 @@ describe("native child isolation", () => {
 									{
 										id: (args as { id: string }).id,
 										domain: "meta",
-										content: "guidance",
+										content: "guidance: an observed evidence passage",
 									},
 								],
 							},
@@ -694,7 +694,7 @@ describe("native child isolation", () => {
 										url,
 										title: "source",
 										content: "snippet",
-										rawContent: "actual passage",
+										rawContent: "actual passage: an observed evidence passage",
 										rawContentState: "available",
 									},
 								],
@@ -762,7 +762,7 @@ describe("host evidence and critique binding", () => {
 			receipts.observe(
 				"core__knowledge_read",
 				{ id },
-				{ mode: "get", entries: [{ id, domain: "meta", content: "guidance" }] },
+				{ mode: "get", entries: [{ id, domain: "meta", content: "guidance: an observed evidence passage" }] },
 			);
 		receipts.domains.add("strategy");
 		const url = "https://evidence.example/doc";
@@ -771,7 +771,7 @@ describe("host evidence and critique binding", () => {
 			{},
 			{
 				results: [
-					{ url, rawContent: "actual passage", rawContentState: "available" },
+					{ url, rawContent: "actual passage: an observed evidence passage", rawContentState: "available" },
 				],
 			},
 		);
@@ -789,10 +789,10 @@ describe("host evidence and critique binding", () => {
 					content: "original",
 					relationships: [],
 					ownerId: null,
-					sourceUrls: [url],
+					sourceUrls: [url], quotes: [{ url: url, text: "an observed evidence passage" }],
 				},
 			],
-			principles: [{ id: "p", content: "original", sourceUrls: [url] }],
+			principles: [{ id: "p", content: "original", sourceUrls: [url], quotes: [{ url: url, text: "an observed evidence passage" }] }],
 			contradictions: [],
 			unknowns: [],
 			critiqueResolutions: [],
@@ -824,7 +824,7 @@ describe("host evidence and critique binding", () => {
 				{},
 				{
 					results: [
-						{ url, rawContent: "actual passage", rawContentState: "available" },
+						{ url, rawContent: "actual passage: an observed evidence passage", rawContentState: "available" },
 					],
 				},
 			);
@@ -877,7 +877,7 @@ describe("critic and evidence failures", () => {
 			r.observe(
 				"core__knowledge_read",
 				{ id },
-				{ mode: "get", entries: [{ id, domain: "meta", content: "guidance" }] },
+				{ mode: "get", entries: [{ id, domain: "meta", content: "guidance: an observed evidence passage" }] },
 			);
 		const url = "https://evidence.example/doc";
 		r.observe(
@@ -885,7 +885,7 @@ describe("critic and evidence failures", () => {
 			{},
 			{
 				results: [
-					{ url, rawContent: "actual passage", rawContentState: "available" },
+					{ url, rawContent: "actual passage: an observed evidence passage", rawContentState: "available" },
 				],
 			},
 		);
@@ -903,10 +903,10 @@ describe("critic and evidence failures", () => {
 					content: "claim",
 					relationships: [],
 					ownerId: null,
-					sourceUrls: [url],
+					sourceUrls: [url], quotes: [{ url: url, text: "an observed evidence passage" }],
 				},
 			],
-			principles: [{ id: "p", content: "claim", sourceUrls: [url] }],
+			principles: [{ id: "p", content: "claim", sourceUrls: [url], quotes: [{ url: url, text: "an observed evidence passage" }] }],
 			contradictions: [],
 			unknowns: [],
 			critiqueResolutions: [],
@@ -970,7 +970,7 @@ describe("critic and evidence failures", () => {
 					{ id },
 					{
 						mode: "get",
-						entries: [{ id, domain: "meta", content: "guidance" }],
+						entries: [{ id, domain: "meta", content: "guidance: an observed evidence passage" }],
 					},
 				);
 			else
@@ -1016,7 +1016,7 @@ describe("critic and evidence failures", () => {
 				{
 					mode: "get",
 					entries: [
-						{ id, domain: "strategy", content: "Observed owner guidance" },
+						{ id, domain: "strategy", content: "Observed owner guidance: an observed evidence passage" },
 					],
 				},
 			);
@@ -1029,10 +1029,10 @@ describe("critic and evidence failures", () => {
 					...draft.atoms[0],
 					action: "refine" as const,
 					ownerId: "owner",
-					sourceUrls: [url],
+					sourceUrls: [url], quotes: [{ url: url, text: "an observed evidence passage" }],
 				},
 			],
-			principles: [{ ...draft.principles[0], sourceUrls: [url] }],
+			principles: [{ ...draft.principles[0], sourceUrls: [url], quotes: [{ url: url, text: "an observed evidence passage" }] }],
 			unknowns: ["Which external primary source supports this claim?"],
 		};
 		const partial = { ...internal, kpiHypotheses: [] };
@@ -1055,7 +1055,7 @@ describe("critic and evidence failures", () => {
 				{
 					mode: "get",
 					entries: [
-						{ id, domain: "strategy", content: "Observed owner guidance" },
+						{ id, domain: "strategy", content: "Observed owner guidance: an observed evidence passage" },
 					],
 				},
 			);
@@ -1146,8 +1146,8 @@ describe("critic and evidence failures", () => {
 		const hubOnly = {
 			...partial,
 			sources: [{ url: hubUrl }],
-			atoms: [{ ...partial.atoms[0], sourceUrls: [hubUrl] }],
-			principles: [{ ...partial.principles[0], sourceUrls: [hubUrl] }],
+			atoms: [{ ...partial.atoms[0], sourceUrls: [hubUrl], quotes: [{ url: hubUrl, text: "an observed evidence passage" }] }],
+			principles: [{ ...partial.principles[0], sourceUrls: [hubUrl], quotes: [{ url: hubUrl, text: "an observed evidence passage" }] }],
 			unknowns: ["Where is the primary evidence?"],
 		};
 		expect(r.prepare(JSON.stringify(hubOnly), "hub-only")).toBeDefined();
@@ -1177,7 +1177,7 @@ describe("critic and evidence failures", () => {
 				results: [
 					{
 						url: draft.sources[0].url,
-						rawContent: "actual passage",
+						rawContent: "actual passage: an observed evidence passage",
 						rawContentState: "available",
 					},
 				],
@@ -1198,14 +1198,15 @@ describe("critic and evidence failures", () => {
 		}));
 		// Bypass admission: only an assignment over the 128 KiB critic input reaches this guard.
 		for (const { url } of sources) {
-			r.sources.set(url, "x".repeat(48 * 1024));
+			r.sources.set(url, `${"x".repeat(48 * 1024)}an observed evidence passage`);
 			r.webSources.add(url);
 		}
+		const quotes = [{ url: sources[0].url, text: "an observed evidence passage" }];
 		const largeDraft = {
 			...draft,
 			sources,
-			atoms: [{ ...draft.atoms[0], sourceUrls: [sources[0].url] }],
-			principles: [{ ...draft.principles[0], sourceUrls: [sources[0].url] }],
+			atoms: [{ ...draft.atoms[0], sourceUrls: [sources[0].url], quotes }],
+			principles: [{ ...draft.principles[0], sourceUrls: [sources[0].url], quotes }],
 		};
 		expect(r.prepare(JSON.stringify(largeDraft), "task")).toBeUndefined();
 		expect(r.reasons.has("critic_input_limit")).toBe(true);
@@ -1283,7 +1284,7 @@ describe("critic and evidence failures", () => {
 					results: [
 						{
 							url: "https://evidence.example/other",
-							rawContent: "other passage",
+							rawContent: "other passage: an observed evidence passage",
 							rawContentState: "available",
 						},
 					],
@@ -1414,10 +1415,14 @@ describe("critic and evidence failures", () => {
 			);
 			const packet = structuredClone(draft);
 			if (kind === "atoms") packet.atoms[0].title = "corrected title";
-			else
+			else {
 				packet.principles[0].sourceUrls = [
 					"https://node.example/knowledge/research-mission",
 				];
+				packet.principles[0].quotes = [
+					{ url: "https://node.example/knowledge/research-mission", text: "an observed evidence passage" },
+				];
+			}
 			if (kind === "principles")
 				packet.sources.push({
 					url: "https://node.example/knowledge/research-mission",
@@ -1458,6 +1463,23 @@ describe("critic and evidence failures", () => {
 		]);
 		expect(Date.now() - started).toBeLessThan(1000);
 	});
+	it("refuses a claim whose quote is not in the passage it cites, or that has no quote", () => {
+		// Graded candidate runs attributed words to sources that never said them.
+		const { draft, r } = setup();
+		const url = draft.principles[0].sourceUrls[0];
+		const misquoted = {
+			...draft,
+			principles: [
+				{ ...draft.principles[0], quotes: [{ url, text: "a sentence this source never said" }] },
+			],
+			atoms: [{ ...draft.atoms[0], quotes: undefined }],
+		};
+		const problems = r.check(JSON.stringify(misquoted));
+		expect(problems).toContain(
+			`p quote "a sentence this source never said" is not in the passage read from ${url}`,
+		);
+		expect(problems).toContain("a has no quote from a cited source");
+	});
 	it("still rejects an unobserved URL that a fenced draft cites without a source list", () => {
 		const { draft } = setup();
 		const r = new ResearchReceipts("https://node.example");
@@ -1466,7 +1488,7 @@ describe("critic and evidence failures", () => {
 		const invented = "https://invented.example/claim";
 		const fencedDraft = `\`\`\`json\n${JSON.stringify({
 			...unlisted,
-			principles: [{ ...draft.principles[0], sourceUrls: [invented] }],
+			principles: [{ ...draft.principles[0], sourceUrls: [invented], quotes: [{ url: invented, text: "an observed evidence passage" }] }],
 		})}\n\`\`\``;
 		expect(r.check(fencedDraft)).toContain(
 			`source ${invented} was not observed this run`,
@@ -1589,10 +1611,10 @@ describe("child recursion bound", () => {
 					content: "claim",
 					relationships: [],
 					ownerId: null,
-					sourceUrls: [url],
+					sourceUrls: [url], quotes: [{ url: url, text: "an observed evidence passage" }],
 				},
 			],
-			principles: [{ id: "p", content: "claim", sourceUrls: [url] }],
+			principles: [{ id: "p", content: "claim", sourceUrls: [url], quotes: [{ url: url, text: "an observed evidence passage" }] }],
 			contradictions: [],
 			unknowns: ["Which evidence remains unavailable?"],
 			critiqueResolutions: [],
@@ -1788,7 +1810,7 @@ describe("child recursion bound", () => {
 									{
 										id: (args as { id: string }).id,
 										domain: "meta",
-										content: "guidance",
+										content: "guidance: an observed evidence passage",
 									},
 								],
 							},
@@ -1799,7 +1821,7 @@ describe("child recursion bound", () => {
 								results: [
 									{
 										url,
-										rawContent: "passage",
+										rawContent: "passage: an observed evidence passage",
 										rawContentState: "available",
 									},
 								],
@@ -1927,10 +1949,10 @@ describe("host-owned research stages", () => {
 				content: "claim",
 				relationships: [],
 				ownerId: null,
-				sourceUrls: [url],
+				sourceUrls: [url], quotes: [{ url: url, text: "an observed evidence passage" }],
 			},
 		],
-		principles: [{ id: "p", content: "claim", sourceUrls: [url] }],
+		principles: [{ id: "p", content: "claim", sourceUrls: [url], quotes: [{ url: url, text: "an observed evidence passage" }] }],
 		contradictions: [],
 		unknowns: [],
 		critiqueResolutions: [],
@@ -1990,7 +2012,7 @@ describe("host-owned research stages", () => {
 		ok: true,
 		value: {
 			results: [
-				{ url, rawContent: "actual passage", rawContentState: "available" },
+				{ url, rawContent: "actual passage: an observed evidence passage", rawContentState: "available" },
 			],
 		},
 	});
@@ -2015,7 +2037,7 @@ describe("host-owned research stages", () => {
 										{
 											id: (args as { id: string }).id,
 											domain: "meta",
-											content: "method",
+											content: "method: an observed evidence passage",
 										},
 									],
 								},
@@ -2037,8 +2059,8 @@ describe("host-owned research stages", () => {
 		const cited = {
 			...draft,
 			sources: urls.map((u) => ({ url: u })),
-			atoms: [{ ...draft.atoms[0], sourceUrls: urls }],
-			principles: [{ ...draft.principles[0], sourceUrls: urls }],
+			atoms: [{ ...draft.atoms[0], sourceUrls: urls, quotes: [{ url: urls[0], text: "an observed evidence passage" }] }],
+			principles: [{ ...draft.principles[0], sourceUrls: urls, quotes: [{ url: urls[0], text: "an observed evidence passage" }] }],
 		};
 		const run = research(
 			(req) => {
@@ -2068,7 +2090,7 @@ describe("host-owned research stages", () => {
 						{
 							url: (args as { query: string }).query,
 							// Quotes escape twice in the assignment, so admitted evidence can exceed 128 KiB.
-							rawContent: '"'.repeat(20000),
+							rawContent: `${'"'.repeat(20000)}an observed evidence passage`,
 							rawContentState: "available",
 						},
 					],
