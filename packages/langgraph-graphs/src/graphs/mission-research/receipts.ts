@@ -466,17 +466,21 @@ export class ResearchReceipts {
 			observedSources.push(source);
 		}
 		let projectedPacket = packet ?? this.draft ?? null;
+		let critique = this.critique ?? null;
+		// One bound for everything the answer carries, the critique included.
 		if (
 			size({
 				packet: projectedPacket,
 				observedSources,
 				observedOwners: [...this.owners.keys()],
+				critique,
 			}) >
 			26 * 1024
 		) {
 			this.reasons.add("packet_limit");
 			projectedPacket = this.draft ?? null;
 			observedSources.length = 0;
+			critique = null;
 		}
 		const result = {
 			observedSources,
@@ -486,7 +490,7 @@ export class ResearchReceipts {
 			packet: projectedPacket,
 			// The accepted critique (bounded at 8 KiB) and the fingerprint of the draft it judged, so an
 			// evaluator can check each resolution against a real finding.
-			critique: this.critique ?? null,
+			critique,
 			draftFingerprint: this.fingerprint ?? null,
 			unknowns: [
 				"Independent semantic evaluation and source qualification remain pending.",

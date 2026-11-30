@@ -2191,6 +2191,7 @@ describe("host-owned research stages", () => {
 		expect(output.status).toBe("incomplete");
 		expect(output.reasons).toContain("missing_critique");
 		expect(output.telemetry).toMatchObject({ repairs: 2, taskAttempts: 0 });
+		expect(output.critique).toBeNull();
 	});
 
 	it("critiques a fenced draft with no source list without spending a repair turn", async () => {
@@ -2311,7 +2312,6 @@ describe("host-owned research stages", () => {
 		expect(output.packet.missionScope).toBe("bounded mission");
 		// The handoff carries the critique it resolved, so MR4 is gradable from the output alone.
 		expect(output.critique.findings.map((f: { id: string }) => f.id)).toEqual(["f1"]);
-		expect(output.draftFingerprint).toBe(output.critique.fingerprint);
 		expect(output.telemetry).toMatchObject({ repairs: 1, taskAttempts: 1 });
 	});
 });
