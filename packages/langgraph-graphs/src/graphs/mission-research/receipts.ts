@@ -142,8 +142,16 @@ export const readDraft = (raw: string): unknown => {
 	}
 	return { ...draft, sources: [...urls].map((url) => ({ url })) };
 };
-/** Whitespace- and case-insensitive text, so a quote matches its passage despite reflowed lines. */
-const squash = (value: string) => value.replace(/\s+/g, " ").trim().toLowerCase();
+/** Text folded for quote matching: Unicode form, curly quotes, dashes, whitespace and case. */
+const squash = (value: string) =>
+	value
+		.normalize("NFKC")
+		.replace(/[\u2018\u2019\u201A\u2032]/g, "'")
+		.replace(/[\u201C\u201D\u201E\u2033]/g, '"')
+		.replace(/[\u2010-\u2015\u2212]/g, "-")
+		.replace(/\s+/g, " ")
+		.trim()
+		.toLowerCase();
 const size = (v: unknown) => new TextEncoder().encode(JSON.stringify(v)).length;
 /** One run's receipts; never reuse an instance across runs. */
 export class ResearchReceipts {
@@ -274,6 +282,10 @@ export class ResearchReceipts {
 			// Code checks the predictable part of support: the quoted words are really in a cited passage.
 			if (!item.quotes?.length)
 				found.push(`${item.id} has no quote from a cited source`);
+			else
+				for (const url of item.sourceUrls)
+					if (!item.quotes.some((quote) => quote.url === url))
+						found.push(`${item.id} cites ${url} without quoting it`);
 			for (const quote of item.quotes ?? []) {
 				const passage = this.sources.get(quote.url);
 				if (!item.sourceUrls.includes(quote.url) || passage === undefined)

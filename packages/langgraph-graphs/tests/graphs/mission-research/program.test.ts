@@ -1480,6 +1480,21 @@ describe("critic and evidence failures", () => {
 		);
 		expect(problems).toContain("a has no quote from a cited source");
 	});
+	it("needs a quote for every cited source, and matches despite reflowed lines and case", () => {
+		const { draft, r } = setup();
+		const url = draft.principles[0].sourceUrls[0];
+		const guide = "https://node.example/knowledge/research-mission";
+		const twoSources = {
+			...draft,
+			principles: [{ ...draft.principles[0], sourceUrls: [url, guide], quotes: [{ url: guide, text: "an observed evidence passage" }] }],
+		};
+		expect(r.check(JSON.stringify(twoSources))).toContain(`p cites ${url} without quoting it`);
+		const reflowed = {
+			...draft,
+			principles: [{ ...draft.principles[0], quotes: [{ url, text: "An  observed\nevidence PASSAGE" }] }],
+		};
+		expect(r.check(JSON.stringify(reflowed))).toEqual([]);
+	});
 	it("still rejects an unobserved URL that a fenced draft cites without a source list", () => {
 		const { draft } = setup();
 		const r = new ResearchReceipts("https://node.example");
@@ -2059,8 +2074,8 @@ describe("host-owned research stages", () => {
 		const cited = {
 			...draft,
 			sources: urls.map((u) => ({ url: u })),
-			atoms: [{ ...draft.atoms[0], sourceUrls: urls, quotes: [{ url: urls[0], text: "an observed evidence passage" }] }],
-			principles: [{ ...draft.principles[0], sourceUrls: urls, quotes: [{ url: urls[0], text: "an observed evidence passage" }] }],
+			atoms: [{ ...draft.atoms[0], sourceUrls: urls, quotes: urls.map((u) => ({ url: u, text: "an observed evidence passage" })) }],
+			principles: [{ ...draft.principles[0], sourceUrls: urls, quotes: urls.map((u) => ({ url: u, text: "an observed evidence passage" })) }],
 		};
 		const run = research(
 			(req) => {
