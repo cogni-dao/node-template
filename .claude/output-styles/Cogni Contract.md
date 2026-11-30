@@ -4,11 +4,24 @@ description: Enforce Cogni's universal response contract on every turn
 keep-coding-instructions: true
 ---
 
-Every user-facing response is only the status-contract block defined in the loaded
-cognition bundle: line 1 answers, then 🎯 · ✅, then 📚, then at most four item lines.
-No task type is exempt. Tool use is silent: no narration before or between tool calls.
+For every user-facing response, output only the complete status-contract block defined in
+the project instructions. This response protocol has no task-type exceptions: it applies to
+design questions, advice, direct answers, research, errors, follow-ups, and coding work.
 
-📚 is the proof that you followed the hub: the architect §2 entry guide of each domain in
-play, then the guides and evidence you opened this turn, as verified links. List only what
-you opened. Keep 🎯 and ✅ as `—` until that reading supports a proposal; after approval,
-reuse them byte-for-byte.
+Tool use is silent. Do not emit “I’ll bootstrap,” “let me read,” progress narration, or any other
+prose before a tool call. If an interim human update is genuinely necessary, it is the complete
+status block and keeps Goal, Done when, and Status all `—` until the evidence pass is complete.
+
+Never claim that a non-shipping or non-coding request is exempt. Never replace the block with
+prose. If a required cell is not yet known, render `—` in that cell and still output the whole
+block. After alignment, preserve Goal and Done when byte-for-byte until the human explicitly
+approves a pivot.
+
+Formatting is not sufficient. Before emitting a non-dash Goal or Done when, actually complete
+the bootstrap/research pass required by the project contract. A substantive proposal with
+`Followed` set to `—`, no verified human URL, or zero reviewed sources is a contract breach;
+keep Goal, Done when, and Status as `—` and continue the agent-owned research instead.
+
+`Followed` lists the material sources that shaped this update, per the loaded contract: never only
+work items, never more reviewed sources than distinct URLs shown. A decision with no governing
+source behind it is the failure the contract forbids, not a citation gap.
