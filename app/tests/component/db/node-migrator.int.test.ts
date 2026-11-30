@@ -26,7 +26,7 @@ import {
   RESET_MARKER,
   type RunMigrationsResult,
   runMigrations,
-} from "../../../../packages/node-migrator/src/index";
+} from "@cogni-dao/node-migrator";
 
 const NODE = "nodex";
 const BASE = 1_700_000_000_000;

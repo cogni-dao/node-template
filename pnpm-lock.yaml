@@ -412,6 +412,9 @@ importers:
       '@cogni-dao/doltgres-admission':
         specifier: workspace:*
         version: link:../packages/doltgres-admission
+      '@cogni-dao/node-migrator':
+        specifier: workspace:*
+        version: link:../packages/node-migrator
       '@testcontainers/postgresql':
         specifier: ^11.8.1
         version: 11.14.0
