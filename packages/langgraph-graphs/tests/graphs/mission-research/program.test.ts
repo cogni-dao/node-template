@@ -2309,6 +2309,9 @@ describe("host-owned research stages", () => {
 		expect(rootTurn).toBe(4);
 		expect(output.status).toBe("complete");
 		expect(output.packet.missionScope).toBe("bounded mission");
+		// The handoff carries the critique it resolved, so MR4 is gradable from the output alone.
+		expect(output.critique.findings.map((f: { id: string }) => f.id)).toEqual(["f1"]);
+		expect(output.draftFingerprint).toBe(output.critique.fingerprint);
 		expect(output.telemetry).toMatchObject({ repairs: 1, taskAttempts: 1 });
 	});
 });

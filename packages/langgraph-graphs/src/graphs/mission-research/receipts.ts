@@ -484,6 +484,10 @@ export class ResearchReceipts {
 			status: this.reasons.size ? "incomplete" : "complete",
 			reasons: [...this.reasons],
 			packet: projectedPacket,
+			// The accepted critique (bounded at 8 KiB) and the fingerprint of the draft it judged, so an
+			// evaluator can check each resolution against a real finding.
+			critique: this.critique ?? null,
+			draftFingerprint: this.fingerprint ?? null,
 			unknowns: [
 				"Independent semantic evaluation and source qualification remain pending.",
 				"Model usage and provider cost are unknown unless supplied by the executor.",
