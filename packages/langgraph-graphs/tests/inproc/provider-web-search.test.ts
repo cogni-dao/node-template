@@ -51,6 +51,8 @@ function setup(
   opts: {
     availability?: (id: string) => ToolAvailability;
     withCoding?: boolean;
+    /** The run has no caller (a webhook or system run). */
+    noSubject?: boolean;
     /** Runs inside the stub runner's stream, before `done`: stands in for the graph's tool calls. */
     script?: (options: InProcRunnerOptions) => Promise<void>;
   } = {},
@@ -95,7 +97,7 @@ function setup(
     toolBundle: bundle,
     scope: {
       current: () => ({
-        subjectUserId: HUMAN,
+        subjectUserId: opts.noSubject ? undefined : HUMAN,
         accountId: "payer",
         abortSignal: abort.signal,
         runAs: (_identity, fn) => fn(),
@@ -261,6 +263,37 @@ describe("taint at exec time (mid-run)", () => {
     expect(t.executed).not.toContain(SANDBOX_SHELL_NAME);
   });
 
+  it("with NO coding policy (the node-template app): search, then shell exec is refused, the body never runs, the run ends with the web_tainted message", async () => {
+    const t = setup({
+      withCoding: false,
+      script: async (options) => {
+        const exec = options.createToolExecFn(() => {});
+        expect((await exec(WEB_SEARCH_NAME, { query: "x" }, "c1")).ok).toBe(true);
+        const refused = await exec(SANDBOX_SHELL_NAME, { command: "echo hi" }, "c2");
+        expect(refused.ok).toBe(false);
+      },
+    });
+    const final = await t.run(LOOKING);
+    expect(offered(t.runnerOptions[0])).toEqual([TIME, WEB_SEARCH_NAME, SCHEDULE_MANAGE_NAME, SANDBOX_SHELL_NAME]);
+    expect(t.executed).toContain(WEB_SEARCH_NAME);
+    expect(t.executed).not.toContain(SANDBOX_SHELL_NAME);
+    expect(final).toMatchObject({ ok: true, content: WEB_TAINTED_MESSAGE });
+    expect(t.logged.filter((l) => l.event === INPROC_EVENTS.AGENT_RUN_DENIED)).toEqual([
+      expect.objectContaining({ tool: SANDBOX_SHELL_NAME, code: "policy_denied", reason: "web_tainted" }),
+    ]);
+  });
+
+  it("with no coding policy an untainted run still reaches the shell", async () => {
+    const t = setup({
+      withCoding: false,
+      script: async (options) => {
+        await options.createToolExecFn(() => {})(SANDBOX_SHELL_NAME, { command: "echo hi" }, "c1");
+      },
+    });
+    await t.run(LOOKING);
+    expect(t.executed).toContain(SANDBOX_SHELL_NAME);
+  });
+
   it("a schedule action refused by the graph's guard because of the search ends the run with the same message", async () => {
     const t = setup({
       script: async (options) => {
@@ -305,6 +338,21 @@ describe("when web search is offered at all", () => {
     await t.run(LOOKING);
     expect(offered(t.runnerOptions[0])).toContain(WEB_SEARCH_NAME);
     expect(offered(t.runnerOptions[0])).toContain(SANDBOX_SHELL_NAME);
+  });
+
+  it("a run with no caller (no subject, unattended) is not offered web search", async () => {
+    const t = setup({ noSubject: true });
+    await t.run(LOOKING, { unattended: true });
+    // With no caller and every write tool withheld the run may end before a runner exists; either way web search is never offered.
+    expect(offered(t.runnerOptions[0]) ?? []).not.toContain(WEB_SEARCH_NAME);
+    expect(withheld(t.logged)).toContainEqual({ tool: WEB_SEARCH_NAME, reason: "unattended" });
+  });
+
+  it("a run with no subject is not offered web search even when not flagged unattended", async () => {
+    const t = setup({ noSubject: true });
+    await t.run(LOOKING);
+    expect(offered(t.runnerOptions[0]) ?? []).not.toContain(WEB_SEARCH_NAME);
+    expect(withheld(t.logged)).toContainEqual({ tool: WEB_SEARCH_NAME, reason: "unattended" });
   });
 
   it("an unattended tick is not offered web search", async () => {
