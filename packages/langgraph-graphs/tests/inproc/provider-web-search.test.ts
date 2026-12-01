@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@cogni/langgraph-graphs/tests/inproc/provider-web-search`
+ * Purpose: Web research at the package provider seam (story.0095 PR1): the availability seam, taint from input history, taint at exec time, and when the web search tool is offered at all.
+ * Scope: Real provider and guard over an in-memory role store and real `@cogni/ai-tools` contracts. The graph runner is the injected stub; no LLM, no database, no app.
+ * Invariants: TOOL_AVAILABILITY_WITHHOLDS, WEB_TEXT_TAINTS_THE_RUN, WEB_SEARCH_NEEDS_NO_SHELL_AND_A_CALLER
+ * Side-effects: none
+ * Links: https://node-template.cognidao.org/work/items/story.0095
+ */
+
+import type { AgentGrantsStore } from "@cogni/agent-grants";
+import type { Message } from "@cogni/ai-core";
+import {
+  CORE_TOOL_BUNDLE,
+  type CatalogBoundTool,
+  SANDBOX_SHELL_NAME,
+  SCHEDULE_MANAGE_NAME,
+  toBoundToolRuntime,
+  WEB_SEARCH_NAME,
+} from "@cogni/ai-tools";
+import { describe, expect, it } from "vitest";
+import type { CatalogEntry } from "../../src/catalog";
+import { LANGGRAPH_CATALOG } from "../../src/catalog";
+import { INPROC_EVENTS } from "../../src/inproc/provider/events";
+import { createLangGraphInProcProvider } from "../../src/inproc/provider/provider";
+import type { InProcProviderDeps, ToolAvailability } from "../../src/inproc/provider/types";
+import type { InProcRunnerOptions } from "../../src/inproc/types";
+import {
+  TWO_TURN_PLAIN_HISTORY,
+  TWO_TURN_WEB_SEARCH_HISTORY,
+} from "../fixtures/ui-messages-web-search-two-turns";
+
+const HUMAN = "00000000-0000-4000-8000-000000000001";
+const NODE_AI = "00000000-0000-4000-8000-0000000000aa";
+const TIME = "core__get_current_time";
+
+const GRAPH: CatalogEntry = {
+  displayName: "Web graph",
+  description: "a graph that lists a read tool, web search, schedule management and the shell",
+  principal: "node-ai",
+  toolIds: [TIME, WEB_SEARCH_NAME, SCHEDULE_MANAGE_NAME, SANDBOX_SHELL_NAME],
+  graphFactory: LANGGRAPH_CATALOG.cogni?.graphFactory as CatalogEntry["graphFactory"],
+};
+
+function setup(opts: { availability?: (id: string) => ToolAvailability; withCoding?: boolean } = {}) {
+  const logged: Array<Record<string, unknown>> = [];
+  const runnerOptions: InProcRunnerOptions[] = [];
+  const executed: string[] = [];
+  const roles = ["sandbox:exec", "schedule:manage"];
+  const store: AgentGrantsStore = {
+    hasLiveRole: async (_p, s) => roles.includes(s),
+    liveScopes: async (_p, scopes) => scopes.filter((s) => roles.includes(s)),
+    listLiveRoles: async () => [],
+    findInternalPrincipal: async () => null,
+    insertRole: async () => true,
+    revokeRole: async () => true,
+  };
+  const bundle = CORE_TOOL_BUNDLE.map((tool) => ({
+    contract: tool.contract,
+    implementation: {
+      execute: async () => {
+        executed.push(tool.contract.name);
+        return { ok: true };
+      },
+    },
+  })) as CatalogBoundTool[];
+  const runtimes = new Map(bundle.map((t) => [t.contract.name, toBoundToolRuntime(t)]));
+  const abort = new AbortController();
+  const deps: InProcProviderDeps = {
+    catalog: { web: GRAPH },
+    completion: {
+      executeCompletionUnit: () => {
+        throw new Error("no model call expected");
+      },
+    },
+    tools: {
+      getBoundTool: (id) => runtimes.get(id),
+      listToolSpecs: () => [...runtimes.values()].map((r) => r.spec),
+      hasToolId: (id) => runtimes.has(id),
+    },
+    toolBundle: bundle,
+    scope: {
+      current: () => ({
+        subjectUserId: HUMAN,
+        accountId: "payer",
+        abortSignal: abort.signal,
+        runAs: (_identity, fn) => fn(),
+      }),
+    },
+    authority: {
+      resolvePrincipal: async () => NODE_AI,
+      guardDeps: { withStore: (fn) => fn(store), adminCheck: async () => "denied" },
+    },
+    log: {
+      debug: () => {},
+      info: () => {},
+      warn: (f) => logged.push(f as Record<string, unknown>),
+      error: (f) => logged.push(f as Record<string, unknown>),
+    },
+    ...(opts.withCoding !== false && {
+      coding: { isCodingActor: (id: string) => id === HUMAN, prerequisitesReady: () => true },
+    }),
+    ...(opts.availability && { toolAvailability: opts.availability }),
+    createRunner: (options) => {
+      runnerOptions.push(options);
+      return {
+        stream: (async function* () {
+          yield { type: "done" as const };
+        })(),
+        final: Promise.resolve({ ok: true as const }),
+      };
+    },
+  };
+  async function run(
+    messages: Message[],
+    ctx: { actorUserId?: string; runClaimVerified?: true; unattended?: boolean } = {},
+  ) {
+    const provider = createLangGraphInProcProvider(deps);
+    const result = provider.runGraph(
+      {
+        runId: "run-1",
+        graphId: "langgraph:web",
+        messages,
+        modelRef: { providerKey: "platform", modelId: "m" },
+      },
+      ctx,
+    );
+    for await (const _ of result.stream) {
+      /* drain */
+    }
+    return result.final;
+  }
+  return { run, logged, runnerOptions, executed, abort };
+}
+
+const withheld = (logged: Array<Record<string, unknown>>) =>
+  logged
+    .filter((l) => l.event === INPROC_EVENTS.AGENT_TOOL_WITHHELD)
+    .map((l) => ({ tool: l.tool, reason: l.reason }));
+const offered = (o: InProcRunnerOptions | undefined) => o?.toolContracts.map((c) => c.name);
+const LOOKING = [{ role: "user", content: "hello" }] satisfies Message[];
+
+describe("toolAvailability (withheld, not failed)", () => {
+  it("an unavailable web search is withheld before offering and logged with its reason", async () => {
+    const t = setup({
+      availability: (id) => (id === WEB_SEARCH_NAME ? { available: false, reason: "no_key" } : { available: true }),
+    });
+    const final = await t.run(LOOKING);
+    expect(final.ok).toBe(true);
+    expect(offered(t.runnerOptions[0])).toEqual([TIME, SCHEDULE_MANAGE_NAME]);
+    expect(t.runnerOptions[0]?.request.configurable.toolIds).toEqual([TIME, SCHEDULE_MANAGE_NAME]);
+    expect(withheld(t.logged)).toContainEqual({ tool: WEB_SEARCH_NAME, reason: "no_key" });
+    // Withheld tools are not named in the no-permission note.
+    expect(t.runnerOptions[0]?.request.messages.map((m) => m.role)).toEqual(["user"]);
+  });
+
+  it("with the key set the same run is offered web search and logs nothing withheld for it", async () => {
+    const t = setup({ availability: () => ({ available: true }) });
+    await t.run(LOOKING);
+    expect(offered(t.runnerOptions[0])).toEqual([TIME, WEB_SEARCH_NAME, SCHEDULE_MANAGE_NAME]);
+    expect(withheld(t.logged)).toEqual([]);
+  });
+
+  it("with no toolAvailability dep every tool stays available", async () => {
+    const t = setup();
+    await t.run(LOOKING);
+    expect(offered(t.runnerOptions[0])).toContain(WEB_SEARCH_NAME);
+  });
+});
+
+describe("taint from input history (a two-turn chat)", () => {
+  it("the real uiMessagesToMessageDtos output of a searched turn withholds the shell and schedule_manage", async () => {
+    const t = setup();
+    await t.run(TWO_TURN_WEB_SEARCH_HISTORY, { actorUserId: HUMAN, runClaimVerified: true });
+    // The caller is a claimed coding actor, so the shell would be offered but for the taint; the run still works.
+    expect(offered(t.runnerOptions[0])).toEqual([TIME, WEB_SEARCH_NAME]);
+    expect(withheld(t.logged)).toEqual(
+      expect.arrayContaining([
+        { tool: SCHEDULE_MANAGE_NAME, reason: "web_tainted" },
+        { tool: SANDBOX_SHELL_NAME, reason: "web_tainted" },
+      ]),
+    );
+    expect(t.runnerOptions[0]?.taint?.tainted).toBe(true);
+  });
+
+  it("the tool message alone does not taint: replayed tool messages carry no tool name", async () => {
+    const t = setup();
+    const toolMessageOnly = TWO_TURN_WEB_SEARCH_HISTORY.filter(
+      (m) => !(m.role === "assistant" && m.toolCalls),
+    );
+    await t.run(toolMessageOnly);
+    expect(offered(t.runnerOptions[0])).toContain(SCHEDULE_MANAGE_NAME);
+    expect(t.runnerOptions[0]?.taint?.tainted).toBe(false);
+  });
+
+  it("the same second turn with no web search in history keeps schedule_manage", async () => {
+    const t = setup();
+    await t.run(TWO_TURN_PLAIN_HISTORY);
+    expect(offered(t.runnerOptions[0])).toEqual([TIME, WEB_SEARCH_NAME, SCHEDULE_MANAGE_NAME]);
+    expect(t.runnerOptions[0]?.taint?.tainted).toBe(false);
+  });
+});
+
+describe("taint at exec time (mid-run)", () => {
+  it("a web search call taints the run, and the shell recheck then refuses exec before the tool body runs", async () => {
+    // The shell is offered here, so web search is not; the call is attempted anyway (a model can name any tool).
+    const t = setup();
+    await t.run(LOOKING, { actorUserId: HUMAN, runClaimVerified: true });
+    const options = t.runnerOptions[0] as InProcRunnerOptions;
+    expect(offered(options)).toEqual([TIME, SCHEDULE_MANAGE_NAME, SANDBOX_SHELL_NAME]);
+    const exec = options.createToolExecFn(() => {});
+    expect(options.taint?.tainted).toBe(false);
+    await exec(WEB_SEARCH_NAME, { query: "x" }, "c1");
+    expect(options.taint?.tainted).toBe(true);
+    const result = await exec(SANDBOX_SHELL_NAME, { command: "echo hi" }, "c2");
+    expect(result.ok).toBe(false);
+    expect(t.executed).not.toContain(SANDBOX_SHELL_NAME);
+    expect(options.request.abortSignal?.aborted).toBe(true);
+    expect(
+      t.logged.filter((l) => l.event === INPROC_EVENTS.AGENT_TOOL_AUTHZ && l.reason === "web_tainted"),
+    ).toHaveLength(1);
+  });
+
+  it("an untainted run still reaches the shell", async () => {
+    const t = setup();
+    await t.run(LOOKING, { actorUserId: HUMAN, runClaimVerified: true });
+    const options = t.runnerOptions[0] as InProcRunnerOptions;
+    await options.createToolExecFn(() => {})(SANDBOX_SHELL_NAME, { command: "echo hi" }, "c1");
+    expect(t.executed).toContain(SANDBOX_SHELL_NAME);
+  });
+});
+
+describe("when web search is offered at all", () => {
+  it("a run offered the shell is not offered web search", async () => {
+    const t = setup();
+    await t.run(LOOKING, { actorUserId: HUMAN, runClaimVerified: true });
+    expect(offered(t.runnerOptions[0])).toEqual([TIME, SCHEDULE_MANAGE_NAME, SANDBOX_SHELL_NAME]);
+    expect(withheld(t.logged)).toEqual([{ tool: WEB_SEARCH_NAME, reason: "shell_offered" }]);
+  });
+
+  it("a run that is not offered the shell is offered web search", async () => {
+    const t = setup();
+    await t.run(LOOKING, { actorUserId: HUMAN });
+    expect(offered(t.runnerOptions[0])).toEqual([TIME, WEB_SEARCH_NAME, SCHEDULE_MANAGE_NAME]);
+  });
+
+  it("with no coding policy a listed shell still keeps web search out", async () => {
+    const t = setup({ withCoding: false });
+    await t.run(LOOKING);
+    expect(offered(t.runnerOptions[0])).not.toContain(WEB_SEARCH_NAME);
+    expect(offered(t.runnerOptions[0])).toContain(SANDBOX_SHELL_NAME);
+  });
+
+  it("an unattended tick is not offered web search", async () => {
+    const t = setup();
+    await t.run(LOOKING, { actorUserId: HUMAN, unattended: true });
+    expect(offered(t.runnerOptions[0])).toEqual([TIME, SCHEDULE_MANAGE_NAME]);
+    expect(withheld(t.logged)).toContainEqual({ tool: WEB_SEARCH_NAME, reason: "unattended" });
+  });
+});

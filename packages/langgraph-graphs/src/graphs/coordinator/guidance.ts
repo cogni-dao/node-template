@@ -14,6 +14,7 @@ import { createMiddleware } from "langchain";
 import { z } from "zod";
 import { authorizedReadMessages } from "../cogni/authorized-read-messages";
 import { OPEN_STATUSES } from "../work-prioritizer/tools";
+import { RunTaint } from "../run-taint";
 import { ShellProgress } from "./shell-progress";
 
 export interface WorkflowGuidance {
@@ -69,6 +70,8 @@ const knowledge = z.object({
 
 /** Only actual host tool receipts populate this per-run state; messages never do. */
 export class CoordinatorReceipts {
+	/** The run's one taint flag (web text seen), shared with the provider's shell recheck. */
+	constructor(readonly taint: RunTaint = new RunTaint()) {}
 	readonly contextAttempts = new Set<string>();
 	readonly contextRead = new Set<string>();
 	readonly purposes = new Set<string>();
@@ -167,6 +170,9 @@ export function createNodeScheduleGuard(
 		description: writer.description,
 		schema: ScheduleManageInputSchema,
 		func: async (input, _manager, config) => {
+			// A run that has seen web text may not change schedules at all: create, update, enable, disable, delete.
+			if (receipts.taint.tainted)
+				return "guard_rejected: this run read web search results, which are untrusted text; it may not change schedules. Tell the user and stop";
 			if (input.action === "create") {
 				if (
 					!contextReads.every((request) =>

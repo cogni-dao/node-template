@@ -15,6 +15,9 @@
  *   - GUARD_COVERS_EVERY_RUNNER_SITE: every runtime (native and MCP) passes through `guardTools`
  *   - DENIAL_IS_TERMINAL: the model is never offered a tool whose principal lock already fails; an exec-time denial aborts the run and ends it cleanly with one fixed message
  *   - SHELL_NEEDS_AUDIENCE_AND_RUN_CLAIM: with a `coding` policy, the sandbox shell is offered only on a run whose `runClaimVerified` is true, whose actor is in the audience and equals the subject. Any other run loses the shell and still runs. The shell runtime rechecks at exec time, before any sandbox or token access.
+ *   - WEB_TEXT_TAINTS_THE_RUN: a run that calls `core__web_search`, or whose input history holds an assistant call to it, is tainted for its whole run (one `RunTaint` per run). A run tainted at start is offered neither the shell nor `schedule_manage`; a mid-run taint is enforced by the shell recheck below and by the coordinator's schedule guard
+ *   - WEB_SEARCH_NEEDS_NO_SHELL_AND_A_CALLER: `core__web_search` is withheld from a run that is offered the shell, and from a run with no interactive caller
+ *   - TOOL_AVAILABILITY_WITHHOLDS: a tool the node says is unavailable (`toolAvailability`) is removed before any tool is offered and logged as `agent_tool.withheld` with its reason
  *   - STARTS_WORK_WHEN_CALLED: `runGraph` begins work when called; compose it only behind a preflight decorator
  * Side-effects: IO (executes graphs, MCP tool resolution through the injected source)
  * Links: https://node-template.cognidao.org/knowledge/inproc-provider-package-design, https://node-template.cognidao.org/knowledge/shell-caller-run-claim
@@ -39,6 +42,8 @@ import {
   type CatalogBoundTool,
   declaresSecretArgs,
   SANDBOX_SHELL_NAME,
+  SCHEDULE_MANAGE_NAME,
+  WEB_SEARCH_NAME,
 } from "@cogni/ai-tools";
 import type {
   ExecutionContext,
@@ -49,6 +54,7 @@ import type {
 } from "@cogni/graph-execution-core";
 import { graphReportDelta, graphReportLogFields } from "../../catalog";
 import type { CatalogEntry } from "../../catalog";
+import { historyHoldsWebSearch, RunTaint } from "../../graphs/run-taint";
 import { createInProcGraphRunner } from "../runner";
 import type {
   CompletionFn,
@@ -295,6 +301,10 @@ export function createLangGraphInProcProvider<TTool = unknown>(
       "LangGraphInProcProvider.runGraph routing to package runner",
     );
 
+    // WEB_TEXT_TAINTS_THE_RUN: one flag for the whole run, shared with the run's hooks. Tainted at start when the input
+    // history already holds an assistant call to the web search tool.
+    const taint = new RunTaint(historyHoldsWebSearch(messages));
+
     // Run-scoped mask flag: set once the offered tools are known (below), read on every model call.
     const modelCallMask = { on: false };
     const completionFn = createCompletionFn(req, modelCallMask);
@@ -406,11 +416,39 @@ export function createLangGraphInProcProvider<TTool = unknown>(
       };
       const guardBase = deps.authority?.guardDeps ?? DENY_ALL_GUARD_DEPS;
 
-      // SHELL_NEEDS_AUDIENCE_AND_RUN_CLAIM: decide the shell before the guard reads the store and before any model schema
-      // exists. A withheld shell is gone from `runtimeTools`, so it is never offered, never named in the withheld-tool
-      // note, and never counted as a write tool.
+      // A withheld tool is gone from `runtimeTools`: never offered, never named in the withheld-tool note, never counted
+      // as a write tool. Each withhold is one registered event with its reason.
+      const withhold = (tool: string, reason: string) => {
+        delete runtimeTools[tool];
+        log.warn(
+          { event: INPROC_EVENTS.AGENT_TOOL_WITHHELD, runId, graphName, tool, reason },
+          "tool withheld from this run",
+        );
+      };
+
+      // TOOL_AVAILABILITY_WITHHOLDS: the node says which tools cannot work here (a web search with no key).
+      if (deps.toolAvailability) {
+        for (const id of Object.keys(runtimeTools)) {
+          const availability = deps.toolAvailability(id);
+          if (availability.available) continue;
+          if (toolIds.includes(id) || mcpToolIds.includes(id)) withhold(id, availability.reason);
+          else delete runtimeTools[id];
+        }
+      }
+
+      // WEB_TEXT_TAINTS_THE_RUN: a run tainted at start is offered neither the shell nor schedule_manage. Decided before
+      // the audience rule so a coding actor with tainted history keeps working without the shell (no start denial).
       const coding = deps.coding;
       const shellId = coding ? (coding.toolId ?? SANDBOX_SHELL_NAME) : undefined;
+      const shellToolId = shellId ?? SANDBOX_SHELL_NAME;
+      if (taint.tainted) {
+        for (const id of new Set([SANDBOX_SHELL_NAME, shellToolId, SCHEDULE_MANAGE_NAME])) {
+          if (runtimeTools[id]) withhold(id, "web_tainted");
+        }
+      }
+
+      // SHELL_NEEDS_AUDIENCE_AND_RUN_CLAIM: decide the shell before the guard reads the store and before any model schema
+      // exists.
       let codingActor: string | undefined;
       if (coding && shellId && runtimeTools[shellId] && toolIds.includes(shellId)) {
         const actor = ctx?.actorUserId;
@@ -484,6 +522,17 @@ export function createLangGraphInProcProvider<TTool = unknown>(
       // "no permission" answer on every tick. An interactive run keeps the system note below and may answer once.
       const writeTools = Object.entries(runtimeTools).filter(([, rt]) => rt.spec.effect !== "read_only");
       const noInteractiveCaller = ctx?.unattended === true || !scope.subjectUserId;
+      // WEB_SEARCH_NEEDS_NO_SHELL_AND_A_CALLER: the web search tool is not offered beside the shell, nor to an unattended run.
+      if (offeredSet.has(WEB_SEARCH_NAME)) {
+        const shellOffered = [SANDBOX_SHELL_NAME, shellToolId].some(
+          (id) => offeredSet.has(id) && toolIds.includes(id),
+        );
+        const reason = shellOffered ? "shell_offered" : noInteractiveCaller ? "unattended" : undefined;
+        if (reason) {
+          offeredSet.delete(WEB_SEARCH_NAME);
+          withhold(WEB_SEARCH_NAME, reason);
+        }
+      }
       const endWithoutModel =
         noInteractiveCaller &&
         writeTools.length > 0 &&
@@ -527,36 +576,41 @@ export function createLangGraphInProcProvider<TTool = unknown>(
 
       // Recheck at exec time, before the guard and before any sandbox capability or token access. The conditions are
       // the ones that opened the shell at run start, so a later change in audience, readiness or subject ends the run.
-      if (coding && shellId && codingActor !== undefined) {
+      // A tainted run (web text seen, at start or mid-run) never reaches the shell, whatever opened it.
+      {
         const startActor = codingActor;
-        const inner = runtimeTools[shellId];
+        const inner = runtimeTools[shellToolId];
         if (inner) {
-          runtimeTools[shellId] = {
+          runtimeTools[shellToolId] = {
             ...inner,
             exec: async (args, execCtx, caps) => {
+              const tainted = taint.tainted;
               const stillOpen =
-                coding.isCodingActor(startActor) &&
-                coding.prerequisitesReady() &&
-                deps.scope.current().subjectUserId === startActor;
+                !tainted &&
+                (coding === undefined ||
+                  startActor === undefined ||
+                  (coding.isCodingActor(startActor) &&
+                    coding.prerequisitesReady() &&
+                    deps.scope.current().subjectUserId === startActor));
               if (!stillOpen) {
                 log.warn(
                   {
                     event: INPROC_EVENTS.AGENT_TOOL_AUTHZ,
                     runId,
                     graphName,
-                    tool: shellId,
+                    tool: shellToolId,
                     decision: "deny",
                     code: "policy_denied",
-                    reason: "coding_recheck_failed",
+                    reason: tainted ? "web_tainted" : "coding_recheck_failed",
                   },
                   "shell recheck failed at exec time",
                 );
                 onTerminalDenial({
-                  tool: shellId,
+                  tool: shellToolId,
                   code: "policy_denied",
-                  reason: "coding_recheck_failed",
+                  reason: tainted ? "web_tainted" : "coding_recheck_failed",
                 });
-                throw new ToolAuthorityError("policy_denied", shellId, null);
+                throw new ToolAuthorityError("policy_denied", shellToolId, null);
               }
               return inner.exec(args, execCtx, caps);
             },
@@ -582,6 +636,9 @@ export function createLangGraphInProcProvider<TTool = unknown>(
         const toolRunner = createToolRunner(source, emit, { policy, ctx: { runId } });
 
         return async (name, args, toolCallId) => {
+          // Marked before the call runs: even a failed search leaves the run tainted, and a tool call that
+          // starts later in the run sees it.
+          if (name === WEB_SEARCH_NAME) taint.mark();
           const result =
             toolCallId !== undefined
               ? await toolRunner.exec(name, args, { modelToolCallId: toolCallId })
@@ -672,6 +729,7 @@ export function createLangGraphInProcProvider<TTool = unknown>(
         ...(ctx?.actorUserId ? { trustedActorId: ctx.actorUserId } : {}),
         ...(entry.program && { trustedProgramId: entry.program }),
         interactive: !noInteractiveCaller,
+        taint,
         ...(resolvedSource !== undefined && { sourceContext: resolvedSource }),
         ...(req.responseFormat !== undefined && {
           responseFormat: req.responseFormat as { prompt?: string; schema: unknown },

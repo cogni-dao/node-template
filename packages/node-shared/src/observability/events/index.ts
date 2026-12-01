@@ -86,6 +86,8 @@ export const EVENT_NAMES = {
 	AGENT_CODING_SHELL_WITHHELD: "agent_coding.shell_withheld",
 	/** A coding run stopped before its first model call: runId, graphName, reason (identity_mismatch | policy_denied | authz_unavailable | sandbox_unavailable). */
 	AGENT_RUN_START_DENIED: "agent_run.start_denied",
+	/** A tool was removed from a run that continues (story.0095): runId, graphName, tool, reason (no_key | web_tainted | shell_offered | unattended). */
+	AGENT_TOOL_WITHHELD: "agent_tool.withheld",
 	/** A DAO admin granted / revoked an agent role (task.5456): principal, scope, approvedBy. */
 	AGENT_ROLE_GRANTED: "agent_role.granted",
 	AGENT_ROLE_REVOKED: "agent_role.revoked",

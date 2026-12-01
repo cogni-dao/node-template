@@ -97,6 +97,15 @@ export interface CodingCallerPolicy {
   prerequisitesReady(): boolean;
 }
 
+/** Whether a tool can work in this process right now. An unavailable tool is removed from the run's tools before any are offered. */
+export type ToolAvailability =
+  | { readonly available: true }
+  | {
+      readonly available: false;
+      /** A short, secret-free reason that is logged with the `agent_tool.withheld` event, such as `no_key`. */
+      readonly reason: string;
+    };
+
 /** `debug`, `info`, `warn` and `error`, each `(fields, message?)`. Pino's logger fits. */
 export interface ProviderLogger {
   debug(fields: object, message?: string): void;
@@ -125,6 +134,12 @@ export interface InProcProviderDeps<TTool = unknown> {
   readonly persistence?: () => Promise<Persistence>;
   /** The shell audience rule. Absent: no audience filter. */
   readonly coding?: CodingCallerPolicy;
+  /**
+   * Whether a tool can work here, such as a web search with no API key. Asked once per tool per run, before the tools are
+   * offered. An unavailable tool is withheld (never offered, never named to the model) and logged as `agent_tool.withheld`.
+   * Absent: every tool is available.
+   */
+  readonly toolAvailability?: (toolId: string) => ToolAvailability;
   /** Whether a graph may call a model other than the run's own (the `cogni` child model). Absent: no. */
   readonly isChildModelAllowed?: (modelId: string) => Promise<boolean>;
   /** The active trace id for the run's logs and runner, when the node traces. */
