@@ -11,6 +11,7 @@
  * @public
  */
 
+export { historyHoldsWebSearch, RunTaint } from "../graphs/run-taint";
 export { createMemoryPersistence } from "./memory-persistence";
 // Node catalog composition and the in-process provider (task.0204)
 export { createNodeCatalog, type NodeCatalogChanges } from "./node-catalog";
@@ -33,6 +34,7 @@ export type {
   RunScope,
   RunScopePort,
   SourceContext,
+  ToolAvailability,
 } from "./provider/types";
 // Runner
 export { createInProcGraphRunner } from "./runner";

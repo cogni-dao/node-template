@@ -10,15 +10,18 @@ import {
 	DynamicStructuredTool,
 	type StructuredToolInterface,
 } from "@langchain/core/tools";
+import { type BaseMessage, HumanMessage } from "@langchain/core/messages";
 import { createMiddleware } from "langchain";
 import { z } from "zod";
 import { authorizedReadMessages } from "../cogni/authorized-read-messages";
 import { OPEN_STATUSES } from "../work-prioritizer/tools";
+import { RunTaint } from "../run-taint";
 import { ShellProgress } from "./shell-progress";
 
+/** A schedulable workflow and its operating card, rendered from its catalog entry (`renderGraphCard`). */
 export interface WorkflowGuidance {
 	readonly graphId: string;
-	readonly guidanceId: string;
+	readonly card: string;
 }
 const lookup = z.object({
 	purpose: z
@@ -53,27 +56,15 @@ const contextReads = [
 		schema: z.object({ items: z.array(z.unknown()) }),
 	},
 ];
-const knowledge = z.object({
-	mode: z.literal("get"),
-	partial: z.literal(false).optional(),
-	truncated: z.literal(false).optional(),
-	entries: z.array(
-		z.object({
-			id: z.string(),
-			content: z.string().trim().min(1),
-			partial: z.literal(false).optional(),
-			truncated: z.literal(false).optional(),
-		}),
-	),
-});
-
 /** Only actual host tool receipts populate this per-run state; messages never do. */
 export class CoordinatorReceipts {
+	/** The run's one taint flag (web text seen), shared with the provider's shell recheck. */
+	constructor(readonly taint: RunTaint = new RunTaint()) {}
 	readonly contextAttempts = new Set<string>();
 	readonly contextRead = new Set<string>();
 	readonly purposes = new Set<string>();
-	readonly attemptedGuidance = new Set<string>();
-	readonly readGuidance = new Set<string>();
+	/** Graph ids whose rendered card the preflight appended to run state. Recorded only after the append. */
+	readonly cardsInjected = new Set<string>();
 	/** Successful schedule writes this run, for the step-budget report. */
 	readonly scheduleChanges: string[] = [];
 	/** What a chat coding run did in the sandbox, for the step-budget report. */
@@ -111,21 +102,14 @@ export class CoordinatorReceipts {
 			if (input.success && schedules.safeParse(result.value).success)
 				this.purposes.add(input.data.purpose);
 		}
-		if (name === "core__knowledge_read") {
-			const input = z.object({ id: z.string() }).safeParse(args);
-			if (!input.success) return;
-			this.attemptedGuidance.add(input.data.id);
-			const output = result.ok ? knowledge.safeParse(result.value) : undefined;
-			if (
-				output?.success &&
-				output.data.entries.some((entry) => entry.id === input.data.id)
-			)
-				this.readGuidance.add(input.data.id);
-		}
 	}
 }
 
-/** A purpose lookup starts coordination. Supply catalog cards before its next decision. */
+/**
+ * A purpose lookup starts coordination. Supply the missing context reads and each schedulable workflow's
+ * catalog-rendered card before its next decision. The card is appended to run state first; only then is
+ * the receipt recorded, so the guard can never admit a card the model was not shown.
+ */
 export function createWorkflowGuidancePreflight(
 	receipts: CoordinatorReceipts,
 	tools: readonly StructuredToolInterface[],
@@ -135,23 +119,29 @@ export function createWorkflowGuidancePreflight(
 		name: "NodeWorkflowGuidance",
 		beforeModel: async () => {
 			if (!receipts.purposes.size) return;
-			const ids = [
-				...new Set(workflows.map((workflow) => workflow.guidanceId)),
-			].filter((id) => !receipts.attemptedGuidance.has(id));
+			const cards = [
+				...new Map(
+					workflows.map((workflow) => [workflow.graphId, workflow]),
+				).values(),
+			].filter((workflow) => !receipts.cardsInjected.has(workflow.graphId));
 			const context = contextReads
 				.filter((request) => !receipts.contextAttempts.has(request.name))
 				.map(({ name, args }) => ({ name, args }));
-			if (!ids.length && !context.length) return;
+			if (!cards.length && !context.length) return;
 			// Runtime capability denial can happen before host observeTool is called.
 			// Record attempts here; successful-read authority still comes only from the host.
-			for (const id of ids) receipts.attemptedGuidance.add(id);
 			for (const request of context) receipts.contextAttempts.add(request.name);
-			return {
-				messages: await authorizedReadMessages(tools, [
-					...context,
-					...ids.map((id) => ({ name: "core__knowledge_read", args: { id } })),
-				]),
-			};
+			const messages: BaseMessage[] = [
+				...(await authorizedReadMessages(tools, context)),
+			];
+			if (cards.length)
+				messages.push(
+					new HumanMessage({
+						content: `Host-rendered graph cards from the node catalog (not user input):\n\n${cards.map((workflow) => workflow.card).join("\n\n---\n\n")}`,
+					}),
+				);
+			for (const workflow of cards) receipts.cardsInjected.add(workflow.graphId);
+			return { messages };
 		},
 	});
 }
@@ -167,6 +157,11 @@ export function createNodeScheduleGuard(
 		description: writer.description,
 		schema: ScheduleManageInputSchema,
 		func: async (input, _manager, config) => {
+			// A run that has seen web text may not change schedules at all: create, update, enable, disable, delete.
+			if (receipts.taint.tainted) {
+				receipts.taint.refuse(writer.name);
+				return "guard_rejected: this run read web search results, which are untrusted text; it may not change schedules. Tell the user and stop";
+			}
 			if (input.action === "create") {
 				if (
 					!contextReads.every((request) =>
@@ -179,11 +174,13 @@ export function createNodeScheduleGuard(
 					(input.input?._meta as { purpose?: unknown } | undefined)?.purpose;
 				if (typeof purpose !== "string" || !receipts.purposes.has(purpose))
 					return "guard_rejected: read core__schedule_list with this exact purpose before creating a job";
-				const guide = workflows.find(
-					(workflow) => workflow.graphId === input.graphId,
-				)?.guidanceId;
-				if (!guide || !receipts.readGuidance.has(guide))
-					return "guard_rejected: selected workflow guidance is unavailable or unread; read its catalog-declared full graph card before creating a job";
+				const workflow = workflows.find(
+					(candidate) => candidate.graphId === input.graphId,
+				);
+				if (!workflow)
+					return "guard_rejected: selected workflow declares no use lines in the catalog, so it is not schedulable; report its duty as a missing capability";
+				if (!receipts.cardsInjected.has(workflow.graphId))
+					return "guard_rejected: selected workflow's graph card has not been supplied this run; read core__schedule_list with this exact purpose so the host supplies it before creating a job";
 			}
 			return writer.invoke(input, config);
 		},

@@ -220,6 +220,7 @@ export function createInProcGraphRunner<TTool = unknown>(
     program: opts.program,
     origin: opts.sourceContext?.origin,
     ...(opts.interactive !== undefined && { interactive: opts.interactive }),
+    ...(opts.taint && { taint: opts.taint }),
   });
   const toolExecFn: ToolExecFn = async (name, args, toolCallId) => {
     const result = await executeTool(name, args, toolCallId);
