@@ -7,6 +7,7 @@
  * Scope: Pure functions only; does not do IO, hold a database client or read process.env. `run.ts` owns every effect.
  * Invariants:
  *   - PREFIX_NEVER_RESETS: a prefix ledger, even an empty one, is never divergent.
+ *   - AHEAD_IS_SERVED (design v13, candidate-a only): a ledger that is the whole journal plus newer rows (another build's unmerged migration) is served without a migration_history_unknown line; drizzle applies nothing there.
  *   - EXPLICIT_ONLY (design v12): the modes are report and refuse; unset means report, anything else (the retired `reset` included) means refuse. Only a reset request id resets, and only on DEPLOY_ENVIRONMENT=candidate-a.
  *   - WIPE_IS_PER_OBJECT: one DROP per app-owned object, never DROP OWNED; only database_recovery_probe() may be foreign.
  * Side-effects: none
@@ -120,6 +121,28 @@ export function firstDivergentIndex(
     return i;
   }
   return null;
+}
+
+/**
+ * Rows the ledger holds beyond the journal, when the ledger is AHEAD: every journal row is applied in
+ * order and each extra row is newer than the journal's last one (another build's unmerged migration).
+ * Returns 0 otherwise. Ahead is safe to serve: drizzle compares only the newest ledger row and the
+ * journal holds no row the ledger lacks, so nothing is skipped and nothing is applied.
+ */
+export function ledgerAheadBy(
+  ledger: readonly LedgerRow[],
+  journal: readonly JournalEntry[],
+  accepted: ReadonlyMap<number, ReadonlySet<string>> = new Map()
+): number {
+  const last = journal[journal.length - 1];
+  if (!last || ledger.length <= journal.length) return 0;
+  if (
+    firstDivergentIndex(ledger.slice(0, journal.length), journal, accepted) !==
+    null
+  )
+    return 0;
+  const extra = ledger.slice(journal.length);
+  return extra.every((row) => row.when > last.when) ? extra.length : 0;
 }
 
 const RESET_WIPE: WipePlan = {

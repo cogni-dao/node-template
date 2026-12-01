@@ -30,12 +30,14 @@ import {
   ABANDON_ALLOCATIONS_BINDING,
   firstDivergentIndex,
   type LedgerRow,
+  ledgerAheadBy,
   OPEN_ALLOCATION_STATES,
   type OpenAllocation,
   parseAcceptedHashes,
   planAllocations,
   planDivergence,
   planWipe,
+  RESET_ENVIRONMENT,
   refuse,
   resetRequestFor,
   resolveDivergenceMode,
@@ -132,19 +134,20 @@ async function readLedger(client: Sql): Promise<LedgerRow[]> {
 async function detectDivergence(
   client: Sql,
   folder: string
-): Promise<number | null> {
+): Promise<{ index: number | null; ahead: number }> {
   const journal = readMigrationFiles({ migrationsFolder: folder }).map((m) => ({
     hash: m.hash,
     when: m.folderMillis,
   }));
-  return firstDivergentIndex(
-    await readLedger(client),
-    journal,
-    readAccepted(
-      folder,
-      journal.map((entry) => entry.when)
-    )
+  const ledger = await readLedger(client);
+  const accepted = readAccepted(
+    folder,
+    journal.map((entry) => entry.when)
   );
+  return {
+    index: firstDivergentIndex(ledger, journal, accepted),
+    ahead: ledgerAheadBy(ledger, journal, accepted),
+  };
 }
 
 /**
@@ -359,7 +362,7 @@ export async function runMigrations(
     await sql`SELECT pg_catalog.pg_advisory_lock(${LOCK_KEY}::bigint)`;
     locked = true;
     try {
-      const index = await detectDivergence(sql, migrationsFolder);
+      const detected = await detectDivergence(sql, migrationsFolder);
       // EXPLICIT_ONLY: a reset request (candidate-a only) is the one reset trigger; elsewhere it is ignored.
       const requestId = resetRequestFor(
         env.MIGRATION_RESET_REQUEST_ID,
@@ -368,6 +371,14 @@ export async function runMigrations(
       const markerId = requestId === null ? null : await readResetMarker(sql);
       // Logged only when the refusal is real: a pending request resets instead.
       const requested = requestId !== null && requestId !== markerId;
+      // AHEAD_IS_SERVED (candidate-a only): another build's newer migration is not a divergence.
+      const ahead =
+        !requested && env.DEPLOY_ENVIRONMENT?.trim() === RESET_ENVIRONMENT
+          ? detected.ahead
+          : 0;
+      if (ahead > 0)
+        log(`INFO(${nodeName}): migration_ledger_ahead extraRows=${ahead}`);
+      const index = ahead > 0 ? null : detected.index;
       if (index !== null && mode === "refuse" && !requested)
         error(
           `ERROR(${nodeName}): migration_history_unknown mode=refuse env=${deployEnvironment} firstDivergentIndex=${index}`
