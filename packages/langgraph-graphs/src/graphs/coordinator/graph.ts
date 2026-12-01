@@ -2,7 +2,7 @@ import { ACCOUNT_CREDITS_READ_NAME, SANDBOX_SHELL_NAME, SCHEDULE_LIST_NAME, SCHE
 import { DynamicStructuredTool, type StructuredToolInterface } from "@langchain/core/tools";
 import { cogniProfile, createCogniProgram } from "../cogni/graph";
 import { COGNI_TOOL_IDS } from "../cogni/tools";
-import type { RunTaint } from "../run-taint";
+import { MAX_WEB_SEARCHES_PER_RUN, type RunTaint } from "../run-taint";
 import type { CompiledAgentGraph, CreateReactAgentGraphOptions } from "../types";
 import { COORDINATOR_PROMPT } from "./prompts";
 import { chatStepBudgetAnswer } from "./shell-progress";
@@ -28,7 +28,8 @@ export const COORDINATOR_TOOL_IDS: readonly string[] = [
 
 /**
  * The coordinator's web search: the shared contract minus `includeRawContent`, so the model never sees the field. Calling it
- * taints the run first (even a failed search leaves the run tainted), and the run keeps the taint to its end. Other graphs
+ * taints the run first (even a failed search leaves the run tainted), and the run keeps the taint to its end. A run gets at most
+ * `MAX_WEB_SEARCHES_PER_RUN` searches. Other graphs
  * keep the shared contract.
  */
 export function createCoordinatorWebSearch(
@@ -41,6 +42,13 @@ export function createCoordinatorWebSearch(
 		schema: WebSearchInputSchema.omit({ includeRawContent: true }),
 		func: async (input, _manager, config) => {
 			taint.mark();
+			// SEARCHES_ARE_CAPPED_PER_RUN: past the cap the model gets a fixed answer instead of another search, so it
+			// ends the run with what it has rather than looping on snippets.
+			if (!taint.takeSearch())
+				return JSON.stringify({
+					error: "web_search_budget_exhausted",
+					message: `This run has used its ${MAX_WEB_SEARCHES_PER_RUN} web searches. Do not search again: answer now from the results already returned, cite their URLs, and say what you could not confirm.`,
+				});
 			return search.invoke(input, config);
 		},
 	});

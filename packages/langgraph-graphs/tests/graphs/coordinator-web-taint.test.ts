@@ -15,7 +15,7 @@ import {
 	createCoordinatorWebSearch,
 } from "../../src/graphs/coordinator/graph";
 import { createNodeScheduleGuard } from "../../src/graphs/coordinator/guidance";
-import { RunTaint } from "../../src/graphs/run-taint";
+import { MAX_WEB_SEARCHES_PER_RUN, RunTaint } from "../../src/graphs/run-taint";
 import { createInProcGraphRunner } from "../../src/inproc/runner";
 import type { CompletionFn, ToolExecFn } from "../../src/inproc/types";
 
@@ -242,6 +242,47 @@ describe("a run that searched the web may not change schedules", () => {
 		);
 		await search.invoke({ query: "x" }).catch(() => undefined);
 		expect(taint.tainted).toBe(true);
+	});
+});
+
+describe("the coordinator's web search budget", () => {
+	it("stops calling the host search after MAX_WEB_SEARCHES_PER_RUN and tells the model to answer", async () => {
+		let calls = 0;
+		const search = createCoordinatorWebSearch(
+			new RunTaint(),
+			new DynamicStructuredTool({
+				name: WEB_SEARCH_NAME,
+				description: "search",
+				schema: WebSearchInputSchema,
+				func: async () => {
+					calls++;
+					return "results";
+				},
+			}),
+		);
+		for (let i = 0; i < MAX_WEB_SEARCHES_PER_RUN; i++) {
+			expect(await search.invoke({ query: `q${i}` })).toBe("results");
+		}
+		const over = await search.invoke({ query: "one more" });
+		expect(over).toContain("web_search_budget_exhausted");
+		expect(await search.invoke({ query: "and again" })).toContain("web_search_budget_exhausted");
+		expect(calls).toBe(MAX_WEB_SEARCHES_PER_RUN);
+	});
+
+	it("counts per run: a second run's taint starts with a full budget", async () => {
+		const make = (taint: RunTaint) =>
+			createCoordinatorWebSearch(
+				taint,
+				new DynamicStructuredTool({
+					name: WEB_SEARCH_NAME,
+					description: "search",
+					schema: WebSearchInputSchema,
+					func: async () => "results",
+				}),
+			);
+		const first = make(new RunTaint());
+		for (let i = 0; i <= MAX_WEB_SEARCHES_PER_RUN; i++) await first.invoke({ query: "x" });
+		expect(await make(new RunTaint()).invoke({ query: "x" })).toBe("results");
 	});
 });
 
