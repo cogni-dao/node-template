@@ -21,6 +21,7 @@ import {
   knowledgeSearchContract,
 } from "@cogni/shared-ai-tools";
 import { AIMessage } from "@langchain/core/messages";
+import { AiExecutionError } from "@operator/ai-core";
 import type { KnowledgeCapability } from "@operator/ai-tools";
 import {
   CORE_TOOL_BUNDLE as hostBundle,
@@ -59,6 +60,7 @@ const target = {
   origin: "https://reviewed.example",
 };
 let remoteFailure: string | undefined;
+let readerException: unknown;
 let architect: "present" | "empty" | "absent" = "present";
 let missionNode = "reviewed";
 let available = true;
@@ -84,6 +86,7 @@ const entry = {
 function checkRemote(alias: string, operation: string) {
   assert.equal(alias, target.alias);
   remoteCalls.push(operation);
+  if (readerException !== undefined) throw readerException;
   if (remoteFailure)
     throw Object.assign(new Error("private transport detail"), {
       name: "RemoteKnowledgeError",
@@ -289,13 +292,19 @@ const load: RemoteSourceDeps["sourceContext"] = async () => {
   try {
     return await loader(subject);
   } catch (error) {
-    const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
     if (
-      code === "remote_access_requested" ||
-      code === "remote_policy_denied" ||
-      code === "remote_unavailable"
-    )
-      return { kind: "source_context_failure" as const, code };
+      error instanceof Error &&
+      error.name === "AiExecutionError" &&
+      "code" in error
+    ) {
+      const code = error.code;
+      if (
+        code === "remote_access_requested" ||
+        code === "remote_policy_denied" ||
+        code === "remote_unavailable"
+      )
+        return { kind: "source_context_failure" as const, code };
+    }
     throw error;
   }
 };
@@ -322,13 +331,18 @@ for (const control of ["empty", "absent"] as const) {
   assert.equal(warnings.length, before + 1);
 }
 architect = "present";
-for (const failure of ["access_requested", "policy_denied", "unavailable"] as const) {
-  remoteFailure = failure;
+async function assertSourceFailure(code: string) {
   const before = constructed;
+  const beforeCalls = calls,
+    beforeLocalReads = localReads;
   const r = await runSource(load);
-  const code = failure === "policy_denied" ? "remote_policy_denied" : `remote_${failure}`;
   assert.equal(constructed, before);
-  assert.deepEqual(r.events, [{ type: "error", error: code }, { type: "done" }]);
+  assert.equal(calls, beforeCalls);
+  assert.equal(localReads, beforeLocalReads);
+  assert.deepEqual(r.events, [
+    { type: "error", error: code },
+    { type: "done" },
+  ]);
   assert.equal(r.final.error, code);
   assert.equal(assembleAssistantMessage("sources", r.events), null);
   assert.deepEqual(await facadeEvents(r.events), {
@@ -339,6 +353,7 @@ for (const failure of ["access_requested", "policy_denied", "unavailable"] as co
   const written = await persist(r.final, r.events);
   assert.equal(written.thread.length, 0);
   assert.equal(written.saved?.errorCode, code);
+  assert.ok(written.saved);
   const cached = {
     runId: "sources",
     traceId: null,
@@ -346,6 +361,11 @@ for (const failure of ["access_requested", "policy_denied", "unavailable"] as co
     errorCode: r.final.error ?? null,
   };
   for (const branch of ["idempotency", "claim-race"] as const) {
+    const persistedReplay = InternalGraphRunOutputSchema.parse(
+      (await replay(branch, written.saved)).body,
+    );
+    assert.equal(persistedReplay.ok, false);
+    assert.equal(persistedReplay.ok ? undefined : persistedReplay.error, code);
     const replayed = await replay(branch, cached);
     assert.equal(InternalGraphRunOutputSchema.parse(replayed.body).ok, false);
     assert.deepEqual(replayed.calls[0]?.slice(1), [
@@ -357,7 +377,57 @@ for (const failure of ["access_requested", "policy_denied", "unavailable"] as co
   }
   assert.equal(JSON.stringify(r).includes("private transport detail"), false);
 }
+for (const failure of [
+  "access_requested",
+  "policy_denied",
+  "unavailable",
+] as const) {
+  remoteFailure = failure;
+  await assertSourceFailure(`remote_${failure}`);
+}
 remoteFailure = undefined;
+// A distinct class copy must work; arbitrary objects and unrelated errors must not.
+class OtherCopyExecutionError extends Error {
+  override readonly name = "AiExecutionError";
+  constructor(readonly code: string) {
+    super("private transport detail");
+  }
+}
+for (const code of [
+  "remote_access_requested",
+  "remote_policy_denied",
+  "remote_unavailable",
+] as const) {
+  for (const exception of [
+    new AiExecutionError(code, "private transport detail"),
+    new OtherCopyExecutionError(code),
+  ]) {
+    readerException = exception;
+    if (exception instanceof OtherCopyExecutionError)
+      assert.equal(exception instanceof AiExecutionError, false);
+    await assertSourceFailure(code);
+  }
+  for (const exception of [
+    { code },
+    Object.assign(new Error("private transport detail"), { code }),
+    Object.assign(new Error("private transport detail"), {
+      name: "UnrelatedError",
+      code,
+    }),
+  ]) {
+    readerException = exception;
+    await assertSourceFailure("internal");
+  }
+}
+for (const exception of [
+  new OtherCopyExecutionError("unknown"),
+  new Error("private transport detail"),
+  { name: "AiExecutionError", code: "remote_policy_denied" },
+]) {
+  readerException = exception;
+  await assertSourceFailure("internal");
+}
+readerException = undefined;
 missionNode = "conflicting-node";
 const beforeConflict = constructed;
 assert.equal((await runSource(load)).final.error, "internal");

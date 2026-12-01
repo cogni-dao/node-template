@@ -280,6 +280,7 @@ for (const dir of [
   "adapters/server/ai",
   "shared/observability/server",
   "features/ai/services",
+  "bootstrap/ai",
 ]) {
   const dest = join(output, "operator", app, dir);
   mkdirSync(dirname(dest), { recursive: true });
@@ -371,13 +372,12 @@ import { getExecutionScope } from "./operator/nodes/operator/app/src/adapters/se
 import { withRunNodeAuthorization } from "./operator/nodes/operator/app/src/adapters/server/ai/run-node-authorization";
 ${policyParts.get("AuthzOutcome")}
 ${policyParts.get("authzSafeMessage")}
-export function hostPolicy(policies: ReadonlyMap<string, ToolAuthzRequirement | undefined>, authorization: AuthorizationPort | undefined, onDecision: (record: ToolAuthzDecisionRecord) => void): HostToolAuthorization {
+export function hostPolicy(policies: ReadonlyMap<string, ToolAuthzRequirement | undefined>, authorization: AuthorizationPort | undefined, onDecision: (record: ToolAuthzDecisionRecord) => void, graphId: string): HostToolAuthorization {
  return async call => {
   const now = getExecutionScope();
   const actorId = now.principalId ? "agent:" + now.principalId : undefined;
   const tenantId = now.billing.billingAccountId;
   const subjectId = now.subjectUserId ? "user:" + now.subjectUserId : undefined;
-  const graphId = "langgraph:probe";
   const nodeId = now.codeSubject?.nodeId ?? now.nodeId;
   const grantId = now.grantId;
   const requires = policies.get(call.toolId);

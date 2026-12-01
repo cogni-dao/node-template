@@ -25,16 +25,17 @@ import type {
   ToolInvocationContext,
 } from "@operator/ai-core";
 import {
-  type CatalogBoundTool,
-  CORE_TOOL_BUNDLE as hostBundle,
-  toBoundToolRuntime,
-} from "@operator/ai-tools";
-import {
   type AuthzCheckParams,
   FakeAuthorizationAdapter,
 } from "@operator/authorization-core";
 import type { GraphExecutorPort } from "@operator/graph-execution-core";
 import { deniedStore } from "./grants";
+import { OPERATOR_CORE_TOOL_BUNDLE } from "./operator/nodes/operator/app/src/bootstrap/ai/evaluation-baseline";
+import {
+  createToolBindings,
+  type ToolBindingDeps,
+} from "./operator/nodes/operator/app/src/bootstrap/ai/tool-bindings";
+import { createBoundToolSource } from "./operator/nodes/operator/app/src/bootstrap/ai/tool-source.factory";
 import {
   type ExecutionScope,
   getExecutionScope,
@@ -250,108 +251,144 @@ const completion: HostCompletionPort<LlmToolDefinition> = billed;
 const effects: string[] = [];
 const invocations: ToolInvocationContext[] = [];
 let roleLive = true;
-const bundle: CatalogBoundTool[] = hostBundle.map((t) => ({
-  contract: t.contract,
-  implementation: {
-    execute: async (_input: unknown, context?: ToolInvocationContext) => {
-      if (context) invocations.push(context);
-      effects.push(t.contract.name);
-      if (t.contract.name === "core__goal_list")
-        return {
-          goals: [
-            {
-              id: "goal-one",
-              title: "Goal",
-              evaluateAt: null,
-              content: "Outcome",
-            },
-          ],
-        };
-      if (t.contract.name === "core__edo_decide")
-        return {
-          entry: {
-            id: "fixture-decision",
-            domain: "strategy",
-            title: "Decision",
-            confidencePct: 75,
-            sourceType: "agent",
-            entityId: null,
-            content: "Evidence-based decision",
-            entryType: "decision",
-            sourceRef: null,
-            tags: [],
-            evaluateAt: null,
-            resolutionStrategy: null,
-            createdAt: "2026-11-30T00:00:00Z",
-          },
-          derivesFromHypothesisId: "goal-one",
-          committed: true,
-          message: "filed",
-        };
-      if (t.contract.name === "core__node_code_read")
-        return {
-          nodeId: "reviewed",
-          origin: "https://reviewed.example",
-          repo: "owner/repo",
-          commitSha: "a".repeat(40),
-          path: "file.ts",
-          citation: "repo:owner/repo@head:file.ts",
-          complete: true,
-          exists: true,
-          content: "export const x = 1;",
-          sha256: "b".repeat(64),
-          lineStart: 1,
-          lineEnd: 1,
-          totalLines: 1,
-          fileComplete: true,
-        };
-      throw new Error("unexpected product tool");
+// The actual container composes these contracts and bindings. Only capability I/O is fake.
+type DecisionParams = Parameters<ToolBindingDeps["edoCapability"]["decide"]>[0];
+const decisions: Array<{ input: DecisionParams; scope: ExecutionScope }> = [];
+let waitForConcurrentReads: (() => Promise<void>) | undefined;
+const capabilityDeps: ToolBindingDeps = {
+  nodePublicOrigin: "https://operator.example",
+  knowledgeCapability: {
+    search: unavailable,
+    list: unavailable,
+    get: unavailable,
+    write: unavailable,
+    listActiveGoals: async () => {
+      effects.push("core__goal_list");
+      return [
+        { id: "goal-one", title: "Goal", evaluateAt: null, content: "Outcome" },
+      ];
     },
   },
-}));
-const runtimes = new Map(
-  bundle.map((t) => {
-    const runtime = toBoundToolRuntime(t);
-    return [
-      t.contract.name,
-      {
+  edoCapability: {
+    hypothesize: unavailable,
+    recordOutcome: unavailable,
+    getChain: unavailable,
+    decide: async (input) => {
+      effects.push("core__edo_decide");
+      decisions.push({ input, scope: getExecutionScope() });
+      return {
+        id: input.id,
+        domain: input.domain,
+        title: input.title,
+        content: input.content,
+        confidencePct: input.confidencePct ?? null,
+        sourceType: input.sourceType,
+        entityId: null,
+        entryType: "decision",
+        sourceRef: input.sourceRef ?? null,
+        tags: input.tags ?? null,
+        evaluateAt: null,
+        resolutionStrategy: null,
+        createdAt: "2026-11-30T00:00:00Z",
+      };
+    },
+  },
+  nodeCodeCapability: {
+    list: unavailable,
+    read: async (input) => {
+      effects.push("core__node_code_read");
+      await waitForConcurrentReads?.();
+      return {
+        nodeId: "reviewed",
+        origin: "https://reviewed.example",
+        repo: "owner/repo",
+        commitSha: "a".repeat(40),
+        path: input.path,
+        citation: `repo:owner/repo@head:${input.path}`,
+        complete: true,
+        exists: true,
+        content: "export const x = 1;",
+        sha256: "b".repeat(64),
+        lineStart: 1,
+        lineEnd: 1,
+        totalLines: 1,
+        fileComplete: true,
+      };
+    },
+  },
+  metricsCapability: { queryTemplate: unavailable },
+  webSearchCapability: { search: unavailable },
+  repoCapability: {
+    search: unavailable,
+    open: unavailable,
+    list: unavailable,
+    getSha: unavailable,
+  },
+  scheduleCapability: {
+    list: unavailable,
+    create: unavailable,
+    update: unavailable,
+    remove: unavailable,
+    setEnabled: unavailable,
+  },
+  vcsCapability: {
+    listPrs: unavailable,
+    getCiStatus: unavailable,
+    mergePr: unavailable,
+    createBranch: unavailable,
+    dispatchCandidateFlight: unavailable,
+    approveWorkflowRuns: unavailable,
+  },
+  workItemCapability: { query: unavailable, patch: unavailable },
+};
+const operatorSource = createBoundToolSource(
+  OPERATOR_CORE_TOOL_BUNDLE,
+  createToolBindings(capabilityDeps),
+);
+function toolsForGraph(graphId: string): RemoteSourceDeps["tools"] {
+  return {
+    getBoundTool(id) {
+      if (id === "core__work_item_read") return undefined;
+      const runtime = operatorSource.getBoundTool(id);
+      if (!runtime) return undefined;
+      return {
         ...runtime,
-        exec(
-          args: unknown,
-          call: { runId: string; toolCallId: string },
-          caps: Record<string, unknown>,
-        ) {
+        exec(args, call, caps) {
           const now = getExecutionScope();
           if (!now.principalId) throw new Error("run_principal_required");
-          return runtime.exec(
-            args,
-            {
-              ...call,
-              actorId: `agent:${now.principalId}`,
-              tenantId: now.billing.billingAccountId,
-              ...(now.subjectUserId
-                ? { subjectId: `user:${now.subjectUserId}` }
-                : {}),
-              graphId: "langgraph:probe",
-              nodeId: now.codeSubject?.nodeId ?? now.nodeId,
-              ...(now.grantId ? { grantId: now.grantId } : {}),
-            },
-            caps,
-          );
+          const context: ToolInvocationContext = {
+            ...call,
+            actorId: `agent:${now.principalId}`,
+            tenantId: now.billing.billingAccountId,
+            ...(now.subjectUserId
+              ? { subjectId: `user:${now.subjectUserId}` }
+              : {}),
+            graphId,
+            nodeId: now.codeSubject?.nodeId ?? now.nodeId,
+            ...(now.grantId ? { grantId: now.grantId } : {}),
+          };
+          invocations.push(context);
+          return runtime.exec(args, context, caps);
         },
-      },
-    ];
-  }),
-);
+      };
+    },
+    hasToolId: (id) =>
+      id !== "core__work_item_read" && operatorSource.hasToolId(id),
+    listToolSpecs: () =>
+      operatorSource
+        .listToolSpecs()
+        .filter((t) => t.name !== "core__work_item_read"),
+  };
+}
 const sharedById = new Map(CORE_TOOL_BUNDLE.map((t) => [t.contract.name, t]));
-const policyBundle: SharedBoundTool[] = bundle.map((t) => {
+const policyBundle: SharedBoundTool[] = OPERATOR_CORE_TOOL_BUNDLE.map((t) => {
   const shared = sharedById.get(t.contract.name);
   if (shared) return shared;
   const { requires: _hostAction, ...contract } = t.contract;
   return { contract, implementation: t.implementation };
 });
 const policies = new Map(
-  hostBundle.map((t) => [t.contract.name, t.contract.requires]),
+  OPERATOR_CORE_TOOL_BUNDLE.map((t) => [t.contract.name, t.contract.requires]),
 );
 const audit: ToolAuthzDecisionRecord[] = [];
 const fgaCalls: AuthzCheckParams[] = [];
@@ -362,50 +399,52 @@ class RecordingAuthorization extends FakeAuthorizationAdapter {
   }
 }
 const authorization = new RecordingAuthorization();
-export const host: RemoteSourceDeps<LlmToolDefinition> = {
-  catalog,
-  completion,
-  toolBundle: policyBundle,
-  authorizeTool: hostPolicy(policies, authorization, (r) => audit.push(r)),
-  tools: {
-    getBoundTool: (id) =>
-      id === "core__work_item_read" ? undefined : runtimes.get(id),
-    hasToolId: (id) => id !== "core__work_item_read" && runtimes.has(id),
-    listToolSpecs: () =>
-      [...runtimes.values()]
-        .filter((t) => t.id !== "core__work_item_read")
-        .map((t) => t.spec),
-  },
-  scope: {
-    current() {
-      const now = getExecutionScope();
-      return {
-        accountId: now.billing.billingAccountId,
-        subjectUserId: now.subjectUserId,
-        runAs: (identity, fn) =>
-          runInScope({ ...getExecutionScope(), ...identity }, fn),
-      };
+export function hostForGraph(
+  graphId: string,
+): RemoteSourceDeps<LlmToolDefinition> {
+  return {
+    catalog,
+    completion,
+    toolBundle: policyBundle,
+    authorizeTool: hostPolicy(
+      policies,
+      authorization,
+      (r) => audit.push(r),
+      graphId,
+    ),
+    tools: toolsForGraph(graphId),
+    scope: {
+      current() {
+        const now = getExecutionScope();
+        return {
+          accountId: now.billing.billingAccountId,
+          subjectUserId: now.subjectUserId,
+          runAs: (identity, fn) =>
+            runInScope({ ...getExecutionScope(), ...identity }, fn),
+        };
+      },
     },
-  },
-  authority: {
-    resolvePrincipal: async (slug) => `principal-${slug}`,
-    guardDeps: {
-      withStore: async (fn) =>
-        fn({
-          ...deniedStore,
-          hasLiveRole: async () => roleLive,
-          liveScopes: async (_p, ids) => (roleLive ? [...ids] : []),
-          listLiveRoles: async () => [],
-          findInternalPrincipal: async () => null,
-          insertRole: async () => true,
-          revokeRole: async () => true,
-        }),
-      adminCheck: async () => "allow",
+    authority: {
+      resolvePrincipal: async (slug) => `principal-${slug}`,
+      guardDeps: {
+        withStore: async (fn) =>
+          fn({
+            ...deniedStore,
+            hasLiveRole: async () => roleLive,
+            liveScopes: async (_p, ids) => (roleLive ? [...ids] : []),
+            listLiveRoles: async () => [],
+            findInternalPrincipal: async () => null,
+            insertRole: async () => true,
+            revokeRole: async () => true,
+          }),
+        adminCheck: async () => "allow",
+      },
     },
-  },
-  sourceContext: async () => source,
-  log: { debug() {}, info() {}, warn() {}, error() {} },
-};
+    sourceContext: async () => source,
+    log: { debug() {}, info() {}, warn() {}, error() {} },
+  };
+}
+export const host = hostForGraph("langgraph:probe");
 const provider = createLangGraphInProcProvider(host);
 // Actual host decorator and GraphExecutorPort retain their existing, broader error schema.
 const decorated: GraphExecutorPort =
@@ -427,43 +466,56 @@ export const success = (
 });
 async function run(
   graph = "pr-review",
-  h = host,
-  options: { toolIds?: readonly string[]; unattended?: boolean } = {},
+  h = hostForGraph(`langgraph:${graph}`),
+  options: {
+    toolIds?: readonly string[];
+    unattended?: boolean;
+    runId?: string;
+    scope?: ExecutionScope;
+  } = {},
 ) {
-  const r = runInScope(scope, () =>
-    new BillingEnrichmentGraphExecutorDecorator(
-      createLangGraphInProcProvider(h),
-      scope.billing,
-    ).runGraph(
-      {
-        runId: `run-${seen.length}`,
-        graphId: `langgraph:${graph}`,
-        modelRef: { providerKey: "platform", modelId: "model" },
-        messages: [{ role: "user", content: "Review the selected source" }],
-        ...(options.toolIds ? { toolIds: options.toolIds } : {}),
-        ...(graph === "pr-review"
-          ? {
-              responseFormat: {
-                schema: {
-                  type: "object",
-                  properties: {
-                    metrics: { type: "array" },
-                    summary: { type: "string" },
+  const runId = options.runId ?? `run-${seen.length}`;
+  const r = runInScope(
+    {
+      ...(options.scope ?? scope),
+      runId,
+      runKind: options.unattended ? "system_scheduled" : "user_immediate",
+      workItemUpdateFields: bindings[graph]?.workItemUpdateFields ?? [],
+    },
+    () =>
+      new BillingEnrichmentGraphExecutorDecorator(
+        createLangGraphInProcProvider(h),
+        scope.billing,
+      ).runGraph(
+        {
+          runId,
+          graphId: `langgraph:${graph}`,
+          modelRef: { providerKey: "platform", modelId: "model" },
+          messages: [{ role: "user", content: "Review the selected source" }],
+          ...(options.toolIds ? { toolIds: options.toolIds } : {}),
+          ...(graph === "pr-review"
+            ? {
+                responseFormat: {
+                  schema: {
+                    type: "object",
+                    properties: {
+                      metrics: { type: "array" },
+                      summary: { type: "string" },
+                    },
                   },
                 },
-              },
-            }
-          : {}),
-      },
-      {
-        requestId: "request",
-        ...(options.unattended ? { unattended: true } : {}),
-      },
-    ),
+              }
+            : {}),
+        },
+        {
+          requestId: "request",
+          ...(options.unattended ? { unattended: true } : {}),
+        },
+      ),
   );
   const events: AiEvent[] = [];
   for await (const e of r.stream) events.push(e);
-  return { final: await r.final, events };
+  return { final: await r.final, events, runId };
 }
 for (const code of ["provider_unfunded", "rate_limit"] as const) {
   replies = [{ ok: false, requestId: "run", error: code }];
@@ -520,7 +572,7 @@ if (!reviewBinding || !requiredAuthority)
   throw new Error("fixture binding unavailable");
 replies = [success("ordinary")];
 await run("pr-review", {
-  ...host,
+  ...hostForGraph("langgraph:pr-review"),
   catalog: {
     ...catalog,
     "pr-review": {
@@ -542,7 +594,7 @@ for (const code of [
   "remote_unavailable",
 ] as const) {
   const r = await run("pr-review", {
-    ...host,
+    ...hostForGraph("langgraph:pr-review"),
     sourceContext: async () => ({ kind: "source_context_failure", code }),
   });
   assert.equal(r.final.error, code);
@@ -551,7 +603,7 @@ for (const code of [
 // Refuse required writer before the real mission constructor (which otherwise throws without it).
 for (const graph of ["cogni", "work-prioritizer"]) {
   const r = await run(graph, {
-    ...host,
+    ...hostForGraph(`langgraph:${graph}`),
     authority: { ...requiredAuthority, resolvePrincipal: async () => null },
   });
   assert.equal(r.final.ok, true);
@@ -585,8 +637,9 @@ for (const graph of ["cogni", "work-prioritizer"]) {
       let constructors = 0;
       const beforeModels = seen.length,
         beforeEffects = effects.length;
+      const requestHost = hostForGraph(`langgraph:${graph}`);
       const h: RemoteSourceDeps<LlmToolDefinition> = {
-        ...host,
+        ...requestHost,
         catalog: {
           [graph]: {
             ...entry,
@@ -599,13 +652,13 @@ for (const graph of ["cogni", "work-prioritizer"]) {
         tools:
           mode === "runtime"
             ? {
-                ...host.tools,
+                ...requestHost.tools,
                 getBoundTool: (id) =>
                   id === "core__edo_decide"
                     ? undefined
-                    : host.tools.getBoundTool(id),
+                    : requestHost.tools.getBoundTool(id),
               }
-            : host.tools,
+            : requestHost.tools,
         authority: {
           ...requiredAuthority,
           guardDeps: {
@@ -650,31 +703,110 @@ const call = (id: string, name: string, args: object) => ({
   type: "function" as const,
   function: { name, arguments: JSON.stringify(args) },
 });
-for (const graph of ["cogni", "work-prioritizer"]) {
-  replies = [
-    success("", [call("goals", "core__goal_list", {})]),
-    success("Gathered goals"),
+function decisionInput(graph: string): DecisionParams {
+  return {
+    id: `fixture-decision-${graph}`,
+    domain: "strategy",
+    title: `Decision for ${graph}`,
+    content: `Evidence-based decision from ${graph}`,
+    derivesFromHypothesisId: "goal-one",
+    sourceType: "agent",
+    confidencePct: graph === "cogni" ? 75 : 80,
+    sourceRef: `run:${graph}`,
+    sourceNode: "operator-host",
+    tags: [graph],
+  };
+}
+function missionReplies(graph: string) {
+  return [
+    success("", [call(`goals-${graph}`, "core__goal_list", {})]),
+    success(`Gathered goals for ${graph}`),
     success("", [
-      call("decision", "core__edo_decide", {
-        id: "fixture-decision",
-        domain: "strategy",
-        title: "Decision",
-        content: "Evidence-based decision",
-        derivesFromHypothesisId: "goal-one",
-        sourceType: "agent",
-      }),
+      call(`decision-${graph}`, "core__edo_decide", decisionInput(graph)),
     ]),
   ];
-  const mission = await run(graph);
+}
+function assertMission(
+  graph: string,
+  mission: Awaited<ReturnType<typeof run>>,
+  modelCalls = 3,
+) {
+  const input = decisionInput(graph);
   assert.equal(mission.final.ok, true);
+  const telemetry = mission.final.structuredOutput?.telemetry;
+  assert.ok(telemetry && typeof telemetry === "object");
+  assert.equal("decisionFiled" in telemetry && telemetry.decisionFiled, true);
   assert.equal(
-    mission.final.structuredOutput?.telemetry &&
-      typeof mission.final.structuredOutput.telemetry === "object" &&
-      "decisionFiled" in mission.final.structuredOutput.telemetry
-      ? mission.final.structuredOutput.telemetry.decisionFiled
-      : undefined,
-    true,
+    "edoDecisionId" in telemetry && telemetry.edoDecisionId,
+    input.id,
   );
+  assert.deepEqual("goalIds" in telemetry && telemetry.goalIds, [
+    input.derivesFromHypothesisId,
+  ]);
+  assert.equal("toolErrorCount" in telemetry && telemetry.toolErrorCount, 0);
+  assert.equal("deniedCount" in telemetry && telemetry.deniedCount, 0);
+  const write = decisions.filter((d) => d.scope.runId === mission.runId);
+  assert.equal(write.length, 1);
+  assert.deepEqual(write[0]?.input, input);
+  assert.equal(
+    write[0]?.scope.principalId,
+    `principal-${bindings[graph]?.principal}`,
+  );
+  assert.equal(write[0]?.scope.subjectUserId, "requester");
+  assert.equal(write[0]?.scope.actorUserId, "requester");
+  assert.equal(write[0]?.scope.runKind, "user_immediate");
+  assert.equal(write[0]?.scope.nodeId, "operator-host");
+  assert.deepEqual(
+    write[0]?.scope.workItemUpdateFields,
+    owned[graph]?.workItemUpdateFields,
+  );
+  const result = mission.events.find(
+    (e) =>
+      e.type === "tool_call_result" && e.toolCallId === `decision-${graph}`,
+  );
+  assert.ok(result && result.type === "tool_call_result");
+  assert.deepEqual(result.result, {
+    entry: {
+      id: input.id,
+      domain: input.domain,
+      title: input.title,
+      confidencePct: input.confidencePct,
+      sourceType: input.sourceType,
+    },
+    derivesFromHypothesisId: input.derivesFromHypothesisId,
+    committed: true,
+    message: `Decision '${input.id}' filed; derives from '${input.derivesFromHypothesisId}'`,
+  });
+  assert.equal(
+    mission.events.filter((e) => e.type === "assistant_final").length,
+    1,
+  );
+  assert.equal(mission.events.filter((e) => e.type === "done").length, 1);
+  assert.deepEqual(mission.final.usage, {
+    promptTokens: 11 * modelCalls,
+    completionTokens: 7 * modelCalls,
+  });
+  const decisionContext = invocations.find(
+    (c) => c.runId === mission.runId && c.toolCallId === `decision-${graph}`,
+  );
+  assert.deepEqual(decisionContext, {
+    runId: mission.runId,
+    toolCallId: `decision-${graph}`,
+    graphId: `langgraph:${graph}`,
+    actorId: `agent:principal-${bindings[graph]?.principal}`,
+    tenantId: "payer",
+    subjectId: "user:requester",
+    nodeId: "reviewed",
+    grantId: "grant",
+  });
+  assert.equal(
+    audit.find((r) => r.toolCallId === `decision-${graph}`)?.graphId,
+    `langgraph:${graph}`,
+  );
+}
+for (const graph of ["cogni", "work-prioritizer"]) {
+  replies = missionReplies(graph);
+  assertMission(graph, await run(graph));
 }
 assert.ok(effects.includes("core__edo_decide"));
 assert.equal(
@@ -773,9 +905,133 @@ assert.deepEqual(invocations.at(-1), {
   nodeId: "reviewed",
   grantId: "grant",
 });
+// Interleave real factories with a probe; each host closes over the request's graph ID.
+// Each completion queue is also per request, so these controls cannot pass by consuming another run's answers.
+function completionFor(
+  values: CompletionFinalResult[],
+): HostCompletionPort<LlmToolDefinition> {
+  const pending = [...values];
+  return new InProcCompletionUnitAdapter(deps, async (p) => {
+    seen.push(p);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const final = pending.shift();
+    if (!final) throw new Error("unscripted concurrent completion");
+    return {
+      stream: (async function* () {
+        yield { type: "done" as const };
+      })(),
+      final: Promise.resolve(final),
+    };
+  });
+}
+const concurrentStart = fgaCalls.length;
+const concurrentAudit = audit.length;
+const concurrentInvocations = invocations.length;
+const graphs = ["cogni", "work-prioritizer", "pr-review", "probe"];
+let arrivals = 0;
+let releaseReads: (() => void) | undefined;
+let barrierTimeout: ReturnType<typeof setTimeout> | undefined;
+const allReads = new Promise<void>((resolve, reject) => {
+  releaseReads = resolve;
+  barrierTimeout = setTimeout(
+    () => reject(new Error("concurrent host reads did not all arrive")),
+    5000,
+  );
+});
+waitForConcurrentReads = async () => {
+  if (++arrivals === graphs.length) releaseReads?.();
+  await allReads;
+};
+const concurrent = await Promise.all(
+  graphs.map((graph) => {
+    const graphId = `langgraph:${graph}`;
+    const runId = `concurrent-${graph}`;
+    const toolCallId = graph === "probe" ? "flight-call" : `code-${graph}`;
+    const principal =
+      graph === "probe" ? "node-ai" : bindings[graph]?.principal;
+    assert.ok(principal);
+    const checkContext = { ...context, graphId, runId, toolCallId };
+    for (const identity of [
+      { actorId: `user:principal-${principal}` },
+      { actorId: `agent:principal-${principal}`, subjectId: "user:requester" },
+    ])
+      authorization.allow({
+        ...identity,
+        action: "node.flight",
+        resource: "node:reviewed",
+        context: checkContext,
+      });
+    const scripted =
+      graph === "pr-review"
+        ? [
+            success("", [call(toolCallId, codeId, { path: "review.ts" })]),
+            success("Gathered review"),
+            success(
+              JSON.stringify({
+                metrics: [],
+                summary: "Concurrent review complete",
+              }),
+            ),
+          ]
+        : missionReplies(graph);
+    if (graph === "cogni" || graph === "work-prioritizer")
+      scripted.splice(
+        1,
+        0,
+        success("", [call(toolCallId, codeId, { path: `${graph}.ts` })]),
+      );
+    return run(
+      graph,
+      {
+        ...(graph === "probe" ? probeHost : hostForGraph(graphId)),
+        completion: completionFor(scripted),
+      },
+      { runId },
+    );
+  }),
+);
+waitForConcurrentReads = undefined;
+clearTimeout(barrierTimeout);
+assert.equal(arrivals, graphs.length);
+for (const [i, graph] of graphs.entries()) {
+  const result = concurrent[i];
+  assert.ok(result);
+  assert.equal(result.final.ok, true, graph);
+  if (graph === "cogni" || graph === "work-prioritizer")
+    assertMission(graph, result, 4);
+  const graphId = `langgraph:${graph}`,
+    runId = `concurrent-${graph}`;
+  const toolCallId = graph === "probe" ? "flight-call" : `code-${graph}`;
+  const checks = fgaCalls
+    .slice(concurrentStart)
+    .filter((c) => c.context.runId === runId);
+  assert.equal(checks.length, 2, graph);
+  for (const check of checks)
+    assert.deepEqual(check.context, { ...context, graphId, runId, toolCallId });
+  const record = audit
+    .slice(concurrentAudit)
+    .find((r) => r.toolCallId === toolCallId);
+  assert.equal(record?.graphId, graphId, graph);
+  const invocation = invocations
+    .slice(concurrentInvocations)
+    .find((c) => c.runId === runId && c.toolCallId === toolCallId);
+  assert.equal(invocation?.graphId, graphId, graph);
+  assert.equal(invocation?.nodeId, "reviewed");
+  assert.equal(invocation?.subjectId, "user:requester");
+  assert.equal(
+    result.events.filter((e) => e.type === "assistant_final").length,
+    1,
+  );
+  assert.equal(result.events.filter((e) => e.type === "done").length, 1);
+}
 const unavailableHost = {
   ...probeHost,
-  authorizeTool: hostPolicy(policies, undefined, (r) => audit.push(r)),
+  authorizeTool: hostPolicy(
+    policies,
+    undefined,
+    (r) => audit.push(r),
+    "langgraph:probe",
+  ),
 };
 const outage = await run("probe", unavailableHost);
 assert.equal(
