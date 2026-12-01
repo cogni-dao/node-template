@@ -171,8 +171,10 @@ export function createNodeScheduleGuard(
 		schema: ScheduleManageInputSchema,
 		func: async (input, _manager, config) => {
 			// A run that has seen web text may not change schedules at all: create, update, enable, disable, delete.
-			if (receipts.taint.tainted)
+			if (receipts.taint.tainted) {
+				receipts.taint.refuse(writer.name);
 				return "guard_rejected: this run read web search results, which are untrusted text; it may not change schedules. Tell the user and stop";
+			}
 			if (input.action === "create") {
 				if (
 					!contextReads.every((request) =>

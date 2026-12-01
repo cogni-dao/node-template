@@ -11,7 +11,7 @@
  */
 
 import type { AgentGrantsStore } from "@cogni/agent-grants";
-import type { Message } from "@cogni/ai-core";
+import type { AiEvent, Message } from "@cogni/ai-core";
 import {
   CORE_TOOL_BUNDLE,
   type CatalogBoundTool,
@@ -44,7 +44,18 @@ const GRAPH: CatalogEntry = {
   graphFactory: LANGGRAPH_CATALOG.cogni?.graphFactory as CatalogEntry["graphFactory"],
 };
 
-function setup(opts: { availability?: (id: string) => ToolAvailability; withCoding?: boolean } = {}) {
+const WEB_TAINTED_MESSAGE =
+  "I searched the web in this chat, so I can't use the shell or change schedules here. Start a new chat to code or schedule.";
+
+function setup(
+  opts: {
+    availability?: (id: string) => ToolAvailability;
+    withCoding?: boolean;
+    /** Runs inside the stub runner's stream, before `done`: stands in for the graph's tool calls. */
+    script?: (options: InProcRunnerOptions) => Promise<void>;
+  } = {},
+) {
+  const streamed: AiEvent[] = [];
   const logged: Array<Record<string, unknown>> = [];
   const runnerOptions: InProcRunnerOptions[] = [];
   const executed: string[] = [];
@@ -106,11 +117,18 @@ function setup(opts: { availability?: (id: string) => ToolAvailability; withCodi
     ...(opts.availability && { toolAvailability: opts.availability }),
     createRunner: (options) => {
       runnerOptions.push(options);
+      // Like the real runner: a run aborted by a terminal denial reports an error, which the provider turns into the fixed message.
+      const scripted = Promise.resolve().then(() => opts.script?.(options));
       return {
         stream: (async function* () {
+          await scripted;
           yield { type: "done" as const };
         })(),
-        final: Promise.resolve({ ok: true as const }),
+        final: scripted.then(() =>
+          options.request.abortSignal?.aborted
+            ? { ok: false as const, error: "internal" as const }
+            : { ok: true as const },
+        ),
       };
     },
   };
@@ -128,12 +146,10 @@ function setup(opts: { availability?: (id: string) => ToolAvailability; withCodi
       },
       ctx,
     );
-    for await (const _ of result.stream) {
-      /* drain */
-    }
+    for await (const event of result.stream) streamed.push(event);
     return result.final;
   }
-  return { run, logged, runnerOptions, executed, abort };
+  return { run, streamed, logged, runnerOptions, executed, abort };
 }
 
 const withheld = (logged: Array<Record<string, unknown>>) =>
@@ -223,6 +239,42 @@ describe("taint at exec time (mid-run)", () => {
     expect(
       t.logged.filter((l) => l.event === INPROC_EVENTS.AGENT_TOOL_AUTHZ && l.reason === "web_tainted"),
     ).toHaveLength(1);
+  });
+
+  it("a shell refused because of the search ends the run with the fixed web_tainted message", async () => {
+    const t = setup({
+      script: async (options) => {
+        const exec = options.createToolExecFn(() => {});
+        await exec(WEB_SEARCH_NAME, { query: "x" }, "c1");
+        await exec(SANDBOX_SHELL_NAME, { command: "echo hi" }, "c2");
+      },
+    });
+    const final = await t.run(LOOKING, { actorUserId: HUMAN, runClaimVerified: true });
+    expect(final).toMatchObject({ ok: true, content: WEB_TAINTED_MESSAGE });
+    expect(t.streamed.find((e) => e.type === "assistant_final")).toMatchObject({
+      content: WEB_TAINTED_MESSAGE,
+    });
+    // A distinct reason tells it apart from an ordinary policy_denied in the logs.
+    expect(t.logged.filter((l) => l.event === INPROC_EVENTS.AGENT_RUN_DENIED)).toEqual([
+      expect.objectContaining({ tool: SANDBOX_SHELL_NAME, code: "policy_denied", reason: "web_tainted" }),
+    ]);
+    expect(t.executed).not.toContain(SANDBOX_SHELL_NAME);
+  });
+
+  it("a schedule action refused by the graph's guard because of the search ends the run with the same message", async () => {
+    const t = setup({
+      script: async (options) => {
+        // The coordinator's schedule guard does exactly this on a tainted run (see coordinator-web-taint.test.ts).
+        await options.createToolExecFn(() => {})(WEB_SEARCH_NAME, { query: "x" }, "c1");
+        options.taint?.refuse(SCHEDULE_MANAGE_NAME);
+      },
+    });
+    const final = await t.run(LOOKING, { actorUserId: HUMAN });
+    expect(final).toMatchObject({ ok: true, content: WEB_TAINTED_MESSAGE });
+    expect(t.logged.filter((l) => l.event === INPROC_EVENTS.AGENT_RUN_DENIED)).toEqual([
+      expect.objectContaining({ tool: SCHEDULE_MANAGE_NAME, reason: "web_tainted" }),
+    ]);
+    expect(t.executed).not.toContain(SCHEDULE_MANAGE_NAME);
   });
 
   it("an untainted run still reaches the shell", async () => {
