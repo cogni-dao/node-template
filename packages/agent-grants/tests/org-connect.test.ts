@@ -51,6 +51,13 @@ describe("connectOrgOutbound", () => {
     expect(h.calls).toEqual([]);
   });
 
+  it("confirms the node id from a real-sized discovery document (node-template's agent.json is ~120 KiB, over the 64 KiB answer cap)", async () => {
+    const h = harness({ nodeId: "node-1", operations: "x".repeat(200 * 1024) });
+    const result = await connectOrgOutbound(h.deps, "https://node.example.com", "admin-1");
+    expect(result.status).toBe("connected");
+    expect(h.audiences).toEqual(["node-1"]);
+  });
+
   it("refuses when the target's own discovery document names another node id, and sends no signed call", async () => {
     const h = harness({ nodeId: "someone-else" });
     await expect(connectOrgOutbound(h.deps, "https://node.example.com", "admin-1")).rejects.toMatchObject({ code: "wrong_node" });
