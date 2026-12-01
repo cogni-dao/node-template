@@ -26,6 +26,8 @@ import { readTextCapped, type ServiceAssertionSigner } from "./service-auth";
 
 const TIMEOUT_MS = 10_000;
 const MAX_BODY_BYTES = 64 * 1024;
+/** A node's `/.well-known/agent.json` lists every operation it serves and is ~120 KiB on node-template; the node id is read from it, so its cap is larger (still bounded). */
+const MAX_DISCOVERY_BYTES = 1024 * 1024;
 const MAX_CONNECTIONS = 100;
 
 export type ConnectionStatus = "connected" | "disconnected" | "suspended" | "unreachable";
@@ -60,9 +62,9 @@ export interface OutboundDeps {
   readonly version?: number | undefined;
 }
 
-async function readJson(res: Response): Promise<Record<string, unknown> | null> {
+async function readJson(res: Response, maxBytes: number = MAX_BODY_BYTES): Promise<Record<string, unknown> | null> {
   try {
-    const value: unknown = JSON.parse(await readTextCapped(res, MAX_BODY_BYTES));
+    const value: unknown = JSON.parse(await readTextCapped(res, maxBytes));
     return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
   } catch {
     return null;
@@ -135,7 +137,7 @@ async function call(deps: OutboundDeps, rawOrigin: string, op: "connect" | "disc
       await discovery.body?.cancel().catch(() => undefined);
       throw new Error("discovery unreachable");
     }
-    const doc = await readJson(discovery);
+    const doc = await readJson(discovery, MAX_DISCOVERY_BYTES);
     // FAIL_CLOSED: the target must CONFIRM the directory's node id. A discovery document with no node id (an older node) is `wrong_node`, and nothing is signed.
     if (typeof doc?.nodeId !== "string" || doc.nodeId !== nodeId) throw new OrgAccountError("wrong_node", "the node's id could not be confirmed against the directory");
     const authorization = await signer.authorizationHeader({
