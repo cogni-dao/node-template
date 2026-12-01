@@ -21,7 +21,7 @@ export const INPROC_EVENTS = {
   AGENT_RUN_START_DENIED: "agent_run.start_denied",
   /** The shell was withheld from a run that continues (`agent_coding.shell_withheld`). */
   AGENT_CODING_SHELL_WITHHELD: "agent_coding.shell_withheld",
-  /** A tool was removed from a run that continues, with a reason (`agent_tool.withheld`): `no_key`, `web_tainted`, `shell_offered`, `unattended`. */
+  /** A tool was removed from a run that continues, with a reason (`agent_tool.withheld`): `no_key`, `web_tainted`, `unattended`. */
   AGENT_TOOL_WITHHELD: "agent_tool.withheld",
   /** A tool call failed inside a graph run (`ai.tool_call.error`). */
   AI_TOOL_CALL_ERROR: "ai.tool_call.error",

@@ -16,7 +16,7 @@
  *   - DENIAL_IS_TERMINAL: the model is never offered a tool whose principal lock already fails; an exec-time denial aborts the run and ends it cleanly with one fixed message
  *   - SHELL_NEEDS_AUDIENCE_AND_RUN_CLAIM: with a `coding` policy, the sandbox shell is offered only on a run whose `runClaimVerified` is true, whose actor is in the audience and equals the subject. Any other run loses the shell and still runs. The shell runtime rechecks at exec time, before any sandbox or token access.
  *   - WEB_TEXT_TAINTS_THE_RUN: a run that calls `core__web_search`, or whose input history holds an assistant call to it, is tainted for its whole run (one `RunTaint` per run). A run tainted at start is offered neither the shell nor `schedule_manage`; a mid-run taint is enforced by the shell recheck below and by the coordinator's schedule guard
- *   - WEB_SEARCH_NEEDS_NO_SHELL_AND_A_CALLER: `core__web_search` is withheld from a run that is offered the shell, and from a run with no interactive caller
+ *   - WEB_SEARCH_NEEDS_A_CALLER: `core__web_search` is withheld from a run with no interactive caller. It is offered beside the shell (manager decision against story.0095 design revision 4): a search taints the run and the taint guards then refuse shell exec and every schedule action
  *   - TOOL_AVAILABILITY_WITHHOLDS: a tool the node says is unavailable (`toolAvailability`) is removed before any tool is offered and logged as `agent_tool.withheld` with its reason
  *   - STARTS_WORK_WHEN_CALLED: `runGraph` begins work when called; compose it only behind a preflight decorator
  * Side-effects: IO (executes graphs, MCP tool resolution through the injected source)
@@ -522,16 +522,10 @@ export function createLangGraphInProcProvider<TTool = unknown>(
       // "no permission" answer on every tick. An interactive run keeps the system note below and may answer once.
       const writeTools = Object.entries(runtimeTools).filter(([, rt]) => rt.spec.effect !== "read_only");
       const noInteractiveCaller = ctx?.unattended === true || !scope.subjectUserId;
-      // WEB_SEARCH_NEEDS_NO_SHELL_AND_A_CALLER: the web search tool is not offered beside the shell, nor to an unattended run.
-      if (offeredSet.has(WEB_SEARCH_NAME)) {
-        const shellOffered = [SANDBOX_SHELL_NAME, shellToolId].some(
-          (id) => offeredSet.has(id) && toolIds.includes(id),
-        );
-        const reason = shellOffered ? "shell_offered" : noInteractiveCaller ? "unattended" : undefined;
-        if (reason) {
-          offeredSet.delete(WEB_SEARCH_NAME);
-          withhold(WEB_SEARCH_NAME, reason);
-        }
+      // WEB_SEARCH_NEEDS_A_CALLER: the web search tool is not offered to a run with no interactive caller.
+      if (noInteractiveCaller && offeredSet.has(WEB_SEARCH_NAME)) {
+        offeredSet.delete(WEB_SEARCH_NAME);
+        withhold(WEB_SEARCH_NAME, "unattended");
       }
       const endWithoutModel =
         noInteractiveCaller &&
