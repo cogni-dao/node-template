@@ -30,7 +30,7 @@ import {
 
 const golden = (name: string): string =>
   readFileSync(
-    new URL(`./fixtures/cognition-bundle.${name}.md`, import.meta.url),
+    new URL(`./fixtures/cognition-bundle.${name}.golden.txt`, import.meta.url),
     "utf8"
   );
 

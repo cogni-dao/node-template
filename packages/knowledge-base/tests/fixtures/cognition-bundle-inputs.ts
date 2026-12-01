@@ -5,7 +5,7 @@
  * Purpose: Fixed inputs for the session bundle byte goldens.
  * Scope: Test data only. `LEGACY_*` copy the old rule text node-template's app
  *   still passes to the composer; the package itself holds none of it.
- * Invariants: The `cognition-bundle.<case>.md` goldens were captured from the
+ * Invariants: The `cognition-bundle.<case>.golden.txt` goldens were captured from the
  *   pre-extraction app composer (`app/src/app/api/v1/cognition/_bundle.ts`)
  *   fed these inputs, except `no-old-text`, which is hand-written.
  * Side-effects: none
