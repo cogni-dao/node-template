@@ -8,6 +8,7 @@
  * Invariants: Nodes inherit this base. Domain-specific extensions go in the node's own package.
  * Pure navigation data is exported separately from `./cognition-navigation`;
  * import that subpath without loading this Drizzle/schema root. It is not a seed.
+ * The session bundle composer ships from `./cognition-bundle` on the same terms.
  * Side-effects: none
  * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/knowledge-data-plane.md, https://node-template.cognidao.org/knowledge/knowledge-store-schema
  * @public
