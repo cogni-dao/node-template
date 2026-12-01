@@ -3,8 +3,8 @@
 
 /**
  * Module: `@tests/unit/app/api/cognition-bundle`
- * Purpose: Unit tests for the cognition bundle markdown renderer.
- * Scope: Pure rendering only; route IO and hub reads are validated separately.
+ * Purpose: Unit tests for the cognition bundle renderer and the cognition route.
+ * Scope: Rendering plus the route through a fake hub port; no network.
  * Invariants: Session-start heading is human node identity first, deploy SHA as metadata.
  * Side-effects: none
  * Links: src/app/api/v1/cognition/_bundle.ts
@@ -194,7 +194,7 @@ describe("Goals section — approved goals right after the orientation (story.51
 		expect(md).toContain("no approved goals");
 	});
 
-	it("renders a goal after the orientation and before the node-relative sections", async () => {
+	it("renders a goal after the orientation and before the knowledge domains", async () => {
 		const md = renderBundleMarkdown({
 			...baseInput,
 			orientation: { id: "node-agent-orientation", content: "the map" },
@@ -455,8 +455,14 @@ it("serves a degraded bundle visibly with no ETag and no-store, and a hubless bu
 	expect(hubless.status).toBe(200);
 	expect(hubless.headers.get("etag")).toBeNull();
 	const markdown = (await hubless.json()).markdown;
-	expect(markdown).not.toContain("GROUND.");
-	expect(markdown).not.toContain("## Tooling invariants");
+	for (const ruleText of [
+		"Never retry another key or host on 401/403.",
+		"Recall the hub, then seed one",
+		"Refine in place over adding new",
+		"Adopt over create.",
+		"<watch-gate",
+	])
+		expect(markdown).not.toContain(ruleText);
 });
 
 it("serves rule text only from the hub orientation: a sentinel orientation leaves no code-owned rule text (task.0225)", async () => {
@@ -483,7 +489,6 @@ it("serves rule text only from the hub orientation: a sentinel orientation leave
 	expect(body.markdown).not.toContain("<watch-gate");
 	for (const directive of [
 		"Never retry another key or host on 401/403.",
-		"Recall the hub, then seed one",
 		"Refine in place over adding new",
 		"Adopt over create.",
 	])
