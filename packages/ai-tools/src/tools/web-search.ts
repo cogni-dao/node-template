@@ -11,7 +11,7 @@
  *   - REDACTION_REQUIRED: Allowlist in contract
  *   - NO LangChain imports (LangChain wrapping in langgraph-graphs)
  * Side-effects: IO (HTTP requests to web search backend via capability)
- * Notes: Requires WebSearchCapability to be configured (TAVILY_API_KEY)
+ * Notes: Requires WebSearchCapability to be configured (NODE_TAVILY_API_KEY)
  * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/tool-use.md
  * @public
  */
@@ -169,7 +169,7 @@ export const webSearchStubImplementation: ToolImplementation<
 > = {
   execute: async (): Promise<WebSearchOutput> => {
     throw new Error(
-      "WebSearchCapability not configured. Set TAVILY_API_KEY environment variable."
+      "WebSearchCapability not configured. Set NODE_TAVILY_API_KEY environment variable."
     );
   },
 };
