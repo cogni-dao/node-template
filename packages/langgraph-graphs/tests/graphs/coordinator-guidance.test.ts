@@ -5,6 +5,7 @@ import { CORE_TOOL_BUNDLE, ScheduleManageInputSchema } from "@cogni/ai-tools";
 import { DynamicStructuredTool } from "@langchain/core/tools";
 import { describe, expect, it } from "vitest";
 import { LANGGRAPH_CATALOG } from "../../src/catalog";
+import { renderGraphCard } from "../../src/graphs/coordinator/prompts";
 import {
 	createNodeScheduleGuard,
 	CoordinatorReceipts,
@@ -44,9 +45,7 @@ const create = {
 	cron: "0 * * * *",
 	timezone: "UTC",
 };
-const workflow = [
-	{ graphId: create.graphId, guidanceId: "graph-work-prioritizer" },
-];
+const workflow = [{ graphId: create.graphId, card: "Rendered card" }];
 const result = (content: string, call?: { name: string; args: object }) => ({
 	stream: (async function* (): AsyncIterable<AiEvent> {})(),
 	final: Promise.resolve({
@@ -115,10 +114,11 @@ describe("native coordinator workflow guidance", () => {
 		expect(final.ok).toBe(true);
 		expect(calls).toEqual([]);
 	});
-	it("reads catalog cards through the host before deciding after a purpose lookup", async () => {
+	it("injects the catalog-rendered card, then creates the job with an empty hub", async () => {
 		const reads: string[] = [];
 		let model = 0;
 		let writes = 0;
+		let seenCard = false;
 		const final = await run(
 			(request) => {
 				model++;
@@ -127,27 +127,26 @@ describe("native coordinator workflow guidance", () => {
 						name: "core__schedule_list",
 						args: { purpose: create.purpose },
 					});
-				expect(reads).toContain("graph-work-prioritizer");
+				const card = renderGraphCard(
+					create.graphId,
+					LANGGRAPH_CATALOG["work-prioritizer"],
+				);
+				seenCard = request.messages.some(
+					(message) => message.role === "user" && String(message.content).includes(card),
+				);
 				expect(
 					request.messages.filter((message) => message.role === "tool").length,
-				).toBeGreaterThanOrEqual(6);
+				).toBeGreaterThanOrEqual(3);
 				return model === 2
 					? result("", { name: "core__schedule_manage", args: create })
 					: result("Created");
 			},
-			async (name, args) => {
+			async (name) => {
 				const context = contextResult(name);
 				if (context) return context;
 				if (name === "core__knowledge_read") {
-					const id = (args as { id: string }).id;
-					reads.push(id);
-					return {
-						ok: true,
-						value: {
-							mode: "get",
-							entries: [{ id, content: "Full current card" }],
-						},
-					};
+					reads.push(name);
+					return { ok: true, value: { mode: "get", entries: [] } };
 				}
 				if (name === "core__schedule_list")
 					return { ok: true, value: { schedules: [] } };
@@ -156,13 +155,14 @@ describe("native coordinator workflow guidance", () => {
 			},
 		);
 		expect(final.ok).toBe(true);
+		expect(seenCard).toBe(true);
+		expect(reads).toEqual([]);
 		expect(writes).toBe(1);
-		expect(new Set(reads).size).toBe(reads.length);
 	});
-	it("keeps a missing selected card visible, refuses creation, and does not auto-retry forever", async () => {
+	it("refuses to schedule work-closeout, which declares no use lines", async () => {
 		let model = 0;
 		let writes = 0;
-		const reads: string[] = [];
+		const closeout = { ...create, graphId: "langgraph:work-closeout" };
 		await run(
 			(request) => {
 				model++;
@@ -172,18 +172,13 @@ describe("native coordinator workflow guidance", () => {
 						args: { purpose: create.purpose },
 					});
 				if (model === 2)
-					return result("", { name: "core__schedule_manage", args: create });
-				expect(JSON.stringify(request.messages)).toContain("guard_rejected");
-				return result("Required guidance unavailable");
+					return result("", { name: "core__schedule_manage", args: closeout });
+				expect(JSON.stringify(request.messages)).toContain("not schedulable");
+				return result("Not schedulable");
 			},
-			async (name, args) => {
+			async (name) => {
 				const context = contextResult(name);
 				if (context) return context;
-				if (name === "core__knowledge_read") {
-					const id = (args as { id: string }).id;
-					reads.push(id);
-					return { ok: true, value: { mode: "get", entries: [] } };
-				}
 				if (name === "core__schedule_list")
 					return { ok: true, value: { schedules: [] } };
 				writes++;
@@ -191,23 +186,22 @@ describe("native coordinator workflow guidance", () => {
 			},
 		);
 		expect(writes).toBe(0);
-		expect(new Set(reads).size).toBe(reads.length);
 		expect(model).toBe(3);
 	});
 	it("does not repeat native reads denied before the host observer", async () => {
 		let model = 0;
-		let deniedCards = 0;
+		let denied = 0;
 		const hostCalls: string[] = [];
 		await run(
 			(request) => {
 				model++;
-				deniedCards = request.messages.filter(
+				denied = request.messages.filter(
 					(message) =>
 						message.role === "tool" &&
 						String(message.content).includes("policy_denied"),
 				).length;
 				return model === 4
-					? result("Guidance unavailable")
+					? result("KPI status unavailable")
 					: result("", {
 							name: "core__schedule_list",
 							args: { purpose: create.purpose },
@@ -217,14 +211,14 @@ describe("native coordinator workflow guidance", () => {
 				hostCalls.push(name);
 				return contextResult(name) ?? { ok: true, value: { schedules: [] } };
 			},
-			names.filter((name) => name !== "core__knowledge_read"),
+			names.filter((name) => name !== "core__goal_progress"),
 		);
 		expect(model).toBe(4);
-		expect(deniedCards).toBe(2);
+		expect(denied).toBe(1);
 		expect(hostCalls.filter((name) => name === "core__goal_list")).toHaveLength(
 			1,
 		);
-		expect(hostCalls).not.toContain("core__knowledge_read");
+		expect(hostCalls).not.toContain("core__goal_progress");
 	});
 });
 
@@ -254,7 +248,7 @@ describe("program schedule creation guard", () => {
 		);
 		expect(receipts.contextRead.has("core__work_item_query")).toBe(true);
 	});
-	it("requires exact host lookup and successful complete selected-card receipts", async () => {
+	it("refuses create until the preflight injected the card, then creates", async () => {
 		const receipts = new CoordinatorReceipts();
 		let writes = 0;
 		const writer = new DynamicStructuredTool({
@@ -294,46 +288,23 @@ describe("program schedule creation guard", () => {
 			{ purpose: create.purpose },
 			{ ok: true, value: { schedules: [] } },
 		);
+		// Every other receipt is present; only the card injection is missing.
+		expect(await guard.invoke(create)).toContain("graph card has not been supplied");
+		// A hub read of the same id is no substitute for the injected card.
 		receipts.observe(
 			"core__knowledge_read",
-			{ id: workflow[0]?.guidanceId },
+			{ id: "graph-work-prioritizer" },
 			{
 				ok: true,
 				value: {
 					mode: "get",
-					entries: [{ id: "different", content: "Not the selected card" }],
+					entries: [{ id: "graph-work-prioritizer", content: "Hub card" }],
 				},
 			},
 		);
 		expect(await guard.invoke(create)).toContain("guard_rejected");
 		expect(writes).toBe(0);
-		receipts.observe(
-			"core__knowledge_read",
-			{ id: workflow[0]?.guidanceId },
-			{
-				ok: true,
-				value: {
-					mode: "get",
-					truncated: true,
-					entries: [{ id: workflow[0]?.guidanceId, content: "Only a preview" }],
-				},
-			},
-		);
-		expect(await guard.invoke(create)).toContain("guard_rejected");
-		expect(writes).toBe(0);
-		receipts.observe(
-			"core__knowledge_read",
-			{ id: workflow[0]?.guidanceId },
-			{
-				ok: true,
-				value: {
-					mode: "get",
-					entries: [
-						{ id: workflow[0]?.guidanceId, content: "Current full card" },
-					],
-				},
-			},
-		);
+		receipts.cardsInjected.add(create.graphId);
 		expect(await guard.invoke(create)).toBe("created");
 		expect(writes).toBe(1);
 		expect(

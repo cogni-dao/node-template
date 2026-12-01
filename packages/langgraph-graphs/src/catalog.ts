@@ -23,7 +23,11 @@ import {
   createCoordinatorGraph,
   COORDINATOR_TOOL_IDS,
 } from "./graphs/coordinator/graph";
-import { coordinatorCatalogPrompt } from "./graphs/coordinator/prompts";
+import {
+  coordinatorCatalogPrompt,
+  isSchedulableGraph,
+  renderGraphCard,
+} from "./graphs/coordinator/prompts";
 import {
   createWorkCloseoutGraph,
   WORK_CLOSEOUT_GRAPH_NAME,
@@ -49,8 +53,6 @@ export const PRIORITIZER_PRINCIPAL = "prioritizer" as const;
  * Providers resolve tools from TOOL_CATALOG using these IDs.
  */
 export interface CatalogEntry {
-  /** Canonical full graph card, required before the coordinator schedules this workflow. */
-  readonly guidanceId?: string;
   /** Trusted catalog program assignment; routes mission-engine graphs to the cogni engine. */
   readonly program?: "cogni" | "work-review" | "work-closeout";
   /**
@@ -66,6 +68,14 @@ export interface CatalogEntry {
   };
   readonly displayName: string;
   readonly description: string;
+  /**
+   * When to use this graph. The operating card is rendered from these lines plus `displayName`, `description`,
+   * `duty`, `principal` and `toolIds`, so nothing restates them by hand. An entry is schedulable only when it
+   * carries at least one use line: the coordinator refuses to create a job for a graph without one.
+   */
+  readonly use?: readonly string[];
+  /** When not to use this graph; rendered on the card after the use lines. */
+  readonly doNotUse?: readonly string[];
   /**
    * Internal agent principal slug this graph acts as (an `agent_principals` row). A graph with no
    * principal gets no scoped tool; a slug with no seed row denies the run before any tool runs.
@@ -135,10 +145,12 @@ export function listedCatalogEntries(
   return Object.entries(graphs).filter(([, entry]) => entry.listed !== false);
 }
 
-/** Guidance cards of the listed graphs, bound from the trusted registry. */
+/** Rendered cards of the listed, schedulable graphs (those with use lines), bound from the trusted registry. */
 export function catalogWorkflowGuidanceOf(graphs: LangGraphCatalog): WorkflowGuidance[] {
   return listedCatalogEntries(graphs).flatMap(([id, entry]) =>
-    entry.guidanceId ? [{ graphId: `langgraph:${id}`, guidanceId: entry.guidanceId }] : [],
+    isSchedulableGraph(entry)
+      ? [{ graphId: `langgraph:${id}`, card: renderGraphCard(`langgraph:${id}`, entry) }]
+      : [],
   );
 }
 
@@ -151,7 +163,7 @@ export function cogniSystemPromptOf(graphs: LangGraphCatalog): string {
       toolIds: entry.toolIds,
       mcpServerIds: entry.mcpServerIds ?? [],
       duty: entry.duty ?? null,
-      schedulable: Boolean(entry.guidanceId),
+      schedulable: isSchedulableGraph(entry),
     })),
   );
 }
@@ -189,9 +201,16 @@ export const NODE_LANGGRAPH_CATALOG = {
    * and must not file a reflexive EDO.
    */
   [WORK_PRIORITIZER_GRAPH_NAME]: {
-    guidanceId: "graph-work-prioritizer",
     displayName: "Work Prioritizer",
     description: "Triages open work: scores, goal links, status routes and cancels, or changes nothing",
+    use: [
+      "Schedule it as the node's recurring triage job when open work is unscored, untriaged or scored before a goal or KPI changed.",
+      "It scores, links goals, routes status and cancels open work, one candidate at a time, and changes nothing when the evidence is unchanged.",
+    ],
+    doNotUse: [
+      "Not for delivering a change, closing out merged work or editing knowledge.",
+      "Not on a node with no approved goals: it changes nothing there.",
+    ],
     principal: PRIORITIZER_PRINCIPAL,
     toolIds: COGNI_DECIDE_TOOL_IDS,
     graphFactory: createMissionGraph,
@@ -237,11 +256,17 @@ export const NODE_LANGGRAPH_CATALOG = {
     report: { event: "ai.work_closeout.cycle" },
   },
   cogni: {
-    guidanceId: "graph-cogni",
     displayName: "Cogni",
     principal: NODE_AI_PRINCIPAL,
     description:
       "Node coordinator: reads goals and work, manages authorized recurring jobs, and verifies effects",
+    use: [
+      "Schedule it only as the node's own coordinating tick, with the exact message \"coordinate\".",
+      "It reads goals, KPI status, open work and owned schedules, then keeps one recurring job per needed duty and verifies each effect.",
+    ],
+    doNotUse: [
+      "Not for a workflow's domain work: arrange the registered workflow that owns the duty instead.",
+    ],
     toolIds: COORDINATOR_TOOL_IDS,
     graphFactory: createCatalogCogniGraph,
     get systemPrompt(): string {
