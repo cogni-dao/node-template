@@ -22,9 +22,10 @@ import type {
   ToolSourcePort,
 } from "@cogni/ai-core";
 import type { CatalogBoundTool } from "@cogni/ai-tools";
-import type { CreateGraphOptions, GraphResult, InProcRunnerOptions } from "../types";
+import type { ExecutionContext, GraphFinal, GraphRunRequest } from "@cogni/graph-execution-core";
 import type { LangGraphCatalog } from "../../catalog";
 import type { CompletionToolChoice, ToolCall } from "../../runtime/cogni/completion-adapter";
+import type { CreateGraphOptions, GraphResult, InProcRunnerOptions } from "../types";
 
 /** The node's mission and governing index for a run that needs source context (`program` graphs). */
 export type SourceContext = NonNullable<CreateGraphOptions["sourceContext"]>;
@@ -40,6 +41,7 @@ export interface CompletionUnitParams<TTool = unknown> {
   abortSignal?: AbortSignal;
   tools?: readonly TTool[];
   toolChoice?: CompletionToolChoice;
+  maxTokens?: number;
   /** True when the run offers a tool whose contract declares `secretArgs`: the gateway must log neither input nor output. */
   maskContent?: boolean;
 }
@@ -50,7 +52,10 @@ export type CompletionUnitFinal =
       readonly ok: true;
       readonly content?: string;
       readonly toolCalls?: ToolCall[];
-      readonly usage?: { readonly promptTokens: number; readonly completionTokens: number };
+      readonly usage?: {
+        readonly promptTokens: number;
+        readonly completionTokens: number;
+      };
       readonly finishReason?: string;
     }
   | { readonly ok: false; readonly error: AiExecutionErrorCode };
@@ -106,6 +111,8 @@ export interface ProviderLogger {
 }
 
 export interface InProcProviderDeps<TTool = unknown> {
+  /** Independent host restriction; bound to the acting identity before validation. */
+  readonly authorizeTool?: HostToolAuthorization;
   /** From `createNodeCatalog`. One catalog feeds the provider, agent discovery and the `cogni` prompt. */
   readonly catalog: LangGraphCatalog;
   /** The node's billed LLM call. */
@@ -120,7 +127,7 @@ export interface InProcProviderDeps<TTool = unknown> {
   readonly log: ProviderLogger;
   /** MCP tools for graphs that declare `mcpServerIds`. */
   readonly mcpTools?: () => Promise<ToolSourcePort | null>;
-  /** Source context for `program` graphs. `required` is true for them. Absent: a `program` graph fails closed. */
+  /** Required grounding for program or sourceContextRequired graphs. Absent: those graphs fail closed. */
   readonly sourceContext?: (required: boolean) => Promise<SourceContext>;
   readonly persistence?: () => Promise<Persistence>;
   /** The shell audience rule. Absent: no audience filter. */
@@ -136,5 +143,62 @@ export interface InProcProviderDeps<TTool = unknown> {
   readonly createRunner?: (options: InProcRunnerOptions<TTool>) => {
     stream: AsyncIterable<AiEvent>;
     final: Promise<GraphResult>;
+  };
+}
+
+export type HostToolAuthorization = NonNullable<
+  import("@cogni/ai-core").ToolRunnerConfig["authorizeTool"]
+>;
+export type RemoteSourceCode =
+  | "remote_access_requested"
+  | "remote_policy_denied"
+  | "remote_unavailable";
+export type SourceContextFailure = {
+  readonly kind: "source_context_failure";
+  readonly code: RemoteSourceCode;
+};
+export type HostCompletionCode = AiExecutionErrorCode | "provider_unfunded";
+export type HostDeclaredCode =
+  | HostCompletionCode
+  | RemoteSourceCode
+  | "policy_denied"
+  | "authz_unavailable";
+export type HostCompletionEvent =
+  | AiEvent
+  | (Omit<Extract<AiEvent, { type: "error" }>, "error"> & {
+      readonly error: HostDeclaredCode;
+    });
+export interface HostCompletionPort<TTool = unknown> {
+  executeCompletionUnit(params: CompletionUnitParams<TTool>): {
+    stream: AsyncIterable<HostCompletionEvent>;
+    final: Promise<
+      | Exclude<CompletionUnitFinal, { ok: false }>
+      | { readonly ok: false; readonly error: HostDeclaredCode }
+    >;
+  };
+}
+export type RemoteSourceDeps<TTool = unknown> = Omit<
+  InProcProviderDeps<TTool>,
+  "sourceContext" | "completion"
+> & {
+  readonly completion: HostCompletionPort<TTool>;
+  readonly sourceContext: (required: boolean) => Promise<SourceContext | SourceContextFailure>;
+};
+export type RemoteSourceFinal = Omit<GraphFinal, "error"> & {
+  readonly error?: HostCompletionCode | RemoteSourceCode;
+};
+export type RemoteSourceEvent =
+  | AiEvent
+  | (Omit<Extract<AiEvent, { type: "error" }>, "error"> & {
+      readonly error: RemoteSourceCode | "provider_unfunded";
+    });
+export interface RemoteSourceExecutor {
+  readonly providerId: "langgraph";
+  runGraph(
+    req: GraphRunRequest,
+    ctx?: ExecutionContext,
+  ): {
+    readonly stream: AsyncIterable<RemoteSourceEvent>;
+    readonly final: Promise<RemoteSourceFinal>;
   };
 }
