@@ -88,12 +88,16 @@ export const sandboxShellContract: ToolContract<
 > = {
   name: SANDBOX_SHELL_NAME,
   description:
-    "Run shell commands in this run's folder of the node's sandbox, a Linux box with git, Node, pnpm, gh, python and build tools. " +
+    "Run shell commands in this run's folder of the node's sandbox, a Linux box with git, Node, pnpm, python and build tools (`gh` is missing on some nodes). " +
     "The command may be a multi-line script: put dependent steps in one call, and make separate calls only for independent work. " +
     "Calls of one run run one after another, in order. Files persist in the run's folder for 60 idle minutes; " +
     "`cd` and `export` last only one call, and background jobs end when the call ends. " +
     "Raise timeoutMs for installs and builds. The network is open. " +
-    "Git push and the GitHub API work through the configured credentials; never print tokens. " +
+    "GitHub auth is already set up: every call has a 1-hour `$GH_TOKEN` for this node's one repo, and git sends it to github.com by itself. " +
+    "Never print it and never look for another credential. It cannot reach other repos or `/user`, so a 403 there is expected. " +
+    "Find the repo with `curl -s -H \"Authorization: Bearer $GH_TOKEN\" https://api.github.com/installation/repositories`, " +
+    "and open a pull request with `curl -X POST` to `https://api.github.com/repos/<owner>/<repo>/pulls` when `gh` is missing. " +
+    "Steps and failures: https://node-template.cognidao.org/knowledge/node-sandbox-coding (Auth in the sandbox). " +
     "Returns merged output, the exit code, and status `unavailable` when no sandbox is configured.",
   effect: "external_side_effect",
   requires: {
