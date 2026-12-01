@@ -98,8 +98,7 @@ export class LangGraphInProcProvider implements GraphExecutorPort {
       ...(sourceContext && { sourceContext }),
       ...(getPersistence && { persistence: getPersistence }),
       ...(authority && { authority }),
-      ...(coding && { coding }),
-      ...(toolAvailability && { toolAvailability }),
+      ...(coding && { coding }), ...(toolAvailability && { toolAvailability }),
     });
   }
 
