@@ -27,6 +27,7 @@ import {
   type ProviderLogger,
   type RunScopePort,
   type SourceContext,
+  type ToolAvailability,
 } from "@cogni/langgraph-graphs/inproc";
 import { trace } from "@opentelemetry/api";
 import { getExecutionScope, runInScope } from "@/adapters/server/ai/execution-scope";
@@ -81,6 +82,8 @@ export class LangGraphInProcProvider implements GraphExecutorPort {
     nodeCatalog: LangGraphCatalog = {},
     coding?: CodingCallerPolicy,
     log: ProviderLogger = makeLogger({ component: "LangGraphInProcProvider" }),
+    /** Which tools cannot work on this node right now; the package provider withholds them. */
+    toolAvailability?: (toolId: string) => ToolAvailability,
   ) {
     this.provider = createLangGraphInProcProvider<LlmToolDefinition>({
       catalog: createNodeCatalog(LANGGRAPH_CATALOG, { add: nodeCatalog }),
@@ -96,6 +99,7 @@ export class LangGraphInProcProvider implements GraphExecutorPort {
       ...(getPersistence && { persistence: getPersistence }),
       ...(authority && { authority }),
       ...(coding && { coding }),
+      ...(toolAvailability && { toolAvailability }),
     });
   }
 

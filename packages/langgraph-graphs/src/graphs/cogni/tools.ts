@@ -14,4 +14,5 @@ export const COGNI_TOOL_IDS = [
 	"core__work_item_query",
 	"core__work_item_read",
 	"core__get_current_time",
+	"core__web_search",
 ] as const;
