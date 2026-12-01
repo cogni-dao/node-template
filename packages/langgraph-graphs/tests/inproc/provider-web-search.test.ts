@@ -5,7 +5,7 @@
  * Module: `@cogni/langgraph-graphs/tests/inproc/provider-web-search`
  * Purpose: Web research at the package provider seam (story.0095 PR1): the availability seam, taint from input history, taint at exec time, and when the web search tool is offered at all.
  * Scope: Real provider and guard over an in-memory role store and real `@cogni/ai-tools` contracts. The graph runner is the injected stub; no LLM, no database, no app.
- * Invariants: TOOL_AVAILABILITY_WITHHOLDS, WEB_TEXT_TAINTS_THE_RUN, WEB_SEARCH_NEEDS_NO_SHELL_AND_A_CALLER
+ * Invariants: TOOL_AVAILABILITY_WITHHOLDS, WEB_TEXT_TAINTS_THE_RUN, WEB_SEARCH_NEEDS_A_CALLER
  * Side-effects: none
  * Links: https://node-template.cognidao.org/work/items/story.0095
  */
@@ -62,6 +62,7 @@ function setup(opts: { availability?: (id: string) => ToolAvailability; withCodi
     implementation: {
       execute: async () => {
         executed.push(tool.contract.name);
+        if (tool.contract.name === WEB_SEARCH_NAME) return { query: "x", partial: false, results: [] };
         return { ok: true };
       },
     },
@@ -204,15 +205,16 @@ describe("taint from input history (a two-turn chat)", () => {
 });
 
 describe("taint at exec time (mid-run)", () => {
-  it("a web search call taints the run, and the shell recheck then refuses exec before the tool body runs", async () => {
-    // The shell is offered here, so web search is not; the call is attempted anyway (a model can name any tool).
+  it("both offered: the run searches, then shell exec is refused in the same run before the tool body runs", async () => {
     const t = setup();
     await t.run(LOOKING, { actorUserId: HUMAN, runClaimVerified: true });
     const options = t.runnerOptions[0] as InProcRunnerOptions;
-    expect(offered(options)).toEqual([TIME, SCHEDULE_MANAGE_NAME, SANDBOX_SHELL_NAME]);
+    expect(offered(options)).toEqual([TIME, WEB_SEARCH_NAME, SCHEDULE_MANAGE_NAME, SANDBOX_SHELL_NAME]);
     const exec = options.createToolExecFn(() => {});
     expect(options.taint?.tainted).toBe(false);
-    await exec(WEB_SEARCH_NAME, { query: "x" }, "c1");
+    const search = await exec(WEB_SEARCH_NAME, { query: "x" }, "c1");
+    expect(search.ok).toBe(true);
+    expect(t.executed).toContain(WEB_SEARCH_NAME);
     expect(options.taint?.tainted).toBe(true);
     const result = await exec(SANDBOX_SHELL_NAME, { command: "echo hi" }, "c2");
     expect(result.ok).toBe(false);
@@ -233,11 +235,11 @@ describe("taint at exec time (mid-run)", () => {
 });
 
 describe("when web search is offered at all", () => {
-  it("a run offered the shell is not offered web search", async () => {
+  it("a run offered the shell is also offered web search (manager decision, design revision 4 rule dropped)", async () => {
     const t = setup();
     await t.run(LOOKING, { actorUserId: HUMAN, runClaimVerified: true });
-    expect(offered(t.runnerOptions[0])).toEqual([TIME, SCHEDULE_MANAGE_NAME, SANDBOX_SHELL_NAME]);
-    expect(withheld(t.logged)).toEqual([{ tool: WEB_SEARCH_NAME, reason: "shell_offered" }]);
+    expect(offered(t.runnerOptions[0])).toEqual([TIME, WEB_SEARCH_NAME, SCHEDULE_MANAGE_NAME, SANDBOX_SHELL_NAME]);
+    expect(withheld(t.logged)).toEqual([]);
   });
 
   it("a run that is not offered the shell is offered web search", async () => {
@@ -246,10 +248,10 @@ describe("when web search is offered at all", () => {
     expect(offered(t.runnerOptions[0])).toEqual([TIME, WEB_SEARCH_NAME, SCHEDULE_MANAGE_NAME]);
   });
 
-  it("with no coding policy a listed shell still keeps web search out", async () => {
+  it("with no coding policy a listed shell and web search are both offered", async () => {
     const t = setup({ withCoding: false });
     await t.run(LOOKING);
-    expect(offered(t.runnerOptions[0])).not.toContain(WEB_SEARCH_NAME);
+    expect(offered(t.runnerOptions[0])).toContain(WEB_SEARCH_NAME);
     expect(offered(t.runnerOptions[0])).toContain(SANDBOX_SHELL_NAME);
   });
 
