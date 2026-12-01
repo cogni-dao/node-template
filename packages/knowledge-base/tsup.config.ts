@@ -5,7 +5,7 @@
  * Module: `@cogni/knowledge-base/tsup.config`
  * Purpose: Build configuration for the shared base knowledge schema package.
  * Scope: Build tooling only; does not contain runtime code.
- * Invariants: Output is ESM. Mirrors `@cogni/knowledge-store` shape — single entry point, no declarations from tsup (tsc -b emits them).
+ * Invariants: Output is ESM. Mirrors `@cogni/knowledge-store` shape — entry points listed below, no declarations from tsup (tsc -b emits them).
  * Side-effects: IO
  * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/knowledge-data-plane.md, https://node-template.cognidao.org/knowledge/knowledge-store-schema
  * @internal
@@ -14,7 +14,11 @@
 import { defineConfig } from "tsup";
 
 export const tsupConfig = defineConfig({
-  entry: ["src/index.ts", "src/cognition-navigation.ts"],
+  entry: [
+    "src/index.ts",
+    "src/cognition-navigation.ts",
+    "src/cognition-bundle.ts",
+  ],
   format: ["esm"],
   dts: false,
   clean: false,
