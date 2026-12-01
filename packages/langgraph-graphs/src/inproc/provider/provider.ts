@@ -15,7 +15,7 @@
  *   - GUARD_COVERS_EVERY_RUNNER_SITE: every runtime (native and MCP) passes through `guardTools`
  *   - DENIAL_IS_TERMINAL: the model is never offered a tool whose principal lock already fails; an exec-time denial aborts the run and ends it cleanly with one fixed message
  *   - SHELL_NEEDS_AUDIENCE_AND_RUN_CLAIM: with a `coding` policy, the sandbox shell is offered only on a run whose `runClaimVerified` is true, whose actor is in the audience and equals the subject. Any other run loses the shell and still runs. The shell runtime rechecks at exec time, before any sandbox or token access.
- *   - WEB_TEXT_TAINTS_THE_RUN: a run that calls `core__web_search`, or whose input history holds an assistant call to it, is tainted for its whole run (one `RunTaint` per run). A run tainted at start is offered neither the shell nor `schedule_manage`; a mid-run taint is enforced by the shell recheck below and by the coordinator's schedule guard
+ *   - WEB_TEXT_TAINTS_THE_RUN: a run that calls `core__web_search`, or whose input history holds an assistant call to it, is tainted for its whole run (one `RunTaint` per run). A run tainted at start is offered neither the shell nor `schedule_manage`; a mid-run taint is enforced by the shell recheck below and by the coordinator's schedule guard, and either refusal ends the run with one fixed message and the distinct denial reason `web_tainted`
  *   - WEB_SEARCH_NEEDS_A_CALLER: `core__web_search` is withheld from a run with no interactive caller. It is offered beside the shell (manager decision against story.0095 design revision 4): a search taints the run and the taint guards then refuse shell exec and every schedule action
  *   - TOOL_AVAILABILITY_WITHHOLDS: a tool the node says is unavailable (`toolAvailability`) is removed before any tool is offered and logged as `agent_tool.withheld` with its reason
  *   - STARTS_WORK_WHEN_CALLED: `runGraph` begins work when called; compose it only behind a preflight decorator
@@ -71,6 +71,9 @@ export const LANGGRAPH_INPROC_PROVIDER_ID = "langgraph" as const;
 const CHILD_MODEL_ID = "deepseek-v4-flash";
 const NO_TRACE = "00000000000000000000000000000000";
 
+/** The denial reason (a distinct receipt, logged on `agent_tool.authz` and `agent_run.denied`) and the withheld reason for taint. */
+const WEB_TAINTED_REASON = "web_tainted";
+
 /** Why a coding run stopped before its first model call. */
 type StartDenialReason = "policy_denied" | "authz_unavailable" | "sandbox_unavailable";
 
@@ -80,6 +83,10 @@ function denialMessage(code: "policy_denied" | "authz_unavailable"): string {
     ? "I can't check my permissions right now, so I stopped. Try again later."
     : "I don't have permission to do that on this node, so I stopped. Ask a node admin to allow it.";
 }
+
+/** The one fixed outcome of a refusal caused by taint: it names the cause and the way out. */
+const WEB_TAINTED_MESSAGE =
+  "I searched the web in this chat, so I can't use the shell or change schedules here. Start a new chat to code or schedule.";
 
 function startDenialMessage(reason: StartDenialReason): string {
   return reason === "sandbox_unavailable"
@@ -185,7 +192,8 @@ export function createLangGraphInProcProvider<TTool = unknown>(
       modelCalls: () => { modelCalls: number; modelCallsAfterDenial: number };
     },
   ): { stream: AsyncIterable<AiEvent>; final: Promise<GraphResult> } {
-    const message = (denial: TerminalDenial) => denialMessage(denial.code);
+    const message = (denial: TerminalDenial) =>
+      denial.reason === WEB_TAINTED_REASON ? WEB_TAINTED_MESSAGE : denialMessage(denial.code);
     let logged = false;
     const logOnce = (denial: TerminalDenial) => {
       if (logged) return;
@@ -443,7 +451,7 @@ export function createLangGraphInProcProvider<TTool = unknown>(
       const shellToolId = shellId ?? SANDBOX_SHELL_NAME;
       if (taint.tainted) {
         for (const id of new Set([SANDBOX_SHELL_NAME, shellToolId, SCHEDULE_MANAGE_NAME])) {
-          if (runtimeTools[id]) withhold(id, "web_tainted");
+          if (runtimeTools[id]) withhold(id, WEB_TAINTED_REASON);
         }
       }
 
@@ -565,6 +573,23 @@ export function createLangGraphInProcProvider<TTool = unknown>(
         terminal = denial;
         runAbort.abort(new Error("agent_tool_denied"));
       };
+      // A guard in the graph (the coordinator's schedule guard) refused a tool because the run is tainted: end the run
+      // with the fixed taint message, the same as the shell recheck below.
+      taint.onRefusal((tool) => {
+        log.warn(
+          {
+            event: INPROC_EVENTS.AGENT_TOOL_AUTHZ,
+            runId,
+            graphName,
+            tool,
+            decision: "deny",
+            code: "policy_denied",
+            reason: WEB_TAINTED_REASON,
+          },
+          "tool refused: the run searched the web",
+        );
+        onTerminalDenial({ tool, code: "policy_denied", reason: WEB_TAINTED_REASON });
+      });
       let modelCalls = 0;
       let modelCallsAfterDenial = 0;
 
@@ -595,14 +620,14 @@ export function createLangGraphInProcProvider<TTool = unknown>(
                     tool: shellToolId,
                     decision: "deny",
                     code: "policy_denied",
-                    reason: tainted ? "web_tainted" : "coding_recheck_failed",
+                    reason: tainted ? WEB_TAINTED_REASON : "coding_recheck_failed",
                   },
                   "shell recheck failed at exec time",
                 );
                 onTerminalDenial({
                   tool: shellToolId,
                   code: "policy_denied",
-                  reason: tainted ? "web_tainted" : "coding_recheck_failed",
+                  reason: tainted ? WEB_TAINTED_REASON : "coding_recheck_failed",
                 });
                 throw new ToolAuthorityError("policy_denied", shellToolId, null);
               }

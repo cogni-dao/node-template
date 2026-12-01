@@ -210,6 +210,23 @@ describe("a run that searched the web may not change schedules", () => {
 		expect(writes).toBe(actions.length);
 	});
 
+	it("a refused schedule action tells the run's taint which tool was refused, once per refusal", async () => {
+		const taint = new RunTaint(true);
+		const refused: string[] = [];
+		taint.onRefusal((tool) => refused.push(tool));
+		const receipts = createCoordinatorRunHooks({ taint }).graphOptions.programState;
+		const writer = new DynamicStructuredTool({
+			name: SCHEDULE_MANAGE_NAME,
+			description: "writer",
+			schema: CORE_TOOL_BUNDLE.find((t) => t.contract.name === SCHEDULE_MANAGE_NAME)
+				?.contract.inputSchema as never,
+			func: async () => "written",
+		});
+		const guard = createNodeScheduleGuard(receipts, writer, []);
+		await guard.invoke({ action: "delete", scheduleId: "s" });
+		expect(refused).toEqual([SCHEDULE_MANAGE_NAME]);
+	});
+
 	it("a failed search still taints the run", async () => {
 		const taint = new RunTaint();
 		const search = createCoordinatorWebSearch(
