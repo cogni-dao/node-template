@@ -126,3 +126,9 @@ deployment:
         cpu_units: 2
         memory_mi: 4096
         storage_mi: 10240
+
+# story.5036: this node's migrator (@cogni-dao/node-migrator) resets its candidate-a database on an explicit
+# request (POST /api/v1/deploy/databases/reset). Placement stays the operator default.
+state:
+  database:
+    reset: supported

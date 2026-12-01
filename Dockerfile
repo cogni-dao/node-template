@@ -99,6 +99,9 @@ COPY --from=builder --chown=nextjs:nodejs /app/.cogni ./.cogni
 # colocated at the expected paths. Mirrors operator/Dockerfile (task.0370 step 1).
 COPY --from=builder --chown=nextjs:nodejs /app/app/src/adapters/server/db/migrations /app/app/migrations
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/db/migrate.mjs /app/app/migrate.mjs
+# story.5036: migrate.mjs is a shim over the shared migrator; it sits outside Next's traced graph.
+COPY --from=builder --chown=nextjs:nodejs /app/packages/node-migrator/dist /app/node_modules/@cogni-dao/node-migrator/dist
+COPY --from=builder --chown=nextjs:nodejs /app/packages/node-migrator/package.json /app/node_modules/@cogni-dao/node-migrator/package.json
 # Doltgres migrate runner — task.5077: applies @cogni/node-template-doltgres-schema
 # migrations against `knowledge_node_template`, then stamps a dolt_commit so DDL
 # lands in dolt_log.
