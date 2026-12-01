@@ -19,6 +19,7 @@ import {
   DEFAULT_LANGGRAPH_GRAPH_ID,
   LANGGRAPH_CATALOG,
   LANGGRAPH_GRAPH_IDS,
+  listedCatalogEntries,
   NODE_LANGGRAPH_CATALOG,
 } from "../../../src/catalog";
 import { COGNI_DECIDE_TOOL_IDS } from "../../../src/graphs/mission/cogni-decide";
@@ -40,9 +41,9 @@ describe("published node catalog", () => {
     expect(DEFAULT_LANGGRAPH_GRAPH_ID).toBe("langgraph:cogni");
   });
 
-  it("cogni's catalog prompt lists every catalog workflow", () => {
+  it("cogni's catalog prompt lists every listed catalog workflow", () => {
     const prompt = NODE_LANGGRAPH_CATALOG.cogni.systemPrompt;
-    const keys = Object.keys(NODE_LANGGRAPH_CATALOG);
+    const keys = listedCatalogEntries(NODE_LANGGRAPH_CATALOG).map(([key]) => key);
     for (const key of keys) expect(prompt).toContain(`"id":"langgraph:${key}"`);
     expect(prompt.match(/"id":"langgraph:/g)).toHaveLength(keys.length);
   });

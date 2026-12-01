@@ -717,7 +717,7 @@ export function createLangGraphInProcProvider<TTool = unknown>(
       for await (const event of inner.stream) {
         // CatalogEntry.report: echo the telemetry as one text delta just before `done`.
         if (event.type === "done" && report) {
-          const delta = graphReportDelta((await inner.final).structuredOutput);
+          const delta = graphReportDelta((await inner.final).structuredOutput, report);
           if (delta) yield { type: "text_delta" as const, delta };
         }
         yield event;

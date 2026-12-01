@@ -106,7 +106,8 @@ describe("createNodeCatalog", () => {
     });
     expect(advertised(red).sort()).toEqual(["cogni", "red-solver", "work-prioritizer"]);
     expect(advertised(poly).sort()).toEqual(["cogni", "poly-brain", "poly-research", "work-prioritizer"]);
-    expect(Object.keys(poly).sort()).toEqual(["cogni", "poly-brain", "poly-research", "work-prioritizer"]);
+    // mission-research runs on demand by graph id but is not advertised to the coordinator (listed: false).
+    expect(Object.keys(poly).sort()).toEqual(["cogni", "mission-research", "poly-brain", "poly-research", "work-prioritizer"]);
   });
 });
 
