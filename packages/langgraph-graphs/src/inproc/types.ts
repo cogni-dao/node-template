@@ -27,6 +27,7 @@ import type {
   CompiledAgentGraph,
   CreateReactAgentGraphOptions,
 } from "../graphs/types";
+import type { RunTaint } from "../graphs/run-taint";
 import type {
   CompletionFn,
   CompletionResult,
@@ -69,6 +70,8 @@ export type CreateGraphFn = ((opts: CreateGraphOptions) => CompiledGraph) & {
     origin?: string;
     /** A caller is waiting on this run (chat), not a scheduled tick or a webhook. Hooks word their reports for it. */
     interactive?: boolean;
+    /** The run's one taint flag. Absent outside the provider; the hooks then keep their own. */
+    taint?: RunTaint;
   }) => {
     graphOptions?: Pick<CreateGraphOptions, "programState">;
     observeTool?: (
@@ -135,6 +138,8 @@ export interface InProcRunnerOptions<TTool = unknown> {
   readonly trustedProgramId?: string;
   /** A caller is waiting on this run. Passed to the program's run hooks so a step-budget report speaks to the user. */
   readonly interactive?: boolean;
+  /** The run's one taint flag (web text seen). Passed to the program's run hooks so their guards read the provider's flag. */
+  readonly taint?: RunTaint;
   readonly sourceContext?: CreateReactAgentGraphOptions["sourceContext"];
   /** Graph factory from catalog - creates compiled graph with LLM and tools */
   readonly createGraph: CreateGraphFn;

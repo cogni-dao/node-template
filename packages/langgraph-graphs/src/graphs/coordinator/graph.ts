@@ -1,6 +1,8 @@
-import { ACCOUNT_CREDITS_READ_NAME, SANDBOX_SHELL_NAME, SCHEDULE_LIST_NAME, SCHEDULE_MANAGE_NAME } from "@cogni/ai-tools";
+import { ACCOUNT_CREDITS_READ_NAME, SANDBOX_SHELL_NAME, SCHEDULE_LIST_NAME, SCHEDULE_MANAGE_NAME, WEB_SEARCH_NAME, WebSearchInputSchema } from "@cogni/ai-tools";
+import { DynamicStructuredTool, type StructuredToolInterface } from "@langchain/core/tools";
 import { cogniProfile, createCogniProgram } from "../cogni/graph";
 import { COGNI_TOOL_IDS } from "../cogni/tools";
+import type { RunTaint } from "../run-taint";
 import type { CompiledAgentGraph, CreateReactAgentGraphOptions } from "../types";
 import { COORDINATOR_PROMPT } from "./prompts";
 import { chatStepBudgetAnswer } from "./shell-progress";
@@ -25,6 +27,26 @@ export const COORDINATOR_TOOL_IDS: readonly string[] = [
 ];
 
 /**
+ * The coordinator's web search: the shared contract minus `includeRawContent`, so the model never sees the field. Calling it
+ * taints the run first (even a failed search leaves the run tainted), and the run keeps the taint to its end. Other graphs
+ * keep the shared contract.
+ */
+export function createCoordinatorWebSearch(
+	taint: RunTaint,
+	search: StructuredToolInterface,
+) {
+	return new DynamicStructuredTool({
+		name: search.name,
+		description: search.description,
+		schema: WebSearchInputSchema.omit({ includeRawContent: true }),
+		func: async (input, _manager, config) => {
+			taint.mark();
+			return search.invoke(input, config);
+		},
+	});
+}
+
+/**
  * A minimal operating program on the existing billed harness. Chat and schedules share one
  * tool set; host capabilities authorize the run actor. Cogni coordinates registered programs;
  * domain writes such as scoring belong to those programs, not to the coordinator.
@@ -40,12 +62,19 @@ export function createCoordinatorGraph(
 			: new CoordinatorReceipts();
 	const workflows = opts.workflowGuidance ?? [];
 	const writer = opts.tools.find((tool) => tool.name === SCHEDULE_MANAGE_NAME);
+	const search = opts.tools.find((tool) => tool.name === WEB_SEARCH_NAME);
 	return createCogniProgram({
 		...opts,
-		tools: opts.tools.filter((tool) => tool.name !== SCHEDULE_MANAGE_NAME),
-		guardedTools: writer
-			? [createNodeScheduleGuard(receipts, writer, workflows)]
-			: [],
+		tools: opts.tools.filter(
+			(tool) =>
+				tool.name !== SCHEDULE_MANAGE_NAME && tool.name !== WEB_SEARCH_NAME,
+		),
+		guardedTools: [
+			...(writer
+				? [createNodeScheduleGuard(receipts, writer, workflows)]
+				: []),
+			...(search ? [createCoordinatorWebSearch(receipts.taint, search)] : []),
+		],
 		programMiddleware: [
 			createWorkflowGuidancePreflight(
 				receipts,
@@ -66,8 +95,10 @@ export function createCoordinatorGraph(
 	});
 }
 
-export function createCoordinatorRunHooks(context: { interactive?: boolean } = {}) {
-	const receipts = new CoordinatorReceipts();
+export function createCoordinatorRunHooks(
+	context: { interactive?: boolean; taint?: RunTaint } = {},
+) {
+	const receipts = new CoordinatorReceipts(context.taint);
 	return {
 		graphOptions: { programState: receipts },
 		observeTool: (

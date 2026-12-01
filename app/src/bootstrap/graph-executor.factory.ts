@@ -55,6 +55,7 @@ import {
 } from "@/adapters/server";
 import { runInScope } from "@/adapters/server/ai/execution-scope";
 import { NODE_LOCAL_CATALOG } from "@/bootstrap/ai/secret-probe";
+import { createNodeToolAvailability } from "@/bootstrap/ai/tool-availability";
 import { resolveNodeSourceContext } from "@/adapters/server/ai/langgraph/inproc.provider";
 import type {
   BillingContext,
@@ -576,6 +577,9 @@ function createInProcProvider(
     getCogniPersistence,
     container.agentAuthority,
     NODE_LOCAL_CATALOG,
+    undefined,
+    undefined,
+    createNodeToolAvailability(serverEnv),
   );
 }
 
