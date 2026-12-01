@@ -1311,7 +1311,12 @@ describe("critic and evidence failures", () => {
 					packet.principles[0].content = "corrected principle";
 				else if (target === "kpiHypotheses")
 					packet.kpiHypotheses[0].metric = "corrected metric";
-				else Object.assign(packet, { [target]: value });
+				else if (target === "sources") {
+					// The host owns the source list; a sources finding is revised by what a claim cites.
+					const other = "https://evidence.example/other";
+					packet.principles[0].sourceUrls.push(other);
+					packet.principles[0].quotes?.push({ url: other, text: "an observed evidence passage" });
+				} else Object.assign(packet, { [target]: value });
 			}
 			const output = r.project(
 				JSON.stringify({
@@ -1494,6 +1499,24 @@ describe("critic and evidence failures", () => {
 			principles: [{ ...draft.principles[0], quotes: [{ url, text: "An  observed\nevidence PASSAGE" }] }],
 		};
 		expect(r.check(JSON.stringify(reflowed))).toEqual([]);
+	});
+	it("drops resolutions for host repair checks, which are not critic findings", () => {
+		const { r, draft, fingerprint } = setup();
+		r.complete(
+			JSON.stringify({
+				fingerprint,
+				explanation: "The evidence and constraints were reviewed carefully.",
+				findings: [],
+			}),
+		);
+		const output = r.project(
+			JSON.stringify({
+				...draft,
+				critiqueResolutions: [{ findingId: "host-check-1", action: "removed" }],
+			}),
+		).output;
+		expect(output.reasons).not.toContain("invalid_resolution");
+		expect(output.packet.critiqueResolutions).toEqual([]);
 	});
 	it("still rejects an unobserved URL that a fenced draft cites without a source list", () => {
 		const { draft } = setup();

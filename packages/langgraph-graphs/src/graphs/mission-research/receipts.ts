@@ -152,6 +152,16 @@ const squash = (value: string) =>
 		.replace(/\s+/g, " ")
 		.trim()
 		.toLowerCase();
+/** What a claim cites: the part of a draft a sources finding can change. */
+const citations = (draft: {
+	atoms: { id: string; sourceUrls: string[]; quotes?: unknown }[];
+	principles: { id: string; sourceUrls: string[]; quotes?: unknown }[];
+}) =>
+	[...draft.atoms, ...draft.principles].map((c) => [
+		c.id,
+		c.sourceUrls,
+		c.quotes ?? null,
+	]);
 const size = (v: unknown) => new TextEncoder().encode(JSON.stringify(v)).length;
 /** One run's receipts; never reuse an instance across runs. */
 export class ResearchReceipts {
@@ -413,12 +423,20 @@ export class ResearchReceipts {
 			this.reasons.add("invalid_packet");
 		}
 		const parsed = PartialPacket.safeParse(data);
-		const packet =
+		const bound =
 			parsed.success &&
 			size(parsed.data) <= 28 * 1024 &&
 			this.validDraft(parsed.data)
 				? parsed.data
 				: undefined;
+		// Host repair turns are not critic findings: the host drops resolutions the model wrote for them.
+		const findingIds = new Set(this.critique?.findings.map((f) => f.id) ?? []);
+		const packet = bound && {
+			...bound,
+			critiqueResolutions: bound.critiqueResolutions.filter((r) =>
+				findingIds.has(r.findingId),
+			),
+		};
 		if (!packet) this.reasons.add("unverified_packet");
 		else if (!Packet.safeParse(packet).success)
 			this.reasons.add("incomplete_packet");
@@ -459,10 +477,14 @@ export class ResearchReceipts {
 				}
 				for (const id of finding.claimIds) {
 					if (isMaterialTarget(id)) {
+						// The host owns the source list, so a sources finding is revised through the claims' citations.
+						const before =
+							id === "sources" ? citations(this.draft) : this.draft[id];
+						const after = id === "sources" ? citations(packet) : packet[id];
 						if (
 							resolution.action === "removed" ||
 							(resolution.action === "revised" &&
-								JSON.stringify(this.draft[id]) === JSON.stringify(packet[id]))
+								JSON.stringify(before) === JSON.stringify(after))
 						)
 							this.reasons.add("invalid_resolution");
 						continue;
