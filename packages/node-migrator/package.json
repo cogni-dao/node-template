@@ -1,6 +1,6 @@
 {
   "name": "@cogni-dao/node-migrator",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "The one node Postgres migrator: prefix check against the image journal, refuse/report/reset modes, and the V1 receipt.",
   "license": "LicenseRef-PolyForm-Shield-1.0.0",
   "repository": {
