@@ -4,9 +4,9 @@
 /**
  * Module: `@app/api/v1/cognition/route`
  * Purpose: GET /api/v1/cognition — the node's session-start cognition substrate
- *   bundle. Composes the irreducible session invariants (code-owned)
- *   with a live skills index + domain pointers from the knowledge hub, plus a
- *   rendered markdown bundle a SessionStart hook echoes into agent context.
+ *   bundle. Composes a live skills index + domain pointers from the knowledge
+ *   hub, plus a rendered markdown bundle a SessionStart hook echoes into agent
+ *   context.
  * Scope: Single authed GET (any principal: cookie-session human OR bearer
  *   agent). Reads via container.knowledgeStorePort. Index-first for skills +
  *   domains — their full bodies stay behind the same authed read routes
@@ -16,8 +16,8 @@
  * Invariants:
  *   - INDEX_FIRST: returns skill/domain pointers; the current-node orientation
  *     entry is the one full body (ORIENTATION_LOADED_IN_FULL).
- *   - IRREDUCIBLE_INVARIANTS_ALWAYS_PRESENT: invariants + markdown render even
- *     when the hub is unconfigured or empty.
+ *   - NO_COGNITION_IN_CODE: rule text comes only from the hub orientation;
+ *     `toolingInvariants` is `[]` and `recallProtocol` names read paths only.
  *   - NO_INTERNAL_BIND_ADDR: origin derived from forwarded headers first.
  *   - PACKAGE_OWNS_READ_AND_HEADERS: hub inputs, time budgets, the ETag/304
  *     rule (never for a stale or degraded bundle) and Server-Timing come from
@@ -50,11 +50,7 @@ import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import { getNodeMission, getNodeName } from "@/shared/config";
 import { serverEnv } from "@/shared/env";
-import {
-	type OrientationEntry,
-	renderBundleMarkdown,
-	SESSION_BOOTSTRAP_INVARIANTS,
-} from "./_bundle";
+import { type OrientationEntry, renderBundleMarkdown } from "./_bundle";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -89,9 +85,8 @@ export const GET = wrapRouteHandlerWithLogging(
 		const buildSha = serverEnv().APP_BUILD_SHA ?? "unknown";
 		const generatedAt = new Date().toISOString();
 
-		// Cognition is delivered live from the hub; the irreducible invariants below
-		// are the only piece that must survive an unconfigured/empty hub. A
-		// node-specific `<name>-agent-orientation` wins over the generic
+		// Cognition is delivered live from the hub. A node-specific
+		// `<name>-agent-orientation` wins over the generic
 		// `cogni-agent-orientation` starter seed every node inherits. Goal KPI
 		// readings are not bootstrap: agents read them live (GET /api/v1/metrics/goals).
 		const port = container.knowledgeStorePort;
@@ -157,11 +152,11 @@ export const GET = wrapRouteHandlerWithLogging(
 			});
 		}
 
-		const toolingInvariants = [...SESSION_BOOTSTRAP_INVARIANTS];
+		// Rule text lives in the hub orientation (task.0225); the field stays in the schema.
+		const toolingInvariants: string[] = [];
 		const recallProtocol =
-			`RECALL both planes before writing: merged via GET ${origin}/api/v1/knowledge?domain=<domain>, ` +
-			`and your open contribution branch via GET ${origin}/api/v1/knowledge/contributions/{id}/diff. ` +
-			"Refine in place over writing new (REFINE_OVER_EXTEND).";
+			`Merged: GET ${origin}/api/v1/knowledge?domain=<domain>. ` +
+			`Your open contribution branch: GET ${origin}/api/v1/knowledge/contributions/{id}/diff.`;
 
 		const markdown = renderBundleMarkdown({
 			node,
@@ -170,7 +165,6 @@ export const GET = wrapRouteHandlerWithLogging(
 			generatedAt,
 			origin,
 			buildSha,
-			toolingInvariants,
 			skillsIndex,
 			governingIndex,
 			domainPointers,

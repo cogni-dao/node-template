@@ -221,7 +221,7 @@ describe("product ToolSpec through the public runner", () => {
           },
         });
       }
-      expect(dispatch).toHaveBeenCalledExactlyOnceWith(name, args, undefined);
+      expect(dispatch).toHaveBeenCalledExactlyOnceWith(name, args, "call-1");
       expect(observeTool).toHaveBeenCalledOnce();
       const toolMessage = completions[1]?.messages.find(
         (message) => message.role === "tool",

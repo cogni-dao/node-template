@@ -37,7 +37,7 @@ const captured = vi.hoisted(() => ({
   options: [] as Array<{
     request: { abortSignal?: AbortSignal; messages: Array<{ role: string; content: string }>; configurable: { toolIds: string[] } };
     toolContracts: Array<{ name: string }>;
-    completionFn: (params: { model: string; messages: unknown[] }) => { final: Promise<unknown> };
+    completionFn: (params: { model: string; messages: unknown[] }) => { stream: AsyncIterable<AiEvent>; final: Promise<unknown> };
     createToolExecFn: (
       emit: (e: AiEvent) => void,
     ) => (
@@ -46,6 +46,12 @@ const captured = vi.hoisted(() => ({
       id?: string,
     ) => Promise<{ ok: boolean; [k: string]: unknown }>;
   }>,
+}));
+// This seam supplies its own billing, LLM and authority. The production container
+// must never initialize services merely to import the scoped launch helper.
+vi.mock("@/bootstrap/container", () => ({
+  getContainer: () => { throw new Error("unexpected container access in authority seam"); },
+  resolveAiAdapterDeps: () => { throw new Error("unexpected adapter resolution in authority seam"); },
 }));
 vi.mock("@cogni/langgraph-graphs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@cogni/langgraph-graphs")>();
@@ -94,7 +100,7 @@ vi.mock("@cogni/langgraph-graphs/inproc", async (importOriginal) => {
             yield { type: "error" as const, error: "aborted" };
             yield { type: "done" as const };
           })(),
-          final: aborted.then(() => new Promise((r) => setTimeout(r, 25))).then(() => ({ ok: false as const, error: "aborted" })),
+          final: aborted.then(() => new Promise((r) => setTimeout(r, 25))).then(() => ({ ok: false as const, error: "aborted", terminalAbort: true })),
         };
       }
       return {
@@ -173,7 +179,10 @@ function toolSource(seen: Array<{ tool: string; scope: unknown }>): {
   };
 }
 
-const adapter = { executeCompletionUnit: vi.fn() };
+const adapter = { executeCompletionUnit: vi.fn(() => ({
+  stream: (async function* (): AsyncIterable<AiEvent> {})(),
+  final: Promise.resolve({ ok: true as const, content: "model answer" }),
+})) };
 
 async function start(
   graph: string,
@@ -552,9 +561,11 @@ describe("DENIAL_IS_TERMINAL", () => {
       // The real counting wrapper is `options.completionFn`: drive the model before and after the denial, as a looping graph would.
       const callModel = async () => {
         try {
-          await captured.options[0]!.completionFn({ model: "m", messages: [] }).final;
+          const completion = captured.options[0]!.completionFn({ model: "m", messages: [] });
+          for await (const _ of completion.stream) void _;
+          await completion.final;
         } catch {
-          // the stub adapter returns nothing; only the count matters
+          // The provider rejects a queued call after the verified denial.
         }
       };
       for (let i = 0; i < modelCalls.before; i++) await callModel();
@@ -578,11 +589,13 @@ describe("DENIAL_IS_TERMINAL", () => {
     ]);
   });
 
-  it("counts model calls around the denial: modelCallsAfterDenial reads 1 when the model is called again after it", async () => {
+  it("counts actual model starts and blocks a later attempt after denial", async () => {
+    adapter.executeCompletionUnit.mockClear();
     const run = await terminalRun([[NODE_AI_USER, "knowledge:write"]], MEMBER, undefined, { before: 1, after: 1 });
     expect(run.logged.filter((l) => l.event === "agent_run.denied")).toEqual([
-      expect.objectContaining({ modelCalls: 2, modelCallsAfterDenial: 1 }),
+      expect.objectContaining({ modelCalls: 1, modelCallsAfterDenial: 0 }),
     ]);
+    expect(adapter.executeCompletionUnit).toHaveBeenCalledTimes(1);
   });
 
   it("an outage during the call ends the run cleanly with the outage message and code", async () => {
