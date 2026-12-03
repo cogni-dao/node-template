@@ -54,9 +54,9 @@
     "@types/react-dom": "^19.0.0",
     "react": "19.0.0",
     "react-dom": "19.0.0",
-    "@cogni/knowledge-base-ui": "https://github.com/cogni-dao/node-template/releases/download/knowledge-base-ui-v0.29.0/cogni-dao-knowledge-base-ui-0.29.0.tgz",
-    "@cogni/work-items": "https://github.com/cogni-dao/node-template/releases/download/work-items-v0.29.0/cogni-dao-work-items-0.29.0.tgz",
-    "@cogni/knowledge-store": "https://github.com/cogni-dao/node-template/releases/download/knowledge-store-v0.29.0/cogni-dao-knowledge-store-0.29.0.tgz",
-    "@cogni-dao/metrics": "https://github.com/cogni-dao/node-template/releases/download/metrics-v0.29.0/cogni-dao-metrics-0.29.0.tgz"
+    "@cogni/knowledge-base-ui": "https://github.com/cogni-dao/node-template/releases/download/knowledge-base-ui-v0.30.0/cogni-dao-knowledge-base-ui-0.30.0.tgz",
+    "@cogni/work-items": "https://github.com/cogni-dao/node-template/releases/download/work-items-v0.30.0/cogni-dao-work-items-0.30.0.tgz",
+    "@cogni/knowledge-store": "https://github.com/cogni-dao/node-template/releases/download/knowledge-store-v0.30.0/cogni-dao-knowledge-store-0.30.0.tgz",
+    "@cogni-dao/metrics": "https://github.com/cogni-dao/node-template/releases/download/metrics-v0.30.0/cogni-dao-metrics-0.30.0.tgz"
   }
 }
