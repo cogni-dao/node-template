@@ -21,7 +21,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@cogni/attribution-ledger": "workspace:@cogni-dao/attribution@*",
+    "@cogni/attribution-ledger": "https://github.com/cogni-dao/node-template/releases/download/attribution-v0.2.0/cogni-dao-attribution-0.2.0.tgz",
     "@cogni/attribution-pipeline-contracts": "workspace:*",
     "@cogni/aragon-osx": "workspace:*",
     "viem": "^2.21.0",

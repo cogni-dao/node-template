@@ -45,6 +45,10 @@ ENV NEXT_TELEMETRY_DISABLED=1 \
 # Build workspace packages whose exports point at dist/.
 RUN pnpm build:packages
 
+# Preserve the installed consumer artifact for the standalone Doltgres CLI.
+RUN mkdir -p /tmp/knowledge-store && \
+    cp -RL /app/app/node_modules/@cogni/knowledge-store/. /tmp/knowledge-store/
+
 # Build-time placeholder for AUTH_SECRET (required by env validation during Next.js page collection)
 # Not a real secret; runtime containers must provide real AUTH_SECRET via deployment env
 ARG AUTH_SECRET_BUILD="build-time-placeholder-min-32-chars-xxxxxxxxxxxxxxxx"
@@ -116,8 +120,7 @@ COPY --from=builder --chown=nextjs:nodejs /app/app/src/adapters/server/db/doltgr
 # check.
 # The node-owned CLI consumes the bundled knowledge-store migration subpath;
 # Next tracing cannot see this standalone runtime entry.
-COPY --from=builder --chown=nextjs:nodejs /app/packages/knowledge-store/dist /app/node_modules/@cogni-dao/knowledge-store/dist
-COPY --from=builder --chown=nextjs:nodejs /app/packages/knowledge-store/package.json /app/node_modules/@cogni-dao/knowledge-store/package.json
+COPY --from=builder --chown=nextjs:nodejs /tmp/knowledge-store/ /app/node_modules/@cogni-dao/knowledge-store/
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/db/migrate-doltgres.mjs /app/app/migrate-doltgres.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/db/verify-doltgres-schema.mjs /app/app/verify-doltgres-schema.mjs
 

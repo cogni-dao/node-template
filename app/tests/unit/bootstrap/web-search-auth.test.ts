@@ -13,14 +13,6 @@ import {
 } from "@cogni/ai-tools";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("@cogni/ai-tools", async () => ({
-	...(await import("../../../../packages/ai-tools/src/tools/web-search")),
-	...(await import("../../../../packages/ai-tools/src/runtime-adapter")),
-	...(await import(
-		"../../../../packages/ai-tools/src/capabilities/web-search-projection"
-	)),
-}));
-
 const logs = vi.hoisted(() => [] as unknown[]);
 vi.mock("@/shared/observability", () => ({
 	EVENT_NAMES: { ADAPTER_TAVILY_ERROR: "tavily.error" },

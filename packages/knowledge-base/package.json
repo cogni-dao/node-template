@@ -43,7 +43,7 @@
     "@cogni/knowledge-store": ">=0.21.0 <1"
   },
   "devDependencies": {
-    "@cogni/knowledge-store": "workspace:@cogni-dao/knowledge-store@*",
+    "@cogni/knowledge-store": "https://github.com/cogni-dao/node-template/releases/download/knowledge-store-v0.30.0/cogni-dao-knowledge-store-0.30.0.tgz",
     "tsup": "^8.5.1",
     "typescript": "^5",
     "vite-tsconfig-paths": "^5.1.4",
