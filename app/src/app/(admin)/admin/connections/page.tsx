@@ -13,11 +13,14 @@
  * @public
  */
 
+import type { Metadata } from "next";
 import type { ReactElement } from "react";
 
 import { PageContainer } from "@/components";
 
 import { OrgConnections } from "./OrgConnections.client";
+
+export const metadata: Metadata = { title: "Connections" };
 
 export default function ConnectionsPage(): ReactElement {
   return (

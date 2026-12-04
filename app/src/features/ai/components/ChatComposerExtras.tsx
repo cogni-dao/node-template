@@ -15,8 +15,9 @@
 "use client";
 
 import type { GraphId, ModelRef } from "@cogni/ai-core";
-import { BillToSelect } from "@cogni/knowledge-base-ui/orgs";
-import { useEffect, useState } from "react";
+import { ActiveScopeChip } from "@cogni/knowledge-base-ui/orgs";
+import Link from "next/link";
+import { type ReactNode, useEffect, useState } from "react";
 import {
   type GraphOption,
   GraphPicker,
@@ -26,6 +27,7 @@ import {
   ModelPicker,
 } from "@/features/ai/components/ModelPicker";
 import { useModels } from "@/features/ai/hooks/useModels";
+import { creditsToUsd } from "@/features/payments/public";
 import {
   setPreferredModelId,
   validatePreferredModel,
@@ -60,10 +62,23 @@ export interface ChatComposerExtrasProps {
   balance?: number;
   selectedGraph?: GraphId;
   onGraphChange?: (graphId: GraphId) => void;
-  /** Bill to (task.0181): the org account chosen for this chat, or null for the person's own. Shown only when the person holds a role on an org. */
-  billTo?: string | null;
-  /** The choice and the chosen org's balance (null for the person's own): the chat page gates models on that balance. */
-  onBillToChange?: (billingAccountId: string | null, orgBalance: number | null) => void;
+}
+
+/** The chip's org link as a client-side navigation. Module level: one identity across renders. */
+function ScopeChipLink({
+  href,
+  className,
+  children,
+}: {
+  href: string;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <Link href={href} className={className}>
+      {children}
+    </Link>
+  );
 }
 
 export function ChatComposerExtras({
@@ -73,8 +88,6 @@ export function ChatComposerExtras({
   balance = 0,
   selectedGraph = DEFAULT_GRAPH_ID,
   onGraphChange,
-  billTo = null,
-  onBillToChange,
 }: Readonly<ChatComposerExtrasProps>) {
   const modelsQuery = useModels();
   const [localModel, setLocalModel] = useState(selectedModel);
@@ -126,9 +139,13 @@ export function ChatComposerExtras({
         onValueChange={handleGraphChange}
         disabled={!onGraphChange}
       />
-      {onBillToChange ? (
-        <BillToSelect endpoint="/api/v1/orgs" value={billTo} onChange={(id, org) => onBillToChange(id, org?.balance ?? null)} />
-      ) : null}
+      {/* Active org scope (task.0181): one chip while an org is active, nothing in Personal */}
+      <ActiveScopeChip
+        endpoint="/api/v1/orgs"
+        href={(org) => `/orgs/${org.orgUserId}`}
+        LinkComponent={ScopeChipLink}
+        formatBalance={(credits) => `$${creditsToUsd(credits).toFixed(2)}`}
+      />
     </div>
   );
 }

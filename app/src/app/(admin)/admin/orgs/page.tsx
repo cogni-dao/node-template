@@ -11,11 +11,14 @@
  * @public
  */
 
+import type { Metadata } from "next";
 import type { ReactElement } from "react";
 
 import { PageContainer } from "@/components";
 
 import { AdminOrgs } from "./AdminOrgs.client";
+
+export const metadata: Metadata = { title: "Org accounts" };
 
 export default function AdminOrgsPage(): ReactElement {
   return (
