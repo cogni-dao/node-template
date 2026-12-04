@@ -9,6 +9,7 @@
  * Invariants:
  *   - USER_TEXT_NEVER_IN_A_SHELL_STRING: the `command` execd runs is fixed; the model's text, the folder and the limit
  *     travel in `envs` (SB_CMD, SB_DIR, SB_SECS).
+ *   - REPO_READY: with GH_REPO set, the first call of a run shallow-clones the node's repo into `repo/`; every call starts there.
  *   - CALL_ENV_NEVER_OVERRIDES: a call's extra `env` (e.g. a short-lived GH_TOKEN) is merged under SB_*, never over it.
  *   - CALL_ENV_AT_START: the env provider runs when the call starts, after the run's queue, never at enqueue time.
  *   - ONE_AFTER_ANOTHER: calls with the same runId run in arrival order; different runs run at once. No app-side cap.
@@ -35,6 +36,10 @@ const UUID =
 /** Fixed text; the model's command is `$SB_CMD`, never part of this string. */
 export const CALL_WRAPPER =
   'set -m; mkdir -p "$SB_DIR" && cd "$SB_DIR" && touch .last || exit 125; ' +
+  'if [ -n "$GH_REPO" ] && [ ! -d repo/.git ]; then rm -rf repo.tmp; ' +
+  'git clone -q --depth 50 --single-branch --no-tags -- "https://github.com/$GH_REPO" repo.tmp >/dev/null 2>&1 ' +
+  '&& mv repo.tmp repo && echo "[sandbox] checked out $GH_REPO into repo/"; fi; ' +
+  '[ -d repo/.git ] && cd repo; ' +
   'timeout -s KILL "$SB_SECS" bash -c "$SB_CMD" & p=$!; wait $p; rc=$?; ' +
   "kill -KILL -- -$p 2>/dev/null; exit $rc";
 

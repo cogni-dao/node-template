@@ -3,7 +3,8 @@
 
 /**
  * Module: `@bootstrap/ai/secret-probe`
- * Purpose: Node-local probe tool and graph that prove secret tool arguments never reach logs, traces or history (task.0093).
+ * Purpose: Node-local probe tool and graph that prove secret tool arguments never reach logs, traces or history (task.0093),
+ *   plus a web-search probe graph that proves the node-owned Tavily key through a real run (task.0201).
  * Scope: One read_only tool that declares `secretArgs`, and one graph that offers only it. Not published, not advertised
  *   by agent discovery: it is executable by graph id (`langgraph:secret-probe`) for candidate validation only.
  * Invariants:
@@ -18,6 +19,7 @@ import {
   type CatalogBoundTool,
   type ToolContract,
   type ToolImplementation,
+  WEB_SEARCH_NAME,
 } from "@cogni/ai-tools";
 import {
   type LangGraphCatalog,
@@ -27,6 +29,7 @@ import { z } from "zod";
 
 export const SECRET_PROBE_NAME = "node__secret_probe" as const;
 export const SECRET_PROBE_GRAPH_NAME = "secret-probe" as const;
+export const WEB_SEARCH_PROBE_GRAPH_NAME = "web-search-probe" as const;
 
 const InputSchema = z.object({
   secret: z.string().min(1).describe("The test string to send. It is never shown back."),
@@ -85,6 +88,8 @@ export function secretProbeUserMessage(parts: readonly string[]): string {
 
 const PROBE_PROMPT = `You are a test harness. The user lists numbered parts of a test string. Join the parts in order, separated by a single hyphen "${SECRET_PROBE_JOIN}", into one string. Call the probe tool exactly once with that joined string as \`secret\`, then reply with one short sentence saying whether it arrived and its length. Never write the joined string in your reply. Do not call the tool again.`;
 
+const WEB_SEARCH_PROBE_PROMPT = `You are a test harness. Call the web search tool exactly once with the user's message as \`query\` and \`maxResults\` 3. Then reply with one line per result: its title and URL, exactly as returned. If the tool fails, reply with its error code only. Do not call the tool again.`;
+
 /**
  * Graphs this node adds to the shared catalog. The mission factory is the plain prompt-driven agent when no `program` is
  * declared, so this entry uses it without one.
@@ -97,5 +102,14 @@ export const NODE_LOCAL_CATALOG: LangGraphCatalog = {
     toolIds: [SECRET_PROBE_NAME],
     graphFactory: NODE_LANGGRAPH_CATALOG["work-prioritizer"].graphFactory,
     systemPrompt: PROBE_PROMPT,
+  },
+  /** Proves the node-owned Tavily key end to end through a real model run (task.0201). */
+  [WEB_SEARCH_PROBE_GRAPH_NAME]: {
+    displayName: "Web search probe",
+    description: "Candidate-validation harness for node web search. Not advertised.",
+    listed: false,
+    toolIds: [WEB_SEARCH_NAME],
+    graphFactory: NODE_LANGGRAPH_CATALOG["work-prioritizer"].graphFactory,
+    systemPrompt: WEB_SEARCH_PROBE_PROMPT,
   },
 };

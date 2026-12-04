@@ -10,7 +10,7 @@
  *   - TOOLCALL_ID_STABLE: Same toolCallId across start→result
  *   - TOOLRUNNER_ALLOWLIST_HARD_FAIL: Missing allowlist or redaction failure → error event
  *   - TOOLRUNNER_RESULT_SHAPE: Returns {ok:true, value} | {ok:false, errorCode, safeMessage}
- *   - TOOLRUNNER_PIPELINE_ORDER: tool lookup → policy check → validate args → execute → validate result → redact → emit → return
+ *   - TOOLRUNNER_PIPELINE_ORDER: tool lookup → policy check → optional host authorization → validate args → execute → validate result → redact → emit → return
  *   - DENY_BY_DEFAULT: Default to DenyAllPolicy if no policy provided
  *   - SPAN_PORT_HANDLES_SCRUBBING: ai-core passes raw data to spanPort; adapter handles scrubbing/truncation
  * Side-effects: none (AiEvent emission via injected callback is caller's responsibility)
@@ -57,7 +57,7 @@ function failureReceipt(error: unknown): ToolFailureReceipt | undefined {
       entries.some(
         ([key, item]) =>
           !/^[a-zA-Z0-9_]{1,100}$/.test(key) ||
-          (item !== null && (typeof item !== "string" || item.length > 1024))
+          (item !== null && (typeof item !== "string" || item.length > 1024)),
       )
     )
       return undefined;
@@ -96,6 +96,20 @@ export interface ToolExecOptions {
  * Configuration for tool runner creation.
  */
 export interface ToolRunnerConfig {
+  /** Additional host restriction, after lookup/allowlist and before argument validation. */
+  readonly authorizeTool?: (call: {
+    readonly toolId: string;
+    readonly effect: string;
+    readonly runId: string;
+    readonly toolCallId: string;
+  }) => Promise<
+    | { readonly decision: "allow" }
+    | {
+        readonly decision: "deny";
+        readonly code: "authz_denied" | "policy_denied";
+      }
+    | { readonly decision: "unavailable"; readonly code: "authz_unavailable" }
+  >;
   /**
    * Policy for tool execution.
    * Default: DENY_ALL_POLICY (rejects all tools per DENY_BY_DEFAULT invariant)
@@ -152,7 +166,7 @@ export interface ToolRunnerConfig {
 export function createToolRunner(
   source: ToolSourcePort,
   emit: EmitAiEvent,
-  config?: ToolRunnerConfig
+  config?: ToolRunnerConfig,
 ) {
   // Default to DENY_ALL_POLICY per DENY_BY_DEFAULT invariant
   const policy = config?.policy ?? DENY_ALL_POLICY;
@@ -177,7 +191,7 @@ export function createToolRunner(
   async function exec(
     toolName: string,
     rawArgs: unknown,
-    options?: ToolExecOptions
+    options?: ToolExecOptions,
   ): Promise<ToolResult<Record<string, unknown>>> {
     // Generate stable toolCallId (model-provided or 9-char alphanumeric)
     const toolCallId = options?.modelToolCallId ?? generateToolCallId();
@@ -211,7 +225,7 @@ export function createToolRunner(
     const endSpan = (
       output: unknown,
       level: "DEFAULT" | "WARNING" | "ERROR" = "DEFAULT",
-      extraMetadata?: Record<string, unknown>
+      extraMetadata?: Record<string, unknown>,
     ): void => {
       if (!span) return;
       const durationMs = performance.now() - execStartTime;
@@ -261,6 +275,50 @@ export function createToolRunner(
         errorCode: "policy_denied",
         safeMessage: `Tool '${toolName}' is not allowed by current policy`,
       };
+    }
+
+    // Independent host authorization cannot widen the catalog or the later shared exec guard.
+    if (config?.authorizeTool) {
+      let hostDecision: Awaited<
+        ReturnType<NonNullable<ToolRunnerConfig["authorizeTool"]>>
+      >;
+      try {
+        hostDecision = await config.authorizeTool({
+          toolId: toolName,
+          effect: boundTool.effect,
+          runId: ctx.runId,
+          toolCallId,
+        });
+      } catch {
+        hostDecision = {
+          decision: "unavailable",
+          code: "authz_unavailable",
+        } as const;
+      }
+      if (hostDecision.decision !== "allow") {
+        const errorCode = hostDecision.code;
+        const safeMessage = "Tool authorization refused";
+        emit({
+          type: "tool_call_result",
+          toolCallId,
+          result: { error: safeMessage, errorCode },
+          isError: true,
+        });
+        endSpan({ errorCode }, "WARNING");
+        // Keep the ordinary ToolExecFn union narrow. The authority code travels in
+        // its existing structured receipt and the event, including authz_unavailable.
+        return {
+          ok: false,
+          errorCode: "policy_denied",
+          safeMessage,
+          retryable: false,
+          receipt: {
+            code: errorCode,
+            retryable: false,
+            lookup: { tool: toolName, scope: null },
+          },
+        };
+      }
     }
 
     // 2. Validate args via boundTool.validateInput()
@@ -313,7 +371,7 @@ export function createToolRunner(
       rawOutput = await boundTool.exec(
         validatedInput,
         invocationCtx,
-        capabilities
+        capabilities,
       );
     } catch (err) {
       const receipt = failureReceipt(err);

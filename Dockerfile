@@ -45,6 +45,10 @@ ENV NEXT_TELEMETRY_DISABLED=1 \
 # Build workspace packages whose exports point at dist/.
 RUN pnpm build:packages
 
+# Preserve the installed consumer artifact for the standalone Doltgres CLI.
+RUN mkdir -p /tmp/knowledge-store && \
+    cp -RL /app/app/node_modules/@cogni/knowledge-store/. /tmp/knowledge-store/
+
 # Build-time placeholder for AUTH_SECRET (required by env validation during Next.js page collection)
 # Not a real secret; runtime containers must provide real AUTH_SECRET via deployment env
 ARG AUTH_SECRET_BUILD="build-time-placeholder-min-32-chars-xxxxxxxxxxxxxxxx"
@@ -99,6 +103,12 @@ COPY --from=builder --chown=nextjs:nodejs /app/.cogni ./.cogni
 # colocated at the expected paths. Mirrors operator/Dockerfile (task.0370 step 1).
 COPY --from=builder --chown=nextjs:nodejs /app/app/src/adapters/server/db/migrations /app/app/migrations
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/db/migrate.mjs /app/app/migrate.mjs
+# story.5036: migrate.mjs is a shim over the shared migrator; it sits outside Next's traced graph. The package goes
+# next to migrate.mjs (/app/app/node_modules), where the traced drizzle-orm and postgres resolve; /app/node_modules
+# has no drizzle-orm. The RUN fails the build if the migrator cannot load its imports.
+COPY --from=builder --chown=nextjs:nodejs /app/packages/node-migrator/dist /app/app/node_modules/@cogni-dao/node-migrator/dist
+COPY --from=builder --chown=nextjs:nodejs /app/packages/node-migrator/package.json /app/app/node_modules/@cogni-dao/node-migrator/package.json
+RUN cd /app/app && node --input-type=module -e 'await import("@cogni-dao/node-migrator")'
 # Doltgres migrate runner — task.5077: applies @cogni/node-template-doltgres-schema
 # migrations against `knowledge_node_template`, then stamps a dolt_commit so DDL
 # lands in dolt_log.
@@ -110,8 +120,7 @@ COPY --from=builder --chown=nextjs:nodejs /app/app/src/adapters/server/db/doltgr
 # check.
 # The node-owned CLI consumes the bundled knowledge-store migration subpath;
 # Next tracing cannot see this standalone runtime entry.
-COPY --from=builder --chown=nextjs:nodejs /app/packages/knowledge-store/dist /app/node_modules/@cogni-dao/knowledge-store/dist
-COPY --from=builder --chown=nextjs:nodejs /app/packages/knowledge-store/package.json /app/node_modules/@cogni-dao/knowledge-store/package.json
+COPY --from=builder --chown=nextjs:nodejs /tmp/knowledge-store/ /app/node_modules/@cogni-dao/knowledge-store/
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/db/migrate-doltgres.mjs /app/app/migrate-doltgres.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/db/verify-doltgres-schema.mjs /app/app/verify-doltgres-schema.mjs
 

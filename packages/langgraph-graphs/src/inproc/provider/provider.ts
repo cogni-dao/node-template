@@ -25,39 +25,45 @@ import {
   type GuardDeps,
   guardTools,
   offeredToolIds,
-  type TerminalDenial,
   ToolAuthorityError,
   type ToolRequires,
 } from "@cogni/agent-grants";
-import type { AiEvent, AiExecutionErrorCode, BoundToolRuntime, ToolSourcePort } from "@cogni/ai-core";
+import type { AiEvent, BoundToolRuntime, ToolSourcePort } from "@cogni/ai-core";
 import {
   createStaticToolSourceFromRecord,
   createToolAllowlistPolicy,
   createToolRunner,
+  isAiExecutionErrorCode,
 } from "@cogni/ai-core";
-import {
-  type CatalogBoundTool,
-  declaresSecretArgs,
-  SANDBOX_SHELL_NAME,
-} from "@cogni/ai-tools";
+import { type CatalogBoundTool, declaresSecretArgs, SANDBOX_SHELL_NAME } from "@cogni/ai-tools";
 import type {
   ExecutionContext,
   GraphExecutorPort,
-  GraphFinal,
   GraphRunRequest,
-  GraphRunResult,
 } from "@cogni/graph-execution-core";
-import { graphReportDelta, graphReportLogFields } from "../../catalog";
 import type { CatalogEntry } from "../../catalog";
+import { graphReportDelta, graphReportLogFields } from "../../catalog";
 import { createInProcGraphRunner } from "../runner";
-import type {
-  CompletionFn,
-  GraphResult,
-  InProcGraphRequest,
-  ToolExecFn,
-} from "../types";
+import type { CompletionFn, GraphResult, InProcGraphRequest, ToolExecFn } from "../types";
 import { INPROC_EVENTS } from "./events";
-import type { CompletionUnitFinal, InProcProviderDeps, RunScope } from "./types";
+import {
+  denialResult,
+  type ProviderDenial,
+  productDenial,
+  qualifiedRequires,
+  resolveSource,
+  setupCode,
+} from "./host-boundary";
+import type {
+  HostCompletionCode,
+  InProcProviderDeps,
+  RemoteSourceCode,
+  RemoteSourceDeps,
+  RemoteSourceEvent,
+  RemoteSourceExecutor,
+  RemoteSourceFinal,
+  RunScope,
+} from "./types";
 
 export const LANGGRAPH_INPROC_PROVIDER_ID = "langgraph" as const;
 
@@ -90,20 +96,33 @@ const DENY_ALL_GUARD_DEPS: Omit<GuardDeps, "runAs"> = {
 };
 
 /** A run that ends cleanly with one fixed assistant message and no model call. */
-function cleanEnd(text: string): { stream: AsyncIterable<AiEvent>; final: Promise<GraphResult> } {
+function cleanEnd(text: string): {
+  stream: AsyncIterable<AiEvent>;
+  final: Promise<GraphResult>;
+} {
   return {
     stream: (async function* () {
       yield { type: "text_delta" as const, delta: text };
       yield { type: "assistant_final" as const, content: text };
       yield { type: "done" as const } as AiEvent;
     })(),
-    final: Promise.resolve({ ok: true, finishReason: "stop", content: text } as GraphResult),
+    final: Promise.resolve({
+      ok: true,
+      finishReason: "stop",
+      content: text,
+    } as GraphResult),
   };
 }
 
 export function createLangGraphInProcProvider<TTool = unknown>(
   deps: InProcProviderDeps<TTool>,
-): GraphExecutorPort & { readonly providerId: "langgraph" } {
+): GraphExecutorPort & { readonly providerId: "langgraph" };
+export function createLangGraphInProcProvider<TTool = unknown>(
+  deps: RemoteSourceDeps<TTool>,
+): RemoteSourceExecutor;
+export function createLangGraphInProcProvider<TTool = unknown>(
+  deps: InProcProviderDeps<TTool> | RemoteSourceDeps<TTool>,
+): RemoteSourceExecutor {
   const { log } = deps;
   const boundToolMap = new Map<string, CatalogBoundTool>(
     deps.toolBundle.map((bt) => [bt.contract.name, bt]),
@@ -114,18 +133,24 @@ export function createLangGraphInProcProvider<TTool = unknown>(
   );
 
   log.debug(
-    { graphCount: Object.keys(deps.catalog).length, graphs: Object.keys(deps.catalog) },
+    {
+      graphCount: Object.keys(deps.catalog).length,
+      graphs: Object.keys(deps.catalog),
+    },
     "LangGraphInProcProvider initialized",
   );
 
   function createCompletionFn(
     req: GraphRunRequest,
     modelCallMask: { readonly on: boolean },
+    runSignal: AbortSignal,
+    beforeStart: () => void,
   ): CompletionFn<TTool> {
     const { runId, graphId } = req;
     const attempt = 0; // P0_ATTEMPT_FREEZE
     return (params) => {
       const result = (async () => {
+        runSignal.throwIfAborted();
         if (
           params.model !== req.modelRef.modelId &&
           (params.model !== CHILD_MODEL_ID ||
@@ -133,33 +158,76 @@ export function createLangGraphInProcProvider<TTool = unknown>(
             !(await deps.isChildModelAllowed(params.model)))
         )
           throw new Error("cogni_child_model_not_authorized");
+        // Admission may have awaited host policy while another tool denied the
+        // run. Recheck cancellation at the actual billed-call boundary.
+        params.abortSignal?.throwIfAborted();
+        runSignal.throwIfAborted();
+        beforeStart();
         return deps.completion.executeCompletionUnit({
           messages: params.messages as GraphRunRequest["messages"],
           model: params.model,
           runContext: { runId, attempt, graphId },
           ...(params.abortSignal && { abortSignal: params.abortSignal }),
           ...(params.tools?.length && { tools: [...params.tools] }),
-          ...(params.toolChoice !== undefined && { toolChoice: params.toolChoice }),
+          ...(params.toolChoice !== undefined && {
+            toolChoice: params.toolChoice,
+          }),
+          ...(params.maxTokens !== undefined && {
+            maxTokens: params.maxTokens,
+          }),
           // Read per call: the flag is set after the offered tools are known, before the first model call.
           ...(modelCallMask.on && { maskContent: true }),
         });
       })();
+      // Completion errors are projected once by the runner, never streamed as a second terminal.
+      let streamCode: HostCompletionCode | undefined;
+      let invalid = false;
+      let completeStream!: () => void;
+      const streamed = new Promise<void>((resolve) => {
+        completeStream = resolve;
+      });
+      const unitFinal = result.then((unit) => unit.final);
+      const final = unitFinal.then(async (r) => {
+        await streamed;
+        if (invalid || (streamCode !== undefined && (r.ok || streamCode !== r.error)))
+          return { ok: false, error: "internal" };
+        if (!r.ok) {
+          const code: unknown = r.error;
+          return {
+            ok: false,
+            error: isAiExecutionErrorCode(code) || code === "provider_unfunded" ? code : "internal",
+          };
+        }
+        return {
+          ok: true,
+          content: r.content ?? "",
+          ...(r.toolCalls && { toolCalls: r.toolCalls }),
+          ...(r.usage && { usage: r.usage }),
+          ...(r.finishReason && { finishReason: r.finishReason }),
+        };
+      });
+      // A stream consumer can throw before awaiting final. Observe the rejection
+      // without changing it: callers still receive the original failure.
+      void final.catch(() => undefined);
       return {
         stream: (async function* () {
-          yield* (await result).stream;
+          try {
+            for await (const event of (await result).stream) {
+              if (event.type === "error") {
+                const code: unknown = event.error;
+                if (isAiExecutionErrorCode(code) || code === "provider_unfunded") {
+                  if (streamCode !== undefined && streamCode !== code) invalid = true;
+                  streamCode = code;
+                } else invalid = true;
+              } else if (event.type === "done" || event.type === "assistant_final") {
+                invalid = true;
+              } else yield event;
+            }
+          } finally {
+            completeStream();
+          }
         })(),
-        final: result
-          .then((unit) => unit.final)
-          .then((r: CompletionUnitFinal) => {
-            if (!r.ok) return { ok: false as const, error: r.error };
-            return {
-              ok: true as const,
-              content: r.content ?? "",
-              ...(r.toolCalls && { toolCalls: r.toolCalls }),
-              ...(r.usage && { usage: r.usage }),
-              ...(r.finishReason && { finishReason: r.finishReason }),
-            };
-          }),
+        final,
       };
     };
   }
@@ -170,18 +238,23 @@ export function createLangGraphInProcProvider<TTool = unknown>(
    * Logs one `agent_run.denied` event with the model-call counts. A run with no denial passes through untouched.
    */
   function endDeniedRunCleanly(
-    inner: { stream: AsyncIterable<AiEvent>; final: Promise<GraphResult> },
+    inner: {
+      stream: AsyncIterable<RemoteSourceEvent>;
+      final: Promise<GraphResult<HostCompletionCode>>;
+    },
     info: {
       runId: string;
       graphName: string;
       principal: string | null;
-      denial: () => TerminalDenial | null;
+      denial: () => ProviderDenial | null;
       modelCalls: () => { modelCalls: number; modelCallsAfterDenial: number };
     },
-  ): { stream: AsyncIterable<AiEvent>; final: Promise<GraphResult> } {
-    const message = (denial: TerminalDenial) => denialMessage(denial.code);
+  ): {
+    stream: AsyncIterable<RemoteSourceEvent>;
+    final: Promise<GraphResult<HostCompletionCode>>;
+  } {
     let logged = false;
-    const logOnce = (denial: TerminalDenial) => {
+    const logOnce = (denial: ProviderDenial) => {
       if (logged) return;
       logged = true;
       log.warn(
@@ -193,44 +266,50 @@ export function createLangGraphInProcProvider<TTool = unknown>(
           tool: denial.tool,
           code: denial.code,
           reason: denial.reason,
+          ...(denial.auditCode ? { auditCode: denial.auditCode } : {}),
           ...info.modelCalls(),
         },
         "run ended cleanly after a tool denial",
       );
     };
+    const final = inner.final.then((result): GraphResult<HostCompletionCode> => {
+      const denial = info.denial();
+      if (!denial || (!result.ok && !result.terminalAbort)) return result;
+      logOnce(denial);
+      return denialResult(denial, result.usage);
+    });
     const stream = (async function* () {
-      let sawFinal = false;
       for await (const event of inner.stream) {
-        const denial = info.denial();
-        if (denial && event.type === "error") continue; // the abort we caused
-        if (event.type === "assistant_final") sawFinal = true;
-        if (denial && event.type === "done") {
-          if (!sawFinal) {
-            yield { type: "text_delta" as const, delta: message(denial) };
-            yield { type: "assistant_final" as const, content: message(denial) };
-          }
-          logOnce(denial);
-        }
+        if (
+          info.denial() &&
+          event.type !== "usage_report" &&
+          event.type !== "tool_call_result" &&
+          event.type !== "tool_call_start"
+        )
+          continue;
         yield event;
       }
+      if (!info.denial()) return;
+      const result = await final;
+      if (result.ok) {
+        yield { type: "text_delta" as const, delta: result.content ?? "" };
+        yield {
+          type: "assistant_final" as const,
+          content: result.content ?? "",
+        };
+      } else yield { type: "error" as const, error: result.error ?? "internal" };
+      yield { type: "done" as const };
     })();
-    const final = inner.final.then((result): GraphResult => {
-      const denial = info.denial();
-      if (!denial) return result;
-      logOnce(denial);
-      if (result.ok) return result;
-      return { ok: true, finishReason: "stop", content: message(denial) };
-    });
     return { stream, final };
   }
 
   /** Map the runner's GraphResult to the port's GraphFinal, logging errors at the provider boundary. */
   async function mapToGraphFinal(
-    final: Promise<GraphResult>,
+    final: Promise<GraphResult<HostCompletionCode>>,
     runId: string,
     requestId: string,
     graphName: string,
-  ): Promise<GraphFinal> {
+  ): Promise<RemoteSourceFinal> {
     const result = await final;
     if (!result.ok) {
       log.error(
@@ -244,7 +323,13 @@ export function createLangGraphInProcProvider<TTool = unknown>(
         },
         INPROC_EVENTS.ADAPTER_LANGGRAPH_INPROC_ERROR,
       );
-      return { ok: false, runId, requestId, error: result.error ?? "internal" };
+      return {
+        ok: false,
+        runId,
+        requestId,
+        error: result.error ?? "internal",
+        ...(result.usage !== undefined && { usage: result.usage }),
+      };
     }
     return {
       ok: true,
@@ -253,25 +338,35 @@ export function createLangGraphInProcProvider<TTool = unknown>(
       finishReason: "stop",
       ...(result.usage !== undefined && { usage: result.usage }),
       ...(result.content !== undefined && { content: result.content }),
-      ...(result.structuredOutput !== undefined && { structuredOutput: result.structuredOutput }),
+      ...(result.structuredOutput !== undefined && {
+        structuredOutput: result.structuredOutput,
+      }),
     };
   }
 
   function createErrorResult(
     runId: string,
     requestId: string,
-    code: AiExecutionErrorCode = "internal",
-  ): GraphRunResult {
+    code: HostCompletionCode | RemoteSourceCode = "internal",
+  ): ReturnType<RemoteSourceExecutor["runGraph"]> {
     return {
       stream: (async function* () {
         yield { type: "error" as const, error: code };
         yield { type: "done" as const };
       })(),
-      final: Promise.resolve({ ok: false as const, runId, requestId, error: code }),
+      final: Promise.resolve({
+        ok: false as const,
+        runId,
+        requestId,
+        error: code,
+      }),
     };
   }
 
-  function runGraph(req: GraphRunRequest, ctx?: ExecutionContext): GraphRunResult {
+  function runGraph(
+    req: GraphRunRequest,
+    ctx?: ExecutionContext,
+  ): ReturnType<RemoteSourceExecutor["runGraph"]> {
     const { runId, messages, modelRef, graphId } = req;
     const model = modelRef.modelId;
     const scope: RunScope = deps.scope.current();
@@ -297,7 +392,6 @@ export function createLangGraphInProcProvider<TTool = unknown>(
 
     // Run-scoped mask flag: set once the offered tools are known (below), read on every model call.
     const modelCallMask = { on: false };
-    const completionFn = createCompletionFn(req, modelCallMask);
 
     // P0 Contract: undefined => catalog default, [] => deny-all, [...] => exact
     const catalogToolIds = entry.toolIds;
@@ -316,7 +410,10 @@ export function createLangGraphInProcProvider<TTool = unknown>(
       if (runtime) {
         runtimeTools[toolId] = runtime;
       } else {
-        log.error({ runId, graphName, toolId }, "Tool not found in toolSource; graph misconfigured");
+        log.error(
+          { runId, graphName, toolId },
+          "Tool not found in toolSource; graph misconfigured",
+        );
       }
     }
 
@@ -324,9 +421,42 @@ export function createLangGraphInProcProvider<TTool = unknown>(
 
     // Async helper: resolve MCP tools then execute graph.
     const resolveMcpAndExecute = async (): Promise<{
-      stream: AsyncIterable<AiEvent>;
-      final: Promise<GraphResult>;
+      stream: AsyncIterable<RemoteSourceEvent>;
+      final: Promise<GraphResult<HostCompletionCode>>;
     }> => {
+      const refuseRequired = (
+        tool: string,
+        code: "policy_denied" | "authz_unavailable",
+        reason: string,
+      ) => {
+        const denial = {
+          tool,
+          code,
+          reason,
+          scope: boundToolMap.get(tool)?.contract.requires?.scope ?? null,
+        };
+        const result = denialResult(denial);
+        log.warn(
+          {
+            event: INPROC_EVENTS.AGENT_RUN_DENIED,
+            runId,
+            graphName,
+            ...denial,
+            modelCalls: 0,
+            modelCallsAfterDenial: 0,
+          },
+          "required tool admission refused",
+        );
+        return {
+          stream: (async function* (): AsyncIterable<AiEvent> {
+            yield { type: "text_delta", delta: result.content ?? "" };
+            yield { type: "assistant_final", content: result.content ?? "" };
+            yield { type: "done" };
+          })(),
+          final: Promise.resolve(result),
+        };
+      };
+      const firstRequired = entry.requiredToolIds?.[0];
       // Principal lock: the catalog names the agent this graph acts as. No seed row denies the run
       // before any tool runs (SCOPED_TOOL_NEEDS_PRINCIPAL; fail closed).
       let principalId: string | undefined;
@@ -348,6 +478,8 @@ export function createLangGraphInProcProvider<TTool = unknown>(
             },
             "graph principal lookup failed; run denied",
           );
+          if (firstRequired)
+            return refuseRequired(firstRequired, "authz_unavailable", "principal_lookup_failed");
           throw error;
         }
         if (!principalId) {
@@ -363,6 +495,12 @@ export function createLangGraphInProcProvider<TTool = unknown>(
             },
             "graph principal has no seed row; run denied",
           );
+          if (firstRequired)
+            return refuseRequired(
+              firstRequired,
+              deps.authority ? "policy_denied" : "authz_unavailable",
+              "principal_not_seeded",
+            );
           throw new Error("agent_principal_not_seeded");
         }
       }
@@ -383,7 +521,12 @@ export function createLangGraphInProcProvider<TTool = unknown>(
           }
           if (mcpToolIds.length > 0) {
             log.debug(
-              { runId, graphName, mcpServerIds, mcpToolCount: mcpToolIds.length },
+              {
+                runId,
+                graphName,
+                mcpServerIds,
+                mcpToolCount: mcpToolIds.length,
+              },
               "Resolved MCP tools for graph",
             );
           }
@@ -394,7 +537,8 @@ export function createLangGraphInProcProvider<TTool = unknown>(
       // denied (it is external_side_effect) until MCP server scopes merge into requiresById.
       const requiresById: Record<string, ToolRequires> = {};
       for (const [id, bound] of boundToolMap) {
-        if (bound.contract.requires) requiresById[id] = bound.contract.requires;
+        if (bound.contract.requires && qualifiedRequires(bound.contract.requires))
+          requiresById[id] = bound.contract.requires;
       }
       const guardScope = {
         runId,
@@ -445,13 +589,44 @@ export function createLangGraphInProcProvider<TTool = unknown>(
       }
 
       // DENIAL_IS_TERMINAL (1/2): the model is never offered a tool whose principal lock already fails.
-      const { offered, excluded } = await offeredToolIds(
-        Object.entries(runtimeTools).map(([id, rt]) => ({ id, effect: rt.spec.effect })),
+      const admission = await offeredToolIds(
+        Object.entries(runtimeTools).map(([id, rt]) => ({
+          id,
+          effect: rt.spec.effect,
+        })),
         requiresById,
         guardScope,
         guardBase,
       );
+      const offered = [...admission.offered];
+      const excluded = [...admission.excluded];
+      for (const [id, bound] of boundToolMap) {
+        if (bound.contract.requires !== undefined && !qualifiedRequires(bound.contract.requires)) {
+          const index = offered.indexOf(id);
+          if (index >= 0) offered.splice(index, 1);
+          if (!excluded.some((e) => e.tool === id))
+            excluded.push({
+              tool: id,
+              code: "policy_denied",
+              reason: "invalid_requires",
+            });
+        }
+      }
       const offeredSet = new Set(offered);
+      for (const id of entry.requiredToolIds ?? []) {
+        if (!catalogToolIds.includes(id) || !toolIds.includes(id))
+          return refuseRequired(id, "policy_denied", "required_tool_omitted");
+        if (!runtimeTools[id] || !boundToolMap.has(id))
+          return refuseRequired(id, "authz_unavailable", "required_tool_unavailable");
+        if (!offeredSet.has(id)) {
+          const refusal = excluded.find((e) => e.tool === id);
+          return refuseRequired(
+            id,
+            refusal?.code ?? "policy_denied",
+            refusal?.reason ?? "required_tool_withheld",
+          );
+        }
+      }
 
       // A claimed audience actor runs only when the shell can work: the node says its prerequisites are ready and the
       // guard offers the tool. Otherwise the run ends cleanly before its first model call: no sandbox call, no mint.
@@ -475,14 +650,16 @@ export function createLangGraphInProcProvider<TTool = unknown>(
         }
       }
 
-      if (entry.program && !deps.sourceContext) {
+      if ((entry.program || entry.sourceContextRequired) && !deps.sourceContext) {
         throw new Error("node_source_context_unavailable");
       }
 
       // A run with no interactive caller (a validated schedule tick, or one with no subject such as a webhook) whose
       // every write tool is withheld has nothing it may do: end it now, with no model call, instead of paying for a
       // "no permission" answer on every tick. An interactive run keeps the system note below and may answer once.
-      const writeTools = Object.entries(runtimeTools).filter(([, rt]) => rt.spec.effect !== "read_only");
+      const writeTools = Object.entries(runtimeTools).filter(
+        ([, rt]) => rt.spec.effect !== "read_only",
+      );
       const noInteractiveCaller = ctx?.unattended === true || !scope.subjectUserId;
       const endWithoutModel =
         noInteractiveCaller &&
@@ -516,15 +693,28 @@ export function createLangGraphInProcProvider<TTool = unknown>(
             once: true,
           });
       }
-      let terminal: TerminalDenial | null = null;
-      const onTerminalDenial = (denial: TerminalDenial) => {
+      let terminal: ProviderDenial | null = null;
+      const onTerminalDenial = (denial: ProviderDenial) => {
         if (terminal) return;
-        terminal = denial;
+        terminal = {
+          ...denial,
+          scope: denial.scope ?? requiresById[denial.tool]?.scope ?? null,
+        };
         runAbort.abort(new Error("agent_tool_denied"));
       };
       let modelCalls = 0;
-      let modelCallsAfterDenial = 0;
+      const modelCallsAfterDenial = 0;
 
+      // Recheck after every asynchronous guard lookup too: a queued call cannot start an effect after denial.
+      for (const [id, runtime] of Object.entries(runtimeTools)) {
+        runtimeTools[id] = {
+          ...runtime,
+          exec: (args, call, caps) => {
+            if (terminal) throw runAbort.signal.reason;
+            return runtime.exec(args, call, caps);
+          },
+        };
+      }
       // Recheck at exec time, before the guard and before any sandbox capability or token access. The conditions are
       // the ones that opened the shell at run start, so a later change in audience, readiness or subject ends the run.
       if (coding && shellId && codingActor !== undefined) {
@@ -563,11 +753,9 @@ export function createLangGraphInProcProvider<TTool = unknown>(
           };
         }
       }
-      const countedCompletionFn: typeof completionFn = (params) => {
+      const countedCompletionFn = createCompletionFn(req, modelCallMask, runAbort.signal, () => {
         modelCalls += 1;
-        if (terminal) modelCallsAfterDenial += 1;
-        return completionFn(params);
-      };
+      });
 
       // Tool execution function factory. The policy allowlist covers native and MCP tool ids.
       const createToolExecFn = (emit: (e: AiEvent) => void): ToolExecFn => {
@@ -579,13 +767,59 @@ export function createLangGraphInProcProvider<TTool = unknown>(
           runAs: (identity, fn) => scope.runAs({ ...identity, runId }, fn),
         });
         const source = createStaticToolSourceFromRecord(guarded);
-        const toolRunner = createToolRunner(source, emit, { policy, ctx: { runId } });
+        const toolRunner = createToolRunner(source, emit, {
+          policy,
+          ctx: { runId },
+          ...(deps.authorizeTool
+            ? {
+                authorizeTool: async (call) => {
+                  if (terminal) throw runAbort.signal.reason;
+                  let decision: Awaited<ReturnType<NonNullable<typeof deps.authorizeTool>>>;
+                  const authorize = deps.authorizeTool;
+                  if (!authorize) throw new Error("host_authority_missing");
+                  try {
+                    decision = await deps.scope.current().runAs(
+                      {
+                        principalId,
+                        subjectUserId: scope.subjectUserId,
+                        accountId: scope.accountId,
+                        runId,
+                      },
+                      () => authorize(call),
+                    );
+                  } catch {
+                    decision = {
+                      decision: "unavailable",
+                      code: "authz_unavailable",
+                    } as const;
+                  }
+                  if (terminal) throw runAbort.signal.reason;
+                  if (decision.decision !== "allow")
+                    onTerminalDenial({
+                      tool: call.toolId,
+                      code:
+                        decision.code === "authz_unavailable"
+                          ? "authz_unavailable"
+                          : "policy_denied",
+                      auditCode: decision.code,
+                      reason: "host_authority_refused",
+                    });
+                  return decision;
+                },
+              }
+            : {}),
+        });
 
         return async (name, args, toolCallId) => {
+          if (terminal) throw runAbort.signal.reason;
           const result =
             toolCallId !== undefined
-              ? await toolRunner.exec(name, args, { modelToolCallId: toolCallId })
+              ? await toolRunner.exec(name, args, {
+                  modelToolCallId: toolCallId,
+                })
               : await toolRunner.exec(name, args);
+          const refusal = productDenial(result, name);
+          if (refusal) onTerminalDenial(refusal);
           if (!result.ok) {
             // A secret tool's error text is scrubbed, but no text of it is logged: the code and receipt code suffice.
             const secretTool = secretToolIds.has(name);
@@ -637,8 +871,8 @@ export function createLangGraphInProcProvider<TTool = unknown>(
 
       // Resolve the node source first so a mission graph still fails closed when its hub context is missing.
       const resolvedSource =
-        entry.program && deps.sourceContext
-          ? await deps.sourceContext(Boolean(entry.program))
+        (entry.program || entry.sourceContextRequired) && deps.sourceContext
+          ? resolveSource(await deps.sourceContext(true))
           : undefined;
       if (endWithoutModel) {
         const code = excluded.every((e) => e.code === "authz_unavailable")
@@ -660,7 +894,7 @@ export function createLangGraphInProcProvider<TTool = unknown>(
         );
         return cleanEnd(denialMessage(code));
       }
-      const inner = (deps.createRunner ?? createInProcGraphRunner)({
+      const runnerOptions = {
         createGraph: entry.graphFactory,
         completionFn: countedCompletionFn,
         createToolExecFn,
@@ -674,10 +908,18 @@ export function createLangGraphInProcProvider<TTool = unknown>(
         interactive: !noInteractiveCaller,
         ...(resolvedSource !== undefined && { sourceContext: resolvedSource }),
         ...(req.responseFormat !== undefined && {
-          responseFormat: req.responseFormat as { prompt?: string; schema: unknown },
+          responseFormat: req.responseFormat as {
+            prompt?: string;
+            schema: unknown;
+          },
         }),
-        ...(entry.systemPrompt !== undefined && { systemPrompt: entry.systemPrompt }),
-      });
+        ...(entry.systemPrompt !== undefined && {
+          systemPrompt: entry.systemPrompt,
+        }),
+      };
+      const inner = deps.createRunner
+        ? deps.createRunner(runnerOptions)
+        : createInProcGraphRunner({ ...runnerOptions, hostCompletion: true });
       const runner = endDeniedRunCleanly(inner, {
         runId,
         graphName,
@@ -709,14 +951,14 @@ export function createLangGraphInProcProvider<TTool = unknown>(
       let inner: Awaited<ReturnType<typeof resolveMcpAndExecute>>;
       try {
         inner = await innerResult;
-      } catch {
-        yield { type: "error" as const, error: "internal" as AiExecutionErrorCode };
+      } catch (error) {
+        yield { type: "error" as const, error: setupCode(error) };
         yield { type: "done" as const };
         return;
       }
       for await (const event of inner.stream) {
         // CatalogEntry.report: echo the telemetry as one text delta just before `done`.
-        if (event.type === "done" && report) {
+        if (event.type === "done" && report && !(await inner.final).structuredOutput?.receipt) {
           const delta = graphReportDelta((await inner.final).structuredOutput);
           if (delta) yield { type: "text_delta" as const, delta };
         }
@@ -724,9 +966,14 @@ export function createLangGraphInProcProvider<TTool = unknown>(
       }
     })();
 
-    const final: Promise<GraphFinal> = innerResult.then(
+    const final: Promise<RemoteSourceFinal> = innerResult.then(
       (r) => mapToGraphFinal(r.final, runId, requestId, graphName),
-      () => ({ ok: false as const, runId, requestId, error: "internal" as const }),
+      (error: unknown) => ({
+        ok: false as const,
+        runId,
+        requestId,
+        error: setupCode(error),
+      }),
     );
 
     return { stream, final };
@@ -734,4 +981,3 @@ export function createLangGraphInProcProvider<TTool = unknown>(
 
   return { providerId: LANGGRAPH_INPROC_PROVIDER_ID, runGraph };
 }
-

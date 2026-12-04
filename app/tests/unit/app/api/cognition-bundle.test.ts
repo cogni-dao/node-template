@@ -3,8 +3,8 @@
 
 /**
  * Module: `@tests/unit/app/api/cognition-bundle`
- * Purpose: Unit tests for the cognition bundle markdown renderer.
- * Scope: Pure rendering only; route IO and hub reads are validated separately.
+ * Purpose: Unit tests for the cognition bundle renderer and the cognition route.
+ * Scope: Rendering plus the route through a fake hub port; no network.
  * Invariants: Session-start heading is human node identity first, deploy SHA as metadata.
  * Side-effects: none
  * Links: src/app/api/v1/cognition/_bundle.ts
@@ -23,11 +23,7 @@ import {
 	governingFixture,
 	GOVERNING_FIXTURE_DOMAIN,
 } from "../../../../../packages/knowledge-store/tests/fixtures/governing-index.js";
-import {
-	renderBundleMarkdown,
-	SESSION_BOOTSTRAP_INVARIANTS,
-	SESSION_WATCH_GATE,
-} from "@/app/api/v1/cognition/_bundle";
+import { renderBundleMarkdown } from "@/app/api/v1/cognition/_bundle";
 
 const baseInput = {
 	node: "4ff8eac1-4eba-4ed0-931b-b1fe4f64713d",
@@ -36,7 +32,6 @@ const baseInput = {
 	generatedAt: "2026-06-16T19:31:02.838Z",
 	origin: "https://test.cognidao.org",
 	buildSha: "f52036b33ffecdf5244662e673a0d6d174c50150",
-	toolingInvariants: ["Adopt one production work item."],
 	skillsIndex: [
 		{
 			id: "node-launch-handoff",
@@ -120,15 +115,7 @@ describe("renderBundleMarkdown", () => {
 		);
 	});
 
-	it("leads the invariants with grounding in node knowledge", () => {
-		expect(SESSION_BOOTSTRAP_INVARIANTS[0]).toMatch(/^GROUND\. Never act on intuition\./);
-		expect(SESSION_BOOTSTRAP_INVARIANTS[0]).toContain("node-template-architect");
-		expect(SESSION_BOOTSTRAP_INVARIANTS[0]).toContain("write or refine that guide first");
-		expect(SESSION_BOOTSTRAP_INVARIANTS[0]).toContain("goals, their KPIs");
-		expect(SESSION_BOOTSTRAP_INVARIANTS[1]).toContain("names the KPI it moves");
-	});
-
-	it("renders the current-node orientation entry IN FULL above the tooling invariants", () => {
+	it("renders the current-node orientation entry IN FULL above the goals", () => {
 		const fullOrientation = [
 			"**USE WHEN:** first read of every operator session.",
 			"",
@@ -154,65 +141,10 @@ describe("renderBundleMarkdown", () => {
 		expect(markdown).toContain("- Recall before write, refine over extend.");
 		// No second-recall footer: the bootstrap IS the orientation.
 		expect(markdown).not.toContain("for the full context");
-		// Map comes before the constitution.
+		// Map comes before the goals.
 		expect(markdown.indexOf("## Orientation — recall this first")).toBeLessThan(
-			markdown.indexOf("## Tooling invariants"),
+			markdown.indexOf("## Goals"),
 		);
-	});
-
-	// The bundle is served to every harness (Claude Code, Codex, OpenAI, plain
-	// shell) and auto-injected into a fresh session. So the "how to watch an async
-	// gate" contract must be (a) portable — one blocking shell command, no
-	// Claude-only Monitor/background primitive — and (b) XML-tagged so any model
-	// parses + recalls the exact command without prose parsing. Pin both here.
-	it("exposes a portable, XML-tagged watch-gate the render inlines", () => {
-		const g = SESSION_WATCH_GATE;
-		// Tag-structured: five parseable atoms, not a prose run-on.
-		expect(g).toContain("<watch-gate");
-		expect(g).toContain("</watch-gate>");
-		expect(g).toContain("<ci-green>");
-		expect(g).toContain("<flight-landed>");
-		expect(g).toContain("<deploy-landed>");
-		expect(g).toContain("<truth>");
-		// Portable, harness-neutral rule lives on the opening tag.
-		expect(g).toContain("ONE blocking command");
-		expect(g).toContain("no harness-specific monitor/background");
-		// (1) CI: exact one-liner + the --required trap.
-		expect(g).toContain("gh pr checks {PR} --watch --fail-fast");
-		expect(g).toContain("NOT --required");
-		// Verified against PR #2075: `static` IS a required check, so the reason to
-		// avoid --required is the gates it OMITS (e.g. build), not static. Don't let
-		// the stale "build/static live outside required" claim creep back.
-		expect(g).not.toMatch(/build\/static/);
-		// --watch blocks to a terminal state and never returns 8; exit 8 (pending)
-		// belongs only to the one-shot re-read. Guard against re-mislabeling it.
-		expect(g).toMatch(/one-shot 8=pending/);
-		// Poll must be bounded + fail loud — never an unbounded/​silent hang.
-		expect(g).toMatch(/[Bb]ound/);
-		expect(g).toContain("FAILED");
-		// Placeholders are brace-form so the ONLY angle brackets are real tags —
-		// an angle-bracket placeholder (<PR>) would collide with the tag grammar.
-		expect(g).not.toMatch(/<(PR|candidate|target|node)>/);
-		// (2)/(3) flight + deploy: /version.buildSha is the ground-truth verdict.
-		expect(g).toContain(".buildSha");
-		expect(g).toContain("only ground truth");
-		// Terse by contract: the whole block must stay short enough to recall.
-		expect(g.length).toBeLessThan(1000);
-		// The render actually inlines it under a discoverable header.
-		const markdown = renderBundleMarkdown(baseInput);
-		expect(markdown).toContain("## Watch an async gate — CI · flight · deploy");
-		expect(markdown).toContain(SESSION_WATCH_GATE);
-	});
-
-	it("keeps the CICD-sequence invariant free of the watch mechanics it delegates", () => {
-		const cicd = SESSION_BOOTSTRAP_INVARIANTS.find((line) =>
-			line.startsWith("Ship via PR"),
-		);
-		// The step order lives in the invariant; the *how to watch* lives in the
-		// <watch-gate> block. The invariant points at it, never duplicates the cmd.
-		expect(cicd).toBeDefined();
-		expect(cicd).not.toContain("--fail-fast");
-		expect(cicd).toContain("<watch-gate>");
 	});
 
 	it("prompts seeding an orientation entry when none exists", () => {
@@ -262,7 +194,7 @@ describe("Goals section — approved goals right after the orientation (story.51
 		expect(md).toContain("no approved goals");
 	});
 
-	it("renders a goal after the orientation and before the invariants", async () => {
+	it("renders a goal after the orientation and before the knowledge domains", async () => {
 		const md = renderBundleMarkdown({
 			...baseInput,
 			orientation: { id: "node-agent-orientation", content: "the map" },
@@ -283,7 +215,7 @@ describe("Goals section — approved goals right after the orientation (story.51
 		expect(md).not.toContain("no approved goals");
 		const at = (needle: string) => md.indexOf(needle);
 		expect(at("the map")).toBeLessThan(at("## Goals"));
-		expect(at("## Goals")).toBeLessThan(at("## Tooling invariants"));
+		expect(at("## Goals")).toBeLessThan(at("## Knowledge domains"));
 	});
 });
 
@@ -317,8 +249,6 @@ describe("static platform discovery beside node-owned cognition (task.5309)", ()
 		expect(markdown).toContain("COGNI_OPERATOR_NODE_API_KEY");
 		expect(markdown).toContain("COGNI_OPERATOR_API_KEY");
 		expect(markdown).toContain("COGNI_NODE_API_KEY");
-		expect(markdown).toContain("/api/v1/agent/me");
-		expect(markdown).toContain("node.flight");
 		expect(markdown).toContain("fresh-node");
 		expect(markdown).not.toContain("Basic ");
 	});
@@ -443,7 +373,6 @@ it("follows the served oversized same-cognition index beyond 1,000 newer rows wi
 			orientation,
 			goal.content,
 			"Node-owned mission",
-			...SESSION_BOOTSTRAP_INVARIANTS,
 		]) {
 			for (const served of [first, followed]) {
 				const start = served.markdown.indexOf(mandatory);
@@ -525,9 +454,49 @@ it("serves a degraded bundle visibly with no ETag and no-store, and a hubless bu
 	const hubless = await call();
 	expect(hubless.status).toBe(200);
 	expect(hubless.headers.get("etag")).toBeNull();
-	expect((await hubless.json()).markdown).toContain(
-		SESSION_BOOTSTRAP_INVARIANTS[0],
+	const markdown = (await hubless.json()).markdown;
+	for (const ruleText of [
+		"Never retry another key or host on 401/403.",
+		"Recall the hub, then seed one",
+		"Refine in place over adding new",
+		"Adopt over create.",
+		"<watch-gate",
+	])
+		expect(markdown).not.toContain(ruleText);
+});
+
+it("serves rule text only from the hub orientation: a sentinel orientation leaves no code-owned rule text (task.0225)", async () => {
+	const { GET } = await import("@/app/api/v1/cognition/route");
+	const handler = GET as unknown as (...args: unknown[]) => Promise<Response>;
+	composition.port = {
+		currentCommit: async () => "rev-sentinel",
+		listDomainsFull: async () => [],
+		listGoverningIndex: async () => [],
+		getKnowledge: async (id: string) =>
+			id === "fresh-node-agent-orientation"
+				? { id, content: "SENTINEL ORIENTATION ONLY" }
+				: null,
+		listActiveGoals: async () => [],
+	};
+	const response = await handler(
+		{ log: { info: vi.fn(), warn: vi.fn() } },
+		new Request("https://fresh-node.cognidao.org/api/v1/cognition"),
+		{ id: "own-agent" },
 	);
+	const body = await response.json();
+	expect(body.markdown).toContain("SENTINEL ORIENTATION ONLY");
+	expect(body.markdown).not.toContain("## Tooling invariants");
+	expect(body.markdown).not.toContain("<watch-gate");
+	for (const directive of [
+		"Never retry another key or host on 401/403.",
+		"Refine in place over adding new",
+		"Adopt over create.",
+	])
+		expect(body.markdown).not.toContain(directive);
+	expect(body.toolingInvariants).toEqual([]);
+	expect(body.recallProtocol).toContain("/api/v1/knowledge?domain=<domain>");
+	expect(body.recallProtocol).toContain("/contributions/{id}/diff");
+	expect(body.recallProtocol).not.toContain("Refine in place over writing new");
 });
 
 describe("cognition route budgets and revalidation (bug.0018)", () => {
