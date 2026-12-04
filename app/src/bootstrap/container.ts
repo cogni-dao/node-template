@@ -1291,7 +1291,9 @@ function createContainer(): Container {
 			return undefined;
 		}
 		const issued = siweIssued();
-		return new PrivyNodeAiSigner({
+		// A misconfigured key or address must never stop the app: log it and leave the signer off.
+		try {
+			return new PrivyNodeAiSigner({
 			client: privyNodeAiClient({
 				appId: env.PRIVY_APP_ID,
 				appSecret: env.PRIVY_APP_SECRET,
@@ -1308,7 +1310,14 @@ function createContainer(): Container {
 			forbiddenAddresses: operatorWalletConfig
 				? [operatorWalletConfig.address]
 				: [],
-		});
+			});
+		} catch (error) {
+			log.warn(
+				{ err: error instanceof Error ? error.message : String(error) },
+				"NODE_AI_WALLET_* misconfigured — node AI signer disabled",
+			);
+			return undefined;
+		}
 	})();
 
 	// ProviderFunding (OpenRouter/Coinbase top-up) was retired — OpenRouter 410'd

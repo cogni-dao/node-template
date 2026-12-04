@@ -14,7 +14,14 @@
  *   - NO_SELF_APPROVAL: the merge tool refuses an inbox the node AI opened; the sign tool refuses a statement with a line for the node AI.
  *   - ONE_SIGN_DATA_BODY: the sign tool builds the statement with `buildEpochSignData`, the sign-data route's body.
  *   - INBOX_TEXT_IS_UNTRUSTED: the tools act on ids only; nothing in an inbox's text can change what they do.
- *   - BOUNDED_READS: the queue reads at most 20 inboxes and 10 epochs.
+ *   - BOUNDED_READS: the queue reads at most 30 inboxes (20 after dropping the node AI's own, which cap at 10), one commit list per kept
+ *     inbox, and 10 epochs.
+ * v0 limits (recorded, not hidden):
+ *   - BLIND_MERGE_V0: the steward merges every inbox the queue lists and signs every epoch in review. It reads neither content nor diff.
+ *     An admin turning `knowledge:merge` or `epoch:sign` On accepts exactly that. A diff read and `expectedHeadCommit` are deferred.
+ *   - CUSTODY_BOUND: the wallet holds zero funds and is never a payee. A listed wallet is a full node admin, including
+ *     `steward-withdrawal` (destination pinned to the repo-spec steward wallet, amount capped). The app holds the wallet's authorization
+ *     key: a recorded exception whose exit is task.0240 (an isolated signer).
  * Side-effects: IO through the host (knowledge merge, attribution reads, Privy signature, finalize)
  * Links: https://node-template.cognidao.org/knowledge/node-ai-wallet, https://node-template.cognidao.org/knowledge/agent-run-authority
  * @internal
@@ -41,6 +48,8 @@ export const EPOCH_SIGN_NAME = "node__epoch_sign" as const;
 export const STEWARD_GRAPH_NAME = "steward" as const;
 
 const QUEUE_INBOX_LIMIT = 20;
+/** The contribution service's open-inbox cap per principal (`rateLimit.maxOpenPerPrincipal`). */
+const NODE_AI_OPEN_INBOX_CAP = 10;
 const QUEUE_EPOCH_LIMIT = 10;
 
 interface StewardLog {
@@ -80,7 +89,7 @@ const NODE_AI_PRINCIPAL_FOR_KNOWLEDGE = { id: NODE_AI_PRINCIPAL_USER_ID, kind: "
 const QueueInput = z.object({}).strict();
 const QueueOutput = z.object({
   inboxes: z.array(
-    z.object({ contributionId: z.string(), author: z.string(), title: z.string(), commitCount: z.number() })
+    z.object({ contributionId: z.string(), author: z.string(), title: z.string(), entryCount: z.number() })
   ),
   epochs: z.array(z.object({ epochId: z.string(), periodStart: z.string(), periodEnd: z.string() })),
 });
@@ -119,8 +128,9 @@ export const knowledgeMergeContract: ToolContract<typeof KNOWLEDGE_MERGE_NAME, M
     scope: "knowledge:merge",
     kind: "node",
     subject: "admin",
-    label: "Merge knowledge inboxes",
-    description: "Merge reviewed knowledge inboxes into this node's knowledge base as a node admin.",
+    label: "Merge every listed knowledge inbox",
+    description:
+      "The node AI merges every open knowledge inbox someone else opened into this node's knowledge base, as a node admin. It does not read the content or the diff first.",
   },
   inputSchema: MergeInput,
   outputSchema: MergeOutput,
@@ -152,8 +162,9 @@ export const epochSignContract: ToolContract<typeof EPOCH_SIGN_NAME, SignIn, Sig
     scope: "epoch:sign",
     kind: "node",
     subject: "admin",
-    label: "Sign epochs",
-    description: "Sign and finalize this node's epochs in review with the node AI's wallet, as a node admin.",
+    label: "Sign every epoch in review",
+    description:
+      "The node AI signs and finalizes every epoch in review with its own wallet, as a node admin. It does not read the allocations first, except to refuse one that pays itself.",
   },
   inputSchema: SignInput,
   outputSchema: SignOutput,
@@ -177,20 +188,28 @@ export function createStewardTools(
   const queue: ToolImplementation<Record<string, never>, QueueOut> = {
     execute: async () => {
       const h = await need();
-      const inboxes = h.contributions
+      // The self-filter runs before the limit: the node AI holds at most 10 open inboxes, so 30 rows always leave 20 others.
+      const others = h.contributions
         ? (
             await h.contributions.list({
               principal: NODE_AI_PRINCIPAL_FOR_KNOWLEDGE,
-              query: { state: "open", limit: QUEUE_INBOX_LIMIT },
+              query: { state: "open", limit: QUEUE_INBOX_LIMIT + NODE_AI_OPEN_INBOX_CAP },
             })
           )
             .filter((c) => c.principalId !== NODE_AI_PRINCIPAL_USER_ID)
-            .map((c) => ({
+            .slice(0, QUEUE_INBOX_LIMIT)
+        : [];
+      const contributions = h.contributions;
+      const inboxes = contributions
+        ? await Promise.all(
+            others.map(async (c) => ({
               contributionId: c.contributionId,
               author: c.principalId,
               title: c.message,
-              commitCount: c.commitCount,
+              // Entries changed across the inbox's commits (each commit records its edit count).
+              entryCount: (await contributions.listCommits(c.contributionId)).reduce((n, commit) => n + commit.editCount, 0),
             }))
+          )
         : [];
       const { epochs } = await h.attributionStore.listEpochsPage(
         h.nodeId,

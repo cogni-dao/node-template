@@ -25,6 +25,7 @@ vi.mock("@/bootstrap/epoch-sign-data", () => ({
 import {
   createStewardTools,
   EPOCH_SIGN_NAME,
+  STEWARD_QUEUE_NAME,
   epochSignContract,
   KNOWLEDGE_MERGE_NAME,
   knowledgeMergeContract,
@@ -129,6 +130,21 @@ function signable(claimantUserId: string) {
 }
 
 describe("tools", () => {
+  it("steward_queue drops the node AI's own inboxes before the limit, and reports each inbox's entry count", async () => {
+    const mine = Array.from({ length: 10 }, (_, i) => ({ contributionId: `mine-${i}`, principalId: NODE_AI_PRINCIPAL_USER_ID, message: "m", commitCount: 1 }));
+    const theirs = Array.from({ length: 25 }, (_, i) => ({ contributionId: `c-${i}`, principalId: OTHER_USER, message: `t${i}`, commitCount: 2 }));
+    const list = vi.fn(async ({ query }: { query: { limit: number } }) => [...mine, ...theirs].slice(0, query.limit));
+    const listCommits = vi.fn(async () => [{ editCount: 2 }, { editCount: 3 }]);
+    const { h } = host({
+      contributions: { list, listCommits } as unknown as StewardHost["contributions"],
+    });
+    const out = (await tool(h, STEWARD_QUEUE_NAME).execute({})) as { inboxes: Array<Record<string, unknown>> };
+    // Ten own inboxes first must not starve the queue: 20 others remain.
+    expect(out.inboxes).toHaveLength(20);
+    expect(out.inboxes.every((i) => i.author === OTHER_USER)).toBe(true);
+    expect(out.inboxes[0]).toEqual({ contributionId: "c-0", author: OTHER_USER, title: "t0", entryCount: 5 });
+  });
+
   it("knowledge_merge merges another principal's inbox as node-ai", async () => {
     const { h, merge } = host();
     expect(await tool(h, KNOWLEDGE_MERGE_NAME).execute({ contributionId: "contrib-1" })).toEqual({

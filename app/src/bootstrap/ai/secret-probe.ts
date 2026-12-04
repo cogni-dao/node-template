@@ -106,7 +106,7 @@ const WEB_SEARCH_PROBE_PROMPT = `You are a test harness. Call the web search too
  * declared, so this entry uses it without one.
  */
 export const NODE_LOCAL_CATALOG: LangGraphCatalog = {
-  /** The node AI's admin acts (task.0142): run by the repo-spec STEWARD charter. Its tools are declared in `@/node-extensions`. */
+  /** The node AI's admin acts (task.0142): run by the repo-spec STEWARD charter. Its tools are node-local (`NODE_LOCAL_TOOL_BUNDLE` above). */
   ...STEWARD_CATALOG,
   [SECRET_PROBE_GRAPH_NAME]: {
     displayName: "Secret probe",

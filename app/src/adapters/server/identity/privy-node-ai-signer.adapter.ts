@@ -46,9 +46,13 @@ export function privyNodeAiClient(cfg: {
 	forbiddenSigningKeys: readonly (string | undefined)[];
 }): PrivyNodeAiClient {
 	const key = cfg.signingKey.trim();
+	// Compare the key material, not its spelling: `wallet-auth:` is an optional prefix and whitespace is noise.
+	const material = (k: string) => k.trim().replace(/^wallet-auth:/, "").trim();
 	if (
-		!key ||
-		cfg.forbiddenSigningKeys.some((f) => f !== undefined && f.trim() === key)
+		!material(key) ||
+		cfg.forbiddenSigningKeys.some(
+			(f) => f !== undefined && material(f) === material(key),
+		)
 	) {
 		throw new Error(
 			"[NodeAiSigner] NOT_THE_OPERATOR_WALLET: the node AI wallet must use its own non-empty authorization key, not the operator's",

@@ -202,6 +202,16 @@ describe("node AI signer: never the operator wallet", () => {
 		expect(() =>
 			privyNodeAiClient({ ...base, signingKey: "wallet-auth:operator\n", forbiddenSigningKeys: ["wallet-auth:operator"] }),
 		).toThrow(/NOT_THE_OPERATOR_WALLET/);
+		// The same key with or without the optional `wallet-auth:` prefix is the same key.
+		expect(() =>
+			privyNodeAiClient({ ...base, signingKey: "operator-key", forbiddenSigningKeys: ["wallet-auth:operator-key"] }),
+		).toThrow(/NOT_THE_OPERATOR_WALLET/);
+		expect(() =>
+			privyNodeAiClient({ ...base, signingKey: "wallet-auth:operator-key", forbiddenSigningKeys: [" operator-key "] }),
+		).toThrow(/NOT_THE_OPERATOR_WALLET/);
+		expect(() => privyNodeAiClient({ ...base, signingKey: "wallet-auth:", forbiddenSigningKeys: [] })).toThrow(
+			/NOT_THE_OPERATOR_WALLET/,
+		);
 		expect(() => privyNodeAiClient({ ...base, signingKey: "  ", forbiddenSigningKeys: [] })).toThrow(
 			/NOT_THE_OPERATOR_WALLET/,
 		);

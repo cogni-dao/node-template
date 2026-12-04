@@ -4,7 +4,8 @@
 /**
  * Module: `@bootstrap/jobs/node-ai-wallet-bind.job`
  * Purpose: Wire the node AI wallet bind (task.0142) to the container: the signer, the identity binding service and its owner read.
- * Scope: One attempt; returns its outcome. No signer configured → `absent`, nothing written. Logs one `node_ai_wallet.bind` event.
+ * Scope: One attempt; returns its outcome. No signer configured → `absent`, nothing written. Logs one `node_ai_wallet.bind` event
+ *   (outcome `error` on a throw, which it rethrows so startup-reconcile retries).
  * Side-effects: IO (see `bootstrap/node-ai-wallet-bind.ts`)
  * Links: bootstrap/startup-reconcile.ts, bootstrap/node-ai-wallet-bind.ts
  * @internal
@@ -26,7 +27,9 @@ export async function runNodeAiWalletBindJob(): Promise<NodeAiWalletBindOutcome 
   const deps = resolveIdentityBindingDependencies();
   const identity = createIdentityBindingService(deps);
   const address = await signer.getAddress();
-  const outcome = await bindNodeAiWallet({
+  let outcome: NodeAiWalletBindOutcome;
+  try {
+    outcome = await bindNodeAiWallet({
     signer,
     principalUserId: NODE_AI_PRINCIPAL_USER_ID,
     issued: siweIssued(),
@@ -35,7 +38,15 @@ export async function runNodeAiWalletBindJob(): Promise<NodeAiWalletBindOutcome 
     walletOwner: async (key) =>
       (await deps.repository.transaction((tx) => tx.findWalletBinding(key)))?.userId ?? null,
     now: () => new Date(container.clock.now()),
-  });
+    });
+  } catch (error) {
+    // An outage (database, Privy): log the documented `error` outcome; startup-reconcile retries.
+    container.log.error(
+      { event: EVENT_NAMES.NODE_AI_WALLET_BIND, outcome: "error", address, err: error instanceof Error ? error.message : String(error) },
+      "node AI wallet bind failed",
+    );
+    throw error;
+  }
   const fields = { event: EVENT_NAMES.NODE_AI_WALLET_BIND, outcome, address };
   if (outcome === "created" || outcome === "already_bound") container.log.info(fields, "node AI wallet bound");
   else container.log.error(fields, "node AI wallet not bound");
