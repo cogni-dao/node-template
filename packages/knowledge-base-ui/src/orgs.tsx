@@ -78,9 +78,10 @@ export function clearOrgsCache(): void {
   notifyScope();
 }
 
-/** One person's reads and stored scope, forgotten when the session moves off them. */
-function forgetPerson(userId: string): void {
+/** One person's reads, forgotten when the session moves off them; their stored scope too only when `scope` (another person signed in), never on a session blip. */
+function forgetPerson(userId: string, scope: boolean): void {
   for (const key of [...shared.keys()]) if (key.startsWith(`${userId}\n`)) shared.delete(key);
+  if (!scope) return;
   try {
     window.localStorage.removeItem(scopeKey(userId));
   } catch {
@@ -276,14 +277,13 @@ export interface ActiveScope {
 /**
  * The active scope of the signed-in person (`userId`, the session's user id; `null` is Personal and asks nothing). A stored org that the list no longer carries (removed), that is suspended, or
  * that cannot be read is Personal IN MEMORY ONLY: the stored choice is never rewritten from what a list says, so a stale list in one tab never erases another tab's choice.
- * A stored org past the first page is checked with ONE read of its own page (`GET {endpoint}/{orgId}`), never by walking the pages; it is usable only when that view carries its billing account id
- * (an admin's does; a spender picks it from the menu).
+ * A stored org past the first page is checked with ONE read of its own page (`GET {endpoint}/{orgId}`), never by walking the pages; that view carries its billing account id for every role.
  */
 export function useActiveScope(endpoint: string, userId: string | null): ActiveScope {
   const stored = useSyncExternalStore(subscribeScope, () => readScope(userId), () => null);
   const mine = useMyOrgs(endpoint, userId);
   const listed = stored ? (mine.orgs.find((o) => o.orgUserId === stored) ?? null) : null;
-  const askView = stored !== null && listed === null && mine.ready && mine.next !== null && !mine.busy;
+  const askView = stored !== null && listed === null && mine.ready && mine.next !== null;
   const { state: view } = useGet<{ org?: { orgUserId: string; billingAccountId?: string; name: string; role: MyOrgRow["role"]; status: OrgStatus; balance: number } }>(
     askView ? `${endpoint}/${encodeURIComponent(stored)}` : null,
     MINE_STALE_MS,
@@ -294,10 +294,10 @@ export function useActiveScope(endpoint: string, userId: string | null): ActiveS
       ? { orgUserId: view.data.org.orgUserId, billingAccountId: view.data.org.billingAccountId, name: view.data.org.name, role: view.data.org.role, balance: view.data.org.balance, status: view.data.org.status }
       : null;
   const found = listed ?? viewed;
-  // The session moved off a person (sign-out, expiry, another person): their reads and stored scope go.
+  // The session moved off a person: their reads go; their stored scope goes only when another person signed in (sign-out clears it through `clearOrgsCache`).
   const last = useRef(userId);
   useEffect(() => {
-    if (last.current && last.current !== userId) forgetPerson(last.current);
+    if (last.current && last.current !== userId) forgetPerson(last.current, userId !== null);
     last.current = userId;
   }, [userId]);
   const select = useCallback((orgUserId: string | null) => (userId ? setActiveScope(userId, orgUserId) : undefined), [userId]);
@@ -438,7 +438,7 @@ export interface OrgAccountPageProps {
   readonly orgEndpoint: string;
   /** `/api/v1/orgs/{orgId}/spend` for this org (POST grants, DELETE removes). */
   readonly spendEndpoint: string;
-  /** Billing's top-up link for THIS org account, given its billing account id. Absent = no Fund action. Fund shows only for an `org:admin` viewer whose view carries `billingAccountId`. */
+  /** Billing's top-up link for THIS org account, given its billing account id. Absent = no Fund action. Fund shows only for an `org:admin` viewer. */
   readonly fundHref?: (billingAccountId: string) => string;
   readonly formatBalance?: (credits: number) => string;
   readonly className?: string;
