@@ -4,9 +4,9 @@
 /**
  * Module: `@app/api/v1/knowledge/domains/route`
  * Purpose: HTTP endpoints for the knowledge domain registry collection — GET list with entry counts and POST register a new domain. Item-scoped get/update/delete live in ./[domain]/route.ts.
- * Scope: GET list: signed-in human, or a bearer agent holding the knowledge:read role (sameDoor `knowledge.read`). POST register: signed-in human, or a bearer agent holding the knowledge:contribute role (sameDoor `knowledge.contribute`). Does not contain business logic; delegates to _handlers.ts and the container's KnowledgeStorePort.
+ * Scope: GET list: signed-in human, or any registered bearer agent (no role row; KNOWLEDGE_READ_OPEN). POST register: signed-in human, or a bearer agent holding the knowledge:contribute role (sameDoor `knowledge.contribute`). Does not contain business logic; delegates to _handlers.ts and the container's KnowledgeStorePort.
  * Invariants: VALIDATE_IO, AUTH_VIA_GETSESSIONUSER, DOMAIN_HTTP_REQUIRES_PRINCIPAL
- *   (list: knowledge.read door; register: knowledge.contribute door), DOMAIN_REGISTER_AUTOCOMMITS.
+ *   (list: any registered principal; register: knowledge.contribute door), DOMAIN_REGISTER_AUTOCOMMITS.
  * Side-effects: IO (HTTP response, Doltgres read/write via container port)
  * Links: https://node-template.cognidao.org/knowledge/knowledge-domain-management
  * @public
@@ -22,7 +22,6 @@ export const runtime = "nodejs";
 export const GET = wrapRouteHandlerWithLogging(
   {
     routeId: "knowledge.domains.list",
-    sameDoor: "knowledge.read",
     auth: { mode: "required", getSessionUser },
   },
   async (_ctx, request, sessionUser) => handleList(request, sessionUser)

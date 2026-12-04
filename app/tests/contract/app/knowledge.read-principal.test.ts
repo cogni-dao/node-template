@@ -3,14 +3,14 @@
 
 /**
  * Module: `@tests/contract/app/knowledge.read-principal`
- * Purpose: Lock in KNOWLEDGE_READ_NEEDS_GRANT — a bearer-token agent reads the
- *   knowledge plane (list, single entry, citation graph, domain registry) only
- *   with a live `knowledge:read` role row (task.0110); a signed-in human reads
- *   with no row. Without the row a bearer gets 403 `policy_denied`.
+ * Purpose: Lock in KNOWLEDGE_READ_OPEN (bug.0101) — any registered bearer agent reads the
+ *   knowledge plane (list, single entry, history, browse, index, citation graph, domain
+ *   registry) with no role row, as a signed-in human does. A hub a new agent cannot read
+ *   cannot teach it how to ask for anything.
  * Scope: Exercises the GET read routes and mutation failure receipts with an `Authorization: Bearer`
  *   header against a seeded fake store or a failing contribution service. The REAL `authorizeRoute` runs on a fake SQL tag.
- * Invariants: a bearer with the role reads 200; a bearer without it is 403 before any read; link-pulling
- *   (graph edges) is reachable by an agent that holds the role.
+ * Invariants: a bearer with no role row reads 200 on every read route; link-pulling (graph edges) is
+ *   reachable by any registered agent.
  * Side-effects: none (container + auth mocked, fake in-memory store)
  * Links: src/app/api/v1/knowledge, https://node-template.cognidao.org/knowledge/knowledge-write-contract
  * @internal
@@ -132,11 +132,11 @@ function fakeSql(): AgentAuthoritySql {
   return tag;
 }
 
-describe("knowledge read routes — KNOWLEDGE_READ_NEEDS_GRANT", () => {
+describe("knowledge read routes — KNOWLEDGE_READ_OPEN", () => {
   beforeEach(async () => {
     vi.clearAllMocks();
-    // clearAllMocks keeps the default session user (no `via`: the strict bearer branch).
-    grants.roles = new Set([`${TEST_SESSION_USER_1.id}|knowledge:read`]);
+    // clearAllMocks keeps the default session user (no `via`: the strict bearer branch). No role rows.
+    grants.roles = new Set();
     const noop = () => undefined;
     const quiet = { info: noop, warn: noop, error: noop, debug: noop };
     grants.authority = createAgentToolAuthority({
@@ -246,7 +246,7 @@ describe("knowledge read routes — KNOWLEDGE_READ_NEEDS_GRANT", () => {
   });
 });
 
-describe("knowledge read door — bearer without the role is 403, a human is 200", () => {
+describe("knowledge read door — a bearer with no role row reads, as a human does", () => {
   const reads = [
     { name: "list", appHandler: listHandler, url: "/api/v1/knowledge" },
     { name: "get", appHandler: entryHandler, url: "/api/v1/knowledge/entry-a", params: { id: "entry-a" } },
@@ -270,31 +270,18 @@ describe("knowledge read door — bearer without the role is 403, a human is 200
     });
   });
   for (const r of reads) {
-    it(`GET ${r.name}: a bearer with no knowledge:read row is 403 policy_denied`, async () => {
+    it(`GET ${r.name}: a bearer with no role row is 200`, async () => {
       await testApiHandler({
         appHandler: r.appHandler,
         ...(r.params ? { params: r.params } : {}),
         url: r.url,
         async test({ fetch }) {
           const res = await fetch({ method: "GET", headers: BEARER });
-          expect(res.status).toBe(403);
-          expect(await res.json()).toEqual({ error: "policy_denied", code: "policy_denied" });
+          expect(res.status).toBe(200);
         },
       });
     });
   }
-  it("a bearer holding another scope is still 403; once knowledge:read is turned on it is 200", async () => {
-    grants.roles.add(`${TEST_SESSION_USER_1.id}|knowledge:contribute`);
-    await testApiHandler({
-      appHandler: listHandler,
-      url: "/api/v1/knowledge",
-      async test({ fetch }) {
-        expect((await fetch({ method: "GET", headers: BEARER })).status).toBe(403);
-        grants.roles.add(`${TEST_SESSION_USER_1.id}|knowledge:read`);
-        expect((await fetch({ method: "GET", headers: BEARER })).status).toBe(200);
-      },
-    });
-  });
   it("a signed-in human session reads with no role row", async () => {
     vi.mocked(getSessionUser).mockResolvedValueOnce({ ...TEST_SESSION_USER_1, via: "session" });
     await testApiHandler({
