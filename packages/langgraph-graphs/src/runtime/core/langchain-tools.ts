@@ -22,7 +22,9 @@ import type { RunnableConfig } from "@langchain/core/runnables";
 import {
   DynamicStructuredTool,
   type StructuredToolInterface,
+  type ToolRunnableConfig,
 } from "@langchain/core/tools";
+import { z } from "zod";
 
 // Re-export canonical types for consumers (per TOOL_EXEC_TYPES_IN_AI_CORE)
 export type { ToolExecFn, ToolExecResult } from "@cogni/ai-core";
@@ -41,19 +43,31 @@ export type ExecResolver = (config?: RunnableConfig) => ToolExecFn;
  *
  * Per TOOL_CONFIG_PROPAGATION: func receives (args, runManager?, config?) from LangChain.
  */
-function createTool(toolConfig: {
+export function createToolRunnerTool(toolConfig: {
   name: string;
   description: string;
-  schema: ToolContract<string, unknown, unknown, unknown>["inputSchema"];
+  schema:
+    | ToolContract<string, unknown, unknown, unknown>["inputSchema"]
+    | z.ZodTypeAny;
   func: (
     args: unknown,
     runManager?: unknown,
-    config?: RunnableConfig
+    config?: ToolRunnableConfig,
   ) => Promise<string>;
 }): unknown {
   // biome-ignore lint/suspicious/noExplicitAny: TS2589 workaround - breaks deep generic instantiation
   const UntypedToolClass: any = DynamicStructuredTool;
-  return new UntypedToolClass(toolConfig);
+  const tool = new UntypedToolClass(toolConfig);
+  // Keep the real schema for model binding, but delegate raw invocation to the
+  // canonical runner. It authorizes/audits before validating the original input.
+  // A separate invocation wrapper preserves LangChain callbacks and ToolMessage
+  // formatting without mutating a shared schema during concurrent calls.
+  const invocation = new UntypedToolClass({
+    ...toolConfig,
+    schema: z.unknown(),
+  });
+  tool.call = invocation.call.bind(invocation);
+  return tool;
 }
 
 // ============================================================================
@@ -84,19 +98,19 @@ export interface MakeLangChainToolOptions {
  * @returns LangChain StructuredToolInterface
  */
 export function makeLangChainTool(
-  opts: MakeLangChainToolOptions
+  opts: MakeLangChainToolOptions,
 ): StructuredToolInterface {
   const { contract, execResolver } = opts;
   const toolName = contract.name;
 
-  const tool = createTool({
+  const tool = createToolRunnerTool({
     name: toolName,
     description: contract.description,
     schema: contract.inputSchema,
     func: async (
       args: unknown,
       _runManager?: unknown,
-      config?: RunnableConfig
+      config?: ToolRunnableConfig,
     ): Promise<string> => {
       // TOOLS_DENY_BY_DEFAULT: Check toolIds allowlist from configurable
       const configurable = config?.configurable as
@@ -124,7 +138,7 @@ export function makeLangChainTool(
       const exec = execResolver(config);
 
       // Tool is in allowlist — delegate to exec (ToolRunner handles full policy)
-      const result = await exec(toolName, args, undefined);
+      const result = await exec(toolName, args, config?.toolCall?.id);
 
       if (result.ok) {
         return JSON.stringify(result.value);
@@ -162,11 +176,11 @@ export interface MakeLangChainToolsOptions {
  * @returns Array of LangChain StructuredToolInterface
  */
 export function makeLangChainTools(
-  opts: MakeLangChainToolsOptions
+  opts: MakeLangChainToolsOptions,
 ): StructuredToolInterface[] {
   const { contracts, execResolver } = opts;
   return contracts.map((contract) =>
-    makeLangChainTool({ contract, execResolver })
+    makeLangChainTool({ contract, execResolver }),
   );
 }
 
@@ -194,7 +208,7 @@ export interface ToLangChainToolsCapturedOptions {
  * @returns Array of LangChain StructuredToolInterface
  */
 export function toLangChainToolsCaptured(
-  opts: ToLangChainToolsCapturedOptions
+  opts: ToLangChainToolsCapturedOptions,
 ): StructuredToolInterface[] {
   const { contracts, toolExecFn } = opts;
   return makeLangChainTools({

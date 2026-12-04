@@ -1,6 +1,9 @@
 import type { GuardDeps } from "@cogni/agent-grants";
+
 type ToolSourcePort = InProcProviderDeps["tools"];
+
 import { CORE_TOOL_BUNDLE } from "@cogni/ai-tools";
+import { LANGGRAPH_CATALOG } from "@cogni/langgraph-graphs";
 import {
   type AgentAuthorityPort,
   type CodingCallerPolicy,
@@ -16,7 +19,6 @@ import {
   resolveNodeSourceContext,
   type SourceContext,
 } from "@cogni/langgraph-graphs/inproc";
-import { LANGGRAPH_CATALOG } from "@cogni/langgraph-graphs";
 
 type NodeTool = { readonly type: "function"; readonly name: string };
 const completion: CompletionUnitPort<NodeTool> = {
@@ -39,11 +41,24 @@ const guardDeps: Omit<GuardDeps, "runAs"> = {
   },
   adminCheck: async () => "unavailable",
 };
-const authority: AgentAuthorityPort = { resolvePrincipal: async () => null, guardDeps };
-const coding: CodingCallerPolicy = { isCodingActor: () => false, prerequisitesReady: () => true };
+const authority: AgentAuthorityPort = {
+  resolvePrincipal: async () => null,
+  guardDeps,
+};
+const coding: CodingCallerPolicy = {
+  isCodingActor: () => false,
+  prerequisitesReady: () => true,
+};
 const log: ProviderLogger = console;
 const sourceContext = (required: boolean): Promise<SourceContext> =>
-  resolveNodeSourceContext(required, "node", undefined, undefined, undefined, undefined);
+  resolveNodeSourceContext(
+    required,
+    "node",
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+  );
 const persistence = (): Promise<Persistence> => Promise.resolve({});
 
 const deps: InProcProviderDeps<NodeTool> = {
@@ -62,5 +77,25 @@ const deps: InProcProviderDeps<NodeTool> = {
   traceId: () => undefined,
 };
 export const provider = createLangGraphInProcProvider(deps);
-export const routed = requiresInProcess(LANGGRAPH_CATALOG.cogni!, CORE_TOOL_BUNDLE);
+const cogni = LANGGRAPH_CATALOG.cogni;
+if (!cogni) throw new Error("missing baseline cogni");
+export const routed = requiresInProcess(cogni, CORE_TOOL_BUNDLE);
 export const events: Readonly<Record<string, string>> = INPROC_EVENTS;
+
+// The ordinary overload stays narrow, including an explicitly supplied ordinary loader.
+const ordinary = createLangGraphInProcProvider({ ...deps, sourceContext });
+type OrdinaryError = NonNullable<
+  Awaited<ReturnType<typeof ordinary.runGraph>["final"]>["error"]
+>;
+// @ts-expect-error host-only errors must not widen existing callers
+const forbiddenOrdinaryError: OrdinaryError = "provider_unfunded";
+void forbiddenOrdinaryError;
+const hostDeps: import("@cogni/langgraph-graphs/inproc").RemoteSourceDeps<NodeTool> =
+  {
+    ...deps,
+    sourceContext: async () => ({
+      kind: "source_context_failure",
+      code: "remote_unavailable",
+    }),
+  };
+export const hostProvider = createLangGraphInProcProvider(hostDeps);

@@ -20,8 +20,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   CogniCompletionAdapter,
   type CompletionFn,
-  runWithCogniExecContext,
-} from "../../src/runtime/cogni";
+} from "../../src/runtime/cogni/completion-adapter";
+import { runWithCogniExecContext } from "../../src/runtime/cogni/exec-context";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Test Helpers
@@ -75,6 +75,25 @@ function createTestRuntime(completionFn: CompletionFn) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe("CogniCompletionAdapter (model-via-configurable contract)", () => {
+  it("passes an optional per-call output cap through the completion boundary", async () => {
+    const seen: unknown[] = [];
+    const completionFn: CompletionFn = (params) => {
+      seen.push(params);
+      return {
+        stream: (async function* () {})(),
+        final: Promise.resolve({ ok: true, content: "ok" }),
+      };
+    };
+    const model = new CogniCompletionAdapter().bindRun("model");
+    await runWithCogniExecContext(createTestRuntime(completionFn), () =>
+      model.withMaxTokens(16384).invoke([new HumanMessage("gather")]),
+    );
+    await runWithCogniExecContext(createTestRuntime(completionFn), () =>
+      model.invoke([new HumanMessage("ordinary")]),
+    );
+    expect(seen[0]).toMatchObject({ maxTokens: 16384 });
+    expect(seen[1]).not.toHaveProperty("maxTokens");
+  });
   describe("T1: model from configurable", () => {
     it("reads model from config.configurable.model, not ALS", async () => {
       const { fn: completionFn, calls } = createSpyCompletionFn();
@@ -88,7 +107,7 @@ describe("CogniCompletionAdapter (model-via-configurable contract)", () => {
       await runWithCogniExecContext(runtime, () =>
         llm.invoke(messages, {
           configurable: { model: testModel },
-        })
+        }),
       );
 
       // Verify completionFn called exactly once
@@ -107,10 +126,10 @@ describe("CogniCompletionAdapter (model-via-configurable contract)", () => {
 
       // Invoke twice with different models
       await runWithCogniExecContext(runtime, () =>
-        llm.invoke(messages, { configurable: { model: "model-A" } })
+        llm.invoke(messages, { configurable: { model: "model-A" } }),
       );
       await runWithCogniExecContext(runtime, () =>
-        llm.invoke(messages, { configurable: { model: "model-B" } })
+        llm.invoke(messages, { configurable: { model: "model-B" } }),
       );
 
       expect(calls).toHaveLength(2);
@@ -130,8 +149,8 @@ describe("CogniCompletionAdapter (model-via-configurable contract)", () => {
       // Invoke without model in configurable
       await expect(
         runWithCogniExecContext(runtime, () =>
-          llm.invoke(messages, { configurable: {} })
-        )
+          llm.invoke(messages, { configurable: {} }),
+        ),
       ).rejects.toThrow("configurable.model is required");
 
       // Verify completionFn was NOT called
@@ -146,7 +165,7 @@ describe("CogniCompletionAdapter (model-via-configurable contract)", () => {
       const messages = [new HumanMessage("Hello")];
 
       await expect(
-        runWithCogniExecContext(runtime, () => llm.invoke(messages, {}))
+        runWithCogniExecContext(runtime, () => llm.invoke(messages, {})),
       ).rejects.toThrow("configurable.model is required");
 
       expect(calls).toHaveLength(0);
@@ -160,7 +179,7 @@ describe("CogniCompletionAdapter (model-via-configurable contract)", () => {
       const messages = [new HumanMessage("Hello")];
 
       await expect(
-        runWithCogniExecContext(runtime, () => llm.invoke(messages))
+        runWithCogniExecContext(runtime, () => llm.invoke(messages)),
       ).rejects.toThrow("configurable.model is required");
 
       expect(calls).toHaveLength(0);
@@ -173,7 +192,7 @@ describe("CogniCompletionAdapter (model-via-configurable contract)", () => {
       const messages = [new HumanMessage("Hello")];
 
       await expect(
-        llm.invoke(messages, { configurable: { model: "test-model" } })
+        llm.invoke(messages, { configurable: { model: "test-model" } }),
       ).rejects.toThrow("outside of runWithCogniExecContext");
     });
   });
