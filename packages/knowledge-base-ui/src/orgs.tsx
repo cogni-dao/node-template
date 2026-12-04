@@ -172,7 +172,8 @@ function useMyOrgs(endpoint: string, seek: string | null = null) {
     }
     setBusy(false);
   }, [endpoint, next, busy]);
-  const orgs = state.status === "ready" ? [...state.data.orgs, ...extra] : [];
+  // An answer without an org list is no list.
+  const orgs = state.status === "ready" && Array.isArray(state.data.orgs) ? [...state.data.orgs, ...extra] : [];
   const needsPage = orgs.length === 0 || (seek !== null && !orgs.some((o) => o.orgUserId === seek));
   useEffect(() => {
     if (state.status === "ready" && next && needsPage) void more();
