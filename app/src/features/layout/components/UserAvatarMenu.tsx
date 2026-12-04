@@ -29,7 +29,7 @@ import { useEffect, useState } from "react";
 import { useDisconnect } from "wagmi";
 import { Avatar, AvatarFallback } from "@/components/kit/data-display/Avatar";
 import { EthereumIcon } from "@/components/kit/data-display/ProviderIcons";
-import { creditsToUsd } from "@/features/payments/public";
+import { creditsToUsd } from "@cogni/node-core";
 
 /** Default avatar color when none is set */
 const DEFAULT_AVATAR_COLOR = "hsl(var(--primary))";

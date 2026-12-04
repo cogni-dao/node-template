@@ -616,8 +616,8 @@ export interface OrgAccountView {
   readonly status: OrgStatus;
   readonly suspendReason: string | null;
   readonly balance: number;
-  /** The org's billing account id in the SINGLE-ORG view: present only when the viewer is `org:admin` (the one role that may fund it). (The org LIST gives a spender the id too, by design: Bill to needs it.) */
-  readonly billingAccountId?: string;
+  /** The org's billing account id: every role holder bills to it (the org list carries it too). Funding it stays `org:admin` only, by role. */
+  readonly billingAccountId: string;
   /** Only an admin manages and reads the history. */
   readonly canManage: boolean;
   readonly adminLapsed: boolean;
@@ -696,7 +696,7 @@ export async function orgAccountView(
   if (!org) return null;
   const { role, adminLapsed } = await orgRoleOf(tx, input.owners, { userId: input.userId, org });
   if (!role) return null;
-  const base = { orgUserId: org.orgUserId, name: org.name, role, status: org.status, suspendReason: org.suspendReason, balance: await balanceOf(tx, org.billingAccountId), adminLapsed };
+  const base = { orgUserId: org.orgUserId, name: org.name, role, status: org.status, suspendReason: org.suspendReason, balance: await balanceOf(tx, org.billingAccountId), billingAccountId: org.billingAccountId, adminLapsed };
   if (role !== "admin") return { ...base, canManage: false, people: [], peopleNext: null, history: [], historyNext: null };
   // The people cursor is `<at as the database prints it>|<ord>` (keyset on (at, ord)); a malformed one is the first page.
   const [afterAt, afterOrd] = typeof input.peopleAfter === "string" && input.peopleAfter.includes("|") ? (input.peopleAfter.split("|", 2) as [string, string]) : [null, null];
@@ -753,7 +753,6 @@ export async function orgAccountView(
       : grantRows;
   return {
     ...base,
-    billingAccountId: org.billingAccountId,
     canManage: true,
     people,
     peopleNext: wantsPeople && grants.length > ORG_PEOPLE_PAGE ? `${String(grants[ORG_PEOPLE_PAGE - 1]?.cursor_at)}|${String(grants[ORG_PEOPLE_PAGE - 1]?.ord)}` : null,

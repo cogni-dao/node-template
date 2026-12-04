@@ -118,7 +118,7 @@ describe("org accounts (real Postgres, service role)", () => {
     });
   });
 
-  it("a spender's view of the org carries no billing account id (only an admin may fund, so only an admin is given it)", async () => {
+  it("a spender's view of the org carries its billing account id, as an admin's does (both bill to it; Fund stays admin-only by role)", async () => {
     await rolledBack(async (tx, sql) => {
       await applyStatement(sql, statement(), "connect");
       const org = (await orgByOrigin(sql, ORIGIN)) as NonNullable<Awaited<ReturnType<typeof orgByOrigin>>>;
@@ -128,8 +128,7 @@ describe("org accounts (real Postgres, service role)", () => {
       await claimHolds(sql, spender);
       const owners = { owners: async () => [admin] };
       const spends = await orgAccountView(sql, { owners, userId: spender, orgUserId: org.orgUserId });
-      expect(spends).toMatchObject({ role: "spend", canManage: false });
-      expect(spends && "billingAccountId" in spends).toBe(false);
+      expect(spends).toMatchObject({ role: "spend", canManage: false, billingAccountId: org.billingAccountId });
       expect((await orgAccountView(sql, { owners, userId: admin, orgUserId: org.orgUserId }))?.billingAccountId).toBe(org.billingAccountId);
     });
   });

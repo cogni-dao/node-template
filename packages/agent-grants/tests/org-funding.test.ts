@@ -159,13 +159,11 @@ describe("fundingRefusalHttp", () => {
 
 describe("the org view over HTTP", () => {
   const view = (extra: Record<string, unknown>) =>
-    ({ orgUserId: "o1", name: "org.example.com", role: "admin", status: "connected", suspendReason: null, balance: 1, canManage: true, adminLapsed: false, people: [], peopleNext: null, history: [], historyNext: null, ...extra }) as never;
+    ({ orgUserId: "o1", name: "org.example.com", role: "admin", status: "connected", suspendReason: null, balance: 1, billingAccountId: "acct-org", canManage: true, adminLapsed: false, people: [], peopleNext: null, history: [], historyNext: null, ...extra }) as never;
   const get = (org: never) => orgViewHttp({ onUnavailable: () => undefined }, { userId: "u1", orgUserId: "o1", authority: { orgView: async () => org } });
 
-  it("passes the billing account id through for an admin, and a spender's answer has none", async () => {
-    expect(await get(view({ billingAccountId: "acct-org" }))).toMatchObject({ status: 200, body: { org: { billingAccountId: "acct-org" } } });
-    const spender = await get(view({ role: "spend", canManage: false }));
-    expect(spender.status).toBe(200);
-    expect(JSON.stringify(spender.body)).not.toContain("billingAccountId");
+  it("passes the billing account id through for an admin and a spender alike (both bill to it)", async () => {
+    expect(await get(view({}))).toMatchObject({ status: 200, body: { org: { billingAccountId: "acct-org" } } });
+    expect(await get(view({ role: "spend", canManage: false }))).toMatchObject({ status: 200, body: { org: { billingAccountId: "acct-org" } } });
   });
 });

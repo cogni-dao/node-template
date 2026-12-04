@@ -150,6 +150,19 @@ describe("the active scope", () => {
     expect(storedScope("u2")).toBeNull();
   });
 
+  it("keeps the person's choice through a session blip (the session user goes to none, then back)", async () => {
+    fetchMock.mockResolvedValue(fake(200, { orgs: [org] }));
+    setActiveScope("u1", "o1");
+    const { rerender } = render(surfaces("u1"));
+    await flush();
+    rerender(surfaces(null));
+    await flush();
+    expect(storedScope()).toBe("o1");
+    rerender(surfaces("u1"));
+    await flush();
+    expect(screen.getByRole("link", { name: "toks5.example.com" })).toBeInTheDocument();
+  });
+
   it("is Personal, but keeps the choice, while the list cannot be read; a suspended org is Personal and cannot be picked", async () => {
     setActiveScope("u1", "o1");
     fetchMock.mockResolvedValue(fake(500, null));
@@ -179,13 +192,48 @@ describe("the active scope", () => {
       expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(["/api/v1/orgs", "/api/v1/orgs/o2"]);
     });
 
-    it("is Personal, keeping the choice, when its page carries no billing account id (a spender's does not) or cannot be read", async () => {
+    it("is Personal, keeping the choice, when its page cannot be read", async () => {
       setActiveScope("u1", "o2");
-      fetchMock.mockImplementation(answer({ org: { orgUserId: "o2", name: "second.example.com", role: "spend", status: "connected", balance: 300 } }));
+      fetchMock.mockImplementation(async (url: string) => (String(url) === "/api/v1/orgs/o2" ? fake(500, null) : fake(200, { orgs: [org], next: "https://b.example.com" })));
       render(surfaces());
       await flush();
       expect(screen.queryByRole("link")).not.toBeInTheDocument();
       expect(storedScope()).toBe("o2");
+    });
+
+    it("a spender who picks it after More pays from it in the chip too, not only in the menu", async () => {
+      const paging = async (url: string) => {
+        const u = String(url);
+        if (u === "/api/v1/orgs/o2") return fake(200, { org: { orgUserId: "o2", name: "second.example.com", role: "spend", status: "connected", balance: 300, billingAccountId: "acct-2" } });
+        if (u.includes("after=")) return fake(200, { orgs: [spendOrg], next: null });
+        return fake(200, { orgs: [org], next: "https://b.example.com" });
+      };
+      fetchMock.mockImplementation(paging);
+      render(surfaces());
+      await flush();
+      await userEvent.click(screen.getByRole("menuitem", { name: "More" }));
+      await flush();
+      await userEvent.click(screen.getByRole("menuitemradio", { name: /second\.example\.com/ }));
+      await flush();
+      expect(screen.getByRole("link", { name: "second.example.com" })).toBeInTheDocument();
+    });
+
+    it("stays checked while More reads the next page", async () => {
+      setActiveScope("u1", "o2");
+      let release: () => void = () => undefined;
+      fetchMock.mockImplementation(async (url: string) => {
+        const u = String(url);
+        if (u === "/api/v1/orgs/o2") return fake(200, { org: { orgUserId: "o2", name: "second.example.com", role: "spend", status: "connected", balance: 300, billingAccountId: "acct-2" } });
+        if (u.includes("after=")) return new Promise<Response>((done) => (release = () => done(fake(200, { orgs: [spendOrg], next: null }))));
+        return fake(200, { orgs: [org], next: "https://b.example.com" });
+      });
+      render(<YourOrgs endpoint="/api/v1/orgs" userId="u1" />);
+      await flush();
+      expect(screen.getByRole("menuitemradio", { name: "Personal" })).toHaveAttribute("aria-checked", "false");
+      await userEvent.click(screen.getByRole("menuitem", { name: "More" }));
+      await flush();
+      expect(screen.getByRole("menuitemradio", { name: "Personal" })).toHaveAttribute("aria-checked", "false");
+      await act(async () => release());
     });
   });
 });

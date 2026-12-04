@@ -61,8 +61,8 @@ export const orgViewOperation = {
       status,
       suspendReason: z.string().nullable(),
       balance: z.number(),
-      /** In the single-org view, present only for an `org:admin` viewer (the one role that may fund the org); the org list carries it for every role, for Bill to. */
-      billingAccountId: z.string().optional(),
+      /** Every role holder bills to it, as in the org list. Funding stays `org:admin` only, by role. */
+      billingAccountId: z.string(),
       canManage: z.boolean(),
       adminLapsed: z.boolean(),
       people: z.array(
