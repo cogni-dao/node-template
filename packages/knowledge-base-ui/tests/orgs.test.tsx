@@ -46,6 +46,13 @@ describe("the active scope", () => {
     expect(container).toBeEmptyDOMElement();
   });
 
+  it("shows nothing, and does not throw, when the answer carries no org list", async () => {
+    fetchMock.mockResolvedValue(fake(200, { threads: [] }));
+    const { container } = render(surfaces);
+    await flush();
+    expect(container).toBeEmptyDOMElement();
+  });
+
   it("lists Personal first, then each org as name, role badge and balance, with the check on Personal by default", async () => {
     fetchMock.mockResolvedValue(fake(200, { orgs: [org, spendOrg] }));
     render(surfaces);
