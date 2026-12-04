@@ -23,7 +23,7 @@ import type { ChatError } from "@cogni/node-contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import type { UIMessage } from "ai";
 import { useSearchParams } from "next/navigation";
-import { signOut } from "next-auth/react";
+import { signOut, useSession } from "next-auth/react";
 import {
   type ReactNode,
   useCallback,
@@ -31,7 +31,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { ActiveScopeChip, useActiveScope } from "@cogni/knowledge-base-ui/orgs";
+import { useActiveScope } from "@cogni/knowledge-base-ui/orgs";
 import { Button, ErrorAlert, Thread } from "@/components";
 import { BrainLoading } from "@/components/kit/feedback/BrainLoading";
 import { useChatSidebarStore } from "@/features/ai/chat/components/ChatSidebarContext";
@@ -43,6 +43,7 @@ import {
   ChatErrorBubble,
   DEFAULT_GRAPH_ID,
   getPreferredModelId,
+  OrgScopeChip,
   pickDefaultModel,
   setPreferredModelId,
   useDeleteThread,
@@ -86,7 +87,11 @@ export function ChatView(): ReactNode {
   );
   const [selectedGraph, setSelectedGraph] = useState(DEFAULT_GRAPH_ID);
   // Active scope (task.0181): the org being paid from, or none for Personal. Only an org scope sends `billTo`; the server's `resolveBillTo` decides.
-  const { org: scopeOrg } = useActiveScope("/api/v1/orgs");
+  const { data: session } = useSession();
+  const { org: scopeOrg } = useActiveScope(
+    "/api/v1/orgs",
+    session?.user?.id ?? null
+  );
   const billTo = scopeOrg?.billingAccountId ?? null;
   // The paying balance decides which models are open: the active org's, or the person's own in Personal.
   const effectiveBalance = scopeOrg ? scopeOrg.balance : balance;
@@ -332,9 +337,7 @@ export function ChatView(): ReactNode {
             />
           )}
           {/* A person with no credits of their own may still pay from an org they hold org:spend on: switching to one in the account menu reopens the models. The chip returns to Personal (renders nothing in Personal). */}
-          <div className="flex justify-center pt-3">
-            <ActiveScopeChip endpoint="/api/v1/orgs" href={(org) => `/orgs/${org.orgUserId}`} />
-          </div>
+          <OrgScopeChip className="mx-auto mt-3 flex w-fit" />
         </div>
       </div>
     );

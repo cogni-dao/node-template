@@ -101,6 +101,15 @@ vi.mock("@/components", () => ({
 vi.mock("next-auth/react", () => ({
   SessionProvider: (props: { children: React.ReactNode }) => props.children,
   signOut: vi.fn(),
+  useSession: () => ({ data: { user: { id: "u1" } } }),
+}));
+
+vi.mock("next/link", () => ({
+  default: (props: { href: string; className?: string; children: React.ReactNode }) => (
+    <a href={props.href} className={props.className}>
+      {props.children}
+    </a>
+  ),
 }));
 
 // Mock payments feature boundary - controls useCreditsSummary behavior per test
@@ -232,8 +241,10 @@ describe("ChatPage - Zero Credits Invariant", () => {
     // Own balance 0 and no free model, Personal scope: blocked, exactly as before, and no chip.
     await waitFor(() => expect(screen.getByTestId("error-code").textContent).toBe("NO_FREE_MODELS"));
     expect(screen.queryByRole("button", { name: "Back to Personal" })).toBeNull();
+    // Personal: the chip leaves no empty wrapper or padding behind.
+    expect(screen.getByTestId("error-alert").parentElement?.children).toHaveLength(1);
     expect(screen.queryByTestId("runtime-provider")).toBeNull();
-    await act(async () => setActiveScope("o1"));
+    await act(async () => setActiveScope("u1", "o1"));
     await waitFor(() => expect(screen.getByTestId("runtime-provider")).toBeInTheDocument());
     expect(screen.queryByTestId("error-alert")).toBeNull();
     expect(screen.getByTestId("composer-balance").textContent).toBe("5000");
@@ -245,7 +256,7 @@ describe("ChatPage - Zero Credits Invariant", () => {
     mockUseCreditsSummary.mockReturnValue({ data: { balanceCredits: 100, ledger: [] }, isLoading: false });
     queryClient.setQueryData(["ai-models"], createModelsWithFree());
     answerOrgs(orgsAnswer);
-    setActiveScope("removed-org");
+    setActiveScope("u1", "removed-org");
     render(
       <SessionProvider session={null}>
         <QueryClientProvider client={queryClient}>
@@ -259,10 +270,10 @@ describe("ChatPage - Zero Credits Invariant", () => {
     });
     expect(screen.getByTestId("provider-bill-to").textContent).toBe("");
     expect(screen.getByTestId("composer-balance").textContent).toBe("100");
-    await act(async () => setActiveScope("o1"));
+    await act(async () => setActiveScope("u1", "o1"));
     await waitFor(() => expect(screen.getByTestId("provider-bill-to").textContent).toBe("acct-org"));
     expect(screen.getByTestId("composer-balance").textContent).toBe("5000");
-    await act(async () => setActiveScope(null));
+    await act(async () => setActiveScope("u1", null));
     await waitFor(() => expect(screen.getByTestId("provider-bill-to").textContent).toBe(""));
     expect(screen.getByTestId("composer-balance").textContent).toBe("100");
   });

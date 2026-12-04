@@ -11,8 +11,8 @@
  * Invariants:
  *   - MINIMAL_TEXT: a row is a name, a badge, one number and one action; no subtitles, no sentences. A reason a person typed is the only free text shown.
  *   - NOTHING_FOR_NO_ROLE: `YourOrgs` and `ActiveScopeChip` render nothing while loading, on any failure and when the person has no org.
- *   - ONE_ACTIVE_SCOPE: Personal (the default) or one org, kept in localStorage per node origin. A stored org that is removed, suspended or unreadable is Personal. The server stays the authority: the chat
- *     sends the active org's billing account id as `billTo` and `resolveBillTo` decides.
+ *   - ONE_ACTIVE_SCOPE: Personal (the default) or one org, kept in localStorage per node origin and per signed-in person. A stored org that is removed, suspended or unreadable is Personal in memory
+ *     only (a list never rewrites storage). The server stays the authority: the chat sends the active org's billing account id as `billTo` and `resolveBillTo` decides.
  *   - ONE_CLICK_ONE_ACT: a click is one request; the row's button is disabled while it runs and the list is read again after.
  *   - NO_TOKEN_OR_ID_TEXT: the text carries names, wallets as short addresses, and the badge words only.
  * Side-effects: IO (fetch to the node's routes)
@@ -24,7 +24,7 @@
 
 import type { AdminOrgRow, MyOrgRow, OrgAccountView, OrgEventRow, OrgPersonRow } from "@cogni/agent-grants/org-accounts";
 import { Check, X } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { cn } from "./cn.js";
 import { Button } from "./ui/button.js";
@@ -55,44 +55,78 @@ const statusTone = (status: string) => (status === "suspended" || status === "un
 
 type Loaded<T> = { readonly status: "loading" } | { readonly status: "failed"; readonly code: number } | { readonly status: "ready"; readonly data: T };
 
-/** One GET shared by every component that asks for the same URL inside `staleMs`, so the account menu and the composer make ONE request per freshness window, not one per mount. */
+/**
+ * One GET shared by every component that asks for the same URL, for the same person, inside `staleMs`, so the account menu and the composer make ONE request per freshness window, not one
+ * per mount. The key carries the signed-in person: a different person on the same browser never reads the previous person's answer.
+ */
 const shared = new Map<string, { at: number; read: Promise<{ ok: boolean; status: number; body: unknown }> }>();
 
-/** Forget every shared read and the stored active scope (sign-out, or a test): both belong to the person who is leaving. */
+const SCOPE_PREFIX = "cogni.activeScope:";
+const scopeListeners = new Set<() => void>();
+const notifyScope = (): void => {
+  for (const listener of scopeListeners) listener();
+};
+
+/** Forget every shared read and every stored active scope (sign-out, or a test). */
 export function clearOrgsCache(): void {
   shared.clear();
-  setActiveScope(null);
+  try {
+    for (const key of Object.keys(window.localStorage)) if (key.startsWith(SCOPE_PREFIX)) window.localStorage.removeItem(key);
+  } catch {
+    /* storage is blocked: nothing was stored */
+  }
+  notifyScope();
 }
 
-function read(url: string, staleMs: number): Promise<{ ok: boolean; status: number; body: unknown }> {
-  const hit = staleMs > 0 ? shared.get(url) : undefined;
+/** One person's reads and stored scope, forgotten when the session moves off them. */
+function forgetPerson(userId: string): void {
+  for (const key of [...shared.keys()]) if (key.startsWith(`${userId}\n`)) shared.delete(key);
+  try {
+    window.localStorage.removeItem(scopeKey(userId));
+  } catch {
+    /* storage is blocked: nothing was stored */
+  }
+  notifyScope();
+}
+
+function read(url: string, staleMs: number, owner: string): Promise<{ ok: boolean; status: number; body: unknown }> {
+  const key = `${owner}\n${url}`;
+  const hit = staleMs > 0 ? shared.get(key) : undefined;
   if (hit && Date.now() - hit.at < staleMs) return hit.read;
   const pending = fetch(url, { credentials: "same-origin", cache: "no-store" }).then(async (res) => ({ ok: res.ok, status: res.status, body: res.ok ? ((await res.json()) as unknown) : null }));
   if (staleMs > 0) {
-    shared.set(url, { at: Date.now(), read: pending });
+    shared.set(key, { at: Date.now(), read: pending });
     // A failed read is never shared: the next mount asks again.
-    pending.then((r) => r.ok || shared.delete(url), () => shared.delete(url));
+    pending.then((r) => r.ok || shared.delete(key), () => shared.delete(key));
   }
   return pending;
 }
 
-/** One GET, read again on demand (`reload` always asks the server). With `staleMs`, a mount reuses a read that fresh. A non-2xx answer or a network failure is `failed` with the status (0 for the network). */
-function useGet<T>(url: string, staleMs = 0): { state: Loaded<T>; reload: () => Promise<void> } {
-  const [state, setState] = useState<Loaded<T>>({ status: "loading" });
+/**
+ * One GET, read again on demand (`reload` always asks the server). With `staleMs`, a mount reuses a read that fresh (per `owner`). A non-2xx answer or a network failure is `failed` with the status
+ * (0 for the network). A `null` url asks nothing and stays `loading`; a new url or owner drops the previous answer at once.
+ */
+function useGet<T>(url: string | null, staleMs = 0, owner = ""): { state: Loaded<T>; reload: () => Promise<void> } {
+  const key = url === null ? null : `${owner}\n${url}`;
+  // The answer is held WITH the key it answers: another url or person never sees it, not even for one render.
+  const [held, setHeld] = useState<{ key: string | null; state: Loaded<T> }>({ key: null, state: { status: "loading" } });
   const alive = useRef(true);
   const seq = useRef(0);
   const load = useCallback(
     async (freshFor: number) => {
+      if (url === null) return;
       const mine = ++seq.current;
+      const answered = (state: Loaded<T>) => {
+        if (alive.current && mine === seq.current) setHeld({ key: `${owner}\n${url}`, state });
+      };
       try {
-        const res = await read(url, freshFor);
-        if (!alive.current || mine !== seq.current) return;
-        setState(res.ok && res.body ? { status: "ready", data: res.body as T } : { status: "failed", code: res.status });
+        const res = await read(url, freshFor, owner);
+        answered(res.ok && res.body ? { status: "ready", data: res.body as T } : { status: "failed", code: res.status });
       } catch {
-        if (alive.current && mine === seq.current) setState({ status: "failed", code: 0 });
+        answered({ status: "failed", code: 0 });
       }
     },
-    [url]
+    [url, owner]
   );
   const reload = useCallback(() => load(0), [load]);
   useEffect(() => {
@@ -102,8 +136,10 @@ function useGet<T>(url: string, staleMs = 0): { state: Loaded<T>; reload: () => 
       alive.current = false;
     };
   }, [load, staleMs]);
-  return { state, reload };
+  return { state: held.key === key ? held.state : LOADING, reload };
 }
+
+const LOADING: Loaded<never> = { status: "loading" };
 
 /** One write. Resolves the status; never throws. */
 type OrgStatus = MyOrgRow["status"];
@@ -136,87 +172,92 @@ async function send(url: string, method: "POST" | "DELETE", body: unknown): Prom
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------
 
+interface Paged {
+  /** The read these pages belong to: pages of another read (another person, a refresh) are never mixed in. */
+  readonly src: unknown;
+  readonly extra: readonly MyOrgRow[];
+  readonly next: string | null;
+  /** A page could not be read: the list is only half-read. */
+  readonly broken: boolean;
+}
+
 /**
  * "My orgs", keyset-paged by origin: the first page is the shared read (the account menu and the composer make one request between them); `more` appends the next page. A first page with no org
- * but a cursor (candidates that held no role) keeps loading until it finds one or runs out, so the menu never hides orgs behind an empty first page. With `seek`, it also keeps loading until
- * that org is listed or the pages run out, so a stored scope on a later page is found before it is judged stale.
+ * but a cursor (candidates that held no role) keeps loading until it finds one or runs out, so the menu never hides orgs behind an empty first page. A person with no id asks nothing.
  */
-function useMyOrgs(endpoint: string, seek: string | null = null) {
-  const { state } = useGet<{ orgs: MyOrgRow[]; next?: string | null }>(endpoint, MINE_STALE_MS);
-  const [extra, setExtra] = useState<MyOrgRow[]>([]);
-  const [next, setNext] = useState<string | null>(null);
+function useMyOrgs(endpoint: string, userId: string | null) {
+  const { state } = useGet<{ orgs: MyOrgRow[]; next?: string | null }>(userId ? endpoint : null, MINE_STALE_MS, userId ?? "");
+  const [paged, setPaged] = useState<Paged>({ src: null, extra: [], next: null, broken: false });
   const [busy, setBusy] = useState(false);
-  // A page that could not be read leaves the list half-read: it is not `complete`.
-  const [broken, setBroken] = useState(false);
-  // The read the cursor and pages above belong to: until it is this read, `next` is not yet its cursor and the list is not `complete`.
-  const [synced, setSynced] = useState<unknown>(null);
-  useEffect(() => {
-    if (state.status !== "ready") return;
-    setExtra([]);
-    setBroken(false);
-    setNext(state.data.next ?? null);
-    setSynced(state);
-  }, [state]);
+  // An answer without an org list is no list.
+  const first = state.status === "ready" && Array.isArray(state.data.orgs) ? state : null;
+  const cur = useMemo<Paged | null>(
+    () => (first ? (paged.src === first ? paged : { src: first, extra: [], next: first.data.next ?? null, broken: false }) : null),
+    [first, paged]
+  );
+  const next = cur?.next ?? null;
   const more = useCallback(async () => {
-    if (!next || busy) return;
+    if (!first || !cur || !cur.next || busy) return;
     setBusy(true);
+    let result: Paged;
     try {
-      const res = await fetch(`${endpoint}?after=${encodeURIComponent(next)}`, { credentials: "same-origin", cache: "no-store" });
+      const res = await fetch(`${endpoint}?after=${encodeURIComponent(cur.next)}`, { credentials: "same-origin", cache: "no-store" });
       if (!res.ok) throw new Error("page");
       const page = (await res.json()) as { orgs: MyOrgRow[]; next?: string | null };
-      setExtra((current) => [...current, ...page.orgs]);
-      setNext(page.next ?? null);
+      result = { src: first, extra: [...cur.extra, ...page.orgs], next: page.next ?? null, broken: false };
     } catch {
-      setBroken(true);
-      setNext(null);
+      result = { ...cur, next: null, broken: true };
     }
+    setPaged(result);
     setBusy(false);
-  }, [endpoint, next, busy]);
-  // An answer without an org list is no list.
-  const orgs = state.status === "ready" && Array.isArray(state.data.orgs) ? [...state.data.orgs, ...extra] : [];
-  const needsPage = orgs.length === 0 || (seek !== null && !orgs.some((o) => o.orgUserId === seek));
+  }, [endpoint, first, cur, busy]);
+  const orgs = first && cur ? [...first.data.orgs, ...cur.extra] : [];
+  const empty = first !== null && orgs.length === 0;
   useEffect(() => {
-    if (state.status === "ready" && next && needsPage) void more();
-  }, [state.status, next, needsPage, more]);
-  return { ready: state.status === "ready", failed: state.status === "failed", complete: state.status === "ready" && synced === state && !next && !busy && !broken, orgs, next, busy, more };
+    if (empty && next) void more();
+  }, [empty, next, more]);
+  return { ready: first !== null, failed: state.status === "failed", orgs, next, busy, more };
 }
 
 /** The account menu and the composer share one read of "my orgs" for this long. */
 const MINE_STALE_MS = 30_000;
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------
-// The active scope: ONE per browser and node origin, Personal or one org. A client choice only: the chat sends the org's billing account id as `billTo` and the server (`resolveBillTo`) decides.
+// The active scope: ONE per person, browser and node origin: Personal or one org. A client choice only: the chat sends the org's billing account id as `billTo` and the server (`resolveBillTo`) decides.
 
-const scopeListeners = new Set<() => void>();
+/** One key per node origin and per person, so two nodes or two people on one browser never share a scope. */
+const scopeKey = (userId: string): string => `${SCOPE_PREFIX}${window.location.origin}:${userId}`;
 
-/** One key per node origin, so two nodes on one browser never share a scope. */
-const scopeKey = (): string => `cogni.activeScope:${window.location.origin}`;
-
-function readScope(): string | null {
+function readScope(userId: string | null): string | null {
+  if (!userId) return null;
   try {
-    return window.localStorage.getItem(scopeKey()) || null;
+    return window.localStorage.getItem(scopeKey(userId)) || null;
   } catch {
     return null;
   }
 }
 
-/** Switch the active scope: an org's `orgUserId`, or `null` for Personal. Every mounted scope view follows. */
-export function setActiveScope(orgUserId: string | null): void {
+/** Switch this person's active scope: an org's `orgUserId`, or `null` for Personal. Every mounted scope view follows. The only writer: a list or a read never changes what is stored. */
+export function setActiveScope(userId: string, orgUserId: string | null): void {
   try {
-    if (orgUserId) window.localStorage.setItem(scopeKey(), orgUserId);
-    else window.localStorage.removeItem(scopeKey());
+    if (orgUserId) window.localStorage.setItem(scopeKey(userId), orgUserId);
+    else window.localStorage.removeItem(scopeKey(userId));
   } catch {
     /* storage is blocked: the choice cannot persist, and the person stays in Personal */
   }
-  for (const listener of scopeListeners) listener();
+  notifyScope();
 }
 
 function subscribeScope(listener: () => void): () => void {
   scopeListeners.add(listener);
-  window.addEventListener("storage", listener);
+  const onStorage = (event: StorageEvent) => {
+    // Another tab's write to a scope key (or a full clear) is a change to read; any other key is not.
+    if (event.key === null || event.key.startsWith(SCOPE_PREFIX)) listener();
+  };
+  window.addEventListener("storage", onStorage);
   return () => {
     scopeListeners.delete(listener);
-    window.removeEventListener("storage", listener);
+    window.removeEventListener("storage", onStorage);
   };
 }
 
@@ -233,35 +274,60 @@ export interface ActiveScope {
 }
 
 /**
- * The active scope. A stored org that the list no longer carries (removed), that is suspended, or that cannot be read is Personal. A stored org the list does not carry at all is forgotten once
- * every page has been read, never on a failed or half-read list.
+ * The active scope of the signed-in person (`userId`, the session's user id; `null` is Personal and asks nothing). A stored org that the list no longer carries (removed), that is suspended, or
+ * that cannot be read is Personal IN MEMORY ONLY: the stored choice is never rewritten from what a list says, so a stale list in one tab never erases another tab's choice.
+ * A stored org past the first page is checked with ONE read of its own page (`GET {endpoint}/{orgId}`), never by walking the pages; it is usable only when that view carries its billing account id
+ * (an admin's does; a spender picks it from the menu).
  */
-export function useActiveScope(endpoint: string): ActiveScope {
-  const stored = useSyncExternalStore(subscribeScope, readScope, () => null);
-  const mine = useMyOrgs(endpoint, stored);
-  const found = stored ? (mine.orgs.find((o) => o.orgUserId === stored) ?? null) : null;
+export function useActiveScope(endpoint: string, userId: string | null): ActiveScope {
+  const stored = useSyncExternalStore(subscribeScope, () => readScope(userId), () => null);
+  const mine = useMyOrgs(endpoint, userId);
+  const listed = stored ? (mine.orgs.find((o) => o.orgUserId === stored) ?? null) : null;
+  const askView = stored !== null && listed === null && mine.ready && mine.next !== null && !mine.busy;
+  const { state: view } = useGet<{ org?: { orgUserId: string; billingAccountId?: string; name: string; role: MyOrgRow["role"]; status: OrgStatus; balance: number } }>(
+    askView ? `${endpoint}/${encodeURIComponent(stored)}` : null,
+    MINE_STALE_MS,
+    userId ?? ""
+  );
+  const viewed: MyOrgRow | null =
+    askView && view.status === "ready" && view.data.org?.orgUserId === stored && view.data.org.billingAccountId
+      ? { orgUserId: view.data.org.orgUserId, billingAccountId: view.data.org.billingAccountId, name: view.data.org.name, role: view.data.org.role, balance: view.data.org.balance, status: view.data.org.status }
+      : null;
+  const found = listed ?? viewed;
+  // The session moved off a person (sign-out, expiry, another person): their reads and stored scope go.
+  const last = useRef(userId);
   useEffect(() => {
-    if (stored && mine.complete && !found) setActiveScope(null);
-  }, [stored, mine.complete, found]);
-  return { org: found && found.status !== "suspended" ? found : null, orgs: mine.orgs, select: setActiveScope, next: mine.next, busy: mine.busy, more: mine.more };
+    if (last.current && last.current !== userId) forgetPerson(last.current);
+    last.current = userId;
+  }, [userId]);
+  const select = useCallback((orgUserId: string | null) => (userId ? setActiveScope(userId, orgUserId) : undefined), [userId]);
+  return { org: found && found.status !== "suspended" ? found : null, orgs: mine.orgs, select, next: mine.next, busy: mine.busy, more: mine.more };
 }
 
 const ROW_CLASS = "flex items-center justify-between gap-3 rounded px-2 py-1.5 text-sm hover:bg-accent";
 
 export interface ScopeRowProps {
-  /** This row is the active scope. */
-  readonly active: boolean;
+  /** A scope row: whether it is the active scope. Absent on an action row (More). */
+  readonly active?: boolean;
   /** A suspended org cannot be switched to. */
   readonly disabled?: boolean;
-  readonly onSelect: () => void;
+  /** The row was chosen. Call `event.preventDefault()` to keep a menu open. */
+  readonly onSelect: (event: { preventDefault: () => void }) => void;
   readonly className?: string;
   readonly children: ReactNode;
 }
 
-/** The default row: a radio-like menu item button. The account menu passes its own item wrapper, so keyboard focus and roving behave like Profile and Sign out. */
+/** The default row: a button that is a (radio) menu item. The account menu passes its own item wrapper, so keyboard focus and roving behave like Profile and Sign out. */
 function DefaultScopeRow({ active, disabled, onSelect, className, children }: ScopeRowProps) {
   return (
-    <button type="button" role="menuitemradio" aria-checked={active} disabled={disabled} onClick={onSelect} className={cn(className, "w-full text-left", disabled && "opacity-50")}>
+    <button
+      type="button"
+      role={active === undefined ? "menuitem" : "menuitemradio"}
+      {...(active === undefined ? {} : { "aria-checked": active })}
+      disabled={disabled}
+      onClick={onSelect}
+      className={cn(className, "w-full text-left", disabled && "opacity-50")}
+    >
       {children}
     </button>
   );
@@ -270,7 +336,9 @@ function DefaultScopeRow({ active, disabled, onSelect, className, children }: Sc
 export interface YourOrgsProps {
   /** `GET /api/v1/orgs`. */
   readonly endpoint: string;
-  /** The host's own menu item for a row (default: a button). It receives the row's classes in `className`. */
+  /** The signed-in person's user id (the session's). Their reads and stored scope are theirs alone. */
+  readonly userId: string | null;
+  /** The host's own menu item for a row, More included (default: a button). It receives the row's classes in `className`. */
   readonly Row?: (props: ScopeRowProps) => ReactNode;
   readonly formatBalance?: (credits: number) => string;
   readonly className?: string;
@@ -280,13 +348,13 @@ export interface YourOrgsProps {
  * Account menu, the scope switcher: Personal first, then each org as name · role badge · balance; a click switches the active scope and the active row shows a check.
  * Nothing at all while loading, on any failure and when the person holds no org.
  */
-export function YourOrgs({ endpoint, Row, formatBalance = defaultBalance, className }: YourOrgsProps) {
-  const scope = useActiveScope(endpoint);
+export function YourOrgs({ endpoint, userId, Row, formatBalance = defaultBalance, className }: YourOrgsProps) {
+  const scope = useActiveScope(endpoint, userId);
   if (scope.orgs.length === 0) return null;
   const Item = Row ?? DefaultScopeRow;
   const check = (active: boolean) => <Check aria-hidden className={cn("size-4 shrink-0", !active && "invisible")} />;
   return (
-    <div role="group" aria-label="Account" className={className}>
+    <div role="group" aria-label="Pay from" className={className}>
       <Item active={scope.org === null} onSelect={() => scope.select(null)} className={ROW_CLASS}>
         <span className="min-w-0 max-w-full truncate">Personal</span>
         {check(scope.org === null)}
@@ -306,9 +374,17 @@ export function YourOrgs({ endpoint, Row, formatBalance = defaultBalance, classN
         );
       })}
       {scope.next && (
-        <Button variant="ghost" size="sm" className="w-full" disabled={scope.busy} onClick={() => void scope.more()}>
+        <Item
+          disabled={scope.busy}
+          onSelect={(event) => {
+            // The menu stays open: More is not a choice of scope.
+            event.preventDefault();
+            void scope.more();
+          }}
+          className={cn(ROW_CLASS, "justify-center text-muted-foreground")}
+        >
           More
-        </Button>
+        </Item>
       )}
     </div>
   );
@@ -319,6 +395,8 @@ export function YourOrgs({ endpoint, Row, formatBalance = defaultBalance, classN
 export interface ActiveScopeChipProps {
   /** `GET /api/v1/orgs`. */
   readonly endpoint: string;
+  /** The signed-in person's user id (the session's). */
+  readonly userId: string | null;
   /** Where the org's page is. */
   readonly href: (org: MyOrgRow) => string;
   /** The node's link component (default `<a>`). */
@@ -335,18 +413,18 @@ function DefaultLink({ href, className, children }: { href: string; className?: 
   );
 }
 
-/** The composer's one chip while an org scope is active: the org's name (opens its page), its balance, and × back to Personal. Nothing in Personal. */
-export function ActiveScopeChip({ endpoint, href, LinkComponent, formatBalance = defaultBalance, className }: ActiveScopeChipProps) {
-  const { org, select } = useActiveScope(endpoint);
+/** The composer's one chip while an org scope is active: the org's name (opens its page), its balance, and × back to Personal (a 24px target). Nothing, and no space, in Personal. */
+export function ActiveScopeChip({ endpoint, userId, href, LinkComponent, formatBalance = defaultBalance, className }: ActiveScopeChipProps) {
+  const { org, select } = useActiveScope(endpoint, userId);
   if (!org) return null;
   const Link = LinkComponent ?? DefaultLink;
   return (
-    <span className={cn("inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full border border-border px-2 py-0.5 text-sm", className)}>
+    <span className={cn("inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full border border-border py-0.5 pr-0.5 pl-2 text-sm", className)}>
       <Link href={href(org)} className="min-w-0 truncate hover:underline">
         {org.name}
       </Link>
       <span className="shrink-0 tabular-nums text-muted-foreground">{formatBalance(org.balance)}</span>
-      <button type="button" aria-label="Back to Personal" className="shrink-0 rounded text-muted-foreground hover:text-foreground" onClick={() => select(null)}>
+      <button type="button" aria-label="Back to Personal" className="inline-flex size-6 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:text-foreground" onClick={() => select(null)}>
         <X aria-hidden className="size-3.5" />
       </button>
     </span>

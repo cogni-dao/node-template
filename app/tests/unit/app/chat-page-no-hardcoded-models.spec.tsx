@@ -86,6 +86,15 @@ vi.mock("@/components", () => ({
 vi.mock("next-auth/react", () => ({
   SessionProvider: (props: { children: React.ReactNode }) => props.children,
   signOut: vi.fn(),
+  useSession: () => ({ data: { user: { id: "u1" } } }),
+}));
+
+vi.mock("next/link", () => ({
+  default: (props: { href: string; className?: string; children: React.ReactNode }) => (
+    <a href={props.href} className={props.className}>
+      {props.children}
+    </a>
+  ),
 }));
 
 // Mock payments feature boundary - controls useCreditsSummary behavior per test
