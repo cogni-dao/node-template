@@ -329,8 +329,8 @@ describe("the org account page", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
-  it("shows a spender only the summary: no Fund and no billing account id, never the people or the history", async () => {
-    fetchMock.mockResolvedValue(fake(200, view({ role: "spend", billingAccountId: undefined, canManage: false, people: [], history: [] })));
+  it("shows a spender only the summary: no Fund even though the view carries the billing account id, never the people or the history", async () => {
+    fetchMock.mockResolvedValue(fake(200, view({ role: "spend", canManage: false, people: [], history: [] })));
     const { container } = render(<OrgAccountPage orgEndpoint="/api/v1/orgs/o1" spendEndpoint="/api/v1/orgs/o1/spend" fundHref={(id) => `/credits?billingAccountId=${id}`} />);
     await flush();
     expect(screen.queryByRole("link", { name: "Fund" })).not.toBeInTheDocument();
