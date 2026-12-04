@@ -7,7 +7,7 @@
  * Scope: Operator-side wiring only. Does not contain business logic, validation, or storage I/O — those live in the port/adapter.
  * Invariants: VALIDATE_IO, AUTH_VIA_GETSESSIONUSER, DOMAIN_LIST_REQUIRES_PRINCIPAL
  *   (any authenticated principal — session human or bearer agent — may list
- *   domains, mirroring KNOWLEDGE_READ_NEEDS_GRANT on /knowledge),
+ *   domains, mirroring KNOWLEDGE_READ_OPEN on /knowledge),
  *   DOMAIN_REGISTER_NEEDS_CONTRIBUTE (federation: external bearer agents holding knowledge:contribute may
  *   register a domain on-demand so that downstream writes — knowledge
  *   contributions, EDO hypothesize/decide/record-outcome — can proceed against
@@ -58,8 +58,8 @@ export async function handleList(
 ): Promise<NextResponse> {
   if (!sessionUser)
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
-  // The route's knowledge.read door already ran: a human, or a bearer with the knowledge:read role.
-  // (KNOWLEDGE_READ_NEEDS_GRANT, as on /knowledge.)
+  // The route already checked the caller: a signed-in human or any registered bearer agent.
+  // (KNOWLEDGE_READ_OPEN, as on /knowledge.)
   const p = port();
   if (!p)
     return NextResponse.json(
