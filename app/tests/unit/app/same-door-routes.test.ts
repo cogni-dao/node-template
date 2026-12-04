@@ -35,9 +35,13 @@ const DECLARED: Record<string, { routes: readonly string[] }> = {
   ...SAME_DOOR_ROUTES,
   ...ROUTE_ONLY_CAPABILITIES,
 };
+// KNOWLEDGE_READ_OPEN (bug.0101): node-template answers every knowledge read to any registered agent, so its routes run no
+// door. The package keeps the `knowledge.read` capability: other nodes still gate on it, and service enrollment asks for its scope.
+const OPEN_HERE = new Set(["knowledge.read"]);
 
 describe("same-door routes", () => {
   for (const [tool, entry] of Object.entries(DECLARED)) {
+    if (OPEN_HERE.has(tool)) continue;
     for (const routeId of entry.routes) {
       it(`${routeId} declares sameDoor: ${tool}`, () => {
         const declared = sources.some((s) =>
@@ -47,6 +51,14 @@ describe("same-door routes", () => {
       });
     }
   }
+
+  for (const tool of OPEN_HERE)
+    for (const routeId of DECLARED[tool]?.routes ?? [])
+      it(`${routeId} runs no door here (KNOWLEDGE_READ_OPEN)`, () => {
+        const chunk = sources.map((s) => s.split(`routeId: "${routeId}"`)[1]?.slice(0, 200)).find((c) => c !== undefined);
+        expect(chunk, routeId).toBeDefined();
+        expect(chunk?.split("auth:")[0], routeId).not.toMatch(/sameDoor:/);
+      });
 
   it("no route declares sameDoor for a tool the map does not list", () => {
     const declared = sources.flatMap((s) => [...s.matchAll(/sameDoor:\s*"([^"]+)"/g)].map((m) => m[1]));
