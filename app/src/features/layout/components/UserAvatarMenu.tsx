@@ -47,7 +47,7 @@ function ScopeMenuRow({ active, disabled, onSelect, children }: ScopeRowProps): 
     <DropdownMenuPrimitive.Item
       role="menuitemradio"
       aria-checked={active}
-      disabled={disabled}
+      {...(disabled ? { disabled: true } : {})}
       onSelect={onSelect}
       className={cn(MENU_ITEM_CLASSES, "h-auto min-w-0 flex-wrap justify-between py-1.5")}
     >
