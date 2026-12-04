@@ -12,9 +12,9 @@
  *     recall path) — discovery metadata only, never entry bodies or excerpts.
  *     Full content stays behind the authed read routes
  *     (KNOWLEDGE_READ_REQUIRES_PRINCIPAL).
- *   - IRREDUCIBLE_INVARIANTS_ALWAYS_PRESENT: `toolingInvariants` + `markdown`
- *     render even when the hub is empty or unreachable, so a session always
- *     bootstraps.
+ *   - NO_COGNITION_IN_CODE: `toolingInvariants` holds rule text a node has not
+ *     yet moved to its orientation; `[]` once moved (cognition-rule-text-retirement).
+ *     The schema keeps the field.
  * Side-effects: none
  * Links: https://node-template.cognidao.org/knowledge/knowledge-write-contract
  * @internal
@@ -61,7 +61,7 @@ export const CognitionBundleResponseSchema = z.object({
 	version: z.literal("v1"),
 	buildSha: z.string(),
 	generatedAt: z.string(),
-	/** Irreducible session contract — code-owned, survives an empty/down hub. */
+	/** Rule text a node has not yet moved to its orientation; `[]` once moved. The schema keeps the field. */
 	toolingInvariants: z.array(z.string()),
 	/** Compatibility projection of governing rows; title carries the useWhen trigger. */
 	skillsIndex: z.array(CognitionSkillPointerSchema),

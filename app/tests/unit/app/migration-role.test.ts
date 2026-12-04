@@ -22,9 +22,14 @@ const code = (text: string) => text.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
 
 describe("migrator role equals runtime role (migration 0041 grants to CURRENT_USER)", () => {
   it("the migrator connects with DATABASE_URL and never the service URL", () => {
-    const migrate = code(read("scripts/db/migrate.mjs"));
-    expect(migrate).toContain("process.env.DATABASE_URL");
-    expect(migrate).not.toContain("DATABASE_SERVICE_URL");
+    // story.5036: scripts/db/migrate.mjs is a shim; the shared package reads the environment.
+    expect(code(read("scripts/db/migrate.mjs"))).toContain(
+      'import "@cogni-dao/node-migrator/cli"'
+    );
+    const cli = code(read("packages/node-migrator/src/cli-main.ts"));
+    expect(cli).toContain("env.DATABASE_URL");
+    expect(cli).toContain("process.env");
+    expect(cli).not.toContain("DATABASE_SERVICE_URL");
   });
 
   it("the app's RLS-subject client uses that same DATABASE_URL, and the service client is the other URL", () => {

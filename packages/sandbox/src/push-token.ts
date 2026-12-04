@@ -13,6 +13,7 @@
  *   - CACHE_UNTIL_NEAR_EXPIRY: one mint serves every call until 20 minutes before expiry, longer than any call (15 min).
  *   - BACK_OFF_ON_FAILURE: after a failed mint, calls skip minting for 60 seconds and keep any unexpired cached token.
  *   - TOKEN_NEVER_REPORTED: `onWarn` carries the adapter and error code only.
+ *   - REPO_FROM_OPERATOR: GH_REPO is the owner/repo the operator minted for, cached with the token; never guessed.
  *   - EVENT_NAMES_HERE: the node's event registry repeats `SANDBOX_PUSH_TOKEN_EVENT` as this value; a parity test pins it.
  * Side-effects: IO (HTTPS to the operator)
  * Links: https://node-template.cognidao.org/knowledge/node-ai-push-token
@@ -29,7 +30,8 @@ const MINT_TIMEOUT_MS = 15_000;
 
 export type SandboxCallEnv = Readonly<Record<string, string>>;
 type CallEnv = SandboxCallEnv;
-type Minted = { token: string; expiresAt: string };
+type Minted = { token: string; expiresAt: string; repo?: string };
+const REPO = /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/;
 /** One mint attempt: a token, or the error code to log. */
 type Mint = () => Promise<Minted | { errorCode: string }>;
 
@@ -45,12 +47,12 @@ export interface SandboxPushTokenConfig {
   readonly now?: () => number;
 }
 
-/** Returns the per-call env provider for the sandbox: `{ GH_TOKEN }` when a token is available, else `{}`. */
+/** Returns the per-call env provider for the sandbox: `{ GH_TOKEN, GH_REPO }` when a token is available, else `{}`. */
 export function createSandboxPushTokenEnv(config: SandboxPushTokenConfig): () => Promise<CallEnv> {
   const fetchImpl = config.fetch ?? fetch;
   const now = config.now ?? Date.now;
   const adapter = selectAdapter(config, fetchImpl);
-  let cached: { token: string; expiresAtMs: number } | null = null;
+  let cached: { env: CallEnv; expiresAtMs: number } | null = null;
   let inFlight: Promise<CallEnv> | null = null;
   let failedAtMs = Number.NEGATIVE_INFINITY;
   let warnedUnset = false;
@@ -61,7 +63,7 @@ export function createSandboxPushTokenEnv(config: SandboxPushTokenConfig): () =>
     return stillValid();
   };
   // A failed refresh keeps handing out the cached token while it has not expired.
-  const stillValid = (): CallEnv => (cached && cached.expiresAtMs > now() ? { GH_TOKEN: cached.token } : {});
+  const stillValid = (): CallEnv => (cached && cached.expiresAtMs > now() ? cached.env : {});
 
   const refresh = async (): Promise<CallEnv> => {
     if (!adapter) {
@@ -74,8 +76,9 @@ export function createSandboxPushTokenEnv(config: SandboxPushTokenConfig): () =>
       if ("errorCode" in result) return warn(result.errorCode);
       const expiresAtMs = Date.parse(result.expiresAt);
       if (!Number.isFinite(expiresAtMs)) return warn("bad_expiry");
-      cached = { token: result.token, expiresAtMs };
-      return { GH_TOKEN: result.token };
+      const env: CallEnv = result.repo ? { GH_TOKEN: result.token, GH_REPO: result.repo } : { GH_TOKEN: result.token };
+      cached = { env, expiresAtMs };
+      return env;
     } catch {
       return warn("mint_failed");
     }
@@ -83,7 +86,7 @@ export function createSandboxPushTokenEnv(config: SandboxPushTokenConfig): () =>
 
   return async () => {
     if (cached && cached.expiresAtMs - now() > REFRESH_BEFORE_MS) {
-      return { GH_TOKEN: cached.token };
+      return cached.env;
     }
     if (now() - failedAtMs < FAILURE_BACKOFF_MS) return stillValid();
     inFlight ??= refresh().finally(() => {
@@ -113,10 +116,15 @@ function operatorMint(operatorUrl: string, apiKey: string, nodeSlug: string, fet
       body: JSON.stringify({ nodeId: nodeSlug }),
       signal: AbortSignal.timeout(MINT_TIMEOUT_MS),
     });
-    const body = (await res.json().catch(() => ({}))) as Partial<Minted> & { errorCode?: string };
+    const body = (await res.json().catch(() => ({}))) as Partial<Minted> & {
+      errorCode?: string;
+      owner?: string;
+      repo?: string;
+    };
     if (!res.ok || !body.token || !body.expiresAt) {
       return { errorCode: body.errorCode ?? `operator_${res.status}` };
     }
-    return { token: body.token, expiresAt: body.expiresAt };
+    const repo = body.owner && body.repo ? `${body.owner}/${body.repo}` : "";
+    return { token: body.token, expiresAt: body.expiresAt, ...(REPO.test(repo) ? { repo } : {}) };
   };
 }

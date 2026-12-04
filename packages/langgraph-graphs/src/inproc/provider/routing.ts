@@ -15,6 +15,8 @@
 import type { CatalogBoundTool } from "@cogni/ai-tools";
 
 interface RoutableEntry {
+  readonly sourceContextRequired?: true;
+  readonly requiredToolIds?: readonly string[];
   readonly program?: string | undefined;
   readonly principal?: string | undefined;
   readonly mcpServerIds?: readonly string[] | undefined;
@@ -25,7 +27,13 @@ export function requiresInProcess(
   entry: RoutableEntry,
   toolBundle: readonly CatalogBoundTool[],
 ): boolean {
-  if (entry.program !== undefined || entry.principal !== undefined) return true;
+  if (
+    entry.program !== undefined ||
+    entry.principal !== undefined ||
+    entry.sourceContextRequired ||
+    entry.requiredToolIds?.length
+  )
+    return true;
   if ((entry.mcpServerIds ?? []).length > 0) return true;
   return entry.toolIds.some((id) => {
     const bound = toolBundle.find((tool) => tool.contract.name === id);
