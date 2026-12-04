@@ -55,9 +55,9 @@ describe("same-door routes", () => {
   for (const tool of OPEN_HERE)
     for (const routeId of DECLARED[tool]?.routes ?? [])
       it(`${routeId} runs no door here (KNOWLEDGE_READ_OPEN)`, () => {
-        const chunk = sources.map((s) => s.split(`routeId: "${routeId}"`)[1]?.slice(0, 200)).find((c) => c !== undefined);
-        expect(chunk, routeId).toBeDefined();
-        expect(chunk?.split("auth:")[0], routeId).not.toMatch(/sameDoor:/);
+        const source = sources.find((s) => s.includes(`routeId: "${routeId}"`));
+        expect(source, routeId).toBeDefined();
+        expect(source, routeId).not.toContain(`sameDoor: "${tool}"`);
       });
 
   it("no route declares sameDoor for a tool the map does not list", () => {
