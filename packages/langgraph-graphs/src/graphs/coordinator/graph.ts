@@ -1,4 +1,4 @@
-import { ACCOUNT_CREDITS_READ_NAME, SANDBOX_SHELL_NAME, SCHEDULE_LIST_NAME, SCHEDULE_MANAGE_NAME } from "@cogni/ai-tools";
+import { ACCOUNT_CREDITS_READ_NAME, SANDBOX_SHELL_NAME, SCHEDULE_LIST_NAME, SCHEDULE_MANAGE_NAME, WEB_SEARCH_NAME } from "@cogni/ai-tools";
 import { cogniProfile, createCogniProgram } from "../cogni/graph";
 import { COGNI_TOOL_IDS } from "../cogni/tools";
 import type { CompiledAgentGraph, CreateReactAgentGraphOptions } from "../types";
@@ -14,7 +14,8 @@ import {
 /**
  * Cogni's reads plus schedule management; its only write is arranging jobs. `core__account_credits_read` is a read that opens only after the
  * account owner turns "this node's AI" On for their account (task.5465, an `account` grant on the run's account); until then the run-start filter
- * withholds it, so listing it here changes nothing for a person who has not said yes.
+ * withholds it, so listing it here changes nothing for a person who has not said yes. `core__web_search` is a public-web read
+ * through the node's own Tavily key; without the key it answers `web_search_unavailable`.
  */
 export const COORDINATOR_TOOL_IDS: readonly string[] = [
 	...COGNI_TOOL_IDS.filter((id) => id !== "core__metric_compute"),
@@ -22,6 +23,7 @@ export const COORDINATOR_TOOL_IDS: readonly string[] = [
 	SCHEDULE_LIST_NAME,
 	SCHEDULE_MANAGE_NAME,
 	SANDBOX_SHELL_NAME,
+	WEB_SEARCH_NAME,
 ];
 
 /**

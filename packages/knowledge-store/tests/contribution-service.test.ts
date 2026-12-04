@@ -35,6 +35,7 @@ import {
   type KnowledgeContributionPort
 } from "../src/port/contribution.port.js";
 import {
+  type ContributionServiceDeps,
   createContributionService,
   defaultCanMergeKnowledge,
 } from "../src/service/contribution-service.js";
@@ -54,6 +55,14 @@ const adminUser: Principal = {
 const allowAdmin: NodeAdminAuthority = { check: async () => ({ ok: true }) };
 const denyAdmin: NodeAdminAuthority = {
   check: async () => ({ ok: false, errorCode: "authz_denied" }),
+};
+// A node with no real authority passes this explicit fail-closed one (task.5508).
+const noAdminAuthority: NodeAdminAuthority = {
+  check: async () => ({
+    ok: false,
+    errorCode: "authz_unavailable",
+    reason: "no_node_admin_authority",
+  }),
 };
 
 function contribution(
@@ -400,6 +409,7 @@ describe("createContributionService", () => {
       port,
       canMergeKnowledge: () => false,
       rateLimit: { maxOpenPerPrincipal: 5 },
+      nodeAdmin: noAdminAuthority,
     });
 
     await expect(service.diffCitations("contrib-1")).resolves.toEqual(
@@ -413,6 +423,7 @@ describe("createContributionService", () => {
       port,
       canMergeKnowledge: () => false,
       rateLimit: { maxOpenPerPrincipal: 5 },
+      nodeAdmin: noAdminAuthority,
       gates: [shapeGate],
     });
     const edit: KnowledgeContributionEdit = {
@@ -466,6 +477,7 @@ describe("createContributionService", () => {
       port,
       canMergeKnowledge: defaultCanMergeKnowledge,
       rateLimit: { maxOpenPerPrincipal: 5 },
+      nodeAdmin: noAdminAuthority,
       gates: [shapeGate],
     });
 
@@ -485,6 +497,7 @@ describe("createContributionService", () => {
       port,
       canMergeKnowledge: () => false,
       rateLimit: { maxOpenPerPrincipal: 5 },
+      nodeAdmin: noAdminAuthority,
       gates: [shapeGate],
     });
     const edit: KnowledgeContributionEdit = {
@@ -515,6 +528,7 @@ describe("createContributionService", () => {
       port,
       canMergeKnowledge: () => false,
       rateLimit: { maxOpenPerPrincipal: 5 },
+      nodeAdmin: noAdminAuthority,
       gates: [shapeGate],
     });
     const edit: KnowledgeContributionEdit = {
@@ -536,6 +550,7 @@ describe("createContributionService", () => {
       port,
       canMergeKnowledge: () => false,
       rateLimit: { maxOpenPerPrincipal: 5 },
+      nodeAdmin: noAdminAuthority,
     });
     const edit: KnowledgeContributionEdit = {
       op: "update",
@@ -563,6 +578,7 @@ describe("createContributionService", () => {
       port,
       canMergeKnowledge: () => false,
       rateLimit: { maxOpenPerPrincipal: 5 },
+      nodeAdmin: noAdminAuthority,
     });
     const edit: KnowledgeContributionEdit = {
       op: "delete",
@@ -588,6 +604,7 @@ describe("createContributionService", () => {
       port,
       canMergeKnowledge: () => false,
       rateLimit: { maxOpenPerPrincipal: 5 },
+      nodeAdmin: noAdminAuthority,
     });
     const edit: KnowledgeContributionEdit = {
       op: "delete",
@@ -612,6 +629,7 @@ describe("createContributionService", () => {
       port,
       canMergeKnowledge: () => false,
       rateLimit: { maxOpenPerPrincipal: 5 },
+      nodeAdmin: noAdminAuthority,
     });
 
     await expect(
@@ -634,6 +652,7 @@ describe("createContributionService", () => {
       port,
       canMergeKnowledge: () => false,
       rateLimit: { maxOpenPerPrincipal: 5 },
+      nodeAdmin: noAdminAuthority,
     });
 
     await service.close({
@@ -653,6 +672,7 @@ describe("createContributionService", () => {
       port,
       canMergeKnowledge: () => false,
       rateLimit: { maxOpenPerPrincipal: 5 },
+      nodeAdmin: noAdminAuthority,
     });
     await service.close({
       principal: { id: "user-7", kind: "user" },
@@ -669,6 +689,7 @@ describe("createContributionService", () => {
       port,
       canMergeKnowledge: () => false,
       rateLimit: { maxOpenPerPrincipal: 5 },
+      nodeAdmin: noAdminAuthority,
     });
 
     await expect(
@@ -711,6 +732,7 @@ describe("createContributionService", () => {
       port,
       canMergeKnowledge: () => false,
       rateLimit: { maxOpenPerPrincipal: 5 },
+      nodeAdmin: noAdminAuthority,
     });
 
     const record = await service.createEdoHypothesisContribution({
@@ -746,6 +768,7 @@ describe("createContributionService", () => {
       port,
       canMergeKnowledge: () => false,
       rateLimit: { maxOpenPerPrincipal: 5 },
+      nodeAdmin: noAdminAuthority,
     });
 
     const decision = await service.createEdoDecisionContribution({
@@ -796,6 +819,7 @@ describe("createContributionService", () => {
       port,
       canMergeKnowledge: () => false,
       rateLimit: { maxOpenPerPrincipal: 5 },
+      nodeAdmin: noAdminAuthority,
     });
 
     const h = await service.createEdoHypothesisContribution({
@@ -866,6 +890,7 @@ describe("createContributionService", () => {
       port,
       canMergeKnowledge: () => false,
       rateLimit: { maxOpenPerPrincipal: 1 },
+      nodeAdmin: noAdminAuthority,
     });
 
     // First hypothesize opens a contribution (no quota hit — count was 0).
@@ -909,6 +934,7 @@ describe("createContributionService", () => {
       port,
       canMergeKnowledge: () => false,
       rateLimit: { maxOpenPerPrincipal: 5 },
+      nodeAdmin: noAdminAuthority,
     });
     const first = await service.createEdoHypothesisContribution({
       principal: agent,
@@ -977,7 +1003,7 @@ describe("createContributionService", () => {
   describe("merge gate (MERGE_IS_NODE_ADMIN, MERGE_GATE_ON_RAW_DIFF)", () => {
     const make = (
       touched: FakeContributionPort["touched"],
-      nodeAdmin?: NodeAdminAuthority
+      nodeAdmin: NodeAdminAuthority = noAdminAuthority
     ) => {
       const port = new FakeContributionPort();
       port.records = [contribution()];
@@ -987,7 +1013,7 @@ describe("createContributionService", () => {
         canMergeKnowledge: defaultCanMergeKnowledge,
         rateLimit: { maxOpenPerPrincipal: 5 },
         gates: [shapeGate],
-        ...(nodeAdmin ? { nodeAdmin } : {}),
+        nodeAdmin,
       });
       return { port, service };
     };
@@ -1133,14 +1159,17 @@ describe("createContributionService", () => {
 
 describe("node-admin gate on merge and close (bug.0044)", () => {
   const human: Principal = { id: "user-2", kind: "user", role: "admin" };
-  const make = (nodeAdmin?: NodeAdminAuthority, records = [contribution()]) => {
+  const make = (
+    nodeAdmin: NodeAdminAuthority = noAdminAuthority,
+    records = [contribution()]
+  ) => {
     const port = new FakeContributionPort();
     port.records = records;
     const service = createContributionService({
       port,
       canMergeKnowledge: defaultCanMergeKnowledge,
       rateLimit: { maxOpenPerPrincipal: 5 },
-      ...(nodeAdmin ? { nodeAdmin } : {}),
+      nodeAdmin,
     });
     return { port, service };
   };
@@ -1189,6 +1218,21 @@ describe("node-admin gate on merge and close (bug.0044)", () => {
       .merge({ principal: human, contributionId: id })
       .catch((e: unknown) => e);
     expect(err).toBeInstanceOf(NodeAdminRequiredError);
+    expect((err as NodeAdminRequiredError).status).toBe(503);
+    expect(port.lastMerge).toBeNull();
+  });
+
+  it("still fails closed 503 for an untyped JS caller that omits nodeAdmin", async () => {
+    const port = new FakeContributionPort();
+    port.records = [contribution()];
+    const service = createContributionService({
+      port,
+      canMergeKnowledge: defaultCanMergeKnowledge,
+      rateLimit: { maxOpenPerPrincipal: 5 },
+    } as unknown as ContributionServiceDeps);
+    const err = await service
+      .merge({ principal: human, contributionId: id })
+      .catch((e: unknown) => e);
     expect((err as NodeAdminRequiredError).status).toBe(503);
     expect(port.lastMerge).toBeNull();
   });

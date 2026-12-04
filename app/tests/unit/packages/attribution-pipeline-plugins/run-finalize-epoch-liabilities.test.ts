@@ -14,28 +14,42 @@
 import {
   type AttributionEpoch,
   type AttributionStore,
+  buildEIP712TypedData,
   computeApproverSetHash,
+  computeFinalClaimantAllocationSetHash,
 } from "@cogni/attribution-ledger";
-import { verifyTypedData } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
 import { describe, expect, it, vi } from "vitest";
-
-vi.mock("viem", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("viem")>()),
-  verifyTypedData: vi.fn(),
-}));
 
 import {
   createDefaultRegistries,
   runFinalizeEpoch,
-} from "../../../../../packages/attribution-pipeline-plugins/src/index";
+} from "@cogni/attribution-ledger/pipeline";
 
 const NODE_ID = "72aa130b-f0ad-495a-a061-9ee1f9c9525d";
 const SCOPE_ID = "44479543-87d0-5d3b-ac57-73a6242770cf";
-const SIGNER = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+// Public, unfunded test-only keys; signatures never leave this offline fixture.
+const signer = privateKeyToAccount(`0x${"01".repeat(32)}`);
+const otherSigner = privateKeyToAccount(`0x${"02".repeat(32)}`);
+const SIGNER = signer.address;
+
+function typedData(finalAllocationSetHash: string) {
+  return buildEIP712TypedData({
+    nodeId: NODE_ID,
+    scopeId: SCOPE_ID,
+    epochId: "2",
+    deploymentEnvironment: "candidate-a",
+    finalAllocationSetHash,
+    poolTotalCredits: "10000",
+    chainId: 8453,
+  });
+}
 
 describe("runFinalizeEpoch claimant liabilities", () => {
   it("rejects an invalid signature before repairing a finalized epoch", async () => {
-    vi.mocked(verifyTypedData).mockResolvedValue(false);
+    const signature = await otherSigner.signTypedData(
+      typedData("allocation-set-hash")
+    );
     const epoch: AttributionEpoch = {
       id: 2n,
       nodeId: NODE_ID,
@@ -86,7 +100,7 @@ describe("runFinalizeEpoch claimant liabilities", () => {
         },
         {
           epochId: "2",
-          signature: "0xdeadbeef",
+          signature,
           signerAddress: SIGNER,
         }
       )
@@ -95,7 +109,18 @@ describe("runFinalizeEpoch claimant liabilities", () => {
   });
 
   it("writes the exact token-atomic liability in the finalize transaction", async () => {
-    vi.mocked(verifyTypedData).mockResolvedValue(true);
+    const allocationHash = await computeFinalClaimantAllocationSetHash([
+      {
+        claimant: {
+          kind: "identity",
+          provider: "github",
+          externalId: "42",
+          providerLogin: null,
+        },
+        finalUnits: 1000n,
+      },
+    ]);
+    const signature = await signer.signTypedData(typedData(allocationHash));
     const epoch: AttributionEpoch = {
       id: 2n,
       nodeId: NODE_ID,
@@ -205,7 +230,7 @@ describe("runFinalizeEpoch claimant liabilities", () => {
       },
       {
         epochId: "2",
-        signature: "0xdeadbeef",
+        signature,
         signerAddress: SIGNER,
       }
     );

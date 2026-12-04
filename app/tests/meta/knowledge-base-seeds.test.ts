@@ -16,10 +16,7 @@ import {
 } from "@cogni/knowledge-store";
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import {
-	renderBundleMarkdown,
-	SESSION_BOOTSTRAP_INVARIANTS,
-} from "@/app/api/v1/cognition/_bundle";
+import { renderBundleMarkdown } from "@/app/api/v1/cognition/_bundle";
 import { BASE_KNOWLEDGE_SEEDS } from "../../../packages/knowledge-base/src/seeds/base";
 import { BASE_DOMAIN_SEEDS } from "../../../packages/knowledge-base/src/seeds/domains";
 
@@ -115,7 +112,6 @@ describe("knowledge base seeds", () => {
 			generatedAt: "2026-10-05T00:00:00.000Z",
 			origin: "https://new-node.cognidao.org",
 			buildSha: "0".repeat(40),
-			toolingInvariants: SESSION_BOOTSTRAP_INVARIANTS,
 			skillsIndex: [],
 			governingIndex: selectGoverningIndex(BASE_KNOWLEDGE_SEEDS, []),
 			domainPointers: BASE_DOMAIN_SEEDS.map((domain) => ({

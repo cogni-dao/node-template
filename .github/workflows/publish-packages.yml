@@ -4,7 +4,7 @@ name: Publish Packages
 # `@cogni-dao/knowledge-store`, `@cogni-dao/knowledge-base`,
 # `@cogni-dao/knowledge-base-ui`, `@cogni-dao/graph-execution`,
 # `@cogni-dao/ai-tools`, `@cogni-dao/langgraph-graphs`, and
-# `@cogni-dao/money-plane`, `@cogni-dao/scheduling`, `@cogni-dao/agent-grants`, `@cogni-dao/sandbox` — so node repos can
+# `@cogni-dao/money-plane`, `@cogni-dao/scheduling`, `@cogni-dao/agent-grants`, `@cogni-dao/sandbox`, `@cogni-dao/node-migrator` — so node repos can
 # DEPEND on them instead of vendoring their source. Four divergent copies of the
 # work-items adapter existed across the fleet when bug.5358 was audited, and a
 # single availability fix then cost nine PRs across six repositories (story.5069).
@@ -61,6 +61,7 @@ on:
       - "node-declarations-v*"
       - "attribution-v*"
       - "ui-theme-v*"
+      - "node-migrator-v*"
   # Rehearsal only. Every publishing step below is gated on `push`, so a
   # dispatch packs the tarball and runs the artifact assertions against it
   # without creating a Release, attesting anything, or moving a version. A
@@ -115,7 +116,8 @@ env:
      {"name":"@cogni-dao/sandbox","dir":"packages/sandbox","tagPrefix":"sandbox-v"},
      {"name":"@cogni-dao/node-declarations","dir":"packages/node-declarations","tagPrefix":"node-declarations-v"},
      {"name":"@cogni-dao/attribution","dir":"packages/attribution-ledger","tagPrefix":"attribution-v"},
-     {"name":"@cogni-dao/ui-theme","dir":"packages/ui-theme","tagPrefix":"ui-theme-v"}]
+     {"name":"@cogni-dao/ui-theme","dir":"packages/ui-theme","tagPrefix":"ui-theme-v"},
+     {"name":"@cogni-dao/node-migrator","dir":"packages/node-migrator","tagPrefix":"node-migrator-v"}]
 
 jobs:
   # Resolve WHICH packages this run acts on, before anything is built. A push

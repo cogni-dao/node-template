@@ -104,8 +104,15 @@ export interface ContributionServiceDeps {
    * repo-spec admin wallets on a node without OpenFGA). Every first merge, and
    * a close of another principal's contribution, needs it; absent ⇒ both fail
    * closed with `authz_unavailable` (503). A terminal-merge readback does not.
+   *
+   * REQUIRED (task.5508): a node that bumps this package without wiring an
+   * authority fails typecheck instead of returning 503 on every merge in
+   * production (bug.5677). A node with no real authority passes an explicit
+   * fail-closed one, e.g. `{ check: async () => ({ ok: false, errorCode:
+   * "authz_unavailable", reason: "no_node_admin_authority" }) }`. The runtime
+   * undefined guard in `checkNodeAdmin` stays for untyped JS callers.
    */
-  nodeAdmin?: NodeAdminAuthority;
+  nodeAdmin: NodeAdminAuthority;
 }
 
 export interface ContributionService {

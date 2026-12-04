@@ -194,14 +194,16 @@ export interface InProcRunnerOptions<TTool = unknown> {
 /**
  * Graph execution result.
  */
-export interface GraphResult {
+export interface GraphResult<TError extends string = AiExecutionErrorCode> {
   readonly ok: boolean;
   readonly usage?: {
     readonly promptTokens: number;
     readonly completionTokens: number;
   };
   readonly finishReason?: string;
-  readonly error?: AiExecutionErrorCode;
+  readonly error?: TError;
+  /** True only when the runner caught cancellation caused by its run signal. */
+  readonly terminalAbort?: boolean;
   /**
    * Error message for logging/debugging at adapter boundary.
    * Only populated on failure (ok: false). Not sent to clients.

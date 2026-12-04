@@ -14,28 +14,16 @@
  * @public
  */
 
-import {
-  COGNI_DECIDE_PROMPT,
-  COGNI_DECIDE_TOOL_IDS,
-} from "./graphs/mission/cogni-decide";
-import { createMissionGraph } from "./graphs/mission/graph";
-import {
-  createCoordinatorGraph,
-  COORDINATOR_TOOL_IDS,
-} from "./graphs/coordinator/graph";
-import { coordinatorCatalogPrompt } from "./graphs/coordinator/prompts";
-import {
-  createWorkCloseoutGraph,
-  WORK_CLOSEOUT_GRAPH_NAME,
-} from "./graphs/work-closeout/graph";
-import { WORK_CLOSEOUT_SYSTEM_PROMPT } from "./graphs/work-closeout/prompts";
-import {
-  VCS_COMMIT_CONTAINS,
-  VCS_PR_READ,
-} from "./graphs/work-closeout/receipts";
-import { WORK_PRIORITIZER_GRAPH_NAME } from "./graphs/work-prioritizer/graph";
+import { COORDINATOR_TOOL_IDS, createCoordinatorGraph } from "./graphs/coordinator/graph";
 import type { WorkflowGuidance } from "./graphs/coordinator/guidance";
+import { coordinatorCatalogPrompt } from "./graphs/coordinator/prompts";
+import { COGNI_DECIDE_PROMPT, COGNI_DECIDE_TOOL_IDS } from "./graphs/mission/cogni-decide";
+import { createMissionGraph } from "./graphs/mission/graph";
 import type { CreateReactAgentGraphOptions } from "./graphs/types";
+import { createWorkCloseoutGraph, WORK_CLOSEOUT_GRAPH_NAME } from "./graphs/work-closeout/graph";
+import { WORK_CLOSEOUT_SYSTEM_PROMPT } from "./graphs/work-closeout/prompts";
+import { VCS_COMMIT_CONTAINS, VCS_PR_READ } from "./graphs/work-closeout/receipts";
+import { WORK_PRIORITIZER_GRAPH_NAME } from "./graphs/work-prioritizer/graph";
 import type { CreateGraphFn } from "./inproc/types";
 
 /** Internal agent principal slugs seeded by the node migration (`agent_principals.slug`). */
@@ -49,6 +37,10 @@ export const PRIORITIZER_PRINCIPAL = "prioritizer" as const;
  * Providers resolve tools from TOOL_CATALOG using these IDs.
  */
 export interface CatalogEntry {
+  /** Tools the factory must receive; admission refuses before constructing it. */
+  readonly requiredToolIds?: readonly string[];
+  /** Ground a plain graph without changing its program identity or hooks. */
+  readonly sourceContextRequired?: true;
   /** Canonical full graph card, required before the coordinator schedules this workflow. */
   readonly guidanceId?: string;
   /** Trusted catalog program assignment; routes mission-engine graphs to the cogni engine. */
@@ -129,9 +121,7 @@ export function graphReportDelta(
 export type LangGraphCatalog = Readonly<Record<string, CatalogEntry>>;
 
 /** The graphs a catalog advertises: every entry except a `listed: false` one. */
-export function listedCatalogEntries(
-  graphs: LangGraphCatalog,
-): [string, CatalogEntry][] {
+export function listedCatalogEntries(graphs: LangGraphCatalog): [string, CatalogEntry][] {
   return Object.entries(graphs).filter(([, entry]) => entry.listed !== false);
 }
 
@@ -162,7 +152,10 @@ export function cogniSystemPromptOf(graphs: LangGraphCatalog): string {
  */
 export function createCogniGraphFactoryFor(graphs: () => LangGraphCatalog): CreateGraphFn {
   const factory = (opts: CreateReactAgentGraphOptions) =>
-    createCoordinatorGraph({ ...opts, workflowGuidance: catalogWorkflowGuidanceOf(graphs()) });
+    createCoordinatorGraph({
+      ...opts,
+      workflowGuidance: catalogWorkflowGuidanceOf(graphs()),
+    });
   factory.createRunHooks = createCoordinatorGraph.createRunHooks;
   return factory as CreateGraphFn;
 }
@@ -191,7 +184,8 @@ export const NODE_LANGGRAPH_CATALOG = {
   [WORK_PRIORITIZER_GRAPH_NAME]: {
     guidanceId: "graph-work-prioritizer",
     displayName: "Work Prioritizer",
-    description: "Triages open work: scores, goal links, status routes and cancels, or changes nothing",
+    description:
+      "Triages open work: scores, goal links, status routes and cancels, or changes nothing",
     principal: PRIORITIZER_PRINCIPAL,
     toolIds: COGNI_DECIDE_TOOL_IDS,
     graphFactory: createMissionGraph,
@@ -284,8 +278,7 @@ export const LANGGRAPH_GRAPH_IDS = NODE_LANGGRAPH_GRAPH_IDS;
 /**
  * Union type of all valid LangGraph graph IDs.
  */
-export type LangGraphGraphId =
-  (typeof LANGGRAPH_GRAPH_IDS)[keyof typeof LANGGRAPH_GRAPH_IDS];
+export type LangGraphGraphId = (typeof LANGGRAPH_GRAPH_IDS)[keyof typeof LANGGRAPH_GRAPH_IDS];
 
 /**
  * Default graph ID.
