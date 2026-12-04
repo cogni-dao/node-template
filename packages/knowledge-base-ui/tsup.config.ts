@@ -11,6 +11,7 @@ export default defineConfig({
     "src/work-item.ts",
     "src/graph-3d.tsx",
     "src/epochs.ts",
+    "src/orgs.tsx",
   ],
   format: ["esm"],
   dts: false,

@@ -23,7 +23,7 @@ import type { ChatError } from "@cogni/node-contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import type { UIMessage } from "ai";
 import { useSearchParams } from "next/navigation";
-import { signOut } from "next-auth/react";
+import { signOut, useSession } from "next-auth/react";
 import {
   type ReactNode,
   useCallback,
@@ -31,6 +31,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { useActiveScope } from "@cogni/knowledge-base-ui/orgs";
 import { Button, ErrorAlert, Thread } from "@/components";
 import { BrainLoading } from "@/components/kit/feedback/BrainLoading";
 import { useChatSidebarStore } from "@/features/ai/chat/components/ChatSidebarContext";
@@ -42,6 +43,7 @@ import {
   ChatErrorBubble,
   DEFAULT_GRAPH_ID,
   getPreferredModelId,
+  OrgScopeChip,
   pickDefaultModel,
   setPreferredModelId,
   useDeleteThread,
@@ -84,6 +86,15 @@ export function ChatView(): ReactNode {
     null
   );
   const [selectedGraph, setSelectedGraph] = useState(DEFAULT_GRAPH_ID);
+  // Active scope (task.0181): the org being paid from, or none for Personal. Only an org scope sends `billTo`; the server's `resolveBillTo` decides.
+  const { data: session } = useSession();
+  const { org: scopeOrg } = useActiveScope(
+    "/api/v1/orgs",
+    session?.user?.id ?? null
+  );
+  const billTo = scopeOrg?.billingAccountId ?? null;
+  // The paying balance decides which models are open: the active org's, or the person's own in Personal.
+  const effectiveBalance = scopeOrg ? scopeOrg.balance : balance;
   const [chatError, setChatError] = useState<ChatError | null>(null);
   const [isBlocked, setIsBlocked] = useState(false);
 
@@ -161,6 +172,44 @@ export function ChatView(): ReactNode {
     defaultPreferredModelId,
   ]);
   // NOTE: selectedModelRef intentionally NOT in deps to prevent re-init loop
+
+  // The model ref for an id: ChatGPT models are not in the server list (hardcoded in ModelPicker), so they get the codex provider.
+  const refForModel = (modelId: string): ModelRef => {
+    const matchedModel = models.find((m) => m.ref.modelId === modelId);
+    if (matchedModel) return matchedModel.ref;
+    return CHATGPT_MODELS.some((m) => m.id === modelId) ? { providerKey: "codex", modelId } : { providerKey: "platform", modelId };
+  };
+
+  // The active scope changed after the page started: the model gate follows the PAYING balance. An org with credits opens paid models for a person with none (and unblocks the page);
+  // going back to an empty own account drops a paid choice to the free default (or blocks, as at start).
+  useEffect(() => {
+    if (!hasInitializedRef.current || !modelsQuery.data) return;
+    const current = selectedModelRef?.modelId ?? null;
+    const choice = current && (effectiveBalance > 0 || freeModelIds.includes(current)) ? current : null;
+    const selected = pickDefaultModel({
+      balanceCredits: effectiveBalance,
+      userChoice: choice,
+      defaultFreeModelId,
+      defaultPaidModelId: defaultPreferredModelId,
+    });
+    if (selected) {
+      setSelectedModelRef(refForModel(selected));
+      setIsBlocked(false);
+      setChatError((error) => (error?.code === "NO_FREE_MODELS" ? null : error));
+    } else {
+      setSelectedModelRef(null);
+      setIsBlocked(true);
+      setChatError({
+        code: "NO_FREE_MODELS",
+        message: "No free models available. Add credits to continue chatting.",
+        retryable: false,
+        blocking: true,
+        suggestedAction: "add_credits",
+      });
+    }
+    // Only a change of the paying balance reselects.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveBalance]);
 
   // Model change handler - marks user intent
   const handleModelChange = useCallback((ref: ModelRef) => {
@@ -287,6 +336,8 @@ export function ChatView(): ReactNode {
               onAddCredits={handleAddCredits}
             />
           )}
+          {/* A person with no credits of their own may still pay from an org they hold org:spend on: switching to one in the account menu reopens the models. The chip returns to Personal (renders nothing in Personal). */}
+          <OrgScopeChip className="mx-auto mt-3 flex w-fit" />
         </div>
       </div>
     );
@@ -295,7 +346,7 @@ export function ChatView(): ReactNode {
   // Compute UI default model based on credits (NO HARDCODED FALLBACKS)
   // INV-NO-CLIENT-INVENTED-MODEL-IDS: UI must NEVER invent model IDs
   const uiDefaultModelId =
-    balance <= 0 ? defaultFreeModelId : defaultPreferredModelId;
+    effectiveBalance <= 0 ? defaultFreeModelId : defaultPreferredModelId;
 
   // Invariant: selectedModelRef is guaranteed non-null after initialization gate
   if (!selectedModelRef) {
@@ -363,6 +414,7 @@ export function ChatView(): ReactNode {
           key={activeThreadKey ?? "new"}
           modelRef={selectedModelRef}
           selectedGraph={selectedGraph}
+          billTo={billTo}
           defaultModelId={uiDefaultModelId}
           initialMessages={initialMessages}
           initialStateKey={activeThreadKey}
@@ -377,7 +429,7 @@ export function ChatView(): ReactNode {
                 selectedModel={selectedModelRef.modelId}
                 onModelChange={handleModelChange}
                 defaultModelId={uiDefaultModelId}
-                balance={balance}
+                balance={effectiveBalance}
                 selectedGraph={selectedGraph}
                 onGraphChange={handleGraphChange}
               />

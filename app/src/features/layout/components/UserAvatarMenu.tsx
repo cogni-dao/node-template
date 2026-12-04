@@ -13,6 +13,12 @@
 
 "use client";
 
+import {
+  clearOrgsCache,
+  type ScopeRowProps,
+  YourOrgs,
+} from "@cogni/knowledge-base-ui/orgs";
+import { creditsToUsd } from "@cogni/node-core";
 import { cn } from "@cogni/node-ui-kit/util/cn";
 import * as DropdownMenuPrimitive from "@radix-ui/react-dropdown-menu";
 import { LogOut, Monitor, Moon, Sun, User } from "lucide-react";
@@ -34,6 +40,20 @@ const DROPDOWN_CONTENT_CLASSES =
 
 const MENU_ITEM_CLASSES =
   "group mx-1 flex h-9 cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-sm outline-none transition-colors hover:bg-accent focus:bg-accent data-[disabled]:pointer-events-none data-[disabled]:opacity-50";
+
+/** A scope row (Personal or an org) as a real item of this menu (focus and keyboard behave like Profile); the active one is checked. Module level: one identity across renders. */
+function ScopeMenuRow({ active, disabled, onSelect, children }: ScopeRowProps): ReactElement {
+  return (
+    <DropdownMenuPrimitive.Item
+      {...(active === undefined ? {} : { role: "menuitemradio", "aria-checked": active })}
+      {...(disabled ? { disabled: true } : {})}
+      onSelect={onSelect}
+      className={cn(MENU_ITEM_CLASSES, "h-auto min-w-0 flex-wrap justify-between py-1.5")}
+    >
+      {children}
+    </DropdownMenuPrimitive.Item>
+  );
+}
 
 function truncateWallet(address: string): string {
   if (address.length <= 9) return address;
@@ -103,10 +123,21 @@ export function UserAvatarMenu(): ReactElement | null {
             </Link>
           </DropdownMenuPrimitive.Item>
 
+          {/* Active scope (task.0181): Personal, then each org; rendered only when the person holds a role on an org account */}
+          <YourOrgs
+            endpoint="/api/v1/orgs"
+            userId={user.id}
+            Row={ScopeMenuRow}
+            formatBalance={(credits) => `$${creditsToUsd(credits).toFixed(2)}`}
+            className="mx-1"
+          />
+
           {/* Sign out */}
           <DropdownMenuPrimitive.Item
             className={MENU_ITEM_CLASSES}
             onClick={() => {
+              // The shared "my orgs" read belongs to the person who is leaving.
+              clearOrgsCache();
               disconnect();
               signOut({ callbackUrl: "/" });
             }}

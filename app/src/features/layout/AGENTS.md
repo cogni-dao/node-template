@@ -65,6 +65,7 @@ pnpm build
 
 ## Notes
 
+- The account menu (`UserAvatarMenu`) mounts `YourOrgs` from `@cogni/knowledge-base-ui/orgs` (task.0181): the active-scope switcher over one read of `/api/v1/orgs`: Personal first, then each org as name · role badge · balance, a click switches the scope and the active row shows a check. The group is labelled "Pay from". Each row, and More, is a real menu item through the local `ScopeMenuRow` (More keeps the menu open); the scope is the session user's (`userId`), shown only when the person holds a role on an org account; sign-out calls `clearOrgsCache` (it also forgets every stored scope). The package owns the list, the scope, the cursor and the states; this directory keeps only the mount, the row item and the balance format. The menu keeps its original `w-32`.
 - `AppHeader` is used in `(public)` layout; `AppSidebar` + `AppTopBar` are used in `(app)` layout.
 - `AppShell` is shared by protected pages and the authenticated SIWE handoff; its geometry must stay identical across that navigation.
 - Chat thread state bridged via Zustand because sidebar is a sibling of page content, not an ancestor (React context wouldn't work).

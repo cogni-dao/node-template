@@ -21,6 +21,7 @@ import {
   createModelsPaidOnly,
   createModelsWithFree,
 } from "@tests/_fixtures/ai/fixtures";
+import { clearOrgsCache, setActiveScope } from "@cogni/knowledge-base-ui/orgs";
 import { ChatView as ChatPage } from "@/app/(app)/chat/view";
 
 const threadRequest = vi.hoisted(() => ({ key: null as string | null }));
@@ -39,10 +40,12 @@ vi.mock("@/features/ai/public", async () => {
     ChatComposerExtras: (props: {
       selectedModel: string;
       defaultModelId: string;
+      balance?: number;
     }) => (
       <div data-testid="composer-extras">
         <div data-testid="selected-model">{props.selectedModel}</div>
         <div data-testid="default-model">{props.defaultModelId}</div>
+        <div data-testid="composer-balance">{String(props.balance)}</div>
       </div>
     ),
   };
@@ -54,8 +57,10 @@ vi.mock("@/features/ai/chat/providers/ChatRuntimeProvider.client", () => ({
     modelRef: { providerKey: string; modelId: string; connectionId?: string };
     defaultModelId: string;
     disabled: boolean;
+    billTo?: string | null;
   }) => (
     <div data-testid="runtime-provider">
+      <div data-testid="provider-bill-to">{props.billTo ?? ""}</div>
       <div data-testid="provider-selected-model">{props.modelRef.modelId}</div>
       <div data-testid="provider-default-model">{props.defaultModelId}</div>
       <div data-testid="provider-disabled">{String(props.disabled)}</div>
@@ -96,6 +101,15 @@ vi.mock("@/components", () => ({
 vi.mock("next-auth/react", () => ({
   SessionProvider: (props: { children: React.ReactNode }) => props.children,
   signOut: vi.fn(),
+  useSession: () => ({ data: { user: { id: "u1" } } }),
+}));
+
+vi.mock("next/link", () => ({
+  default: (props: { href: string; className?: string; children: React.ReactNode }) => (
+    <a href={props.href} className={props.className}>
+      {props.children}
+    </a>
+  ),
 }));
 
 // Mock payments feature boundary - controls useCreditsSummary behavior per test
@@ -112,6 +126,7 @@ describe("ChatPage - Zero Credits Invariant", () => {
       defaultOptions: { queries: { retry: false } },
     });
     vi.clearAllMocks();
+    clearOrgsCache();
     threadRequest.key = null;
   });
 
@@ -203,6 +218,64 @@ describe("ChatPage - Zero Credits Invariant", () => {
 
     // Should show error
     expect(screen.getByTestId("error-code").textContent).toBe("NO_FREE_MODELS");
+  });
+
+  const orgsAnswer = {
+    orgs: [{ orgUserId: "o1", billingAccountId: "acct-org", name: "toks5.example.com", role: "spend", balance: 5000, status: "connected" }],
+    next: null,
+  };
+  const answerOrgs = (answer: unknown) =>
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => new Response(JSON.stringify(String(url).includes("/api/v1/orgs") ? answer : {}), { status: 200 }));
+
+  it("a spender with no credits of their own opens paid models by switching to an org that has credits: the page is no longer blocked, the chip returns to Personal, the composer gates on the ORG's balance and the run is billed to it", async () => {
+    mockUseCreditsSummary.mockReturnValue({ data: { balanceCredits: 0, ledger: [] }, isLoading: false });
+    queryClient.setQueryData(["ai-models"], createModelsPaidOnly());
+    answerOrgs(orgsAnswer);
+    render(
+      <SessionProvider session={null}>
+        <QueryClientProvider client={queryClient}>
+          <ChatPage />
+        </QueryClientProvider>
+      </SessionProvider>
+    );
+    // Own balance 0 and no free model, Personal scope: blocked, exactly as before, and no chip.
+    await waitFor(() => expect(screen.getByTestId("error-code").textContent).toBe("NO_FREE_MODELS"));
+    expect(screen.queryByRole("button", { name: "Back to Personal" })).toBeNull();
+    // Personal: the chip leaves no empty wrapper or padding behind.
+    expect(screen.getByTestId("error-alert").parentElement?.children).toHaveLength(1);
+    expect(screen.queryByTestId("runtime-provider")).toBeNull();
+    await act(async () => setActiveScope("u1", "o1"));
+    await waitFor(() => expect(screen.getByTestId("runtime-provider")).toBeInTheDocument());
+    expect(screen.queryByTestId("error-alert")).toBeNull();
+    expect(screen.getByTestId("composer-balance").textContent).toBe("5000");
+    expect(screen.getByTestId("provider-bill-to").textContent).toBe("acct-org");
+    expect(screen.getByTestId("selected-model").textContent).not.toBe("");
+  });
+
+  it("sends billTo only for an org scope: Personal and a stale stored org send none", async () => {
+    mockUseCreditsSummary.mockReturnValue({ data: { balanceCredits: 100, ledger: [] }, isLoading: false });
+    queryClient.setQueryData(["ai-models"], createModelsWithFree());
+    answerOrgs(orgsAnswer);
+    setActiveScope("u1", "removed-org");
+    render(
+      <SessionProvider session={null}>
+        <QueryClientProvider client={queryClient}>
+          <ChatPage />
+        </QueryClientProvider>
+      </SessionProvider>
+    );
+    await waitFor(() => expect(screen.getByTestId("runtime-provider")).toBeInTheDocument());
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.getByTestId("provider-bill-to").textContent).toBe("");
+    expect(screen.getByTestId("composer-balance").textContent).toBe("100");
+    await act(async () => setActiveScope("u1", "o1"));
+    await waitFor(() => expect(screen.getByTestId("provider-bill-to").textContent).toBe("acct-org"));
+    expect(screen.getByTestId("composer-balance").textContent).toBe("5000");
+    await act(async () => setActiveScope("u1", null));
+    await waitFor(() => expect(screen.getByTestId("provider-bill-to").textContent).toBe(""));
+    expect(screen.getByTestId("composer-balance").textContent).toBe("100");
   });
 
   it("keeps one indicator while initialization hands off to a pending thread", async () => {

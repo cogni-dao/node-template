@@ -24,6 +24,7 @@ import {
   CHATGPT_MODELS,
   ModelPicker,
 } from "@/features/ai/components/ModelPicker";
+import { OrgScopeChip } from "@/features/ai/components/OrgScopeChip";
 import { useModels } from "@/features/ai/hooks/useModels";
 import {
   setPreferredModelId,
@@ -119,6 +120,8 @@ export function ChatComposerExtras({
         onValueChange={handleGraphChange}
         disabled={!onGraphChange}
       />
+      {/* Active org scope (task.0181): one chip while an org is active, nothing in Personal */}
+      <OrgScopeChip />
     </div>
   );
 }

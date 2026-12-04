@@ -35,9 +35,9 @@ AI feature owns all LLM interaction endpoints, runtimes, and services. Provides 
 ## Public Surface
 
 - **Exports (via public.ts/public.server.ts):**
-  - `ChatRuntimeProvider` (chat runtime state with thread switching)
+  - `ChatRuntimeProvider` (chat runtime state with thread switching; carries `billTo` and sends it on the chat request when set, the route's one resolver decides, never this provider)
   - `ModelPicker` (model selection dialog)
-  - `ChatComposerExtras` (composer toolbar with model and graph selection)
+  - `ChatComposerExtras` (composer toolbar with model and graph selection; it mounts `OrgScopeChip` (task.0181, wraps `ActiveScopeChip` from `@cogni/knowledge-base-ui/orgs` with this node's link and money format, `creditsToUsd` from `@cogni/node-core`; the blocked chat page uses the same component): one chip with the org's name (opens `/orgs/{orgId}`) and balance while an org scope is active, × back to Personal, nothing and no padding in Personal. The chat page reads the same `useActiveScope(endpoint, session user id)`: it sends the active org's billing account id as `billTo` and gates models on the paying balance (the org's, or the person's in Personal); there is no per-chat picker)
   - `GraphPicker` (graph/agent selection dialog)
   - `useModels` (React Query hook for models list)
   - `useThreads`, `useLoadThread`, `useDeleteThread` (React Query hooks for thread list/load/delete)
