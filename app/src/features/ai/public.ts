@@ -34,6 +34,7 @@ export type { ChatErrorBubbleProps } from "./components/ChatErrorBubble";
 export { ChatErrorBubble } from "./components/ChatErrorBubble";
 export type { ModelPickerProps } from "./components/ModelPicker";
 export { ModelPicker } from "./components/ModelPicker";
+export { OrgScopeChip } from "./components/OrgScopeChip";
 // Model data hooks
 export { useModels } from "./hooks/useModels";
 // Model preferences

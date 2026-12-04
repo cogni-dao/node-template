@@ -45,8 +45,7 @@ const MENU_ITEM_CLASSES =
 function ScopeMenuRow({ active, disabled, onSelect, children }: ScopeRowProps): ReactElement {
   return (
     <DropdownMenuPrimitive.Item
-      role="menuitemradio"
-      aria-checked={active}
+      {...(active === undefined ? {} : { role: "menuitemradio", "aria-checked": active })}
       {...(disabled ? { disabled: true } : {})}
       onSelect={onSelect}
       className={cn(MENU_ITEM_CLASSES, "h-auto min-w-0 flex-wrap justify-between py-1.5")}
@@ -127,6 +126,7 @@ export function UserAvatarMenu(): ReactElement | null {
           {/* Active scope (task.0181): Personal, then each org; rendered only when the person holds a role on an org account */}
           <YourOrgs
             endpoint="/api/v1/orgs"
+            userId={user.id}
             Row={ScopeMenuRow}
             formatBalance={(credits) => `$${creditsToUsd(credits).toFixed(2)}`}
             className="mx-1"

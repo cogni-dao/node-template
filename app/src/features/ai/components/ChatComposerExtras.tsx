@@ -15,9 +15,7 @@
 "use client";
 
 import type { GraphId, ModelRef } from "@cogni/ai-core";
-import { ActiveScopeChip } from "@cogni/knowledge-base-ui/orgs";
-import Link from "next/link";
-import { type ReactNode, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   type GraphOption,
   GraphPicker,
@@ -26,8 +24,8 @@ import {
   CHATGPT_MODELS,
   ModelPicker,
 } from "@/features/ai/components/ModelPicker";
+import { OrgScopeChip } from "@/features/ai/components/OrgScopeChip";
 import { useModels } from "@/features/ai/hooks/useModels";
-import { creditsToUsd } from "@/features/payments/public";
 import {
   setPreferredModelId,
   validatePreferredModel,
@@ -62,23 +60,6 @@ export interface ChatComposerExtrasProps {
   balance?: number;
   selectedGraph?: GraphId;
   onGraphChange?: (graphId: GraphId) => void;
-}
-
-/** The chip's org link as a client-side navigation. Module level: one identity across renders. */
-function ScopeChipLink({
-  href,
-  className,
-  children,
-}: {
-  href: string;
-  className?: string;
-  children: ReactNode;
-}) {
-  return (
-    <Link href={href} className={className}>
-      {children}
-    </Link>
-  );
 }
 
 export function ChatComposerExtras({
@@ -140,12 +121,7 @@ export function ChatComposerExtras({
         disabled={!onGraphChange}
       />
       {/* Active org scope (task.0181): one chip while an org is active, nothing in Personal */}
-      <ActiveScopeChip
-        endpoint="/api/v1/orgs"
-        href={(org) => `/orgs/${org.orgUserId}`}
-        LinkComponent={ScopeChipLink}
-        formatBalance={(credits) => `$${creditsToUsd(credits).toFixed(2)}`}
-      />
+      <OrgScopeChip />
     </div>
   );
 }
