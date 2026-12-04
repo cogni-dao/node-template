@@ -148,11 +148,14 @@ function useMyOrgs(endpoint: string, seek: string | null = null) {
   const [busy, setBusy] = useState(false);
   // A page that could not be read leaves the list half-read: it is not `complete`.
   const [broken, setBroken] = useState(false);
+  // The read the cursor and pages above belong to: until it is this read, `next` is not yet its cursor and the list is not `complete`.
+  const [synced, setSynced] = useState<unknown>(null);
   useEffect(() => {
     if (state.status !== "ready") return;
     setExtra([]);
     setBroken(false);
     setNext(state.data.next ?? null);
+    setSynced(state);
   }, [state]);
   const more = useCallback(async () => {
     if (!next || busy) return;
@@ -174,7 +177,7 @@ function useMyOrgs(endpoint: string, seek: string | null = null) {
   useEffect(() => {
     if (state.status === "ready" && next && needsPage) void more();
   }, [state.status, next, needsPage, more]);
-  return { ready: state.status === "ready", failed: state.status === "failed", complete: state.status === "ready" && !next && !busy && !broken, orgs, next, busy, more };
+  return { ready: state.status === "ready", failed: state.status === "failed", complete: state.status === "ready" && synced === state && !next && !busy && !broken, orgs, next, busy, more };
 }
 
 /** The account menu and the composer share one read of "my orgs" for this long. */
