@@ -331,12 +331,12 @@ describe("/admin org accounts: paging", () => {
     render(<AdminOrgAccounts endpoint="/api/v1/admin/orgs" suspensionEndpoint={(id) => `/api/v1/admin/orgs/${id}/suspension`} />);
     await flush();
     expect(screen.queryByText("b.example.com")).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("menuitem", { name: "More" }));
+    await userEvent.click(screen.getByRole("button", { name: "More" }));
     await flush();
     expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/v1/admin/orgs?after=https%3A%2F%2Fa.example.com", expect.anything());
     expect(screen.getByText("a.example.com")).toBeInTheDocument();
     expect(screen.getByText("b.example.com")).toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: "More" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "More" })).not.toBeInTheDocument();
   });
 });
 
@@ -404,11 +404,11 @@ describe("my orgs is one shared read", () => {
       .mockResolvedValueOnce(fake(200, { orgs: [second], next: null }));
     render(<YourOrgs endpoint="/api/v1/orgs" userId="u1" />);
     await flush();
-    await userEvent.click(screen.getByRole("button", { name: "More" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "More" }));
     await flush();
     expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/v1/orgs?after=https%3A%2F%2Ftoks5.example.com", expect.anything());
     expect(screen.getByRole("menuitemradio", { name: /zzz\.example\.com/ })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "More" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "More" })).not.toBeInTheDocument();
     expect(screen.queryByText(/not shown/i)).not.toBeInTheDocument();
   });
 });
