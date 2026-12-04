@@ -18,6 +18,7 @@ import {
   type ScopeRowProps,
   YourOrgs,
 } from "@cogni/knowledge-base-ui/orgs";
+import { creditsToUsd } from "@cogni/node-core";
 import { cn } from "@cogni/node-ui-kit/util/cn";
 import * as DropdownMenuPrimitive from "@radix-ui/react-dropdown-menu";
 import { LogOut, Monitor, Moon, Sun, User } from "lucide-react";
@@ -29,7 +30,6 @@ import { useEffect, useState } from "react";
 import { useDisconnect } from "wagmi";
 import { Avatar, AvatarFallback } from "@/components/kit/data-display/Avatar";
 import { EthereumIcon } from "@/components/kit/data-display/ProviderIcons";
-import { creditsToUsd } from "@cogni/node-core";
 
 /** Default avatar color when none is set */
 const DEFAULT_AVATAR_COLOR = "hsl(var(--primary))";
