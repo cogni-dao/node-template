@@ -8,7 +8,7 @@
  * Scope: Raw SQL over an injected service-role tag (the caller owns the transaction) plus the pure Bill-to decision. No routes, no logging, no billing: identity names the account,
  *   billing decides and charges.
  * Invariants:
- *   - AN_ORG_IS_A_DAO_AND_ITS_NODE: no function here creates an org from a person's request; `connectOrg` takes a VERIFIED statement the org signed.
+ *   - AN_ORG_IS_A_NODE_AND_ITS_ADMINS: no function here creates an org from a person's request; `connectOrg` takes a VERIFIED statement the org signed.
  *   - ADMINS_FROM_THE_ORG / NO_TAKEOVER: `org:admin` is read from the statement on every decision (`orgRoleOf`) and never written; nothing here changes the admin list but a newer
  *     statement (`applyStatement`). Suspend and restore touch only `suspended_*`.
  *   - ADMIN_ROLES_LAPSE: an unreadable statement makes an org admin a non-admin for that call; the account, its balance and the `org:spend` rows stay.
