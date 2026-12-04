@@ -4,12 +4,15 @@
 /**
  * Module: `@cogni/knowledge-base-ui/orgs`
  * Purpose: The org account pages (task.0181, `org-account-lifecycle`), every page a table of rows (name, badge, one number, one action) and no top-level tab:
- *   `YourOrgs` (account menu, only when the person holds a role), `OrgAccountPage` (who spends, grant or remove `org:spend`, Fund, history), `BillToSelect` (the composer),
+ *   `YourOrgs` (account menu: Personal, then each org; a click switches the ONE active scope; only when the person holds a role), `ActiveScopeChip` (the composer's chip while an org scope is active),
+ *   `useActiveScope` (the scope itself), `OrgAccountPage` (who spends, grant or remove `org:spend`, Fund, history),
  *   `OrgConnectionsPage` (the org's governance page: Connect by origin, Disconnect) and `AdminOrgAccounts` (`/admin`: Suspend and Restore with a reason).
  * Scope: Presentation over fetch. The node passes its endpoints, links and money formatter; the package decides nothing about authority (the routes do).
  * Invariants:
  *   - MINIMAL_TEXT: a row is a name, a badge, one number and one action; no subtitles, no sentences. A reason a person typed is the only free text shown.
- *   - NOTHING_FOR_NO_ROLE: `YourOrgs` and `BillToSelect` render nothing while loading, on any failure and when the person has no org.
+ *   - NOTHING_FOR_NO_ROLE: `YourOrgs` and `ActiveScopeChip` render nothing while loading, on any failure and when the person has no org.
+ *   - ONE_ACTIVE_SCOPE: Personal (the default) or one org, kept in localStorage per node origin. A stored org that is removed, suspended or unreadable is Personal. The server stays the authority: the chat
+ *     sends the active org's billing account id as `billTo` and `resolveBillTo` decides.
  *   - ONE_CLICK_ONE_ACT: a click is one request; the row's button is disabled while it runs and the list is read again after.
  *   - NO_TOKEN_OR_ID_TEXT: the text carries names, wallets as short addresses, and the badge words only.
  * Side-effects: IO (fetch to the node's routes)
@@ -20,7 +23,8 @@
 "use client";
 
 import type { AdminOrgRow, MyOrgRow, OrgAccountView, OrgEventRow, OrgPersonRow } from "@cogni/agent-grants/org-accounts";
-import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { Check, X } from "lucide-react";
+import { type ReactNode, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { cn } from "./cn.js";
 import { Button } from "./ui/button.js";
@@ -54,9 +58,10 @@ type Loaded<T> = { readonly status: "loading" } | { readonly status: "failed"; r
 /** One GET shared by every component that asks for the same URL inside `staleMs`, so the account menu and the composer make ONE request per freshness window, not one per mount. */
 const shared = new Map<string, { at: number; read: Promise<{ ok: boolean; status: number; body: unknown }> }>();
 
-/** Forget every shared read (sign-out, or a test). */
+/** Forget every shared read and the stored active scope (sign-out, or a test): both belong to the person who is leaving. */
 export function clearOrgsCache(): void {
   shared.clear();
+  setActiveScope(null);
 }
 
 function read(url: string, staleMs: number): Promise<{ ok: boolean; status: number; body: unknown }> {
@@ -131,32 +136,22 @@ async function send(url: string, method: "POST" | "DELETE", body: unknown): Prom
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------
 
-export interface YourOrgsProps {
-  /** `GET /api/v1/orgs`. */
-  readonly endpoint: string;
-  /** Where one org's page is. */
-  readonly href: (org: MyOrgRow) => string;
-  /**
-   * The node's link component (default `<a>`). It renders the row AS A MENU ITEM of the host's menu: the account menu passes its own item wrapper, so keyboard focus and roving
-   * behave like Profile and Sign out. It receives the row's classes in `className`.
-   */
-  readonly LinkComponent?: (props: { href: string; className?: string; children: ReactNode }) => ReactNode;
-  readonly formatBalance?: (credits: number) => string;
-  readonly className?: string;
-}
-
 /**
  * "My orgs", keyset-paged by origin: the first page is the shared read (the account menu and the composer make one request between them); `more` appends the next page. A first page with no org
- * but a cursor (candidates that held no role) keeps loading until it finds one or runs out, so the menu never hides orgs behind an empty first page.
+ * but a cursor (candidates that held no role) keeps loading until it finds one or runs out, so the menu never hides orgs behind an empty first page. With `seek`, it also keeps loading until
+ * that org is listed or the pages run out, so a stored scope on a later page is found before it is judged stale.
  */
-function useMyOrgs(endpoint: string) {
+function useMyOrgs(endpoint: string, seek: string | null = null) {
   const { state } = useGet<{ orgs: MyOrgRow[]; next?: string | null }>(endpoint, MINE_STALE_MS);
   const [extra, setExtra] = useState<MyOrgRow[]>([]);
   const [next, setNext] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // A page that could not be read leaves the list half-read: it is not `complete`.
+  const [broken, setBroken] = useState(false);
   useEffect(() => {
     if (state.status !== "ready") return;
     setExtra([]);
+    setBroken(false);
     setNext(state.data.next ?? null);
   }, [state]);
   const more = useCallback(async () => {
@@ -169,53 +164,145 @@ function useMyOrgs(endpoint: string) {
       setExtra((current) => [...current, ...page.orgs]);
       setNext(page.next ?? null);
     } catch {
+      setBroken(true);
       setNext(null);
     }
     setBusy(false);
   }, [endpoint, next, busy]);
   const orgs = state.status === "ready" ? [...state.data.orgs, ...extra] : [];
+  const needsPage = orgs.length === 0 || (seek !== null && !orgs.some((o) => o.orgUserId === seek));
   useEffect(() => {
-    if (state.status === "ready" && orgs.length === 0 && next) void more();
-  }, [state.status, orgs.length, next, more]);
-  return { ready: state.status === "ready", failed: state.status === "failed", orgs, next, busy, more };
+    if (state.status === "ready" && next && needsPage) void more();
+  }, [state.status, next, needsPage, more]);
+  return { ready: state.status === "ready", failed: state.status === "failed", complete: state.status === "ready" && !next && !busy && !broken, orgs, next, busy, more };
 }
 
 /** The account menu and the composer share one read of "my orgs" for this long. */
 const MINE_STALE_MS = 30_000;
 
-/** The default row: a plain anchor that is a menu item of whatever menu it sits in. Module level, so it keeps one identity across renders. */
-function DefaultMenuLink({ href, className, children }: { href: string; className?: string; children: ReactNode }) {
-  return (
-    <a href={href} className={className} role="menuitem">
-      {children}
-    </a>
-  );
+// ---------------------------------------------------------------------------------------------------------------------------------------------------
+// The active scope: ONE per browser and node origin, Personal or one org. A client choice only: the chat sends the org's billing account id as `billTo` and the server (`resolveBillTo`) decides.
+
+const scopeListeners = new Set<() => void>();
+
+/** One key per node origin, so two nodes on one browser never share a scope. */
+const scopeKey = (): string => `cogni.activeScope:${window.location.origin}`;
+
+function readScope(): string | null {
+  try {
+    return window.localStorage.getItem(scopeKey()) || null;
+  } catch {
+    return null;
+  }
 }
 
-const MORE_OPTION = "__more";
+/** Switch the active scope: an org's `orgUserId`, or `null` for Personal. Every mounted scope view follows. */
+export function setActiveScope(orgUserId: string | null): void {
+  try {
+    if (orgUserId) window.localStorage.setItem(scopeKey(), orgUserId);
+    else window.localStorage.removeItem(scopeKey());
+  } catch {
+    /* storage is blocked: the choice cannot persist, and the person stays in Personal */
+  }
+  for (const listener of scopeListeners) listener();
+}
+
+function subscribeScope(listener: () => void): () => void {
+  scopeListeners.add(listener);
+  window.addEventListener("storage", listener);
+  return () => {
+    scopeListeners.delete(listener);
+    window.removeEventListener("storage", listener);
+  };
+}
+
+export interface ActiveScope {
+  /** The org being paid from, or `null` for Personal (the default). */
+  readonly org: MyOrgRow | null;
+  /** Every org the person may switch to (the pages read so far). */
+  readonly orgs: readonly MyOrgRow[];
+  /** Switch to an org by `orgUserId`, or back to Personal with `null`. */
+  readonly select: (orgUserId: string | null) => void;
+  readonly next: string | null;
+  readonly busy: boolean;
+  readonly more: () => Promise<void>;
+}
+
+/**
+ * The active scope. A stored org that the list no longer carries (removed), that is suspended, or that cannot be read is Personal. A stored org the list does not carry at all is forgotten once
+ * every page has been read, never on a failed or half-read list.
+ */
+export function useActiveScope(endpoint: string): ActiveScope {
+  const stored = useSyncExternalStore(subscribeScope, readScope, () => null);
+  const mine = useMyOrgs(endpoint, stored);
+  const found = stored ? (mine.orgs.find((o) => o.orgUserId === stored) ?? null) : null;
+  useEffect(() => {
+    if (stored && mine.complete && !found) setActiveScope(null);
+  }, [stored, mine.complete, found]);
+  return { org: found && found.status !== "suspended" ? found : null, orgs: mine.orgs, select: setActiveScope, next: mine.next, busy: mine.busy, more: mine.more };
+}
 
 const ROW_CLASS = "flex items-center justify-between gap-3 rounded px-2 py-1.5 text-sm hover:bg-accent";
 
-/** Account menu, "Your orgs": org name · role badge · balance · open, each row a menu item. Nothing at all when the person holds no role. */
-export function YourOrgs({ endpoint, href, LinkComponent, formatBalance = defaultBalance, className }: YourOrgsProps) {
-  const mine = useMyOrgs(endpoint);
-  if (!mine.ready || mine.orgs.length === 0) return null;
-  const Link = LinkComponent ?? DefaultMenuLink;
+export interface ScopeRowProps {
+  /** This row is the active scope. */
+  readonly active: boolean;
+  /** A suspended org cannot be switched to. */
+  readonly disabled?: boolean;
+  readonly onSelect: () => void;
+  readonly className?: string;
+  readonly children: ReactNode;
+}
+
+/** The default row: a radio-like menu item button. The account menu passes its own item wrapper, so keyboard focus and roving behave like Profile and Sign out. */
+function DefaultScopeRow({ active, disabled, onSelect, className, children }: ScopeRowProps) {
   return (
-    <div role="group" aria-label="Your orgs" className={className}>
-      <div className="px-2 py-1 font-medium text-muted-foreground text-xs">Your orgs</div>
-      {mine.orgs.map((org) => (
-        <Link key={org.orgUserId} href={href(org)} className={ROW_CLASS}>
-          <span className="min-w-0 max-w-full truncate">{org.name}</span>
-          <span className="flex shrink-0 items-center gap-2">
-            <Badge>{org.role}</Badge>
-            {org.status === "suspended" && <Badge tone="bad">suspended</Badge>}
-            <span className="tabular-nums text-muted-foreground">{formatBalance(org.balance)}</span>
-          </span>
-        </Link>
-      ))}
-      {mine.next && (
-        <Button variant="ghost" size="sm" className="w-full" disabled={mine.busy} onClick={() => void mine.more()}>
+    <button type="button" role="menuitemradio" aria-checked={active} disabled={disabled} onClick={onSelect} className={cn(className, "w-full text-left", disabled && "opacity-50")}>
+      {children}
+    </button>
+  );
+}
+
+export interface YourOrgsProps {
+  /** `GET /api/v1/orgs`. */
+  readonly endpoint: string;
+  /** The host's own menu item for a row (default: a button). It receives the row's classes in `className`. */
+  readonly Row?: (props: ScopeRowProps) => ReactNode;
+  readonly formatBalance?: (credits: number) => string;
+  readonly className?: string;
+}
+
+/**
+ * Account menu, the scope switcher: Personal first, then each org as name · role badge · balance; a click switches the active scope and the active row shows a check.
+ * Nothing at all while loading, on any failure and when the person holds no org.
+ */
+export function YourOrgs({ endpoint, Row, formatBalance = defaultBalance, className }: YourOrgsProps) {
+  const scope = useActiveScope(endpoint);
+  if (scope.orgs.length === 0) return null;
+  const Item = Row ?? DefaultScopeRow;
+  const check = (active: boolean) => <Check aria-hidden className={cn("size-4 shrink-0", !active && "invisible")} />;
+  return (
+    <div role="group" aria-label="Account" className={className}>
+      <Item active={scope.org === null} onSelect={() => scope.select(null)} className={ROW_CLASS}>
+        <span className="min-w-0 max-w-full truncate">Personal</span>
+        {check(scope.org === null)}
+      </Item>
+      {scope.orgs.map((org) => {
+        const active = scope.org?.orgUserId === org.orgUserId;
+        return (
+          <Item key={org.orgUserId} active={active} disabled={org.status === "suspended"} onSelect={() => scope.select(org.orgUserId)} className={ROW_CLASS}>
+            <span className="min-w-0 max-w-full truncate">{org.name}</span>
+            <span className="flex shrink-0 items-center gap-2">
+              <Badge>{org.role}</Badge>
+              {org.status === "suspended" && <Badge tone="bad">suspended</Badge>}
+              <span className="tabular-nums text-muted-foreground">{formatBalance(org.balance)}</span>
+              {check(active)}
+            </span>
+          </Item>
+        );
+      })}
+      {scope.next && (
+        <Button variant="ghost" size="sm" className="w-full" disabled={scope.busy} onClick={() => void scope.more()}>
           More
         </Button>
       )}
@@ -225,62 +312,40 @@ export function YourOrgs({ endpoint, href, LinkComponent, formatBalance = defaul
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------
 
-export interface BillToSelectProps {
+export interface ActiveScopeChipProps {
   /** `GET /api/v1/orgs`. */
   readonly endpoint: string;
-  /** The chosen org account's billing account id, or null for the person's own. */
-  readonly value: string | null;
-  /** The choice, with the chosen org's row (its balance: the model gate and picker use it, not the person's own), or `null` for the person's own. */
-  readonly onChange: (billingAccountId: string | null, org: MyOrgRow | null) => void;
+  /** Where the org's page is. */
+  readonly href: (org: MyOrgRow) => string;
+  /** The node's link component (default `<a>`). */
+  readonly LinkComponent?: (props: { href: string; className?: string; children: ReactNode }) => ReactNode;
+  readonly formatBalance?: (credits: number) => string;
   readonly className?: string;
 }
 
-/** The composer's "Bill to": me, or an org the person may spend from. Nothing when the person has no org. */
-export function BillToSelect({ endpoint, value, onChange, className }: BillToSelectProps) {
-  const mine = useMyOrgs(endpoint);
-  // NEVER_RESET_THE_PAYER_SILENTLY: while an org is chosen and the list cannot be read, the select stays, showing the chosen org and the error; only the person's own pick changes it.
-  if (mine.failed && value) {
-    return (
-      <label className={cn("flex items-center gap-2 text-sm", className)}>
-        <span className="text-muted-foreground">Bill to</span>
-        <select className="rounded border border-input bg-background px-2 py-1 text-base" value={value} onChange={(event) => {
-            if (event.target.value === "") onChange(null, null);
-          }}>
-          <option value={value}>Selected org</option>
-          <option value="">Me</option>
-        </select>
-        <span className="text-destructive" role="alert">
-          Can't load your orgs.
-        </span>
-      </label>
-    );
-  }
-  if (!mine.ready || mine.orgs.length === 0) return null;
+function DefaultLink({ href, className, children }: { href: string; className?: string; children: ReactNode }) {
   return (
-    <label className={cn("flex items-center gap-2 text-sm", className)}>
-      <span className="text-muted-foreground">Bill to</span>
-      <select
-        className="rounded border border-input bg-background px-2 py-1 text-base"
-        value={value ?? ""}
-        onChange={(event) => {
-          if (event.target.value === MORE_OPTION) {
-            void mine.more();
-            return;
-          }
-          const chosen = mine.orgs.find((o) => o.billingAccountId === event.target.value) ?? null;
-          onChange(chosen ? chosen.billingAccountId : null, chosen);
-        }}
-      >
-        <option value="">Me</option>
-        {mine.orgs.map((org) => (
-          <option key={org.billingAccountId} value={org.billingAccountId} disabled={org.status === "suspended"}>
-            {org.name}
-            {org.status === "suspended" ? " (suspended)" : ""}
-          </option>
-        ))}
-        {mine.next && <option value={MORE_OPTION}>More…</option>}
-      </select>
-    </label>
+    <a href={href} className={className}>
+      {children}
+    </a>
+  );
+}
+
+/** The composer's one chip while an org scope is active: the org's name (opens its page), its balance, and × back to Personal. Nothing in Personal. */
+export function ActiveScopeChip({ endpoint, href, LinkComponent, formatBalance = defaultBalance, className }: ActiveScopeChipProps) {
+  const { org, select } = useActiveScope(endpoint);
+  if (!org) return null;
+  const Link = LinkComponent ?? DefaultLink;
+  return (
+    <span className={cn("inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full border border-border px-2 py-0.5 text-sm", className)}>
+      <Link href={href(org)} className="min-w-0 truncate hover:underline">
+        {org.name}
+      </Link>
+      <span className="shrink-0 tabular-nums text-muted-foreground">{formatBalance(org.balance)}</span>
+      <button type="button" aria-label="Back to Personal" className="shrink-0 rounded text-muted-foreground hover:text-foreground" onClick={() => select(null)}>
+        <X aria-hidden className="size-3.5" />
+      </button>
+    </span>
   );
 }
 

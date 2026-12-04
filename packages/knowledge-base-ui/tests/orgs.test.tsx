@@ -5,7 +5,7 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AdminOrgAccounts, BillToSelect, clearOrgsCache, OrgAccountPage, YourOrgs } from "../src/orgs.js";
+import { type ActiveScope, ActiveScopeChip, AdminOrgAccounts, clearOrgsCache, OrgAccountPage, setActiveScope, useActiveScope, YourOrgs } from "../src/orgs.js";
 
 const fake = (status: number, body: unknown) => ({ status, ok: status >= 200 && status < 300, json: async () => body }) as unknown as Response;
 const flush = () =>
@@ -26,34 +26,114 @@ afterEach(() => {
 
 const org = { orgUserId: "o1", billingAccountId: "acct-1", name: "toks5.example.com", role: "admin", balance: 1200, status: "connected" };
 
-describe("the org surfaces stay out of the way", () => {
-  it("shows nothing in the account menu and nothing in the composer for a person with no org (no empty heading, no Bill to)", async () => {
+const spendOrg = { ...org, orgUserId: "o2", billingAccountId: "acct-2", name: "second.example.com", role: "spend", balance: 300 };
+const frozenOrg = { ...org, orgUserId: "o3", billingAccountId: "acct-3", name: "frozen.example.com", role: "spend", status: "suspended", balance: 0 };
+const storedScope = () => window.localStorage.getItem(`cogni.activeScope:${window.location.origin}`);
+
+describe("the active scope", () => {
+  const surfaces = (
+    <>
+      <YourOrgs endpoint="/api/v1/orgs" formatBalance={(n) => `$${n / 100}`} />
+      <ActiveScopeChip endpoint="/api/v1/orgs" href={(o) => `/orgs/${o.orgUserId}`} formatBalance={(n) => `$${n / 100}`} />
+    </>
+  );
+
+  it("shows no scope section and no chip for a person with no org, even with an org id left in storage", async () => {
+    setActiveScope("o1");
     fetchMock.mockResolvedValue(fake(200, { orgs: [] }));
-    const { container } = render(
-      <>
-        <YourOrgs endpoint="/api/v1/orgs" href={() => "/orgs/x"} />
-        <BillToSelect endpoint="/api/v1/orgs" value={null} onChange={() => undefined} />
-      </>
-    );
+    const { container } = render(surfaces);
     await flush();
     expect(container).toBeEmptyDOMElement();
   });
 
-  it("lists each org as name, role badge and balance, and a suspended org is marked and cannot be picked as Bill to", async () => {
-    fetchMock.mockResolvedValue(fake(200, { orgs: [org, { ...org, orgUserId: "o2", billingAccountId: "acct-2", name: "frozen.example.com", role: "spend", status: "suspended", balance: 0 }] }));
-    const onChange = vi.fn();
+  it("lists Personal first, then each org as name, role badge and balance, with the check on Personal by default", async () => {
+    fetchMock.mockResolvedValue(fake(200, { orgs: [org, spendOrg] }));
+    render(surfaces);
+    await flush();
+    const rows = screen.getAllByRole("menuitemradio");
+    expect(rows.map((r) => r.textContent)).toEqual(["Personal", "toks5.example.comadmin$12", "second.example.comspend$3"]);
+    expect(rows[0]).toHaveAttribute("aria-checked", "true");
+    expect(rows[1]).toHaveAttribute("aria-checked", "false");
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+  });
+
+  it("shows the chip only while an org is the active scope: switching shows it with the org's name and balance, the x returns to Personal", async () => {
+    fetchMock.mockResolvedValue(fake(200, { orgs: [org, spendOrg] }));
+    render(surfaces);
+    await flush();
+    expect(screen.queryByRole("button", { name: "Back to Personal" })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("menuitemradio", { name: /toks5\.example\.com/ }));
+    expect(screen.getByRole("menuitemradio", { name: /toks5\.example\.com/ })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByRole("link", { name: "toks5.example.com" })).toHaveAttribute("href", "/orgs/o1");
+    expect(screen.getAllByText("$12")).toHaveLength(2);
+    await userEvent.click(screen.getByRole("button", { name: "Back to Personal" }));
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expect(screen.getByRole("menuitemradio", { name: "Personal" })).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("restores the stored org scope on the next mount", async () => {
+    fetchMock.mockResolvedValue(fake(200, { orgs: [org, spendOrg] }));
+    setActiveScope("o2");
+    render(surfaces);
+    await flush();
+    expect(screen.getByRole("link", { name: "second.example.com" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitemradio", { name: /second\.example\.com/ })).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("falls back to Personal and forgets a stored org that is no longer in the list, so a removed org is never paid from", async () => {
+    setActiveScope("removed-org");
+    fetchMock.mockResolvedValue(fake(200, { orgs: [org] }));
+    const scope = { current: null as ActiveScope | null };
+    const Probe = () => {
+      scope.current = useActiveScope("/api/v1/orgs");
+      return null;
+    };
     render(
       <>
-        <YourOrgs endpoint="/api/v1/orgs" href={(o) => `/orgs/${o.orgUserId}`} formatBalance={(n) => `$${n / 100}`} />
-        <BillToSelect endpoint="/api/v1/orgs" value={null} onChange={onChange} />
+        <Probe />
+        {surfaces}
       </>
     );
     await flush();
-    expect(screen.getByRole("menuitem", { name: /toks5\.example\.com/ })).toHaveAttribute("href", "/orgs/o1");
-    expect(screen.getByText("$12")).toBeInTheDocument();
-    expect(screen.getByRole("option", { name: "frozen.example.com (suspended)" })).toBeDisabled();
-    await userEvent.selectOptions(screen.getByRole("combobox"), "acct-1");
-    expect(onChange).toHaveBeenCalledWith("acct-1", expect.objectContaining({ billingAccountId: "acct-1", balance: 1200 }));
+    expect(scope.current?.org).toBeNull();
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expect(screen.getByRole("menuitemradio", { name: "Personal" })).toHaveAttribute("aria-checked", "true");
+    expect(storedScope()).toBeNull();
+  });
+
+  it("is Personal, but keeps the choice, while the list cannot be read; a suspended org is Personal and cannot be picked", async () => {
+    setActiveScope("o1");
+    fetchMock.mockResolvedValue(fake(500, null));
+    const { unmount } = render(surfaces);
+    await flush();
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expect(storedScope()).toBe("o1");
+    unmount();
+    clearOrgsCache();
+    setActiveScope("o3");
+    fetchMock.mockResolvedValue(fake(200, { orgs: [org, frozenOrg] }));
+    render(surfaces);
+    await flush();
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expect(screen.getByRole("menuitemradio", { name: /frozen\.example\.com/ })).toBeDisabled();
+  });
+
+  it("finds a stored org on a later page before judging it gone", async () => {
+    setActiveScope("o2");
+    fetchMock.mockImplementation(async (url: string) => (String(url).includes("after=") ? fake(200, { orgs: [spendOrg], next: null }) : fake(200, { orgs: [org], next: "https://b.example.com" })));
+    render(surfaces);
+    await flush();
+    expect(screen.getByRole("link", { name: "second.example.com" })).toBeInTheDocument();
+    expect(storedScope()).toBe("o2");
+  });
+
+  it("keeps a stored org when a later page cannot be read, because the list is only half-read", async () => {
+    setActiveScope("o2");
+    fetchMock.mockImplementation(async (url: string) => (String(url).includes("after=") ? fake(500, null) : fake(200, { orgs: [org], next: "https://b.example.com" })));
+    render(surfaces);
+    await flush();
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expect(storedScope()).toBe("o2");
   });
 });
 
@@ -174,27 +254,6 @@ describe("/admin org accounts: restore", () => {
   });
 });
 
-describe("Bill to when the orgs cannot be read", () => {
-  it("keeps the select, with the chosen org and an error, while an org is chosen, and never resets the payer by itself", async () => {
-    fetchMock.mockResolvedValue(fake(500, {}));
-    const onChange = vi.fn();
-    render(<BillToSelect endpoint="/api/v1/orgs" value="acct-1" onChange={onChange} />);
-    await flush();
-    expect(screen.getByRole("combobox")).toHaveValue("acct-1");
-    expect(screen.getByRole("alert")).toBeInTheDocument();
-    expect(onChange).not.toHaveBeenCalled();
-    await userEvent.selectOptions(screen.getByRole("combobox"), "");
-    expect(onChange).toHaveBeenCalledWith(null, null);
-  });
-
-  it("shows nothing when the read fails and the person bills their own account", async () => {
-    fetchMock.mockResolvedValue(fake(500, {}));
-    const { container } = render(<BillToSelect endpoint="/api/v1/orgs" value={null} onChange={() => undefined} />);
-    await flush();
-    expect(container).toBeEmptyDOMElement();
-  });
-});
-
 describe("failure states", () => {
   it("shows an error, not a blank page, when the admin list cannot load", async () => {
     fetchMock.mockResolvedValue(fake(500, {}));
@@ -203,21 +262,21 @@ describe("failure states", () => {
     expect(screen.getByRole("alert")).toBeInTheDocument();
   });
 
-  it("renders each org as a menu item of the host's own item component, not a bare link", async () => {
+  it("renders each row through the host's own item component and switches the scope from its onSelect", async () => {
     fetchMock.mockResolvedValue(fake(200, { orgs: [org] }));
     render(
       <YourOrgs
         endpoint="/api/v1/orgs"
-        href={(o) => `/orgs/${o.orgUserId}`}
-        LinkComponent={({ href, className, children }) => (
-          <a role="menuitem" href={href} className={className}>
+        Row={({ active, onSelect, className, children }) => (
+          <div role="menuitemradio" aria-checked={active} tabIndex={0} onClick={onSelect} onKeyDown={onSelect} className={className}>
             {children}
-          </a>
+          </div>
         )}
       />
     );
     await flush();
-    expect(screen.getByRole("menuitem", { name: /toks5\.example\.com/ })).toHaveAttribute("href", "/orgs/o1");
+    await userEvent.click(screen.getByRole("menuitemradio", { name: /toks5\.example\.com/ }));
+    expect(screen.getByRole("menuitemradio", { name: /toks5\.example\.com/ })).toHaveAttribute("aria-checked", "true");
   });
 });
 
@@ -226,13 +285,13 @@ describe("my orgs is one shared read", () => {
     fetchMock.mockResolvedValue(fake(200, { orgs: [org], more: false }));
     render(
       <>
-        <YourOrgs endpoint="/api/v1/orgs" href={(o) => `/orgs/${o.orgUserId}`} />
-        <BillToSelect endpoint="/api/v1/orgs" value={null} onChange={() => undefined} />
+        <YourOrgs endpoint="/api/v1/orgs" />
+        <ActiveScopeChip endpoint="/api/v1/orgs" href={(o) => `/orgs/${o.orgUserId}`} />
       </>
     );
     await flush();
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("combobox")).toBeInTheDocument();
+    expect(screen.getByRole("menuitemradio", { name: "Personal" })).toBeInTheDocument();
   });
 
   it("pages the list by origin: More asks with the cursor and appends the next orgs, so an org past the first hundred is reachable (no sentence saying it is hidden)", async () => {
@@ -240,12 +299,12 @@ describe("my orgs is one shared read", () => {
     fetchMock
       .mockResolvedValueOnce(fake(200, { orgs: [org], next: "https://toks5.example.com" }))
       .mockResolvedValueOnce(fake(200, { orgs: [second], next: null }));
-    render(<YourOrgs endpoint="/api/v1/orgs" href={(o) => `/orgs/${o.orgUserId}`} />);
+    render(<YourOrgs endpoint="/api/v1/orgs" />);
     await flush();
     await userEvent.click(screen.getByRole("button", { name: "More" }));
     await flush();
     expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/v1/orgs?after=https%3A%2F%2Ftoks5.example.com", expect.anything());
-    expect(screen.getByRole("menuitem", { name: /zzz\.example\.com/ })).toBeInTheDocument();
+    expect(screen.getByRole("menuitemradio", { name: /zzz\.example\.com/ })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "More" })).not.toBeInTheDocument();
     expect(screen.queryByText(/not shown/i)).not.toBeInTheDocument();
   });
