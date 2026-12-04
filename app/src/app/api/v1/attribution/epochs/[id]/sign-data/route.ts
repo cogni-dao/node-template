@@ -12,14 +12,8 @@
  */
 
 import {
-  applyReceiptWeightOverrides,
-  buildEIP712TypedData,
-  computeFinalClaimantAllocationSetHash,
-  computeReceiptWeights,
   type EIP712DeploymentEnvironment,
-  explodeToClaimants,
   parseEIP712DeploymentEnvironment,
-  toReviewSubjectOverrides,
 } from "@cogni/attribution-ledger";
 import { signDataV2Operation } from "@cogni/node-contracts";
 import { CHAIN_ID } from "@cogni/node-shared";
@@ -27,6 +21,7 @@ import { NextResponse } from "next/server";
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { denyUnlessNodeAdmin } from "@/app/api/v1/attribution/_lib/admin-guard";
 import { getContainer } from "@/bootstrap/container";
+import { buildEpochSignData } from "@/bootstrap/epoch-sign-data";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import { getNodeId, getScopeId } from "@/shared/config";
 import { serverEnv } from "@/shared/env/server";
@@ -55,59 +50,6 @@ export const GET = wrapRouteHandlerWithLogging<{
     const denied = await denyUnlessNodeAdmin(ctx, sessionUser);
     if (denied) return denied;
 
-    const store = getContainer().attributionStore;
-    const epoch = await store.getEpoch(epochId);
-    if (!epoch) {
-      return NextResponse.json({ error: "Epoch not found" }, { status: 404 });
-    }
-
-    if (epoch.status !== "review") {
-      return NextResponse.json(
-        { error: "Epoch must be in review status to sign" },
-        { status: 409 }
-      );
-    }
-
-    if (!epoch.allocationAlgoRef) {
-      return NextResponse.json(
-        { error: "Epoch missing allocationAlgoRef" },
-        { status: 409 }
-      );
-    }
-
-    // Mirror finalizeEpoch activity logic to produce identical finalAllocationSetHash
-
-    // Pool total
-    const poolComponents = await store.getPoolComponentsForEpoch(epochId);
-    const poolTotal = poolComponents.reduce(
-      (sum, c) => sum + c.amountCredits,
-      0n
-    );
-
-    // Load locked claimants + receipt weights + overrides → explode to final allocations
-    const [lockedClaimants, selections, overrideRecords] = await Promise.all([
-      store.loadLockedClaimants(epochId),
-      store.getSelectedReceiptsForAllocation(epochId),
-      store.getReviewSubjectOverridesForEpoch(epochId),
-    ]);
-
-    const rawWeights = computeReceiptWeights(
-      epoch.allocationAlgoRef,
-      selections,
-      epoch.weightConfig
-    );
-    const overrides = toReviewSubjectOverrides(overrideRecords);
-    const receiptWeights = applyReceiptWeightOverrides(rawWeights, overrides);
-
-    const claimantAllocations = explodeToClaimants(
-      receiptWeights,
-      lockedClaimants,
-      overrides
-    );
-
-    const finalAllocationSetHash =
-      await computeFinalClaimantAllocationSetHash(claimantAllocations);
-
     let deploymentEnvironment: EIP712DeploymentEnvironment;
     try {
       deploymentEnvironment = parseEIP712DeploymentEnvironment(
@@ -124,15 +66,31 @@ export const GET = wrapRouteHandlerWithLogging<{
       );
     }
 
-    const typedData = buildEIP712TypedData({
-      nodeId: getNodeId(),
-      scopeId: getScopeId(),
-      epochId: id,
-      deploymentEnvironment,
-      finalAllocationSetHash,
-      poolTotalCredits: poolTotal.toString(),
-      chainId: CHAIN_ID,
-    });
+    // ONE_SIGN_DATA_BODY: the node AI's epoch_sign tool builds the same statement through the same function.
+    const result = await buildEpochSignData(
+      getContainer().attributionStore,
+      epochId,
+      {
+        nodeId: getNodeId(),
+        scopeId: getScopeId(),
+        deploymentEnvironment,
+        chainId: CHAIN_ID,
+      }
+    );
+    if (!result.ok) {
+      if (result.code === "not_found")
+        return NextResponse.json({ error: "Epoch not found" }, { status: 404 });
+      return NextResponse.json(
+        {
+          error:
+            result.code === "not_in_review"
+              ? "Epoch must be in review status to sign"
+              : "Epoch missing allocationAlgoRef",
+        },
+        { status: 409 }
+      );
+    }
+    const { typedData, finalAllocationSetHash } = result;
 
     ctx.log.info(
       {

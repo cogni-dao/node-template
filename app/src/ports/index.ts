@@ -146,6 +146,7 @@ export type {
 	VerificationResult,
 	VerificationStatus,
 } from "./onchain-verifier.port";
+export type { NodeAiSignerPort } from "./node-ai-signer.port";
 export type { OperatorWalletPort } from "./operator-wallet.port";
 export {
 	type CreatePaymentAttemptParams,
