@@ -331,12 +331,12 @@ describe("/admin org accounts: paging", () => {
     render(<AdminOrgAccounts endpoint="/api/v1/admin/orgs" suspensionEndpoint={(id) => `/api/v1/admin/orgs/${id}/suspension`} />);
     await flush();
     expect(screen.queryByText("b.example.com")).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "More" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "More" }));
     await flush();
     expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/v1/admin/orgs?after=https%3A%2F%2Fa.example.com", expect.anything());
     expect(screen.getByText("a.example.com")).toBeInTheDocument();
     expect(screen.getByText("b.example.com")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "More" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "More" })).not.toBeInTheDocument();
   });
 });
 
