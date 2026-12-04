@@ -68,6 +68,53 @@ function isHarmlessDropMiss(stmt, err) {
   );
 }
 
+// Idempotency for ADD COLUMN: Doltgres 0.57.3 rejects `ADD COLUMN IF NOT EXISTS`
+// ("not supported yet"), and a duplicate plain ADD COLUMN is a hard error the
+// "already exists" tolerance above does not cover. So a forward repair
+// migration (bug.0015) states a plain ADD COLUMN and the migrator skips it when
+// the live column is already there: a no-op where the column landed, the repair
+// where a recorded ledger outran the schema.
+const ADD_COLUMN =
+  /^ALTER TABLE\s+"?([A-Za-z0-9_]+)"?\s+ADD COLUMN\s+(?:IF NOT EXISTS\s+)?"?([A-Za-z0-9_]+)"?/i;
+
+const CREATE_TABLE =
+  /^CREATE TABLE\s+(?:IF NOT EXISTS\s+)?"?([A-Za-z0-9_]+)"?\s*\(/i;
+const CREATE_INDEX =
+  /^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF NOT EXISTS\s+)?"?([A-Za-z0-9_]+)"?\s+ON\b/i;
+
+/**
+ * True when `stmt` only recreates something the live schema already has: an ADD COLUMN whose column exists, a
+ * CREATE TABLE whose table exists, or a CREATE INDEX whose index exists. A failed statement inside the branch
+ * mutation marks the whole write outcome-unknown even when this loop tolerates it, so a replay (ledger rows
+ * deleted behind a schema that already landed) must never issue the colliding DDL at all (bug.5077).
+ */
+export async function isAlreadyPresent(sql, stmt) {
+  // A migration's leading `--` comment lines belong to its first statement chunk.
+  const body = stmt.replace(/^(?:\s*--[^\n]*\n)+/, "").trimStart();
+  const column = ADD_COLUMN.exec(body);
+  if (column) {
+    const rows = await sql.unsafe(
+      `SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ${sqlEscape(column[1])} AND column_name = ${sqlEscape(column[2])}`
+    );
+    return rows.length > 0;
+  }
+  const table = CREATE_TABLE.exec(body);
+  if (table) {
+    const rows = await sql.unsafe(
+      `SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ${sqlEscape(table[1])}`
+    );
+    return rows.length > 0;
+  }
+  const index = CREATE_INDEX.exec(body);
+  if (index) {
+    const rows = await sql.unsafe(
+      `SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = ${sqlEscape(index[1])}`
+    );
+    return rows.length > 0;
+  }
+  return false;
+}
+
 /**
  * The journal tag of each migration by its `when` (drizzle's `folderMillis`), so the receipt names what it applied
  * ("0007_work_item_artifact_sequence"), not just a count. A missing or unreadable journal names nothing; it never fails a migration.
@@ -111,6 +158,7 @@ async function applyPending(sql, folder) {
       const trimmed = stmt.trim();
       if (!trimmed) continue;
       try {
+        if (await isAlreadyPresent(sql, trimmed)) continue;
         await sql.unsafe(trimmed);
       } catch (err) {
         // Idempotent recovery for CREATE collisions and DROP misses. A prior
