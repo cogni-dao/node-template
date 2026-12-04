@@ -4,7 +4,7 @@
 /**
  * Module: `@tests/unit/bootstrap/node-tool-bundle`
  * Purpose: ONE_COMPOSED_BUNDLE and NODE_ADDS_ONLY at the composition root. This is the CI check a node runs on ITS composed set: the same-door parity
- *   suite and the `requires` guard over the composed bundle and `nodeExtensions.routes`, the permission catalog over the real bundle, and a source scan that the
+ *   suite and the `requires` guard over the composed bundle and the composed routes (`composeNodeRoutes`), the permission catalog over the real bundle, and a source scan that the
  *   container and the executor read the one bundle. It also shows a node tool's `requires` reaching the catalog, and a tool factory receiving host services.
  * Scope: Pure composition; no database, no network. Node-template declares nothing in `node-extensions.ts`, so its composed set is the baseline.
  * Side-effects: filesystem reads
@@ -26,7 +26,7 @@ import { z } from "zod";
 
 import { defineNodeExtensions, type ToolHost } from "@/bootstrap/ai/node-extensions-host";
 import { NODE_LOCAL_TOOL_BUNDLE } from "@/bootstrap/ai/secret-probe";
-import { composeToolBundle } from "@/bootstrap/ai/tool-bundle";
+import { composeNodeRoutes, composeToolBundle } from "@/bootstrap/ai/tool-bundle";
 import { nodeExtensions } from "@/node-extensions";
 
 const host = { sentinel: "host" } as unknown as ToolHost;
@@ -66,10 +66,10 @@ describe("the node's composed set (node-template baseline)", () => {
   });
 
   // The operator's VCS tools are in the package's exemption list but not in a node's bundle, hence the explicit absent list.
-  runSameDoorParity({ describe, it, expect, contracts, routes: composeAgentRoutes(nodeExtensions.routes), options: { absentBaseline: OPERATOR_ONLY } });
+  runSameDoorParity({ describe, it, expect, contracts, routes: composeAgentRoutes(composeNodeRoutes(nodeExtensions)), options: { absentBaseline: OPERATOR_ONLY } });
 
   it("builds the permission catalog over the real bundle and routes, so a scope clash fails in the node's own CI", () => {
-    const catalog = buildPermissionCatalog(buildRequiresById(records), nodeExtensions.routes);
+    const catalog = buildPermissionCatalog(buildRequiresById(records), composeNodeRoutes(nodeExtensions));
     expect(catalog.declaredScopes).toEqual(expect.arrayContaining(["work_item:transition", "knowledge:contribute"]));
     expect(catalog.askableScopes.length).toBeGreaterThan(0);
   });
@@ -81,7 +81,7 @@ describe("the node's composed set (node-template baseline)", () => {
     expect(container).not.toMatch(/CORE_TOOL_BUNDLE/);
     expect(executor).not.toMatch(/CORE_TOOL_BUNDLE/);
     expect(container).toMatch(/composeToolBundle\(/);
-    expect(container).toMatch(/toolBundle,\s*routes:\s*nodeExtensions\.routes/);
+    expect(container).toMatch(/routes:\s*composeNodeRoutes\(nodeExtensions\)/);
     expect(executor).toMatch(/container\.toolBundle/);
     // No spread merge of tool bindings.
     expect(container).not.toMatch(/\.\.\.NODE_LOCAL_TOOL_BINDINGS/);
@@ -122,7 +122,7 @@ describe("a node that declares a tool factory and its route twin", () => {
     it,
     expect,
     contracts: composed.bundle.map((t) => t.contract),
-    routes: composeAgentRoutes(ext.routes),
+    routes: composeAgentRoutes(composeNodeRoutes(ext)),
     options: { absentBaseline: OPERATOR_ONLY },
   });
 

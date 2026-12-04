@@ -68,3 +68,4 @@ pnpm governance:schedules:sync  # POST /api/internal/ops/governance/schedules/sy
 - Job files are exempted from `no-internal-adapter-imports` and `no-service-db-adapter-import` dep-cruiser rules
 
 metrics-refresh.job.ts registers one scoped UTC-minute NodeTaskWorkflow schedule and delegates each dispatch to goalMetrics.refreshDue; it preserves pause state.
+node-ai-wallet-bind.job.ts binds the node AI's own Privy wallet to the `node-ai` principal once per process (task.0142); inert without NODE_AI_WALLET_*.
