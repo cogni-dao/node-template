@@ -7,11 +7,12 @@
  * Scope: Validates request/response with contract, enforces SIWE session, delegates to facade; does not perform verification or settlement directly.
  * Invariants: Ownership enforced via session billing account; idempotent on same txHash for same attempt.
  * Side-effects: IO (binds txHash, updates payment_attempts, logs payment_events, initiates verification).
- * Notes: Returns 404 if attempt not found or not owned; 409 if txHash already bound to different attempt.
+ * Notes: Returns 404 if attempt not found or not owned; 409 if txHash already bound to different attempt, or if the attempt is terminal and a different txHash is submitted.
  * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/payments-design.md
  * @public
  */
 
+import { isInvalidStateTransitionError } from "@cogni/node-core";
 import { paymentSubmitOperation } from "@cogni/node-contracts";
 import { NextResponse } from "next/server";
 import { submitPaymentTxHashFacade } from "@/app/_facades/payments/attempts.server";
@@ -67,6 +68,17 @@ function handleRouteError(
     return NextResponse.json(
       {
         error: "Transaction hash already used by another payment attempt",
+      },
+      { status: 409 }
+    );
+  }
+
+  // State conflict (terminal attempt cannot take a new txHash)
+  if (isInvalidStateTransitionError(error)) {
+    logRequestWarn(ctx.log, error, "PAYMENT_STATE_CONFLICT");
+    return NextResponse.json(
+      {
+        error: "Payment attempt is already settled",
       },
       { status: 409 }
     );
