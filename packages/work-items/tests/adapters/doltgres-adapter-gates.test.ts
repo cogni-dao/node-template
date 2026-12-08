@@ -113,6 +113,7 @@ function world(
         ...row,
         status: next,
         title: /\btitle = '([^']*)'/.exec(q)?.[1] ?? row.title,
+        outcome: /\boutcome = '([^']*)'/.exec(q)?.[1] ?? row.outcome,
         status_revision: q.includes("status_revision = revision + 1")
           ? Number(row.revision) + 1
           : row.status_revision,
@@ -495,7 +496,8 @@ describe("the approved Goal and Done when change only through a fresh design rev
   );
 
   it("allows the rewrite in the patch that re-enters design review, and restamps status_revision", async () => {
-    const { queries, make } = world("needs_implement", { pr: PR, outcome: APPROVED });
+    const design = artifactRow("triage", `work:${ID}`, "design");
+    const { queries, make } = world("needs_implement", { pr: PR, outcome: APPROVED, artifacts: [design] });
     const patched = await setOutcome(make(), PIVOT, "needs_design_review");
     expect(patched.status).toBe("needs_design_review");
     expect(queries.some((q) => q.includes("status_revision = revision + 1"))).toBe(true);
