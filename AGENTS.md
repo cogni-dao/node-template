@@ -1,52 +1,38 @@
-# AGENTS.md — Cogni bootstrap floor
+# AGENTS.md — node-template bootstrap floor
 
-The complete session agent-contract, including the exact response format and all
-communication semantics, lives in this node's cognition bundle (`## The agent-contract`),
-served from `/api/v1/cognition`. Follow that loaded contract for normal work. This file
-owns bootstrap, local execution safety, and recovery only; it does not define a second
-response format.
+Your operating contract is the agent-contract in the cognition bundle, delivered at session start
+from `/api/v1/cognition` through `scripts/agent/session-cognition.sh`; it must be model-visible before normal work. If no complete bundle loaded,
+run that script once from the repository root and report what it says. Until a complete bundle
+loads, stay in bounded recovery: diagnose delivery and credentials only, invent no fallback format,
+and do not ask the human to waive the contract. A manual read of the cache is a delivery failure,
+not a bootstrap. First setup: register at `/api/v1/agent/register` and save `COGNI_NODE_API_KEY` in
+the gitignored `.env.cogni`; operator CI/CD credentials are not cognition credentials.
 
-## Native delivery
+## Red lines (each from a real incident)
 
-Every session start fetches the bundle from the node hub through the shared loader
-(`scripts/agent/session-cognition.sh`), which validates contract completeness before
-admitting it. The gitignored `.cogni/.cognition-cache.md` is the last-known complete
-bundle: an unavailable hub or incomplete response presents it instead.
+- Heavy local commands default to NO: `pnpm check`, `pnpm check:fast`, `pnpm dev` and the unfiltered
+  `pnpm test` need the human's explicit request this session. Run Biome on touched paths,
+  `pnpm typecheck`, and at most two test files freely.
+- No docker, testcontainers or local containers. Proof is CI plus the candidate lane.
+- The git stash is shared across worktrees: never bare `git stash`/`pop`; use a WIP commit.
+- Never retry another key or host on 401/403. Read grants with `GET /api/v1/agent/me`; ask through
+  `/api/v1/agent/access-requests`; never self-approve.
+- One node and one work item per session. Found other work? File it at needs_triage.
+- Merges and promotions go through the operator API (`https://cognidao.org/api/v1`), never `gh merge`.
+- Candidate-a is one shared pre-main lane: flight only a reviewed, CI-green head, and read merged
+  behavior on preview, not on candidate.
 
-The contract must already be model-visible before normal work: Claude receives it as
-labelled SessionStart parts (`--claude-part`, each under its context-entry limit); Codex
-receives uncapped SessionStart context; supported OpenCode 1.x refreshes the cache in a
-plugin and loads it through `opencode.json.instructions`. Do not manually read the cache
-merely to bootstrap; a missing native delivery is a delivery failure.
+## Proof commands
 
-## Recovery when no complete contract is loaded
-
-Stay in bounded bootstrap recovery; do not start normal task work or treat AGENTS.md,
-skills, a map-only bundle, or a recovery notice as a replacement contract. Limit activity
-to diagnosing delivery, recovering this node's credentials, and warming a complete bundle.
-Run the shared loader from the repository root once and inspect the setup result. If it
-still cannot load a complete contract, report the missing delivery evidence and the
-specific setup action needed; do not repeatedly fetch or invent a fallback format.
-Do not offer to waive the missing contract or ask the human to authorize normal work
-without it. Recovery ends only when the native instruction path loads a complete bundle.
-
-On first setup, register through `/api/v1/agent/register` and save COGNI_NODE_API_KEY in
-the gitignored `.env.cogni`. Operator CI/CD credentials are not cognition credentials.
-
-## Local execution safety
-
-Heavy local commands default to NO. `pnpm check`, `pnpm check:fast` (and `:fix`),
-`pnpm dev`, and the unfiltered `pnpm test` suite require the human's explicit request
-and consent this session. Lightweight targeted checks run freely: Biome / `pnpm lint`
-on touched paths, `pnpm typecheck`, and at most 1–2 specific test files. Proof is
-defined by the bundle's tooling invariants, never by local tests.
-
-Work against exactly one node and work item. The operator at https://cognidao.org
-coordinates code, CI, flight, validation, and merge. Subdirectory AGENTS.md files extend
-this floor; the closest file wins for code-local rules.
+- Live identity: `curl -s https://node-template-test.cognidao.org/version | jq -r .buildSha` must equal
+  the PR head before any validation claim. CI and workflow "success" are not proof.
+- CI: `gh pr checks <PR> --watch --fail-fast` (never `--required`); re-read after it exits.
+- Candidate proof follows the hub guide `validate-candidate` and lands as a `validation` artifact.
+- Logs: the operator proxy `GET https://cognidao.org/api/v1/nodes/node-template/observability/logs`
+  (hub guide `node-service-logs-read`); Loki drops lines, so never measure coverage from it.
 
 Pointers: [code delivery](.agents/skills/contribute-to-cogni/SKILL.md) ·
 [Node BaaS product model](https://cognidao.org/knowledge/node-baas-substrate-model) ·
-[discovery](https://cognidao.org/.well-known/agent.json)
-
-Local development: follow the [local agent development guide](https://cognidao.org/knowledge/local-agent-development). Use the target node repository, its environment example, and its own startup commands. Current node discovery and schemas take precedence over old operator examples.
+[discovery](https://cognidao.org/.well-known/agent.json) ·
+[local development](https://cognidao.org/knowledge/local-agent-development). Subdirectory AGENTS.md
+files extend this floor; the closest file wins.
