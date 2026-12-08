@@ -2,9 +2,11 @@
 
 Your operating contract is the agent-contract in the cognition bundle, delivered at session start
 from `/api/v1/cognition` through `scripts/agent/session-cognition.sh`; it must be model-visible before normal work. If no complete bundle loaded,
-run that script once from the repository root and report what it says; do not start task work on
-this file alone. First setup: register at `/api/v1/agent/register` and save `COGNI_NODE_API_KEY` in
-the gitignored `.env.cogni`.
+run that script once from the repository root and report what it says. Until a complete bundle
+loads, stay in bounded recovery: diagnose delivery and credentials only, invent no fallback format,
+and do not ask the human to waive the contract. A manual read of the cache is a delivery failure,
+not a bootstrap. First setup: register at `/api/v1/agent/register` and save `COGNI_NODE_API_KEY` in
+the gitignored `.env.cogni`; operator CI/CD credentials are not cognition credentials.
 
 ## Red lines (each from a real incident)
 
