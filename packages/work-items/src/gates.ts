@@ -29,7 +29,7 @@
  *     (`refusesPathChange`) unless the patch moves the item back to needs_implement or earlier.
  *   - OUTCOME_IS_FROZEN (task.0245): changing the `Goal =` line or the `Done when =` block of `outcome` at
  *     needs_design_review or later is refused (`refusesOutcomeChange`, missing `outcome_frozen`) unless the patch moves the
- *     item back to needs_design or earlier, or cancels it. A pivot costs a fresh design review. Checkbox marks and the rest
+ *     item back to needs_design_review or earlier, or cancels it. A pivot costs a fresh design review. Checkbox marks and the rest
  *     of `outcome` (checklist, links, next gate) stay free.
  *   - DESIGN_IS_LINKED (story.0069): leaving needs_design_review also needs one `knowledge:<id>` entry in `specRefs`, the design
  *     the item is built against. A roadmap is never gated: it belongs to a goal, not an item.

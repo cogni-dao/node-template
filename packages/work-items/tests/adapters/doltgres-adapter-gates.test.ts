@@ -97,12 +97,13 @@ const PASS_ROWS = [
 
 function world(
   status: string,
-  options: { pr?: string; artifacts?: Record<string, unknown>[]; type?: string } = {}
+  options: { pr?: string; artifacts?: Record<string, unknown>[]; type?: string; outcome?: string } = {}
 ) {
   const queries: string[] = [];
   let row: Record<string, unknown> = base(status, {
     ...(options.pr ? { pr: options.pr } : {}),
     ...(options.type ? { type: options.type } : {}),
+    ...(options.outcome ? { outcome: options.outcome } : {}),
   });
   const respond = (q: string): Record<string, unknown>[] => {
     if (q.startsWith("UPDATE work_items")) {
@@ -466,6 +467,45 @@ describe("deploy_verified is retired", () => {
       expect.objectContaining({ event: "adapter.work_items.deploy_verified_write", workItemId: ID }),
       expect.any(String)
     );
+  });
+});
+
+describe("the approved Goal and Done when change only through a fresh design review (OUTCOME_IS_FROZEN)", () => {
+  const APPROVED = "Goal = ship the gate\nDone when = the 409 shows on candidate\n\nChecklist:\n1. [ ] PR open";
+  const PIVOT = APPROVED.replace("ship the gate", "ship something else");
+  const TICKED = APPROVED.replace("[ ] PR open", "[x] PR open");
+  const setOutcome = (adapter: DoltgresWorkItemAdapter, outcome: string, status?: string) =>
+    adapter.patch(
+      { id: toWorkItemId(ID), reason: "edit it", set: { outcome, ...(status ? { status: status as never } : {}) } },
+      { actor: "implementer" }
+    );
+
+  it.each(["needs_design_review", "needs_implement", "needs_validation", "needs_closeout"])(
+    "refuses a Goal rewrite at %s, with nothing written",
+    async (status) => {
+      const { queries, make } = world(status, { pr: PR, outcome: APPROVED });
+      await expect(setOutcome(make(), PIVOT)).rejects.toMatchObject({
+        name: "WorkItemGateUnmetError",
+        from: status,
+        to: status,
+        missing: "outcome_frozen",
+      });
+      expect(wrote(queries)).toBe(false);
+    }
+  );
+
+  it("allows the rewrite in the patch that re-enters design review, and restamps status_revision", async () => {
+    const { queries, make } = world("needs_implement", { pr: PR, outcome: APPROVED });
+    const patched = await setOutcome(make(), PIVOT, "needs_design_review");
+    expect(patched.status).toBe("needs_design_review");
+    expect(queries.some((q) => q.includes("status_revision = revision + 1"))).toBe(true);
+  });
+
+  it("allows a checkbox tick and a free edit before design review", async () => {
+    const held = world("needs_implement", { pr: PR, outcome: APPROVED });
+    await expect(setOutcome(held.make(), TICKED)).resolves.toBeDefined();
+    const early = world("needs_design", { pr: PR, outcome: APPROVED });
+    await expect(setOutcome(early.make(), PIVOT)).resolves.toBeDefined();
   });
 });
 

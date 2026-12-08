@@ -4565,7 +4565,7 @@ export class DoltgresWorkItemAdapter
       );
     }
     // OUTCOME_IS_FROZEN (task.0245): the approved `Goal =` line and `Done when =` block cannot change from design review on,
-    // with or without a status change, unless the patch moves the item back to needs_design or earlier, or cancels it.
+    // with or without a status change, unless the patch moves the item back to needs_design_review or earlier, or cancels it.
     if (
       refusesOutcomeChange(
         heldAt,
