@@ -464,8 +464,8 @@ export function approvedOutcomeText(outcome: string | null | undefined): string 
 /**
  * OUTCOME_IS_FROZEN: does this patch change the approved `Goal =` line or `Done when =` block of `outcome` while the item is
  * at needs_design_review or later? Before design review the text is free. From then on a change must re-enter review in the
- * same patch, as a new commit dismisses a stale PR approval: allowed when the patch moves the item to needs_design or
- * earlier, back to needs_design_review from a later stage, or cancels it. The move restamps `statusRevision`, so the old
+ * same patch: allowed when the patch moves the item to needs_design or earlier, back to needs_design_review from a later
+ * stage, or cancels it. The move restamps `statusRevision`, so the old
  * design review no longer counts and a fresh one judges the new text. Held at needs_design_review the text is frozen too:
  * an approve already written would otherwise still count. Pure.
  */
