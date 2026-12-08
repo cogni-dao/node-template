@@ -67,14 +67,18 @@ describe("knowledge base seeds", () => {
 			({ id }) => id === "cogni-agent-orientation",
 		)?.content;
 		expect(content).toContain(
-			'<agent-contract rule="How you work plus how you communicate.',
+			'<agent-contract rule="A false status is the one breach that voids your work.',
 		);
 		expect(content).toContain("<process-contract rule=");
 		expect(content).toContain("<status-contract rule=");
+		expect(content).toContain("1. **Read before you work.**");
+		expect(content).toContain("8. **Report once per turn");
 		expect(content).toContain("| 🎯 **Goal** |");
 		expect(content).toContain("| **Done when** |");
-		expect(content).toContain("| **Followed** |");
-		expect(content).toContain("Only three legal stop states");
+		expect(content).toContain("| **Status · Not proven** |");
+		expect(content).toContain("| **Read** |");
+		expect(content).not.toContain("ETA · Conf");
+		expect(content).not.toContain("breach means invalid agent");
 		expect(content).toContain("</agent-contract>");
 
 		const terminal =
@@ -97,7 +101,7 @@ describe("knowledge base seeds", () => {
 		);
 		expect(
 			createHash("sha256").update(operatorNormalizedContract).digest("hex"),
-		).toBe("5b31d2166c819002120bb1c3b88ab1c9fd299510c5a160b1bf7fa3a20a91a914");
+		).toBe("85748baf6a23360f18016c81ff3d2626e2d2ff38a0ecd05b4e0b5e1b8a9efa89");
 	});
 
 	it("preserves complete starter orientation and contract beside canonical governing discovery", () => {
