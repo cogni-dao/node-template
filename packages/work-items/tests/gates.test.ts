@@ -23,6 +23,7 @@ import { describe, expect, it } from "vitest";
 
 import type { ArtifactKind, ScorecardRow } from "../src/artifacts.js";
 import {
+  approvedOutcomeText,
   classifyDeliverable,
   evaluateMove,
   GATE_CHILDREN_MAX,
@@ -33,6 +34,7 @@ import {
   type InboxFacts,
   type MoveResult,
   type PrFacts,
+  refusesOutcomeChange,
   refusesPathChange,
 } from "../src/gates.js";
 import {
@@ -452,6 +454,81 @@ describe("refusesPathChange: the deliverable kind changes only via triage", () =
 
   it("a patch that does not touch pr is never a path change", () => {
     expect(refusesPathChange("needs_merge", "needs_merge", PR, undefined)).toBe(false);
+  });
+});
+
+const APPROVED =
+  "Goal = Approved Goal and Done when cannot change without a fresh design review\n" +
+  "Done when = 1. The enforcer refuses the change.\n2. The ladder states the rule.\n" +
+  "Roles = work-status-ladder\n\nChecklist:\n1. [ ] inbox open\n2. [ ] PR open";
+
+describe("approvedOutcomeText: the Goal line and the Done when block, normalised", () => {
+  it("extracts both labelled blocks and stops at a blank line or the next label", () => {
+    expect(approvedOutcomeText(APPROVED)).toBe(
+      "Goal = Approved Goal and Done when cannot change without a fresh design review\n\u0000\n" +
+        "Done when = 1. The enforcer refuses the change.\n2. The ladder states the rule."
+    );
+  });
+
+  it.each<[string, string, string]>([
+    ["CRLF line endings", APPROVED, APPROVED.replace(/\n/g, "\r\n")],
+    ["trailing spaces", APPROVED, APPROVED.replace("refuses the change.", "refuses the change.   ")],
+    ["a ticked box inside Done when", "Done when = 1. [ ] a\n2. [ ] b", "Done when = 1. [x] a\n2. [X] b"],
+    ["the checklist after the blank line", APPROVED, APPROVED.replace("[ ] inbox open", "[x] inbox open · merged")],
+    ["the Roles line", APPROVED, APPROVED.replace("Roles = work-status-ladder", "Roles = dev-manager")],
+    ["no labels at all", "free text", "other free text"],
+  ])("reads the same through %s", (_name, a, b) => {
+    expect(approvedOutcomeText(a)).toBe(approvedOutcomeText(b));
+  });
+
+  it.each<[string, string, string]>([
+    ["a reworded Goal", APPROVED, APPROVED.replace("fresh design review", "CEO yes")],
+    ["a dropped Done when clause", APPROVED, APPROVED.replace("\n2. The ladder states the rule.", "")],
+    ["an added Done when clause", APPROVED, APPROVED.replace("states the rule.", "states the rule.\n3. Fleet adopts it.")],
+    ["labels removed", APPROVED, "Checklist:\n1. [ ] inbox open"],
+    ["labels added to a legacy outcome", "ship the thing", "Goal = ship the thing\nDone when = it is live"],
+    ["a label line inserted inside Done when", "Done when = a\nb", "Done when = a\nKPI = x\nb"],
+    ["bold markers around a label (byte-for-byte)", "Goal = g\nDone when = d", "**Goal** = g\n**Done when** = d"],
+  ])("reads differently after %s", (_name, a, b) => {
+    expect(approvedOutcomeText(a)).not.toBe(approvedOutcomeText(b));
+  });
+});
+
+describe("refusesOutcomeChange: the approved Goal and Done when are frozen from design review on", () => {
+  const PIVOT = APPROVED.replace("fresh design review", "CEO yes");
+  const TICKED = APPROVED.replace("[ ] inbox open", "[x] inbox open");
+  it.each<[string, WorkItemStatus, WorkItemStatus, string | null, string | undefined, boolean]>([
+    ["a Goal rewrite at needs_implement", "needs_implement", "needs_implement", APPROVED, PIVOT, true],
+    ["a Goal rewrite held at needs_design_review", "needs_design_review", "needs_design_review", APPROVED, PIVOT, true],
+    ["a Goal rewrite while moving forward from needs_validation", "needs_validation", "needs_merge", APPROVED, PIVOT, true],
+    ["a Goal rewrite at needs_closeout", "needs_closeout", "needs_closeout", APPROVED, PIVOT, true],
+    ["a Goal rewrite on a done item", "done", "done", APPROVED, PIVOT, true],
+    ["a Done when clause dropped at needs_implementation_review", "needs_implementation_review", "needs_implementation_review", APPROVED, APPROVED.replace("\n2. The ladder states the rule.", ""), true],
+    ["labels written onto a legacy outcome at needs_implement", "needs_implement", "needs_implement", "ship it", APPROVED, true],
+    ["a Goal rewrite at needs_design", "needs_design", "needs_design", APPROVED, PIVOT, false],
+    ["a Goal rewrite at needs_triage", "needs_triage", "needs_design", APPROVED, PIVOT, false],
+    ["a Goal rewrite at needs_research", "needs_research", "needs_research", APPROVED, PIVOT, false],
+    ["a pivot moving back to needs_design", "needs_implement", "needs_design", APPROVED, PIVOT, false],
+    ["a pivot moving back to needs_triage", "needs_merge", "needs_triage", APPROVED, PIVOT, false],
+    ["a pivot moving back to needs_research", "needs_validation", "needs_research", APPROVED, PIVOT, false],
+    ["a pivot being cancelled", "needs_implement", "cancelled", APPROVED, PIVOT, false],
+    ["a pivot moving back only to needs_implement", "needs_validation", "needs_implement", APPROVED, PIVOT, true],
+    ["a pivot re-entering needs_design_review from needs_implement", "needs_implement", "needs_design_review", APPROVED, PIVOT, false],
+    ["a pivot re-entering needs_design_review from needs_closeout", "needs_closeout", "needs_design_review", APPROVED, PIVOT, false],
+    ["a Goal rewrite held at needs_design_review (an approve already written would still count)", "needs_design_review", "needs_design_review", APPROVED, PIVOT, true],
+    ["a Goal rewrite moving forward out of needs_design_review", "needs_design_review", "needs_implement", APPROVED, PIVOT, true],
+    ["a pivot moving from needs_design_review back to needs_design", "needs_design_review", "needs_design", APPROVED, PIVOT, false],
+    ["a ticked checkbox at needs_implement", "needs_implement", "needs_implement", APPROVED, TICKED, false],
+    ["a checklist line added at needs_validation", "needs_validation", "needs_validation", APPROVED, `${APPROVED}\n3. [ ] scorecard`, false],
+    ["the same outcome written again at needs_merge", "needs_merge", "needs_merge", APPROVED, APPROVED, false],
+    ["a first outcome on an item that had none, at needs_implement", "needs_implement", "needs_implement", null, APPROVED, true],
+    ["a legacy blocked item", "blocked", "blocked", APPROVED, PIVOT, false],
+  ])("%s -> refused: %s", (_name, from, to, current, next, refused) => {
+    expect(refusesOutcomeChange(from, to, current, next)).toBe(refused);
+  });
+
+  it("a patch that does not touch outcome is never an outcome change", () => {
+    expect(refusesOutcomeChange("needs_merge", "needs_merge", APPROVED, undefined)).toBe(false);
   });
 });
 

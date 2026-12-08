@@ -27,6 +27,10 @@
  *     validation, PASS-grade, at that head and written after the approval.
  *   - PATH_CHANGES_ONLY_VIA_TRIAGE: changing the deliverable kind of `pr` at needs_implementation_review or later is refused
  *     (`refusesPathChange`) unless the patch moves the item back to needs_implement or earlier.
+ *   - OUTCOME_IS_FROZEN (task.0245): changing the `Goal =` line or the `Done when =` block of `outcome` at
+ *     needs_design_review or later is refused (`refusesOutcomeChange`, missing `outcome_frozen`) unless the patch moves the
+ *     item back to needs_design or earlier, or cancels it. A pivot costs a fresh design review. Checkbox marks and the rest
+ *     of `outcome` (checklist, links, next gate) stay free.
  *   - DESIGN_IS_LINKED (story.0069): leaving needs_design_review also needs one `knowledge:<id>` entry in `specRefs`, the design
  *     the item is built against. A roadmap is never gated: it belongs to a goal, not an item.
  *   - ORIGIN_FAILS_CLOSED: a story validation must name this hub's own origin; with no origin configured it is refused.
@@ -203,7 +207,8 @@ export type GateMissing =
   | "design_link"
   | "children"
   | "path"
-  | "terminal";
+  | "terminal"
+  | "outcome_frozen";
 
 export type MoveResult =
   | { readonly ok: true }
@@ -418,6 +423,63 @@ export function refusesPathChange(
   if (to === "cancelled") return false;
   const rank = statusRank(to);
   return !(rank >= 0 && rank <= statusRank("needs_implement"));
+}
+
+/** A line that starts a labelled block of `outcome`, such as `Goal =`, `Done when =` or `Roles =`; bold markers allowed. */
+const OUTCOME_LABEL_LINE = /^\s*(?:\*\*)?([A-Z][A-Za-z ]{0,30}?)(?:\*\*)?\s*=/;
+
+/** The labels the approval covers (the contract's exact `Goal =` and `Done when =`). */
+const APPROVED_OUTCOME_LABELS: readonly string[] = ["Goal", "Done when"];
+
+/**
+ * The approved text of an `outcome`: its `Goal =` line and its `Done when =` block, each running from the label line to the
+ * next blank line or the next `Label =` line. Normalised before the comparison: CRLF folds to LF, trailing spaces drop and
+ * every `[x]` reads as `[ ]`, so ticking a box is not a change. An outcome without the labels yields the empty text, so
+ * adding or removing a label is a change. Pure.
+ */
+export function approvedOutcomeText(outcome: string | null | undefined): string {
+  const lines = (outcome ?? "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.replace(/\[[xX]\]/g, "[ ]").trimEnd());
+  const blocks: string[] = [];
+  for (const label of APPROVED_OUTCOME_LABELS) {
+    const block: string[] = [];
+    let inside = false;
+    for (const line of lines) {
+      const labelled = OUTCOME_LABEL_LINE.exec(line)?.[1];
+      if (inside && (line.trim() === "" || labelled !== undefined)) break;
+      if (!inside && labelled === label) inside = true;
+      if (inside) block.push(line);
+    }
+    blocks.push(block.join("\n"));
+  }
+  return blocks.join("\n\u0000\n");
+}
+
+/**
+ * OUTCOME_IS_FROZEN: does this patch change the approved `Goal =` line or `Done when =` block of `outcome` while the item is
+ * at needs_design_review or later? Before design review the text is free. From then on a change must re-enter review in the
+ * same patch, as a new commit dismisses a stale PR approval: allowed when the patch moves the item to needs_design or
+ * earlier, back to needs_design_review from a later stage, or cancels it. The move restamps `statusRevision`, so the old
+ * design review no longer counts and a fresh one judges the new text. Held at needs_design_review the text is frozen too:
+ * an approve already written would otherwise still count. Pure.
+ */
+export function refusesOutcomeChange(
+  from: WorkItemStatus,
+  to: WorkItemStatus,
+  currentOutcome: string | null | undefined,
+  nextOutcome: string | null | undefined
+): boolean {
+  if (nextOutcome === undefined) return false;
+  const fromRank = statusRank(from);
+  const reviewRank = statusRank("needs_design_review");
+  if (fromRank < reviewRank) return false;
+  if (to === "cancelled") return false;
+  const rank = statusRank(to);
+  if (rank >= 0 && rank < reviewRank) return false;
+  if (rank === reviewRank && fromRank > reviewRank) return false;
+  return approvedOutcomeText(currentOutcome) !== approvedOutcomeText(nextOutcome);
 }
 
 /**

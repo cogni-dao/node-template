@@ -239,11 +239,13 @@ export type {
   PrFactsPort,
 } from "./gates.js";
 export {
+  approvedOutcomeText,
   classifyDeliverable,
   evaluateMove,
   GATE_CHILDREN_MAX,
   gateNeeds,
   parsePullRequestUrl,
+  refusesOutcomeChange,
   refusesPathChange,
   REPO_PATTERN,
   resolvePrRepoPin,

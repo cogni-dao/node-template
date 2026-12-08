@@ -85,6 +85,7 @@ import {
   type GateItem,
   gateNeeds,
   parsePullRequestUrl,
+  refusesOutcomeChange,
   refusesPathChange,
   type InboxFacts,
   type InboxStatePort,
@@ -4561,6 +4562,23 @@ export class DoltgresWorkItemAdapter
         heldAt,
         String(set.status ?? heldAt),
         "path"
+      );
+    }
+    // OUTCOME_IS_FROZEN (task.0245): the approved `Goal =` line and `Done when =` block cannot change from design review on,
+    // with or without a status change, unless the patch moves the item back to needs_design or earlier, or cancels it.
+    if (
+      refusesOutcomeChange(
+        heldAt,
+        (set.status ?? heldAt) as WorkItemStatus,
+        optionalString(current.outcome),
+        set.outcome
+      )
+    ) {
+      throw new WorkItemGateUnmetError(
+        String(current.id),
+        heldAt,
+        String(set.status ?? heldAt),
+        "outcome_frozen"
       );
     }
     const move = this.gateMove(current, set);
