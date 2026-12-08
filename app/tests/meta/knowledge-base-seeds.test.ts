@@ -67,14 +67,16 @@ describe("knowledge base seeds", () => {
 			({ id }) => id === "cogni-agent-orientation",
 		)?.content;
 		expect(content).toContain(
-			'<agent-contract rule="How you work plus how you communicate.',
+			'<agent-contract rule="A false status is the one breach that voids your work.',
 		);
-		expect(content).toContain("<process-contract rule=");
-		expect(content).toContain("<status-contract rule=");
+		expect(content).toContain("1. **Read before you work.**");
+		expect(content).toContain("8. **Report once per turn");
 		expect(content).toContain("| 🎯 **Goal** |");
 		expect(content).toContain("| **Done when** |");
-		expect(content).toContain("| **Followed** |");
-		expect(content).toContain("Only three legal stop states");
+		expect(content).toContain("| **Status · Not proven** |");
+		expect(content).toContain("| **Read** |");
+		expect(content).not.toContain("ETA · Conf");
+		expect(content).not.toContain("breach means invalid agent");
 		expect(content).toContain("</agent-contract>");
 
 		const terminal =

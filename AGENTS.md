@@ -1,7 +1,7 @@
 # AGENTS.md — node-template bootstrap floor
 
 Your operating contract is the agent-contract in the cognition bundle, delivered at session start
-from `/api/v1/cognition` through `scripts/agent/session-cognition.sh`. If no complete bundle loaded,
+from `/api/v1/cognition` through `scripts/agent/session-cognition.sh`; it must be model-visible before normal work. If no complete bundle loaded,
 run that script once from the repository root and report what it says; do not start task work on
 this file alone. First setup: register at `/api/v1/agent/register` and save `COGNI_NODE_API_KEY` in
 the gitignored `.env.cogni`.
