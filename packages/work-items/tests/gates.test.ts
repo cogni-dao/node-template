@@ -477,6 +477,11 @@ describe("approvedOutcomeText: the Goal line and the Done when block, normalised
     ["the checklist after the blank line", APPROVED, APPROVED.replace("[ ] inbox open", "[x] inbox open · merged")],
     ["the Roles line", APPROVED, APPROVED.replace("Roles = work-status-ladder", "Roles = dev-manager")],
     ["no labels at all", "free text", "other free text"],
+    ["a PR line written directly under Done when", "Goal = g\nDone when = d", "Goal = g\nDone when = d\nPR: https://github.com/cogni-dao/node-template/pull/9"],
+    ["a Design review line written directly under Done when", "Goal = g\nDone when = d", "Goal = g\nDone when = d\nDesign review: approve @ abc"],
+    ["a Checklist heading directly under Done when", "Goal = g\nDone when = 1. a\n2. b", "Goal = g\nDone when = 1. a\n2. b\nChecklist:\n1. [x] a"],
+    ["a numbered Done when with blank lines between items (frozen up to the first blank)", "Done when = 1. a\n\n2. b", "Done when = 1. a\n\n2. c"],
+    ["a second Done when label changing (only the first block counts)", "Done when = a\n\nDone when = b", "Done when = a\n\nDone when = c"],
   ])("reads the same through %s", (_name, a, b) => {
     expect(approvedOutcomeText(a)).toBe(approvedOutcomeText(b));
   });
@@ -520,6 +525,7 @@ describe("refusesOutcomeChange: the approved Goal and Done when are frozen from 
     ["a pivot moving from needs_design_review back to needs_design", "needs_design_review", "needs_design", APPROVED, PIVOT, false],
     ["a ticked checkbox at needs_implement", "needs_implement", "needs_implement", APPROVED, TICKED, false],
     ["a checklist line added at needs_validation", "needs_validation", "needs_validation", APPROVED, `${APPROVED}\n3. [ ] scorecard`, false],
+    ["a PR line written directly under Done when at needs_implement", "needs_implement", "needs_implement", "Goal = g\nDone when = d", "Goal = g\nDone when = d\nPR: https://github.com/cogni-dao/node-template/pull/9", false],
     ["the same outcome written again at needs_merge", "needs_merge", "needs_merge", APPROVED, APPROVED, false],
     ["a first outcome on an item that had none, at needs_implement", "needs_implement", "needs_implement", null, APPROVED, true],
     ["a legacy blocked item", "blocked", "blocked", APPROVED, PIVOT, false],

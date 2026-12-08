@@ -425,17 +425,21 @@ export function refusesPathChange(
   return !(rank >= 0 && rank <= statusRank("needs_implement"));
 }
 
-/** A line that starts a labelled block of `outcome`, such as `Goal =`, `Done when =` or `Roles =`; bold markers allowed. */
-const OUTCOME_LABEL_LINE = /^\s*(?:\*\*)?([A-Z][A-Za-z ]{0,30}?)(?:\*\*)?\s*=/;
+/**
+ * A line that starts a labelled block of `outcome`: a capitalised label of at most 31 characters, bold markers allowed, then
+ * `=` or `:`. `Goal =`, `Done when =`, `Roles =`, `PR:`, `Design review:` and `Checklist:` all start one, so a line an agent
+ * writes directly under Done when ends the frozen block.
+ */
+const OUTCOME_LABEL_LINE = /^\s*(?:\*\*)?([A-Z][A-Za-z ]{0,30}?)(?:\*\*)?\s*[=:]/;
 
 /** The labels the approval covers (the contract's exact `Goal =` and `Done when =`). */
 const APPROVED_OUTCOME_LABELS: readonly string[] = ["Goal", "Done when"];
 
 /**
- * The approved text of an `outcome`: its `Goal =` line and its `Done when =` block, each running from the label line to the
- * next blank line or the next `Label =` line. Normalised before the comparison: CRLF folds to LF, trailing spaces drop and
- * every `[x]` reads as `[ ]`, so ticking a box is not a change. An outcome without the labels yields the empty text, so
- * adding or removing a label is a change. Pure.
+ * The approved text of an `outcome`: its `Goal =` line and its `Done when =` block, each running from the first line with
+ * that label to the next blank line or the next labelled line (`Label =` or `Label:`). Normalised before the comparison:
+ * CRLF folds to LF, trailing spaces drop and every `[x]` reads as `[ ]`, so ticking a box is not a change. An outcome
+ * without the labels yields the empty text, so adding or removing a label is a change. Pure.
  */
 export function approvedOutcomeText(outcome: string | null | undefined): string {
   const lines = (outcome ?? "")
