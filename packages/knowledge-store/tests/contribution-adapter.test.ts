@@ -1028,7 +1028,47 @@ describe("DoltgresKnowledgeContributionAdapter", () => {
       .toBe(true);
   });
 
-  it("answers a typed state error when a closed inbox's commits no longer resolve (bug.0107)", async () => {
+  it("a repeat close accepts the existing inbox tag and reaps the leftover branch (bug.0107)", async () => {
+    class LeftoverBranchReservedSql extends FakeReservedSql {
+      override async unsafe(query: string) {
+        if (query === "SELECT name FROM dolt.branches") {
+          this.queries.push(query);
+          return [{ name: record.branch }];
+        }
+        if (query.startsWith("SELECT dolt_tag(")) {
+          this.queries.push(query);
+          throw Object.assign(
+            new Error("tag 'inbox/contrib-agent-1-abc123' already exists"),
+            { name: "PostgresError", code: "XX000" }
+          );
+        }
+        if (query.includes("FROM dolt.tags")) {
+          this.queries.push(query);
+          return [{ tag_name: "inbox/contrib-agent-1-abc123" }];
+        }
+        return super.unsafe(query);
+      }
+    }
+    class RepeatCloseSql extends FakeSql {
+      override readonly conn = new LeftoverBranchReservedSql();
+    }
+    const fake = new RepeatCloseSql({ ...record, state: "closed" });
+
+    await adapterFor(fake).close({
+      contributionId: "contrib-agent-1-abc123",
+      principal: reviewer,
+      reason: "superseded",
+    });
+
+    expect(fake.conn.queries).toContain(
+      `SELECT dolt_branch('-D', '${record.branch}')`
+    );
+    expect(
+      fake.conn.queries.some((q) => q.includes("SET state = 'closed'"))
+    ).toBe(false);
+  });
+
+  it("answers a typed state error when a closed inbox's head commit is gone (bug.0107)", async () => {
     class CollectedSql extends FakeSql {
       override async unsafe(query: string) {
         if (query.includes("dolt_diff(")) {
@@ -1038,10 +1078,15 @@ describe("DoltgresKnowledgeContributionAdapter", () => {
             code: "XX000",
           });
         }
+        if (query.includes("FROM dolt.commits")) {
+          this.queries.push(query);
+          return query.includes("'base123'") ? [{ commit_hash: "base123" }] : [];
+        }
         return super.unsafe(query);
       }
     }
-    const adapter = adapterFor(new CollectedSql({ ...record, state: "closed" }));
+    const fake = new CollectedSql({ ...record, state: "closed" });
+    const adapter = adapterFor(fake);
 
     await expect(adapter.diff("contrib-agent-1-abc123")).rejects.toThrow(
       ContributionStateError
@@ -1051,23 +1096,44 @@ describe("DoltgresKnowledgeContributionAdapter", () => {
     ).rejects.toThrow(
       "closed inbox contrib-agent-1-abc123: its commits were collected; diff unavailable"
     );
+    expect(fake.queries).toContain(
+      `SELECT commit_hash FROM dolt.commits WHERE commit_hash = '${HEAD}' LIMIT 1`
+    );
   });
 
-  it("keeps an unrelated diff failure untyped (bug.0107)", async () => {
-    class BrokenSql extends FakeSql {
+  it("keeps a diff failure untyped while both commits still exist (bug.0107)", async () => {
+    const failure = new Error("target commit not found");
+    class ResolvesSql extends FakeSql {
       override async unsafe(query: string) {
-        if (query.includes("dolt_diff(")) throw new Error("connection reset");
+        if (query.includes("dolt_diff(")) throw failure;
+        if (query.includes("FROM dolt.commits")) return [{ commit_hash: "x" }];
         return super.unsafe(query);
       }
     }
 
-    const error = await adapterFor(
-      new BrokenSql({ ...record, state: "closed" })
-    )
-      .diff("contrib-agent-1-abc123")
-      .catch((e: unknown) => e);
-    expect(error).toBeInstanceOf(Error);
-    expect(error).not.toBeInstanceOf(ContributionStateError);
+    await expect(
+      adapterFor(new ResolvesSql({ ...record, state: "closed" })).diff(
+        "contrib-agent-1-abc123"
+      )
+    ).rejects.toBe(failure);
+  });
+
+  it("keeps a diff failure untyped when the commit check itself fails (bug.0107)", async () => {
+    const failure = new Error("connection reset");
+    class ProbeFailsSql extends FakeSql {
+      override async unsafe(query: string) {
+        if (query.includes("dolt_diff(")) throw failure;
+        if (query.includes("FROM dolt.commits"))
+          throw new Error("probe failed");
+        return super.unsafe(query);
+      }
+    }
+
+    await expect(
+      adapterFor(new ProbeFailsSql({ ...record, state: "closed" })).diffCitations(
+        "contrib-agent-1-abc123"
+      )
+    ).rejects.toBe(failure);
   });
 
   it("accepts Dolt commit refs returned with and without braces while appending", async () => {

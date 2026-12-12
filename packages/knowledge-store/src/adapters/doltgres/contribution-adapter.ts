@@ -19,9 +19,9 @@
  *     so its commits stay reachable and its diff stays readable. A failed tag
  *     keeps the branch as housekeeping debt; it never fails the close. Merged
  *     branches are deleted untagged: their commits are reachable from main.
- *   - A diff whose recorded commit no longer resolves (an inbox closed before
- *     the tag existed, then collected) is a ContributionStateError, never an
- *     untyped error.
+ *   - A diff whose recorded base or head commit is absent from `dolt.commits`
+ *     (an inbox closed before the tag existed, then collected) is a
+ *     ContributionStateError; any other diff failure stays untyped.
  *   - Appends for the same contribution are serialized in-process and guarded
  *     against stale metadata before recording the next sequence number.
  *   - try/finally restores dolt_checkout('main') and releases the connection on error.
@@ -185,32 +185,6 @@ async function withContributionAppendLock<T>(
 /** Tag that keeps a closed contribution's commits reachable (bug.0107). */
 export function closedContributionTag(contributionId: string): string {
   return `inbox/${contributionId}`;
-}
-
-/**
- * Dolt's messages for a ref or commit hash that no longer resolves
- * (`datas.ErrCommitNotFound`, `doltdb.ErrHashNotFound`, `doltdb.ErrBranchNotFound`).
- */
-const UNRESOLVABLE_COMMIT_PATTERN =
-  /target commit not found|could not find a value for this hash|branch not found|invalid ref spec/i;
-
-/**
- * Run a contribution's DOLT_DIFF read, typing a collected commit as a state
- * error (409) instead of letting it surface as an untyped 500 (bug.0107).
- */
-async function readContributionDiff<T>(
-  rec: ContributionRecord,
-  read: () => Promise<T>
-): Promise<T> {
-  try {
-    return await read();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (!UNRESOLVABLE_COMMIT_PATTERN.test(message)) throw error;
-    throw new ContributionStateError(
-      `${rec.state} inbox ${rec.contributionId}: its commits were collected; diff unavailable`
-    );
-  }
 }
 
 function mapRecord(row: Record<string, unknown>): ContributionRecord {
@@ -1854,11 +1828,45 @@ export class DoltgresKnowledgeContributionAdapter
     return rows.map((r) => mapCommitRecord(r as Record<string, unknown>));
   }
 
+  /**
+   * Run a contribution's DOLT_DIFF read. When it fails, ask Dolt whether the
+   * recorded base and head commits still exist; only a commit that is gone
+   * (collected after its branch was deleted, bug.0107) becomes a typed
+   * ContributionStateError (409). Every other failure, including a failed
+   * probe, rethrows the original error so it stays visible.
+   */
+  private async readContributionDiff<T>(
+    rec: ContributionRecord,
+    read: () => Promise<T>
+  ): Promise<T> {
+    try {
+      return await read();
+    } catch (error) {
+      const refs = new Set([rec.baseCommit, rec.headCommit ?? rec.baseCommit]);
+      let missing = false;
+      try {
+        for (const ref of refs) {
+          const rows = await this.sql.unsafe(
+            `SELECT commit_hash FROM dolt.commits WHERE commit_hash = ${escapeValue(ref)} LIMIT 1`
+          );
+          if (rows.length === 0) missing = true;
+        }
+      } catch {
+        // The probe proves nothing; keep the original failure visible.
+        throw error;
+      }
+      if (!missing) throw error;
+      throw new ContributionStateError(
+        `${rec.state} inbox ${rec.contributionId}: its commits were collected; diff unavailable`
+      );
+    }
+  }
+
   async diff(contributionId: string): Promise<ContributionDiffEntry[]> {
     const rec = await this.getById(contributionId);
     if (!rec) throw new ContributionNotFoundError(contributionId);
     const toRef = rec.headCommit ?? rec.baseCommit;
-    const rows = await readContributionDiff(rec, () =>
+    const rows = await this.readContributionDiff(rec, () =>
       this.sql.unsafe(
         `SELECT * FROM dolt_diff(${escapeRef(rec.baseCommit)}, ${escapeRef(toRef)}, 'knowledge')`
       )
@@ -1911,7 +1919,7 @@ export class DoltgresKnowledgeContributionAdapter
     const rec = await this.getById(contributionId);
     if (!rec) throw new ContributionNotFoundError(contributionId);
     const toRef = rec.headCommit ?? rec.baseCommit;
-    const rows = await readContributionDiff(rec, () =>
+    const rows = await this.readContributionDiff(rec, () =>
       this.sql.unsafe(
         `SELECT diff_type, from_citing_id, to_citing_id, from_cited_id, to_cited_id, from_citation_type, to_citation_type, from_context, to_context FROM dolt_diff(${escapeRef(rec.baseCommit)}, ${escapeRef(toRef)}, 'citations')`
       )
