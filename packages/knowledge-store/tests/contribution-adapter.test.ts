@@ -19,7 +19,10 @@ import {
   DoltBranchSessionRunner,
   DoltgresKnowledgeStoreAdapter,
 } from "../src/adapters/doltgres/index.js";
-import { ContributionConflictError } from "../src/port/contribution.port.js";
+import {
+  ContributionConflictError,
+  ContributionStateError,
+} from "../src/port/contribution.port.js";
 import {
   KnowledgeContributionEditSchema,
   type Principal,
@@ -917,6 +920,154 @@ describe("DoltgresKnowledgeContributionAdapter", () => {
     expect(updateIndex).toBeGreaterThan(-1);
     expect(commitIndex).toBeGreaterThan(updateIndex);
     expect(deleteIndex).toBeGreaterThan(commitIndex);
+  });
+
+  it("tags a closed contribution's head before deleting its branch (CLOSED_HEAD_TAGGED_BEFORE_DELETE, bug.0107)", async () => {
+    const fake = new FakeSql();
+
+    await adapterFor(fake).close({
+      contributionId: "contrib-agent-1-abc123",
+      principal: reviewer,
+      reason: "superseded",
+    });
+
+    const deleteQuery = `SELECT dolt_branch('-D', '${record.branch}')`;
+    await expect
+      .poll(() => fake.conn.queries.includes(deleteQuery))
+      .toBe(true);
+    const commitIndex = fake.conn.queries.findIndex((query) =>
+      query.includes("contrib-close: contrib-agent-1-abc123")
+    );
+    const tagIndex = fake.conn.queries.indexOf(
+      `SELECT dolt_tag('inbox/contrib-agent-1-abc123', '${HEAD}')`
+    );
+    const deleteIndex = fake.conn.queries.indexOf(deleteQuery);
+
+    expect(tagIndex).toBeGreaterThan(commitIndex);
+    expect(deleteIndex).toBeGreaterThan(tagIndex);
+  });
+
+  it("keeps a closed branch when its tag cannot be created, without failing the close (bug.0107)", async () => {
+    class TagFailsReservedSql extends FakeReservedSql {
+      override async unsafe(query: string) {
+        if (query.startsWith("SELECT dolt_tag(")) {
+          this.queries.push(query);
+          // A server-side refusal; a plain Error reads as transport-unknown.
+          throw Object.assign(new Error("tag write failed"), {
+            name: "PostgresError",
+            code: "XX000",
+          });
+        }
+        return super.unsafe(query);
+      }
+    }
+    class TagFailsSql extends FakeSql {
+      override readonly conn = new TagFailsReservedSql();
+    }
+    const fake = new TagFailsSql();
+
+    await expect(
+      adapterFor(fake).close({
+        contributionId: "contrib-agent-1-abc123",
+        principal: reviewer,
+        reason: "superseded",
+      })
+    ).resolves.toBeUndefined();
+
+    await expect
+      .poll(
+        () =>
+          fake.conn.queries.some((q) => q.includes("FROM dolt.tags")) &&
+          fake.conn.queries.at(-1) === "release"
+      )
+      .toBe(true);
+    expect(fake.conn.queries).toContain(
+      `SELECT dolt_tag('inbox/contrib-agent-1-abc123', '${HEAD}')`
+    );
+    expect(
+      fake.conn.queries.some(
+        (q) => q === `SELECT dolt_branch('-D', '${record.branch}')`
+      )
+    ).toBe(false);
+  });
+
+  it("treats an existing inbox tag as landed and still deletes the closed branch (bug.0107)", async () => {
+    class TagExistsReservedSql extends FakeReservedSql {
+      override async unsafe(query: string) {
+        if (query.startsWith("SELECT dolt_tag(")) {
+          this.queries.push(query);
+          throw Object.assign(
+            new Error("tag 'inbox/contrib-agent-1-abc123' already exists"),
+            { name: "PostgresError", code: "XX000" }
+          );
+        }
+        if (query.includes("FROM dolt.tags")) {
+          this.queries.push(query);
+          return [{ tag_name: "inbox/contrib-agent-1-abc123" }];
+        }
+        return super.unsafe(query);
+      }
+    }
+    class TagExistsSql extends FakeSql {
+      override readonly conn = new TagExistsReservedSql();
+    }
+    const fake = new TagExistsSql();
+
+    await adapterFor(fake).close({
+      contributionId: "contrib-agent-1-abc123",
+      principal: reviewer,
+      reason: "superseded",
+    });
+
+    await expect
+      .poll(() =>
+        fake.conn.queries.includes(
+          `SELECT dolt_branch('-D', '${record.branch}')`
+        )
+      )
+      .toBe(true);
+  });
+
+  it("answers a typed state error when a closed inbox's commits no longer resolve (bug.0107)", async () => {
+    class CollectedSql extends FakeSql {
+      override async unsafe(query: string) {
+        if (query.includes("dolt_diff(")) {
+          this.queries.push(query);
+          throw Object.assign(new Error("target commit not found"), {
+            name: "PostgresError",
+            code: "XX000",
+          });
+        }
+        return super.unsafe(query);
+      }
+    }
+    const adapter = adapterFor(new CollectedSql({ ...record, state: "closed" }));
+
+    await expect(adapter.diff("contrib-agent-1-abc123")).rejects.toThrow(
+      ContributionStateError
+    );
+    await expect(
+      adapter.diffCitations("contrib-agent-1-abc123")
+    ).rejects.toThrow(
+      "closed inbox contrib-agent-1-abc123: its commits were collected; diff unavailable"
+    );
+  });
+
+  it("keeps an unrelated diff failure untyped (bug.0107)", async () => {
+    class BrokenSql extends FakeSql {
+      override async unsafe(query: string) {
+        if (query.includes("dolt_diff(")) throw new Error("connection reset");
+        return super.unsafe(query);
+      }
+    }
+
+    const error = await adapterFor(
+      new BrokenSql({ ...record, state: "closed" })
+    )
+      .diff("contrib-agent-1-abc123")
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(ContributionStateError);
   });
 
   it("accepts Dolt commit refs returned with and without braces while appending", async () => {

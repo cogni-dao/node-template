@@ -14,6 +14,14 @@
  *   - `close`/`merge` are idempotent on contribution id: a repeat of an already
  *     applied transition is a no-op that also reaps any leftover branch, so a
  *     caller whose acknowledgement was lost can safely retry.
+ *   - CLOSED_HEAD_TAGGED_BEFORE_DELETE (bug.0107): a closed contribution's
+ *     branch is deleted only after the tag `inbox/<id>` pins its recorded head,
+ *     so its commits stay reachable and its diff stays readable. A failed tag
+ *     keeps the branch as housekeeping debt; it never fails the close. Merged
+ *     branches are deleted untagged: their commits are reachable from main.
+ *   - A diff whose recorded commit no longer resolves (an inbox closed before
+ *     the tag existed, then collected) is a ContributionStateError, never an
+ *     untyped error.
  *   - Appends for the same contribution are serialized in-process and guarded
  *     against stale metadata before recording the next sequence number.
  *   - try/finally restores dolt_checkout('main') and releases the connection on error.
@@ -171,6 +179,37 @@ async function withContributionAppendLock<T>(
     if (contributionAppendLocks.get(contributionId) === queued) {
       contributionAppendLocks.delete(contributionId);
     }
+  }
+}
+
+/** Tag that keeps a closed contribution's commits reachable (bug.0107). */
+export function closedContributionTag(contributionId: string): string {
+  return `inbox/${contributionId}`;
+}
+
+/**
+ * Dolt's messages for a ref or commit hash that no longer resolves
+ * (`datas.ErrCommitNotFound`, `doltdb.ErrHashNotFound`, `doltdb.ErrBranchNotFound`).
+ */
+const UNRESOLVABLE_COMMIT_PATTERN =
+  /target commit not found|could not find a value for this hash|branch not found|invalid ref spec/i;
+
+/**
+ * Run a contribution's DOLT_DIFF read, typing a collected commit as a state
+ * error (409) instead of letting it surface as an untyped 500 (bug.0107).
+ */
+async function readContributionDiff<T>(
+  rec: ContributionRecord,
+  read: () => Promise<T>
+): Promise<T> {
+  try {
+    return await read();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!UNRESOLVABLE_COMMIT_PATTERN.test(message)) throw error;
+    throw new ContributionStateError(
+      `${rec.state} inbox ${rec.contributionId}: its commits were collected; diff unavailable`
+    );
   }
 }
 
@@ -952,7 +991,7 @@ export class DoltgresKnowledgeContributionAdapter
         metadata(
           message: string,
           run: (scoped: ReservedSql) => Promise<T>,
-          reap?: string
+          reap?: (conn: ReservedSql) => Promise<unknown>
         ): Promise<T>;
       }
     ) => Promise<T>
@@ -1050,7 +1089,7 @@ export class DoltgresKnowledgeContributionAdapter
               onCommitted: (committed, cleanup) =>
                 control.committed(committed, async () => {
                   await cleanup();
-                  if (reap) await this.reapBranch(conn, reap);
+                  if (reap) await reap(conn);
                 }),
             });
           } catch (error) {
@@ -1101,13 +1140,15 @@ export class DoltgresKnowledgeContributionAdapter
    */
   private async reapAbandonedBranch(
     operation: string,
-    branch: string
+    branch: string,
+    reap: (conn: ReservedSql) => Promise<unknown> = (conn) =>
+      this.reapBranch(conn, branch)
   ): Promise<void> {
     try {
       await this.withBranch(operation, async (conn) => {
         await conn.unsafe(`SELECT dolt_checkout('main')`);
         if (await this.deleteLanded(conn, branch)) return;
-        await this.reapBranch(conn, branch);
+        await reap(conn);
       });
     } catch {
       /* housekeeping only — the transition already applied */
@@ -1130,6 +1171,56 @@ export class DoltgresKnowledgeContributionAdapter
       return true;
     } catch {
       return await this.deleteLanded(conn, branch);
+    }
+  }
+
+  /**
+   * Retire a closed contribution's branch: tag its recorded head, then delete
+   * the branch (CLOSED_HEAD_TAGGED_BEFORE_DELETE, bug.0107).
+   *
+   * Deleting the only ref to a closed branch's commits lets Doltgres collect
+   * them, after which the inbox diff cannot be read. The tag keeps them
+   * reachable. If the tag cannot be proven, the branch stays as housekeeping
+   * debt rather than losing the commits; the close itself never fails here.
+   */
+  private async retireClosedBranch(
+    conn: ReservedSql,
+    rec: Pick<
+      ContributionRecord,
+      "contributionId" | "branch" | "baseCommit" | "headCommit"
+    >
+  ): Promise<boolean> {
+    if (!(await this.tagClosedHead(conn, rec))) return false;
+    return await this.reapBranch(conn, rec.branch);
+  }
+
+  /**
+   * Create `inbox/<id>` at the recorded head. Idempotent: an existing tag of
+   * that name counts as landed, so a repeated close can still delete the branch.
+   */
+  private async tagClosedHead(
+    conn: ReservedSql,
+    rec: Pick<
+      ContributionRecord,
+      "contributionId" | "baseCommit" | "headCommit"
+    >
+  ): Promise<boolean> {
+    const tag = closedContributionTag(rec.contributionId);
+    try {
+      await conn.unsafe(
+        `SELECT dolt_tag(${escapeRef(tag)}, ${escapeRef(rec.headCommit ?? rec.baseCommit)})`
+      );
+      return true;
+    } catch {
+      // An existing tag, or a create whose acknowledgement was lost.
+      try {
+        const rows = (await conn.unsafe(
+          `SELECT tag_name FROM dolt.tags WHERE tag_name = ${escapeValue(tag)}`
+        )) as ReadonlyArray<Record<string, unknown>>;
+        return rows.length > 0;
+      } catch {
+        return false;
+      }
     }
   }
 
@@ -1767,8 +1858,10 @@ export class DoltgresKnowledgeContributionAdapter
     const rec = await this.getById(contributionId);
     if (!rec) throw new ContributionNotFoundError(contributionId);
     const toRef = rec.headCommit ?? rec.baseCommit;
-    const rows = await this.sql.unsafe(
-      `SELECT * FROM dolt_diff(${escapeRef(rec.baseCommit)}, ${escapeRef(toRef)}, 'knowledge')`
+    const rows = await readContributionDiff(rec, () =>
+      this.sql.unsafe(
+        `SELECT * FROM dolt_diff(${escapeRef(rec.baseCommit)}, ${escapeRef(toRef)}, 'knowledge')`
+      )
     );
     return rows.map((r) => {
       const row = r as Record<string, unknown>;
@@ -1818,8 +1911,10 @@ export class DoltgresKnowledgeContributionAdapter
     const rec = await this.getById(contributionId);
     if (!rec) throw new ContributionNotFoundError(contributionId);
     const toRef = rec.headCommit ?? rec.baseCommit;
-    const rows = await this.sql.unsafe(
-      `SELECT diff_type, from_citing_id, to_citing_id, from_cited_id, to_cited_id, from_citation_type, to_citation_type, from_context, to_context FROM dolt_diff(${escapeRef(rec.baseCommit)}, ${escapeRef(toRef)}, 'citations')`
+    const rows = await readContributionDiff(rec, () =>
+      this.sql.unsafe(
+        `SELECT diff_type, from_citing_id, to_citing_id, from_cited_id, to_cited_id, from_citation_type, to_citation_type, from_context, to_context FROM dolt_diff(${escapeRef(rec.baseCommit)}, ${escapeRef(toRef)}, 'citations')`
+      )
     );
     const edges: ContributionCitationDiffEntry[] = [];
     for (const r of rows) {
@@ -2039,7 +2134,7 @@ export class DoltgresKnowledgeContributionAdapter
 
             return { commitHash: mergeCommit };
           },
-          rec.branch
+          (conn) => this.reapBranch(conn, rec.branch)
         );
       }
     );
@@ -2056,7 +2151,11 @@ export class DoltgresKnowledgeContributionAdapter
     // the ack was lost must stay closeable, or the admin is stuck with a row
     // they can neither close nor reopen and a branch nothing will ever reap.
     if (rec.state === "closed") {
-      await this.reapAbandonedBranch("contribution.close_repeat", rec.branch);
+      await this.reapAbandonedBranch(
+        "contribution.close_repeat",
+        rec.branch,
+        (conn) => this.retireClosedBranch(conn, rec)
+      );
       return;
     }
     if (rec.state !== "open") {
@@ -2076,7 +2175,7 @@ export class DoltgresKnowledgeContributionAdapter
         throw new ContributionNotFoundError(input.contributionId);
       const rec = mapRecord(current[0] as Record<string, unknown>);
       if (rec.state === "closed") {
-        await this.reapBranch(conn, rec.branch);
+        await this.retireClosedBranch(conn, rec);
         return;
       }
       if (rec.state !== "open")
@@ -2091,7 +2190,7 @@ export class DoltgresKnowledgeContributionAdapter
             `UPDATE knowledge_contributions SET state = 'closed', closed_reason = ${escapeValue(input.reason)}, resolved_at = now(), resolved_by = ${escapeValue(input.principal.id)} WHERE id = ${escapeValue(input.contributionId)}`
           );
         },
-        rec.branch
+        (conn) => this.retireClosedBranch(conn, rec)
       );
     });
   }
