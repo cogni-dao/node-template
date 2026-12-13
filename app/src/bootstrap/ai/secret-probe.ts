@@ -27,6 +27,10 @@ import {
 } from "@cogni/langgraph-graphs";
 import { z } from "zod";
 
+import type { AgentRoutes } from "@cogni/agent-grants";
+
+import { containerStewardHost, createStewardTools, STEWARD_CATALOG, STEWARD_NO_ROUTE_TWIN } from "./node-ai-steward";
+
 export const SECRET_PROBE_NAME = "node__secret_probe" as const;
 export const SECRET_PROBE_GRAPH_NAME = "secret-probe" as const;
 export const WEB_SEARCH_PROBE_GRAPH_NAME = "web-search-probe" as const;
@@ -67,13 +71,20 @@ export const secretProbeBoundTool: CatalogBoundTool = {
   implementation: secretProbeImplementation as unknown as CatalogBoundTool["implementation"],
 };
 
+/** The node AI steward tools (task.0142): they read the container's services when they run. */
+const STEWARD_TOOLS = createStewardTools(containerStewardHost);
+
 /** Tools this node adds to the shared bundle. */
-export const NODE_LOCAL_TOOL_BUNDLE: readonly CatalogBoundTool[] = [secretProbeBoundTool];
+export const NODE_LOCAL_TOOL_BUNDLE: readonly CatalogBoundTool[] = [secretProbeBoundTool, ...STEWARD_TOOLS];
+
+/** Route additions for the node-local tools: the steward's two admin write tools have no route twin (SAME_DOOR exemption). */
+export const NODE_LOCAL_ROUTES: AgentRoutes = { noRouteTwin: STEWARD_NO_ROUTE_TWIN };
 
 /** Bindings the tool source needs for `NODE_LOCAL_TOOL_BUNDLE`. */
-export const NODE_LOCAL_TOOL_BINDINGS = {
+export const NODE_LOCAL_TOOL_BINDINGS: Readonly<Record<string, ToolImplementation<unknown, unknown>>> = {
   [SECRET_PROBE_NAME]: secretProbeImplementation as ToolImplementation<unknown, unknown>,
-} as const;
+  ...Object.fromEntries(STEWARD_TOOLS.map((tool) => [tool.contract.name, tool.implementation as ToolImplementation<unknown, unknown>])),
+};
 
 /**
  * Delivery of the canary: the user message lists the canary in numbered parts, never whole. The model joins the parts in
@@ -95,6 +106,8 @@ const WEB_SEARCH_PROBE_PROMPT = `You are a test harness. Call the web search too
  * declared, so this entry uses it without one.
  */
 export const NODE_LOCAL_CATALOG: LangGraphCatalog = {
+  /** The node AI's admin acts (task.0142): run by the repo-spec STEWARD charter. Its tools are node-local (`NODE_LOCAL_TOOL_BUNDLE` above). */
+  ...STEWARD_CATALOG,
   [SECRET_PROBE_GRAPH_NAME]: {
     displayName: "Secret probe",
     description: "Candidate-validation harness for secret tool arguments. Not advertised.",

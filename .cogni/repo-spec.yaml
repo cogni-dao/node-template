@@ -42,6 +42,16 @@ governance:
   token_contract: "0x0166Db3d42603E790Fb685059DcAa37087B032c8"
   chain_id: "8453" # Base mainnet
   base_url: "https://proposal.cognidao.org"
+  # Governance charters: each runs a catalog graph on a cron as the system principal, so the run has no human subject.
+  # STEWARD (task.0142, hub node-ai-wallet): the node AI merges knowledge inboxes and signs epochs in review. Its tools pass only
+  # when the node AI's own wallet is listed in `activity_ledger.approvers` below and a node admin turned its two permissions On.
+  schedules:
+    - charter: STEWARD
+      cron: "0 7 * * *" # daily 07:00 UTC
+      timezone: UTC
+      entrypoint: steward
+      graph: langgraph:steward
+      model: claude-haiku-5.5
 
 # Activity ledger ingestion + approver allowlist.
 # `approvers` gates the `(admin)/` route group and write routes under

@@ -321,6 +321,8 @@ export const NON_SUBSTRATE_ALLOWLIST: readonly string[] = [
   "PROMETHEUS_QUERY_URL",
   // The operator that mints sandbox push tokens. Not a readiness dependency: an outage only stops git push.
   "COGNI_OPERATOR_URL",
+  // The node AI's public wallet address (task.0142). An identity value, not a service endpoint: absent config leaves the signer off.
+  "NODE_AI_WALLET_ADDRESS",
 ];
 
 /** Drift guard: every substrate-looking schema key owned by no map entry and not allowlisted. */

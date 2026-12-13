@@ -30,7 +30,14 @@ export const EVENT_NAMES = {
   AUTH_PERIMETER_DENIED: "auth.perimeter.denied",
   // /admin/payments money-plane snapshot: one terminal event per page read
   // (outcome success|error, durationMs, worst grade, per-plane grade enums).
-  MONEY_PLANE_SNAPSHOT: "money_plane.snapshot"
+  MONEY_PLANE_SNAPSHOT: "money_plane.snapshot",
+  // Node AI wallet (task.0142): one per bind attempt at boot. Fields: outcome (created|already_bound|conflict|invalid_signature|
+  // invalid_nonce|error), address (public).
+  NODE_AI_WALLET_BIND: "node_ai_wallet.bind",
+  // Node AI steward tools (task.0142): one terminal event per merge or sign. Fields: outcome, contributionId|epochId, actor (node-ai
+  // user id), runId; signerAddress on a finalize; reason on a refusal.
+  NODE_AI_KNOWLEDGE_MERGE: "node_ai.knowledge_merge",
+  NODE_AI_EPOCH_SIGN: "node_ai.epoch_sign"
 } as const;
 
 export { type FailureFields, failureFields } from "./db-error-fields";

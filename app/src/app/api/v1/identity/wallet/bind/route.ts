@@ -25,7 +25,7 @@ import { z } from "zod";
 
 import { bindVerifiedWallet } from "@/app/_facades/identity/operator-attested-binding.server";
 import { getSessionUser } from "@/app/_lib/auth/session";
-import { siweIssued, verifySiwe } from "@/app/_lib/auth/siwe-verify";
+import { siweIssued, verifySiwe } from "@/shared/identity/siwe-verify";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 
 export const dynamic = "force-dynamic";

@@ -35,7 +35,7 @@ import {
 	resolveAttestedGithubUser,
 } from "@/app/_facades/identity/operator-attested-binding.server";
 import { verifyOperatorAttestation } from "@/app/_lib/auth/operator-attestation";
-import { siweMessageAddress, verifySiwe } from "@/app/_lib/auth/siwe-verify";
+import { siweMessageAddress, verifySiwe } from "@/shared/identity/siwe-verify";
 import { reconcileSettlementsAfterBinding } from "@/bootstrap/settlement-runtime";
 import { getNodeId } from "@/shared/config";
 import {

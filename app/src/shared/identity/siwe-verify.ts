@@ -2,9 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /**
- * Module: `@app/_lib/auth/siwe-verify`
- * Purpose: The one server-side SIWE verification. NextAuth login (`@/auth`) and the wallet bind route both call it, so a signature
- *   means the same thing on every door.
+ * Module: `@shared/identity/siwe-verify`
+ * Purpose: The one server-side SIWE verification. NextAuth login (`@/auth`), the wallet bind route and the node AI's in-process bind
+ *   (`bootstrap/node-ai-wallet-bind`) all call it, so a signature means the same thing on every door. Shared layer so bootstrap may use it.
  * Scope: Parses the message and checks the domain, the signature and (when given) the nonce. No database, no session, no nonce store:
  *   whoever calls it decides where the nonce came from and consumes it.
  * Invariants:
@@ -16,6 +16,9 @@
 
 import { CHAIN_ID, normalizeWalletAddress } from "@cogni/node-shared";
 import { SiweMessage } from "siwe";
+
+/** The statement every wallet-bind message carries. Login uses a different statement, so a signer pinned to this one never signs a login. */
+export const WALLET_BIND_STATEMENT = "Bind this wallet to my account on this node." as const;
 
 export type SiweVerifyResult =
 	| {

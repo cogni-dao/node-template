@@ -44,6 +44,7 @@ import { LANGGRAPH_CATALOG } from "@cogni/langgraph-graphs";
 import type { NodeAdminAuthority } from "@cogni/knowledge-store";
 import { COGNI_SYSTEM_PRINCIPAL_USER_ID } from "@cogni/node-shared";
 import type { Logger } from "pino";
+import { NODE_LOCAL_CATALOG } from "@/bootstrap/ai/secret-probe";
 import { EVENT_NAMES, failureFields } from "@/shared/observability";
 
 export { type AgentAuthoritySql, createAdminCheck, MAX_ADMIN_OUTSIDE_ROWS } from "@cogni/agent-grants/host";
@@ -84,7 +85,8 @@ export function createAgentToolAuthority(deps: {
     log: deps.log,
     tools: deps.toolBundle.map((tool) => ({ id: tool.contract.name, requires: tool.contract.requires })),
     routes: deps.routes,
-    graphs: Object.values(LANGGRAPH_CATALOG),
+    // The node-local graphs too, so /admin/ai-access shows the steward's scopes for `node-ai` (task.0142).
+    graphs: [...Object.values(LANGGRAPH_CATALOG), ...Object.values(NODE_LOCAL_CATALOG)],
     systemUserIds: [COGNI_SYSTEM_PRINCIPAL_USER_ID],
     ensureBillingAccount: deps.ensureBillingAccount,
     owners: deps.owners,

@@ -52,6 +52,7 @@ Does NOT re-export packages with `node:` transitive dependencies.
 - Port-level errors (InsufficientCreditsPortError, BillingAccountNotFoundPortError, etc.)
 - ThreadPersistencePort, ThreadConflictError, ThreadSummary
 - OperatorWalletPort
+- NodeAiSignerPort (the node AI's own wallet: `signLogin` for a wallet-bind SIWE message and `signEpochStatement` for this node's epoch statement; no other signing)
 - IdentityBindingRepositoryPort, IdentityBindingTransactionPort
 - TreasurySettlementPort, TreasurySettlementOutcome
 - Types (ChargeReceiptParams, LlmCaller, BillingAccount, CreditLedgerEntry, etc.)

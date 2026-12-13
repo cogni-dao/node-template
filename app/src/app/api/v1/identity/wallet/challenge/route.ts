@@ -18,7 +18,7 @@ import { NextResponse } from "next/server";
 
 import { createWalletChallenge } from "@/app/_facades/identity/operator-attested-binding.server";
 import { getSessionUser } from "@/app/_lib/auth/session";
-import { siweIssued } from "@/app/_lib/auth/siwe-verify";
+import { siweIssued, WALLET_BIND_STATEMENT } from "@/shared/identity/siwe-verify";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 
 export const dynamic = "force-dynamic";
@@ -42,7 +42,7 @@ export const POST = wrapRouteHandlerWithLogging(
 					...siweIssued(),
 					version: "1",
 					nonce,
-					statement: "Bind this wallet to my account on this node.",
+					statement: WALLET_BIND_STATEMENT,
 					issuedAt: new Date().toISOString(),
 					expirationTime: expiresAt.toISOString(),
 				},

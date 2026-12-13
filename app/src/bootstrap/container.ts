@@ -27,7 +27,10 @@ import type {
 } from "@cogni/ai-tools";
 import { type CatalogBoundTool, withoutRemoteNodeArgument } from "@cogni/ai-tools";
 import { addOnly } from "@cogni/extension-kit";
-import type { AttributionStore } from "@cogni/attribution-ledger";
+import {
+	type AttributionStore,
+	parseEIP712DeploymentEnvironment,
+} from "@cogni/attribution-ledger";
 import {
 	createDefaultRegistries,
 	type DefaultRegistries,
@@ -131,6 +134,10 @@ import {
 } from "@/adapters/server";
 import { ServiceDrizzleAccountService } from "@/adapters/server/accounts/drizzle.adapter";
 import {
+	PrivyNodeAiSigner,
+	privyNodeAiClient,
+} from "@/adapters/server/identity/privy-node-ai-signer.adapter";
+import {
 	AggregatingModelCatalog,
 	ProviderResolver,
 } from "@/adapters/server/ai/catalog";
@@ -168,7 +175,7 @@ import { getCurrentTraceId } from "@/bootstrap/otel";
 import { createServiceAuth, type ServiceAuth } from "@/bootstrap/service-auth";
 import { createServiceLinks, type ServiceLinks } from "@/bootstrap/service-links";
 import { loadServiceLinksConfig } from "@/bootstrap/service-links-config";
-import { composeToolBundle } from "@/bootstrap/ai/tool-bundle";
+import { composeNodeRoutes, composeToolBundle } from "@/bootstrap/ai/tool-bundle";
 import { createBoundToolSource } from "@/bootstrap/ai/tool-source.factory";
 import { nodeExtensions } from "@/node-extensions";
 import { createGoalMetricTools } from "@/bootstrap/capabilities/goal-metric-tools";
@@ -206,6 +213,7 @@ import { startProcessHealthPublisher } from "@/bootstrap/publishers";
 import {
 	startGovernanceSyncOnBoot,
 	startMetricsSyncOnBoot,
+	startNodeAiWalletBindOnBoot,
 } from "@/bootstrap/startup-reconcile";
 import { createStreamRedisClient } from "@/bootstrap/stream-redis-client";
 import type {
@@ -221,6 +229,7 @@ import type {
 	ModelCatalogPort,
 	ModelProviderResolverPort,
 	NodeAdminPort,
+	NodeAiSignerPort,
 	OnChainVerifier,
 	OperatorWalletPort,
 	PaymentAttemptServiceRepository,
@@ -252,6 +261,7 @@ import {
 	getStewardWalletConfig,
 } from "@/shared/config";
 import { serverEnv } from "@/shared/env/server-env";
+import { siweIssued, WALLET_BIND_STATEMENT } from "@/shared/identity/siwe-verify";
 import { logEvent, makeLogger } from "@/shared/observability";
 import { USDC_TOKEN_ADDRESS } from "@/shared/web3";
 import type { EvmOnchainClient } from "@/shared/web3/onchain/evm-onchain-client.interface";
@@ -371,6 +381,8 @@ export interface Container {
 	financialLedger: FinancialLedgerPort | undefined;
 	/** Operator wallet — undefined when PRIVY_APP_ID not set */
 	operatorWallet: OperatorWalletPort | undefined;
+	/** Node AI wallet signer (task.0142) — undefined unless PRIVY_APP_ID/SECRET and NODE_AI_WALLET_* are set; never the operator wallet */
+	nodeAiSigner: NodeAiSignerPort | undefined;
 	/** Treasury settlement — undefined when operator wallet not configured */
 	treasurySettlement: TreasurySettlementPort | undefined;
 	/** Connection broker — undefined when CONNECTIONS_ENCRYPTION_KEY not set */
@@ -420,6 +432,7 @@ export function getContainer(): Container {
 		_container = createContainer();
 		startGovernanceSyncOnBoot();
 		if (_container.goalMetrics) startMetricsSyncOnBoot();
+		if (_container.nodeAiSigner) startNodeAiWalletBindOnBoot();
 	}
 	return _container;
 }
@@ -1255,6 +1268,58 @@ function createContainer(): Container {
 				});
 			})();
 
+	// Node AI wallet (task.0142): absent config means no signer and nothing changes. A dedicated wallet with its own authorization key;
+	// the constructor refuses the operator wallet address and the operator signing key. Pins: this node's domain, chain, id, scope, environment.
+	const nodeAiSigner: NodeAiSignerPort | undefined = (() => {
+		if (
+			env.isTestMode ||
+			!env.PRIVY_APP_ID ||
+			!env.PRIVY_APP_SECRET ||
+			!env.NODE_AI_WALLET_ADDRESS ||
+			!env.NODE_AI_WALLET_SIGNING_KEY
+		)
+			return undefined;
+		let deploymentEnvironment: string;
+		try {
+			deploymentEnvironment = parseEIP712DeploymentEnvironment(
+				env.DEPLOY_ENVIRONMENT,
+			);
+		} catch {
+			log.warn(
+				"NODE_AI_WALLET_* set but DEPLOY_ENVIRONMENT is not a signing environment — node AI signer disabled",
+			);
+			return undefined;
+		}
+		const issued = siweIssued();
+		// A misconfigured key or address must never stop the app: log it and leave the signer off.
+		try {
+			return new PrivyNodeAiSigner({
+			client: privyNodeAiClient({
+				appId: env.PRIVY_APP_ID,
+				appSecret: env.PRIVY_APP_SECRET,
+				signingKey: env.NODE_AI_WALLET_SIGNING_KEY,
+				forbiddenSigningKeys: [env.PRIVY_SIGNING_KEY],
+			}),
+			walletAddress: env.NODE_AI_WALLET_ADDRESS,
+			domain: issued.domain,
+			bindStatement: WALLET_BIND_STATEMENT,
+			chainId: issued.chainId,
+			nodeId,
+			scopeId: getScopeId(),
+			deploymentEnvironment,
+			forbiddenAddresses: operatorWalletConfig
+				? [operatorWalletConfig.address]
+				: [],
+			});
+		} catch (error) {
+			log.warn(
+				{ err: error instanceof Error ? error.message : String(error) },
+				"NODE_AI_WALLET_* misconfigured — node AI signer disabled",
+			);
+			return undefined;
+		}
+	})();
+
 	// ProviderFunding (OpenRouter/Coinbase top-up) was retired — OpenRouter 410'd
 	// programmatic crypto top-up. Outbound vendor funding now flows through the
 	// operator wallet's withdrawToSteward + a manual human checkout. The post-credit
@@ -1314,7 +1379,8 @@ function createContainer(): Container {
 		nodeAdmin: adminRoster,
 		log,
 		toolBundle,
-		routes: nodeExtensions.routes,
+		// The node's route additions plus the node-local tools' own (the steward's no-route-twin exemptions).
+		routes: composeNodeRoutes(nodeExtensions),
 		// The owner join in an account decision needs the person's account to exist; it is created on their first decision.
 		ensureBillingAccount: async (userId) =>
 			(
@@ -1394,6 +1460,7 @@ function createContainer(): Container {
 		},
 		financialLedger,
 		operatorWallet,
+		nodeAiSigner,
 		treasurySettlement: operatorWallet
 			? new SplitTreasurySettlementAdapter(operatorWallet, USDC_TOKEN_ADDRESS)
 			: undefined,

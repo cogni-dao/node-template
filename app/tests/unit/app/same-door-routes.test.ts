@@ -15,12 +15,12 @@ import { VCS_TOOL_BUNDLE } from "@cogni/ai-tools";
 import { describe, expect, it } from "vitest";
 
 import type { ToolHost } from "@/bootstrap/ai/node-extensions-host";
-import { composeToolBundle } from "@/bootstrap/ai/tool-bundle";
+import { composeNodeRoutes, composeToolBundle } from "@/bootstrap/ai/tool-bundle";
 import { nodeExtensions } from "@/node-extensions";
 
-// The node's composed bundle and routes: the package baseline plus whatever node-extensions.ts adds.
+// The node's composed bundle and routes: the package baseline plus the node-local tools and whatever node-extensions.ts adds.
 const NODE_TOOL_BUNDLE = composeToolBundle(nodeExtensions, {} as ToolHost).bundle;
-const { sameDoorRoutes: SAME_DOOR_ROUTES, routeOnlyCapabilities: ROUTE_ONLY_CAPABILITIES, noRouteTwin: NO_ROUTE_TWIN } = composeAgentRoutes(nodeExtensions.routes);
+const { sameDoorRoutes: SAME_DOOR_ROUTES, routeOnlyCapabilities: ROUTE_ONLY_CAPABILITIES, noRouteTwin: NO_ROUTE_TWIN } = composeAgentRoutes(composeNodeRoutes(nodeExtensions));
 
 const API = resolve(__dirname, "../../../src/app/api");
 function routeFiles(dir: string): string[] {
