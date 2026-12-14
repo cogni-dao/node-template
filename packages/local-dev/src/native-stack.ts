@@ -22,6 +22,7 @@ import {
 	mkdirSync,
 	readFileSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
 import { createConnection, createServer } from "node:net";
@@ -46,8 +47,9 @@ import {
 export type StackMode = "stack" | "app" | "graph" | "check" | "migrate";
 
 async function isPortListening(host: string, port: number): Promise<boolean> {
+	const normalizedHost = host.replace(/^\[|\]$/g, "");
 	return new Promise((accept) => {
-		const socket = createConnection({ host, port });
+		const socket = createConnection({ host: normalizedHost, port });
 		socket.setTimeout(500);
 		socket.once("connect", () => {
 			socket.destroy();
@@ -199,6 +201,10 @@ function acquireStackLock(
 					`Local stack already belongs to ${owner.workspace} (PID ${owner.pid})`,
 				);
 			}
+		} else if (Date.now() - statSync(lock).mtimeMs < 5000) {
+			throw new Error(
+				"Local stack lock is currently being initialized by another process",
+			);
 		}
 		rmSync(lock, { recursive: true, force: true });
 	}
@@ -273,7 +279,10 @@ export async function runLocalStack(
 			while (
 				Date.now() < deadline &&
 				owned.some(
-					(child) => child.exitCode === null && child.signalCode === null,
+					(child) =>
+						child.pid !== undefined &&
+						child.exitCode === null &&
+						child.signalCode === null,
 				)
 			) {
 				await new Promise((r) => setTimeout(r, 100));

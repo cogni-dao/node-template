@@ -129,10 +129,15 @@ export async function prepareSharedWorker(
 
 	mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
 	const modules = join(runtimeDir, "node_modules");
-	if (existsSync(modules)) {
-		const stat = lstatSync(modules);
+	let modulesStat: ReturnType<typeof lstatSync> | undefined;
+	try {
+		modulesStat = lstatSync(modules);
+	} catch {
+		modulesStat = undefined;
+	}
+	if (modulesStat) {
 		if (
-			!stat.isSymbolicLink() ||
+			!modulesStat.isSymbolicLink() ||
 			resolve(runtimeDir, readlinkSync(modules)) !== resolve(expectedModules)
 		) {
 			throw new Error(

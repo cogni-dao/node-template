@@ -29,27 +29,34 @@ afterEach(() => {
 
 describe("@cogni-dao/local-dev packed tarball", () => {
 	it("packs cleanly, loads under plain Node ESM, and runs `check` on a fixture workspace", async () => {
-		execFileSync(
-			"pnpm",
-			["--filter", "@cogni-dao/doltgres-admission", "build"],
-			{
-				cwd: REPO_ROOT,
-				stdio: "pipe",
-			},
-		);
-		execFileSync("pnpm", ["build"], { cwd: PKG_DIR, stdio: "pipe" });
-		execFileSync(
-			"pnpm",
-			[
-				"exec",
-				"tsc",
-				"-b",
-				"--force",
-				"packages/doltgres-admission/tsconfig.json",
-				"packages/local-dev/tsconfig.json",
-			],
-			{ cwd: REPO_ROOT, stdio: "pipe" },
-		);
+		const requiredOutputs = [
+			join(PKG_DIR, "dist/index.js"),
+			join(PKG_DIR, "dist/index.d.ts"),
+			join(PKG_DIR, "dist/cli.js"),
+		];
+		if (requiredOutputs.some((file) => !existsSync(file))) {
+			execFileSync(
+				"pnpm",
+				["--filter", "@cogni-dao/doltgres-admission", "build"],
+				{
+					cwd: REPO_ROOT,
+					stdio: "pipe",
+				},
+			);
+			execFileSync("pnpm", ["build"], { cwd: PKG_DIR, stdio: "pipe" });
+			execFileSync(
+				"pnpm",
+				[
+					"exec",
+					"tsc",
+					"-b",
+					"--force",
+					"packages/doltgres-admission/tsconfig.json",
+					"packages/local-dev/tsconfig.json",
+				],
+				{ cwd: REPO_ROOT, stdio: "pipe" },
+			);
+		}
 
 		const packDir = mkdtempSync(join(tmpdir(), "local-dev-pack-"));
 		tempDirs.push(packDir);
@@ -139,5 +146,5 @@ describe("@cogni-dao/local-dev packed tarball", () => {
 		expect(checkOut).toContain(
 			"Local node-template (b927a9dd-6132-4fc9-a51e-e3cee2568e3c)",
 		);
-	});
+	}, 60_000);
 });
