@@ -88,3 +88,18 @@ describe("the Postgres store passes no JS Date as a parameter", () => {
     expect(seen.flat().some((v) => v instanceof Date)).toBe(false);
   });
 });
+
+describe("Release B approveAccountByLink 23505 handling", () => {
+  it("returns false when 23505 hits agent_roles_live_account_unique", async () => {
+    const store = createPostgresAgentGrantsStore((() =>
+      Promise.reject(Object.assign(new Error("duplicate"), { code: "23505", constraint_name: "agent_roles_live_account_unique" }))) as unknown as SqlTag);
+    await expect(store.approveAccountByLink({ linkHash: "h", approvedBy: "a" })).resolves.toBe(false);
+    await expect(store.approveAccountByLinkOnOrg?.({ linkHash: "h", approvedBy: "a", accountId: "acct" })).resolves.toBe(false);
+  });
+
+  it("rethrows unrelated Postgres errors", async () => {
+    const store = createPostgresAgentGrantsStore((() =>
+      Promise.reject(Object.assign(new Error("boom"), { code: "23505", constraint_name: "other_constraint" }))) as unknown as SqlTag);
+    await expect(store.approveAccountByLink({ linkHash: "h", approvedBy: "a" })).rejects.toThrow("boom");
+  });
+});
