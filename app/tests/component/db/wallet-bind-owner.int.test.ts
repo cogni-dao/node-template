@@ -177,4 +177,94 @@ describe("an agent-bound wallet has one owner and is never paid (real Postgres)"
         const stillOpen = await service`SELECT id FROM link_transactions WHERE id = ${rollback.nonce} AND consumed_at IS NULL`;
         expect(stillOpen).toHaveLength(1);
 	});
+
+  it("serializes challenge replacement behind an in-flight nonce consume", async () => {
+    const user = await makeUser();
+    const repository = new DrizzleIdentityBindingRepository(getSeedDb());
+    const nonce = randomUUID().replaceAll("-", "");
+    await repository.insertNonce({ nonce, userId: user, provider: "wallet", expiresAt: new Date(Date.now() + 600_000) });
+    let release!: () => void;
+    let consumed!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const ready = new Promise<void>((resolve) => { consumed = resolve; });
+    const bind = repository.transaction(async (tx) => {
+      expect(await tx.consumeNonce({ nonce, userId: user, provider: "wallet", now: new Date() })).toBe(true);
+      consumed();
+      await held;
+    });
+    await ready;
+    const replacement = randomUUID().replaceAll("-", "");
+    const replacing = repository.insertNonce({ nonce: replacement, userId: user, provider: "wallet", expiresAt: new Date(Date.now() + 600_000) });
+    try {
+      // Observe a waiter for this exact advisory key before letting the consuming transaction commit.
+      let waiting = false;
+      for (let i = 0; i < 100 && !waiting; i++) {
+        const [row] = await service`SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND classid = ((hashtextextended(${'wallet:' + user}, 0) >> 32) & 4294967295)::oid AND objid = (hashtextextended(${'wallet:' + user}, 0) & 4294967295)::oid) AS waiting`;
+        waiting = row?.waiting === true;
+        if (!waiting) await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(waiting).toBe(true);
+    } finally {
+      release();
+      await Promise.all([bind, replacing]);
+    }
+    const rows = await service`SELECT id, consumed_at FROM link_transactions WHERE user_id = ${user} AND provider = 'wallet'`;
+    expect(rows.find((r) => r.id === nonce)?.consumed_at).not.toBeNull();
+    expect(rows.find((r) => r.id === replacement)?.consumed_at).toBeNull();
+  });
+
+  it("resolves an actual same-owner insertion conflict without duplicate evidence", async () => {
+    const user = await makeUser();
+    const signer = generateTestWallet(`same-owner-${randomUUID()}`);
+    const address = signer.account.address.toLowerCase();
+    const repository = new DrizzleIdentityBindingRepository(getSeedDb());
+    const core = createWalletBindingService({
+      repository: {
+        insertNonce: repository.insertNonce.bind(repository),
+        transaction: (run) => repository.transaction((tx) => run(new Proxy(tx, {
+          get(target, property) {
+            if (property === "findWalletBinding") return async (wallet: string) => {
+              const found = await target.findWalletBinding(wallet);
+              if (!found) expect((await createBinding(getSeedDb(), user, "wallet", wallet, { method: "siwe" })).created).toBe(true);
+              return found;
+            };
+            const value = Reflect.get(target, property, target);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        }))),
+      },
+      clock: { now: () => new Date() }, createNonceId: randomUUID,
+      issued: { domain: "localhost:3000", uri: "http://localhost:3000", chainId: 1 },
+    });
+    const challenge = await core.challenge(user);
+    const message = new SiweMessage({ ...challenge.message, address: signer.account.address }).prepareMessage();
+    const result = await core.bind({ userId: user, message, signature: await signer.account.signMessage({ message }), evidence: {} });
+    expect(result.status).toBe("already_bound");
+    const bindings = await service`SELECT user_id FROM user_bindings WHERE provider = 'wallet' AND external_id = ${address}`;
+    const events = await service`SELECT user_id FROM identity_events WHERE event_type = 'bind' AND user_id = ${user} AND payload->>'external_id' = ${address}`;
+    expect(bindings.map((row) => row.user_id)).toEqual([user]);
+    expect(events).toHaveLength(1);
+    const nonces = await service`SELECT consumed_at FROM link_transactions WHERE id = ${challenge.nonce}`;
+    expect(nonces[0]?.consumed_at).not.toBeNull();
+  });
+
+  it("rolls back nonce, binding and evidence after the real adapter writes them", async () => {
+    const user = await makeUser();
+    const address = hex();
+    const nonce = randomUUID().replaceAll("-", "");
+    const repository = new DrizzleIdentityBindingRepository(getSeedDb());
+    await repository.insertNonce({ nonce, userId: user, provider: "wallet", expiresAt: new Date(Date.now() + 600_000) });
+    await expect(repository.transaction(async (tx) => {
+      expect(await tx.consumeNonce({ nonce, userId: user, provider: "wallet", now: new Date() })).toBe(true);
+      expect(await tx.createWalletBinding({ userId: user, address, evidence: {} })).toBe(true);
+      throw new Error("force rollback after evidence");
+    })).rejects.toThrow("force rollback after evidence");
+    const nonces = await service`SELECT consumed_at FROM link_transactions WHERE id = ${nonce}`;
+    const bindings = await service`SELECT id FROM user_bindings WHERE provider = 'wallet' AND external_id = ${address}`;
+    const events = await service`SELECT id FROM identity_events WHERE user_id = ${user} AND payload->>'external_id' = ${address}`;
+    expect(nonces[0]?.consumed_at).toBeNull();
+    expect(bindings).toHaveLength(0);
+    expect(events).toHaveLength(0);
+  });
+
 });

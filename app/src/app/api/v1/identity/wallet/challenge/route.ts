@@ -19,6 +19,7 @@ import { NextResponse } from "next/server";
 import { createWalletChallenge } from "@/app/_facades/identity/operator-attested-binding.server";
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
+import { EVENT_NAMES, logEvent } from "@/shared/observability";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -31,13 +32,19 @@ export const POST = wrapRouteHandlerWithLogging(
 		auth: { mode: "required", getSessionUser },
 	},
 	async (ctx, _request, sessionUser) => {
+		const started = Date.now();
 		const { nonce, expiresAt, message } = await createWalletChallenge(
 			sessionUser.id,
 		);
-		ctx.log.info(
-			{ userId: sessionUser.id, via: sessionUser.via },
-			"[wallet-challenge] challenge issued",
-		);
+		logEvent(ctx.log, EVENT_NAMES.IDENTITY_WALLET_CHALLENGE_COMPLETE, {
+			reqId: ctx.reqId,
+			routeId: ctx.routeId,
+			status: 200,
+			durationMs: Date.now() - started,
+			outcome: "success",
+			userId: sessionUser.id,
+			via: sessionUser.via,
+		});
 		return NextResponse.json(
 			{ nonce, expiresAt: expiresAt.toISOString(), message },
 			{ headers: { "cache-control": "no-store" } },

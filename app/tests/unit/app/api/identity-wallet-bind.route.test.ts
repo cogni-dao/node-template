@@ -30,7 +30,7 @@ vi.mock("@/bootstrap/http", () => ({
   wrapRouteHandlerWithLogging:
     (_o: unknown, handler: (ctx: unknown, request: Request, user: unknown) => Promise<NextResponse>) =>
     (request: Request) =>
-      handler({ log: fake.log }, request, fake.user),
+      handler({ log: fake.log, reqId: "test-request", routeId: "identity.wallet.test" }, request, fake.user),
 }));
 vi.mock("@/app/_lib/auth/session", () => ({ getSessionUser: vi.fn(async () => fake.user) }));
 vi.mock("@/adapters/server/db/drizzle.service-client", () => ({ getServiceDb: () => ({}) }));

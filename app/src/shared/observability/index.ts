@@ -17,6 +17,7 @@ import { logEvent as logSharedEvent } from "./server";
 export const EVENT_NAMES = {
   ...NODE_SHARED_EVENT_NAMES,
   ATTRIBUTION_SETTLEMENT_LIFECYCLE_READ: "attribution.settlement_lifecycle.read",
+  IDENTITY_WALLET_CHALLENGE_COMPLETE: "identity.wallet.challenge.complete",
   WORK_EXPECTATIONS_READ: "work.expectations.read",
   KNOWLEDGE_BROWSE_COMPLETE: "knowledge.browse.complete",
   KNOWLEDGE_OVERVIEW_COMPLETE: "knowledge.overview.complete",
