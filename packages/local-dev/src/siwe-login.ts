@@ -197,8 +197,10 @@ export async function runSiweLoginCli(
 	});
 	absorbSetCookies(loginRes);
 
-	const sessionCookieName = [...jar.keys()].find((k) =>
-		k.endsWith("authjs.session-token"),
+	const sessionCookieName = [...jar.keys()].find(
+		(k) =>
+			k.endsWith("authjs.session-token") ||
+			k.endsWith("next-auth.session-token"),
 	);
 	if (!sessionCookieName) {
 		throw new Error(

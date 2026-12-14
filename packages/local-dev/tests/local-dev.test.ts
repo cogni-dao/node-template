@@ -9,6 +9,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	readlinkSync,
+	realpathSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -23,7 +24,9 @@ import {
 	loadAndValidateLocalConfig,
 	planNativeInit,
 	resolveLitellmConfigPath,
+	resolveMigrationRunnerEntry,
 	resolveSharedWorkerSource,
+	runSiweLoginCli,
 	sanitizeAppChildEnv,
 	sanitizeGatewayChildEnv,
 	sanitizeWorkerChildEnv,
@@ -125,12 +128,18 @@ describe("@cogni-dao/local-dev config & env isolation", () => {
 		expect(appEnv.COGNI_LOCAL_INPROC).toBe("true");
 		expect(appEnv.COGNI_REPO_PATH).toBe(cfg.root);
 		expect(appEnv.TZ).toBe("UTC");
+		expect(appEnv.NODE_OPTIONS).toContain(
+			"--network-family-autoselection-attempt-timeout=2000",
+		);
 
 		const workerEnv = sanitizeWorkerChildEnv(cfg, {
 			tsconfig: "/tmp/worker.tsconfig.json",
 		});
 		expect(workerEnv.OPENROUTER_API_KEY).toBeUndefined();
 		expect(workerEnv.DATABASE_MIGRATION_URL).toBeUndefined();
+		expect(workerEnv.NODE_OPTIONS).toContain(
+			"--network-family-autoselection-attempt-timeout=2000",
+		);
 		expect(workerEnv.COGNI_NODE_ENDPOINTS).toBe(
 			"11111111-2222-3333-4444-555555555555=http://127.0.0.1:3200",
 		);
@@ -385,5 +394,119 @@ describe("@cogni-dao/local-dev opt-in init planner", () => {
 		expect(() => planNativeInit(dir, { dataDir }, {})).toThrow(
 			/Persistent Postgres cluster/,
 		);
+	});
+});
+
+describe("@cogni-dao/local-dev migration runner resolution", () => {
+	it("resolves @cogni-dao/node-migrator/cli from app/package.json when migrate.mjs imports it, and preserves plain scripts", () => {
+		const dir = makeTempDir();
+		mkdirSync(join(dir, "scripts/db"), { recursive: true });
+		mkdirSync(join(dir, "app/node_modules/@cogni-dao/node-migrator/dist"), {
+			recursive: true,
+		});
+		writeFileSync(
+			join(dir, "app/package.json"),
+			JSON.stringify({ name: "app" }),
+		);
+		writeFileSync(
+			join(dir, "app/node_modules/@cogni-dao/node-migrator/package.json"),
+			JSON.stringify({
+				name: "@cogni-dao/node-migrator",
+				exports: { "./cli": "./dist/cli.js" },
+			}),
+		);
+		const cliPath = join(
+			dir,
+			"app/node_modules/@cogni-dao/node-migrator/dist/cli.js",
+		);
+		writeFileSync(cliPath, "export {};\n");
+
+		const migrateWrapper = join(dir, "scripts/db/migrate.mjs");
+		writeFileSync(migrateWrapper, 'import "@cogni-dao/node-migrator/cli";\n');
+		expect(resolveMigrationRunnerEntry(dir, migrateWrapper)).toBe(
+			realpathSync(cliPath),
+		);
+
+		const plainScript = join(dir, "scripts/db/migrate-doltgres.mjs");
+		writeFileSync(plainScript, "console.log('custom runner');\n");
+		expect(resolveMigrationRunnerEntry(dir, plainScript)).toBe(plainScript);
+	});
+});
+
+describe("@cogni-dao/local-dev siwe-login", () => {
+	it("saves storageState for both next-auth.session-token (NextAuth v4) and authjs.session-token (Auth.js v5)", async () => {
+		for (const cookieName of [
+			"next-auth.session-token",
+			"authjs.session-token",
+		]) {
+			const dir = makeTempDir("siwe-");
+			mkdirSync(join(dir, "node_modules/viem/accounts"), { recursive: true });
+			writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "t" }));
+			writeFileSync(
+				join(dir, "node_modules/viem/package.json"),
+				JSON.stringify({
+					name: "viem",
+					exports: { "./accounts": "./accounts/index.mjs" },
+				}),
+			);
+			writeFileSync(
+				join(dir, "node_modules/viem/accounts/index.mjs"),
+				[
+					"export function generatePrivateKey() { return '0x' + '11'.repeat(32); }",
+					"export function privateKeyToAccount() { return { address: '0x0000000000000000000000000000000000000001', async signMessage({ message }) { return '0xsig-' + message.length; } }; }",
+				].join("\n"),
+			);
+
+			const srv = createServer((req, res) => {
+				if (req.url === "/api/auth/csrf") {
+					res
+						.writeHead(200, { "content-type": "application/json" })
+						.end(JSON.stringify({ csrfToken: "nonce-123" }));
+					return;
+				}
+				if (req.url === "/api/auth/callback/credentials") {
+					res.setHeader(
+						"set-cookie",
+						`${cookieName}=sess-tok-abc; Path=/; HttpOnly; SameSite=Lax`,
+					);
+					res.writeHead(200, { "content-type": "application/json" }).end("{}");
+					return;
+				}
+				if (req.url === "/api/auth/session") {
+					res
+						.writeHead(200, { "content-type": "application/json" })
+						.end(JSON.stringify({ user: { id: "user-1" } }));
+					return;
+				}
+				res.writeHead(404).end();
+			});
+			servers.push(srv);
+			await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+			const addr = srv.address();
+			if (!addr || typeof addr === "string") throw new Error("No port");
+
+			const prev = process.env.SIWE_VIEM_DIR;
+			process.env.SIWE_VIEM_DIR = dir;
+			try {
+				const code = await runSiweLoginCli(
+					[`http://127.0.0.1:${addr.port}`, "--slug", "test-node"],
+					dir,
+				);
+				expect(code).toBe(0);
+			} finally {
+				if (prev === undefined) delete process.env.SIWE_VIEM_DIR;
+				else process.env.SIWE_VIEM_DIR = prev;
+			}
+			const saved = JSON.parse(
+				readFileSync(
+					join(dir, ".local-auth/test-node.storageState.json"),
+					"utf8",
+				),
+			) as { cookies: Array<{ name: string; value: string }> };
+			expect(saved.cookies[0]).toMatchObject({
+				name: cookieName,
+				value: "sess-tok-abc",
+			});
+		}
 	});
 });

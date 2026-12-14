@@ -14,7 +14,8 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import postgres from "postgres";
 import type { ValidatedLocalConfig } from "./config";
@@ -67,6 +68,26 @@ export async function reconcileLocalPostgresGrants(
 	}
 }
 
+/**
+ * Resolve the runnable script entrypoint for a node migration wrapper.
+ * `scripts/db/migrate.mjs` only imports `@cogni-dao/node-migrator/cli`, which is
+ * typically declared inside `app/package.json` rather than root `node_modules`.
+ */
+export function resolveMigrationRunnerEntry(
+	root: string,
+	scriptPath: string,
+): string {
+	const source = readFileSync(scriptPath, "utf8");
+	if (source.includes("@cogni-dao/node-migrator/cli")) {
+		const appPackageJson = resolve(root, "app/package.json");
+		if (existsSync(appPackageJson)) {
+			const appRequire = createRequire(appPackageJson);
+			return appRequire.resolve("@cogni-dao/node-migrator/cli");
+		}
+	}
+	return scriptPath;
+}
+
 /** Run this node's PostgreSQL migrations and, when `DOLTGRES_URL` is configured, Doltgres migrations. */
 export async function runLocalMigrations(
 	config: ValidatedLocalConfig,
@@ -95,7 +116,8 @@ export async function runLocalMigrations(
 				`Expected node migration runner and journal at ${scriptPath} and ${folderPath}`,
 			);
 		}
-		execFileSync(process.execPath, [scriptPath, folderPath], {
+		const runnerEntry = resolveMigrationRunnerEntry(config.root, scriptPath);
+		execFileSync(process.execPath, [runnerEntry, folderPath], {
 			cwd: config.root,
 			env: {
 				...childEnv,

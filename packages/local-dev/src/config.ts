@@ -346,6 +346,22 @@ export function resolveGitHeadSha(root: string): string | undefined {
 	}
 }
 
+const NODE_FAMILY_TIMEOUT_FLAG =
+	"--network-family-autoselection-attempt-timeout=2000";
+
+function withHappyEyeballsTimeout(existing: string | undefined): string {
+	const base = existing?.trim() ?? "";
+	if (
+		base.includes("network-family-autoselection") ||
+		base.includes("no-network-family-autoselection")
+	) {
+		return base;
+	}
+	return base
+		? `${base} ${NODE_FAMILY_TIMEOUT_FLAG}`
+		: NODE_FAMILY_TIMEOUT_FLAG;
+}
+
 /** Build the sanitized environment passed to `next dev` and `langgraphjs dev`. */
 export function sanitizeAppChildEnv(
 	config: ValidatedLocalConfig,
@@ -362,6 +378,7 @@ export function sanitizeAppChildEnv(
 	childEnv.MCP_CONFIG_PATH = resolve(config.root, "config/mcp.servers.json");
 	childEnv.NEXT_TELEMETRY_DISABLED = "1";
 	childEnv.COGNI_LOCAL_INPROC = "true";
+	childEnv.NODE_OPTIONS = withHappyEyeballsTimeout(childEnv.NODE_OPTIONS);
 
 	const sha = headSha ?? childEnv.APP_BUILD_SHA ?? childEnv.COGNI_REPO_SHA;
 	if (sha) {
@@ -379,6 +396,7 @@ export function sanitizeWorkerChildEnv(
 	return {
 		...(config.baseEnv.PATH ? { PATH: config.baseEnv.PATH } : {}),
 		...(config.baseEnv.HOME ? { HOME: config.baseEnv.HOME } : {}),
+		NODE_OPTIONS: withHappyEyeballsTimeout(config.baseEnv.NODE_OPTIONS),
 		TZ: "UTC",
 		NODE_ENV: "development",
 		LOG_LEVEL: "info",

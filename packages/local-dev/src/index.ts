@@ -37,7 +37,11 @@ export {
 	DEFAULT_LOCAL_LITELLM_YAML,
 	resolveLitellmConfigPath,
 } from "./litellm-config";
-export { reconcileLocalPostgresGrants, runLocalMigrations } from "./migrate";
+export {
+	reconcileLocalPostgresGrants,
+	resolveMigrationRunnerEntry,
+	runLocalMigrations,
+} from "./migrate";
 export { runLocalStack, type StackMode } from "./native-stack";
 export { runRestoreHubCli } from "./restore-hub";
 export {

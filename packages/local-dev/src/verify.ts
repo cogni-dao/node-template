@@ -194,14 +194,16 @@ export async function verifyLocalStack(
 		}
 	}
 
+	// Warm homepage SSR compilation first so Next.js dev compiles do not starve /readyz?deep=1's 3s probe budget.
+	await check("browser homepage", async () => {
+		const html = await request<string>(app, "/");
+		if (typeof html !== "string" || !html.includes("<html")) {
+			throw new Error("Missing browser document");
+		}
+		return { http: 200 };
+	});
+
 	await Promise.all([
-		check("browser homepage", async () => {
-			const html = await request<string>(app, "/");
-			if (typeof html !== "string" || !html.includes("<html")) {
-				throw new Error("Missing browser document");
-			}
-			return { http: 200 };
-		}),
 		check("app version", async () => {
 			const result = await request<{ version?: string; buildSha?: string }>(
 				app,
