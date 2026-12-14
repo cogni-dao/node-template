@@ -42,11 +42,10 @@ const str = (value: unknown): string | null => (typeof value === "string" ? valu
  */
 const liveRowAlreadyExists = (error: unknown): null => {
   const e = error as { code?: unknown; constraint_name?: unknown; constraint?: unknown };
-  if (e?.code === "23505" && (e.constraint_name === "agent_roles_live_account_unique" || e.constraint === "agent_roles_live_account_unique")) return null;
+  const name = e?.constraint_name ?? e?.constraint;
+  if (e?.code === "23505" && name === "agent_roles_live_account_unique") return null;
   throw error;
 };
-
-
 /** An ISO timestamp, whether the driver hands back a Date or its text form. */
 const iso = (value: unknown): string => {
   const date = value instanceof Date ? value : typeof value === "string" ? new Date(value) : null;
@@ -462,8 +461,8 @@ export function createPostgresAgentGrantsStore(sql: SqlTag): AgentGrantsStore {
         WHERE r.id = ${rowId} AND r.resource = 'account' AND r.approved_by IS NOT NULL AND r.revoked_at IS NULL
           AND r.account_id = ${accountId} AND b.id = r.account_id
           AND EXISTS (SELECT 1 FROM agent_principals p WHERE p.user_id = b.owner_user_id AND p.kind = 'org')
-        RETURNING r.id`;
-      return rows.length > 0;
+        RETURNING r.id`.then((result) => result, liveRowAlreadyExists);
+      return rows !== null && rows.length > 0;
     },
   };
 }

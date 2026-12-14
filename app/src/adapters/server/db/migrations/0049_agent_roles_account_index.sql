@@ -13,11 +13,10 @@ FROM (
 	FROM "agent_roles" WHERE "revoked_at" IS NULL
 ) d
 WHERE r."id" = d."id" AND d.n > 1;--> statement-breakpoint
-ALTER TABLE "agent_roles" FORCE ROW LEVEL SECURITY;--> statement-breakpoint
 -- 2. The account-aware index, under its own name.
 CREATE UNIQUE INDEX IF NOT EXISTS "agent_roles_live_account_unique" ON "agent_roles" USING btree ("principal_user_id","scope",coalesce("account_id", '')) WHERE "agent_roles"."revoked_at" IS NULL;--> statement-breakpoint
 -- 3. The old two-column index under its own name: drop an account-aware index that took the name, then create it unless a principal already holds one scope on several accounts
--- (that database cannot have the old index; release B drops it everywhere anyway).
+-- (that database cannot have the old index; release B drops it everywhere anyway). Keep FORCE RLS lifted until after this check so the NOBYPASSRLS migrator sees existing multi-account rows.
 DO $$
 BEGIN
 	IF EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'agent_roles_live_unique' AND indexdef ILIKE '%coalesce%') THEN
@@ -27,4 +26,5 @@ BEGIN
 		CREATE UNIQUE INDEX IF NOT EXISTS "agent_roles_live_unique" ON "agent_roles" USING btree ("principal_user_id","scope") WHERE "revoked_at" IS NULL;
 	END IF;
 END
-$$;
+$$;--> statement-breakpoint
+ALTER TABLE "agent_roles" FORCE ROW LEVEL SECURITY;
