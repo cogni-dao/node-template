@@ -64,6 +64,11 @@
       "types": "./dist/internal-principals.d.ts",
       "import": "./dist/internal-principals.js",
       "default": "./dist/internal-principals.js"
+    },
+    "./wallet": {
+      "types": "./dist/wallet.d.ts",
+      "import": "./dist/wallet.js",
+      "default": "./dist/wallet.js"
     }
   },
   "types": "./dist/index.d.ts",
@@ -78,7 +83,9 @@
     "test": "vitest run --config vitest.config.ts"
   },
   "dependencies": {
-    "zod": "^4.1.12"
+    "zod": "^4.1.12",
+    "siwe": "^3.0.0",
+    "ethers": "^5.8.0"
   },
   "devDependencies": {
     "tsup": "^8.5.1",

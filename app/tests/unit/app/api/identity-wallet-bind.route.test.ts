@@ -17,10 +17,12 @@ import { NextRequest, type NextResponse } from "next/server";
 import { SiweMessage } from "siwe";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { WALLET_EVENTS } from "@cogni/agent-grants/wallet";
+import { EVENT_NAMES } from "@/shared/observability";
 import { createAdminCheck } from "@/bootstrap/agent-authority";
 import type { IdentityBindingRepositoryPort, IdentityBindingTransactionPort } from "@/ports";
 
-const fake = vi.hoisted(() => ({ user: null as unknown, log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
+const fake = vi.hoisted(() => ({ raceSameOwner: false, user: null as unknown, log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 const ledger = vi.hoisted(() => ({
   nonces: new Map<string, { userId: string; provider: string; expiresAt: Date; consumed: boolean }>(),
   bindings: [] as Array<{ id: string; userId: string; address: string }>,
@@ -30,7 +32,7 @@ vi.mock("@/bootstrap/http", () => ({
   wrapRouteHandlerWithLogging:
     (_o: unknown, handler: (ctx: unknown, request: Request, user: unknown) => Promise<NextResponse>) =>
     (request: Request) =>
-      handler({ log: fake.log }, request, fake.user),
+      handler({ log: fake.log, reqId: "test-request", routeId: "identity.wallet.test" }, request, fake.user),
 }));
 vi.mock("@/app/_lib/auth/session", () => ({ getSessionUser: vi.fn(async () => fake.user) }));
 vi.mock("@/adapters/server/db/drizzle.service-client", () => ({ getServiceDb: () => ({}) }));
@@ -47,6 +49,7 @@ vi.mock("@/bootstrap/identity", () => {
     },
     async createWalletBinding({ userId, address }) {
       ledger.bindings.push({ id: randomUUID(), userId, address });
+      if (fake.raceSameOwner) return false;
       return true;
     },
     findGithubBinding: async () => null,
@@ -101,10 +104,15 @@ const adminCheckOver = (approved: string) =>
 beforeEach(() => {
   ledger.nonces.clear();
   ledger.bindings.length = 0;
+  fake.raceSameOwner = false;
   vi.clearAllMocks();
 });
 
 describe("POST /api/v1/identity/wallet/{challenge,bind}", () => {
+  it("keeps host event names equal to the wallet package", () => {
+    expect(EVENT_NAMES.IDENTITY_WALLET_CHALLENGE_COMPLETE).toBe(WALLET_EVENTS.challenge);
+    expect(EVENT_NAMES.IDENTITY_WALLET_BIND_COMPLETE).toBe(WALLET_EVENTS.bind);
+  });
   it("a bearer agent binds a wallet it signs for, and the one admin check then sees it (defect: AI wallets invisible to adminCheck)", async () => {
     as("agent-1", "bearer");
     const check = adminCheckOver(wallet.account.address.toLowerCase());
@@ -179,4 +187,24 @@ describe("POST /api/v1/identity/wallet/{challenge,bind}", () => {
     expect((await bind(await signedBy(wallet, first))).status).toBe(400);
     expect((await bind(await signedBy(wallet, second))).status).toBe(200);
   });
+	it("a session binds its own wallet and an expired nonce is refused", async () => {
+		as("human-1", "session");
+		const expired = await challenge();
+		const row = ledger.nonces.get(expired.nonce);
+		if (!row) throw new Error("missing nonce");
+		row.expiresAt = new Date(0);
+		expect((await bind(await signedBy(wallet, expired))).status).toBe(400);
+		const valid = await challenge();
+		expect((await bind(await signedBy(wallet, valid))).status).toBe(200);
+	});
+  it("a same-owner insertion race returns bound without claiming a new row", async () => {
+    as("agent-1", "bearer");
+    const fields = await challenge();
+    fake.raceSameOwner = true;
+    const res = await bind(await signedBy(wallet, fields));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ bound: true, created: false });
+    expect(ledger.bindings).toHaveLength(1);
+  });
+
 });
