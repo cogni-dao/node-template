@@ -19,6 +19,27 @@ import { AuthUserNotFoundError } from "@/features/payments/errors";
 import { getOrCreateBillingAccountForUser } from "@/lib/auth/mapping";
 
 /**
+ * Resolve the caller's paying wallet from `user_bindings` first, falling back
+ * to the session wallet when no binding is returned (e.g., seeded test users).
+ */
+export async function resolveBoundWallet(
+	container: Container,
+	sessionUser: SessionUser,
+): Promise<string | null> {
+	const boundWallets = container.agentAuthority?.boundWallets
+		? await container.agentAuthority.boundWallets(sessionUser.id)
+		: [];
+	const sessionWallet = sessionUser.walletAddress?.toLowerCase();
+	if (boundWallets.length > 0) {
+		if (sessionWallet && boundWallets.includes(sessionWallet)) {
+			return sessionUser.walletAddress ?? boundWallets[0] ?? null;
+		}
+		return boundWallets[0] ?? null;
+	}
+	return sessionUser.walletAddress ?? null;
+}
+
+/**
  * The account a payment credits and the user whose row-level-security scope writes it.
  * No `billingAccountId`: the caller's own account (unchanged). An org account: identity's
  * `resolveFundingAccount` decides (org:admin only) and names the scope; billing holds no role logic.
@@ -46,14 +67,13 @@ export async function resolvePaymentAccount(
 	}
 	const rlsUserId = toUserId(scope);
 	const own = scope === sessionUser.id;
+	const ownWallet = own ? await resolveBoundWallet(container, sessionUser) : null;
 	try {
 		const billingAccount = await getOrCreateBillingAccountForUser(
 			container.accountsForUser(rlsUserId),
 			{
 				userId: scope,
-				...(own && sessionUser.walletAddress
-					? { walletAddress: sessionUser.walletAddress }
-					: {}),
+				...(ownWallet ? { walletAddress: ownWallet } : {}),
 			},
 		);
 		if (billingAccountId && billingAccount.id !== billingAccountId) {

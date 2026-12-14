@@ -27,7 +27,7 @@ import {
 	getStatus,
 	submitTxHash,
 } from "@/features/payments/services/paymentService";
-import { resolvePaymentAccount } from "./funding-account.server";
+import { resolveBoundWallet, resolvePaymentAccount } from "./funding-account.server";
 import type {
 	PaymentsIntentCreatedEvent,
 	PaymentsStateTransitionEvent,
@@ -96,10 +96,11 @@ export async function createPaymentIntentFacade(
 		}),
 	};
 
-	if (!params.sessionUser.walletAddress) {
+	const walletAddress = await resolveBoundWallet(container, params.sessionUser);
+	if (!walletAddress) {
 		throw new WalletRequiredError();
 	}
-	const fromAddress = getAddress(params.sessionUser.walletAddress);
+	const fromAddress = getAddress(walletAddress);
 
 	const result = await createIntent(userRepo, clock, {
 		billingAccountId: billingAccount.id,

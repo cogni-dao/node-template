@@ -18,7 +18,7 @@ vi.mock("@/lib/auth/mapping", () => ({
   getOrCreateBillingAccountForUser: (...args: unknown[]) => getOrCreate(...args),
 }));
 
-import { resolvePaymentAccount } from "@/app/_facades/payments/funding-account.server";
+import { resolveBoundWallet, resolvePaymentAccount } from "@/app/_facades/payments/funding-account.server";
 import type { Container } from "@/bootstrap/container";
 
 const PERSON = "11111111-1111-4111-8111-111111111111";
@@ -73,5 +73,29 @@ describe("resolvePaymentAccount", () => {
     getOrCreate.mockResolvedValue({ id: "ba-own", defaultVirtualKeyId: "vk-own" });
     const out = await resolvePaymentAccount(fakeContainer(vi.fn()), { ...session, via: "bearer" } as never, undefined);
     expect(out).toMatchObject({ billingAccount: { id: "ba-own" }, orgFunding: false });
+  });
+});
+
+describe("resolveBoundWallet", () => {
+  it("resolves a bound wallet from user_bindings when an OAuth session has no walletAddress", async () => {
+    const boundWallets = vi.fn().mockResolvedValue(["0x070075f1389ae1182abac722b36ca12285d0c949"]);
+    const container = { agentAuthority: { boundWallets } } as unknown as Container;
+    const out = await resolveBoundWallet(container, { id: PERSON, walletAddress: null, via: "session" } as never);
+    expect(boundWallets).toHaveBeenCalledWith(PERSON);
+    expect(out).toBe("0x070075f1389ae1182abac722b36ca12285d0c949");
+  });
+
+  it("prefers a matching session checksum or the live bound wallet over a stale session wallet", async () => {
+    const boundWallets = vi.fn().mockResolvedValue(["0x00000000000000000000000000000000000000b9"]);
+    const container = { agentAuthority: { boundWallets } } as unknown as Container;
+    const out = await resolveBoundWallet(container, session as never);
+    expect(out).toBe("0x00000000000000000000000000000000000000b9");
+  });
+
+  it("returns null when neither user_bindings nor the session has a wallet", async () => {
+    const boundWallets = vi.fn().mockResolvedValue([]);
+    const container = { agentAuthority: { boundWallets } } as unknown as Container;
+    const out = await resolveBoundWallet(container, { id: PERSON, walletAddress: null, via: "session" } as never);
+    expect(out).toBeNull();
   });
 });
