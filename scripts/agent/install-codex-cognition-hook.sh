@@ -137,7 +137,7 @@ cache_is_repo_tracked() {
 }
 
 bundle_is_complete() {
-  local contract_pattern='<agent-contract([[:space:]][^>]*)?>.*</agent-contract>'
+  local contract_pattern='<agent-contract([[:space:]][^>]*)?>.*[^[:space:]].*</agent-contract>'
   [[ "$1" =~ $contract_pattern ]]
 }
 

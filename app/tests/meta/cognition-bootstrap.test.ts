@@ -277,6 +277,8 @@ describe("session cognition hook", () => {
 			const lastGood = readFileSync(cache, "utf8");
 			for (const incomplete of [
 				"map only",
+				"<agent-contract></agent-contract>",
+				"<agent-contract> \n\t </agent-contract>",
 				"<agent-contract>\n<status-contract>truncated",
 				"<agent-contract-fake>\n</agent-contract>",
 				"</agent-contract>\n<agent-contract>reversed",
@@ -284,9 +286,15 @@ describe("session cognition hook", () => {
 				expect(present(incomplete)).toBe(lastGood);
 				expect(readFileSync(cache, "utf8")).toBe(lastGood);
 			}
-			rmSync(cache);
-			expect(present("<agent-contract>truncated")).toContain("COGNI COGNITION");
-			expect(() => readFileSync(cache)).toThrow();
+			for (const incomplete of [
+				"<agent-contract>truncated",
+				"<agent-contract></agent-contract>",
+				"<agent-contract> \n\t </agent-contract>",
+			]) {
+				rmSync(cache, { force: true });
+				expect(present(incomplete)).toContain("COGNI COGNITION");
+				expect(() => readFileSync(cache)).toThrow();
+			}
 		},
 	);
 

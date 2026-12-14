@@ -110,7 +110,7 @@ write_file_atomic() {
 
 # Admission checks the complete behavioral contract, independent of reporting.
 bundle_is_complete() {
-  local contract_pattern='<agent-contract([[:space:]][^>]*)?>.*</agent-contract>'
+  local contract_pattern='<agent-contract([[:space:]][^>]*)?>.*[^[:space:]].*</agent-contract>'
   [[ "$1" =~ $contract_pattern ]]
 }
 
