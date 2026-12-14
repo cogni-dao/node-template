@@ -28,6 +28,10 @@ class DrizzleIdentityBindingTransaction
 		now: Date;
 		provider?: "github" | "wallet";
 	}): Promise<boolean> {
+		if (params.provider === "wallet")
+			await this.tx.execute(
+				sql`select pg_advisory_xact_lock(hashtextextended(${`wallet:${params.userId}`}, 0))`,
+			);
 		const [consumed] = await this.tx
 			.update(linkTransactions)
 			.set({ consumedAt: params.now })
@@ -137,6 +141,9 @@ export class DrizzleIdentityBindingRepository
 		}
 		// One open wallet challenge per principal: a new one retires the last, so nonces cannot pile up.
 		await this.db.transaction(async (tx) => {
+			await tx.execute(
+				sql`select pg_advisory_xact_lock(hashtextextended(${`wallet:${params.userId}`}, 0))`,
+			);
 			await tx
 				.update(linkTransactions)
 				.set({ consumedAt: new Date() })
