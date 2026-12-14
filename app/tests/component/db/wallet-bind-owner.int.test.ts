@@ -25,6 +25,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 vi.mock("next-auth/react", () => ({ getCsrfToken: async () => "csrfnonce12345" }));
 
 import { createBinding } from "@/adapters/server/identity/create-binding";
+import { DrizzleIdentityBindingRepository } from "@/adapters/server/identity/identity-binding.adapter";
+import { createWalletBindingService } from "@cogni/agent-grants/wallet";
 
 describe("an agent-bound wallet has one owner and is never paid (real Postgres)", () => {
   let service: Sql;
@@ -44,6 +46,7 @@ describe("an agent-bound wallet has one owner and is never paid (real Postgres)"
   });
 
   afterAll(async () => {
+    await service?.unsafe("DELETE FROM link_transactions WHERE user_id = ANY($1)", [users]);
     await service?.unsafe("DELETE FROM identity_events WHERE user_id = ANY($1)", [users]).catch(() => undefined);
     await service?.unsafe("DELETE FROM agent_principals WHERE user_id = ANY($1)", [users]);
     await service?.unsafe("DELETE FROM user_bindings WHERE user_id = ANY($1)", [users]);
@@ -106,4 +109,72 @@ describe("an agent-bound wallet has one owner and is never paid (real Postgres)"
     const minted = await service`SELECT id FROM users WHERE lower(wallet_address) = ${normalizeWalletAddress(signer.account.address)}`;
     expect(minted).toEqual([]);
   }, 60_000);
+	it("serializes challenge replacement and prevents concurrent foreign owners", async () => {
+		const user = await makeUser();
+		const other = await makeUser();
+		const signer = generateTestWallet(`wallet-race-${randomUUID()}`);
+		const core = createWalletBindingService({
+			repository: new DrizzleIdentityBindingRepository(getSeedDb()),
+			clock: { now: () => new Date() },
+			createNonceId: randomUUID,
+			issued: {
+				domain: "localhost:3000",
+				uri: "http://localhost:3000",
+				chainId: 1,
+			},
+		});
+		const signed = async (
+			challenge: Awaited<ReturnType<typeof core.challenge>>,
+		) => {
+			const message = new SiweMessage({
+				...challenge.message,
+				address: signer.account.address,
+			}).prepareMessage();
+			return {
+				message,
+				signature: await signer.account.signMessage({ message }),
+			};
+		};
+		const [first, second] = await Promise.all([
+			core.challenge(user),
+			core.challenge(user),
+		]);
+		const open =
+			await service`SELECT id FROM link_transactions WHERE user_id = ${user} AND provider = 'wallet' AND consumed_at IS NULL`;
+		expect(open).toHaveLength(1);
+		const winner = open[0]?.id === first.nonce ? first : second;
+		const loser = winner === first ? second : first;
+		expect(
+			(
+				await core.bind({
+					userId: user,
+					...(await signed(loser)),
+					evidence: {},
+				})
+			).status,
+		).toBe("invalid_nonce");
+		const otherChallenge = await core.challenge(other);
+		const [a, b] = await Promise.all([
+			core.bind({ userId: user, ...(await signed(winner)), evidence: {} }),
+			core.bind({
+				userId: other,
+				...(await signed(otherChallenge)),
+				evidence: {},
+			}),
+		]);
+		expect([a.status, b.status].sort()).toEqual(["already_linked", "created"]);
+		const rows =
+			await service`SELECT user_id FROM user_bindings WHERE provider = 'wallet' AND lower(external_id) = ${signer.account.address.toLowerCase()}`;
+		expect(rows).toHaveLength(1);
+        const events = await service`SELECT user_id FROM identity_events WHERE event_type = 'bind' AND user_id IN (${user}, ${other}) AND payload->>'external_id' = ${signer.account.address.toLowerCase()}`;
+        expect(events).toHaveLength(1);
+        const rollback = await core.challenge(user);
+        const repository = new DrizzleIdentityBindingRepository(getSeedDb());
+        await expect(repository.transaction(async (tx) => {
+          expect(await tx.consumeNonce({ nonce: rollback.nonce, userId: user, now: new Date(), provider: "wallet" })).toBe(true);
+          throw new Error("force rollback");
+        })).rejects.toThrow("force rollback");
+        const stillOpen = await service`SELECT id FROM link_transactions WHERE id = ${rollback.nonce} AND consumed_at IS NULL`;
+        expect(stillOpen).toHaveLength(1);
+	});
 });

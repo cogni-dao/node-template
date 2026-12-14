@@ -18,7 +18,6 @@ import { NextResponse } from "next/server";
 
 import { createWalletChallenge } from "@/app/_facades/identity/operator-attested-binding.server";
 import { getSessionUser } from "@/app/_lib/auth/session";
-import { siweIssued } from "@/app/_lib/auth/siwe-verify";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 
 export const dynamic = "force-dynamic";
@@ -32,21 +31,11 @@ export const POST = wrapRouteHandlerWithLogging(
 		auth: { mode: "required", getSessionUser },
 	},
 	async (_ctx, _request, sessionUser) => {
-		const { nonce, expiresAt } = await createWalletChallenge(sessionUser.id);
+		const { nonce, expiresAt, message } = await createWalletChallenge(
+			sessionUser.id,
+		);
 		return NextResponse.json(
-			{
-				nonce,
-				expiresAt: expiresAt.toISOString(),
-				// The fields of the EIP-4361 message to sign; the caller adds its own `address`.
-				message: {
-					...siweIssued(),
-					version: "1",
-					nonce,
-					statement: "Bind this wallet to my account on this node.",
-					issuedAt: new Date().toISOString(),
-					expirationTime: expiresAt.toISOString(),
-				},
-			},
+			{ nonce, expiresAt: expiresAt.toISOString(), message },
 			{ headers: { "cache-control": "no-store" } },
 		);
 	},

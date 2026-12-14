@@ -506,6 +506,12 @@ importers:
 
   packages/agent-grants:
     dependencies:
+      ethers:
+        specifier: ^5.8.0
+        version: 5.8.0(bufferutil@4.1.0)(utf-8-validate@5.0.10)
+      siwe:
+        specifier: ^3.0.0
+        version: 3.0.0(ethers@5.8.0(bufferutil@4.1.0)(utf-8-validate@5.0.10))
       zod:
         specifier: ^4.1.12
         version: 4.4.3

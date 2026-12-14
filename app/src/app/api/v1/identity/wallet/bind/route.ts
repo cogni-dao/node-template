@@ -23,9 +23,9 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
-import { bindVerifiedWallet } from "@/app/_facades/identity/operator-attested-binding.server";
+import { bindWallet } from "@/app/_facades/identity/operator-attested-binding.server";
 import { getSessionUser } from "@/app/_lib/auth/session";
-import { siweIssued, verifySiwe } from "@/app/_lib/auth/siwe-verify";
+import { siweIssued } from "@/app/_lib/auth/siwe-verify";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 
 export const dynamic = "force-dynamic";
@@ -57,35 +57,42 @@ export const POST = wrapRouteHandlerWithLogging(
 			);
 		}
 
-		const issued = siweIssued();
-		const verified = await verifySiwe({
-			...parsed.data,
-			domain: issued.domain,
-			pinned: issued,
-		});
-		if (!verified.ok) {
-			ctx.log.warn({ error: verified.error }, "[wallet-bind] signature refused");
-			return NextResponse.json({ errorCode: "invalid_signature" }, { status: 401 });
-		}
-
-		const result = await bindVerifiedWallet({
+		const result = await bindWallet({
 			userId: sessionUser.id,
-			address: verified.walletKey,
-			nonce: verified.nonce,
-			evidence: { domain: issued.domain, via: sessionUser.via ?? "session" },
+			...parsed.data,
+			evidence: {
+				domain: siweIssued().domain,
+				via: sessionUser.via ?? "session",
+			},
 		});
-		if (result === "invalid_nonce") {
+		if (result.status === "invalid_signature") {
+			ctx.log.warn({ error: result.error }, "[wallet-bind] signature refused");
+			return NextResponse.json(
+				{ errorCode: "invalid_signature" },
+				{ status: 401 },
+			);
+		}
+		if (result.status === "invalid_nonce")
 			return NextResponse.json({ errorCode: "invalid_nonce" }, { status: 400 });
-		}
-		if (result === "already_linked") {
-			return NextResponse.json({ errorCode: "already_linked" }, { status: 409 });
-		}
+		if (result.status === "already_linked")
+			return NextResponse.json(
+				{ errorCode: "already_linked" },
+				{ status: 409 },
+			);
 		ctx.log.info(
-			{ userId: sessionUser.id, via: sessionUser.via, created: result === "created" },
+			{
+				userId: sessionUser.id,
+				via: sessionUser.via,
+				created: result.status === "created",
+			},
 			"[wallet-bind] wallet bound",
 		);
 		return NextResponse.json(
-			{ address: verified.walletKey, bound: true, created: result === "created" },
+			{
+				address: result.address,
+				bound: true,
+				created: result.status === "created",
+			},
 			{ headers: { "cache-control": "no-store" } },
 		);
 	},
