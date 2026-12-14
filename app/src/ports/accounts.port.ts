@@ -171,6 +171,9 @@ export type ChargeReceiptParams = {
  * Exposes methods needed by auth mapping, internal routes, and system tenant operations.
  */
 export interface ServiceAccountService {
+  /** Atomically credit an org account and append its funding history. */
+  creditOrgAccount?(params: { billingAccountId: string; actorUserId: string; amount: number; reference: string; virtualKeyId: string; metadata?: Record<string, unknown> | undefined }): Promise<{ newBalance: number }>;
+
   getBillingAccountById(
     billingAccountId: string
   ): Promise<BillingAccount | null>;

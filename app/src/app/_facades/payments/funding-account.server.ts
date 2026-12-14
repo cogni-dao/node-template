@@ -13,10 +13,8 @@
 
 import { OrgAccountError } from "@cogni/agent-grants/org-accounts";
 import { toUserId, type UserId } from "@cogni/ids";
-import { usdCentsToCredits } from "@cogni/node-core";
 import type { SessionUser } from "@cogni/node-shared";
 import type { Container } from "@/bootstrap/container";
-import type { PostCreditFundingDeps } from "@/features/payments/application/confirmCreditsPurchase";
 import { AuthUserNotFoundError } from "@/features/payments/errors";
 import { getOrCreateBillingAccountForUser } from "@/lib/auth/mapping";
 
@@ -78,22 +76,4 @@ export async function resolvePaymentAccount(
 		}
 		throw error;
 	}
-}
-
-/**
- * After an org account is credited, append `org.funded` to the org's history (identity's EVERY_ACT_LOGGED).
- * The actor is the person who created the attempt, never whoever's poll triggered verification;
- * `fallbackActorUserId` (the caller) covers only an attempt created before its creator was recorded.
- */
-export function orgFundedLogger(
-	container: Container,
-	fallbackActorUserId: string,
-): NonNullable<PostCreditFundingDeps["onCredited"]> {
-	return (credited) =>
-		container.agentAuthority.logOrgFunded({
-			orgBillingAccountId: credited.billingAccountId,
-			actorUserId: credited.createdByUserId ?? fallbackActorUserId,
-			amountCredits: Number(usdCentsToCredits(credited.amountUsdCents)),
-			paymentRef: credited.paymentRef,
-		});
 }

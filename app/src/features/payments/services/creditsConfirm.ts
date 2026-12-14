@@ -30,6 +30,7 @@ export interface CreditsConfirmInput {
   clientPaymentId: string;
   /** Fraction of purchased credits minted to the system tenant; repo-spec `payments_in.credits_topup.revenue_share` (default 0). */
   revenueShare: number;
+  orgFundingActorUserId?: string | undefined;
   metadata?: Record<string, unknown> | undefined;
 }
 
@@ -72,15 +73,13 @@ export async function confirmCreditsPayment(
     ...(input.metadata ?? {}),
   };
 
-  // Step 1: Credit the user (appDb, RLS-scoped)
-  const { newBalance } = await accountService.creditAccount({
-    billingAccountId: input.billingAccountId,
-    amount: credits,
-    reason: WIDGET_PAYMENT_REASON,
-    reference: input.clientPaymentId,
-    virtualKeyId: input.defaultVirtualKeyId,
-    metadata,
-  });
+  // Step 1: Personal credits use tenant scope; org credits include their event in one service transaction.
+  const { newBalance } = input.orgFundingActorUserId
+    ? await (() => {
+        if (!serviceAccountService.creditOrgAccount) throw new Error("Org credit transaction unavailable");
+        return serviceAccountService.creditOrgAccount({ billingAccountId: input.billingAccountId, actorUserId: input.orgFundingActorUserId, amount: credits, reference: input.clientPaymentId, virtualKeyId: input.defaultVirtualKeyId, metadata });
+      })()
+    : await accountService.creditAccount({ billingAccountId: input.billingAccountId, amount: credits, reason: WIDGET_PAYMENT_REASON, reference: input.clientPaymentId, virtualKeyId: input.defaultVirtualKeyId, metadata });
 
   // Step 2: Mint bonus credits to system tenant (serviceDb, BYPASSRLS)
   // Sequential + idempotent — separate DB connection, not one transaction.

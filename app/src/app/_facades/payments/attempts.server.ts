@@ -27,7 +27,7 @@ import {
 	getStatus,
 	submitTxHash,
 } from "@/features/payments/services/paymentService";
-import { orgFundedLogger, resolvePaymentAccount } from "./funding-account.server";
+import { resolvePaymentAccount } from "./funding-account.server";
 import type {
 	PaymentsIntentCreatedEvent,
 	PaymentsStateTransitionEvent,
@@ -43,10 +43,10 @@ import type {
 function buildPostCreditFundingDeps(
 	container: Container,
 	log: PostCreditFundingDeps["log"],
-	onCredited?: PostCreditFundingDeps["onCredited"],
+	orgFundingFallbackActorUserId?: string,
 ): PostCreditFundingDeps | undefined {
 	// Only build deps when at least one downstream port (or an org-funding log) is present
-	if (!container.treasurySettlement && !container.financialLedger && !onCredited) {
+	if (!container.treasurySettlement && !container.financialLedger && !orgFundingFallbackActorUserId) {
 		return undefined;
 	}
 
@@ -54,7 +54,7 @@ function buildPostCreditFundingDeps(
 		treasurySettlement: container.treasurySettlement,
 		financialLedger: container.financialLedger,
 		log,
-		...(onCredited ? { onCredited } : {}),
+		...(orgFundingFallbackActorUserId ? { orgFundingFallbackActorUserId } : {}),
 	};
 }
 
@@ -191,7 +191,7 @@ export async function submitPaymentTxHashFacade(
 		buildPostCreditFundingDeps(
 			container,
 			enrichedCtx.log,
-			orgFunding ? orgFundedLogger(container, params.sessionUser.id) : undefined,
+			orgFunding ? params.sessionUser.id : undefined,
 		),
 	);
 
@@ -292,7 +292,7 @@ export async function getPaymentStatusFacade(
 		buildPostCreditFundingDeps(
 			container,
 			enrichedCtx.log,
-			orgFunding ? orgFundedLogger(container, params.sessionUser.id) : undefined,
+			orgFunding ? params.sessionUser.id : undefined,
 		),
 	);
 

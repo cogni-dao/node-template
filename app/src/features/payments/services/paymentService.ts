@@ -308,15 +308,6 @@ export async function getStatus(
 		throw new PaymentNotFoundError(input.attemptId, input.billingAccountId);
 	}
 
-	// Already CREDITED: the credit is done; re-run the idempotent hook so a history row a failed hook missed is written by a later read.
-	if (attempt.status === "CREDITED" && attempt.txHash) {
-		await notifyCredited(
-			attempt,
-			`${attempt.chainId}:${attempt.txHash}`,
-			log,
-			postCreditFundingDeps,
-		);
-	}
 
 	if (attempt.status === "CREATED_INTENT" && isIntentExpired(attempt, now)) {
 		if (isValidTransition(attempt.status, "FAILED")) {
@@ -385,37 +376,6 @@ export async function getStatus(
 // ============================================================================
 // Verify and Settle (Private)
 // ============================================================================
-
-/**
- * Runs the post-credit `onCredited` hook (an org account's `org.funded` history row).
- * The callee dedupes on paymentRef, so it may run again on a later status read of the CREDITED attempt.
- * A failure is logged with the paymentRef and never fails the payment.
- */
-async function notifyCredited(
-	attempt: PaymentAttempt,
-	paymentRef: string,
-	log: Logger,
-	postCreditFundingDeps?: PostCreditFundingDeps,
-): Promise<void> {
-	if (!postCreditFundingDeps?.onCredited) return;
-	try {
-		await postCreditFundingDeps.onCredited({
-			billingAccountId: attempt.billingAccountId,
-			amountUsdCents: attempt.amountUsdCents,
-			paymentRef,
-			createdByUserId: attempt.createdByUserId,
-		});
-	} catch (error) {
-		log.error(
-			{
-				attemptId: attempt.id,
-				paymentRef,
-				error: error instanceof Error ? error.message : error,
-			},
-			"onCredited failed for payment attempt",
-		);
-	}
-}
 
 /**
  * Verifies on-chain transaction and settles payment if valid
@@ -511,6 +471,7 @@ async function verifyAndSettle(
 				clientPaymentId,
 				// revenueShare is governance config from repo-spec (payments_in); default 0 mints no system bonus.
 				revenueShare: getPaymentConfig()?.revenueShare ?? 0,
+				...(postCreditFundingDeps?.orgFundingFallbackActorUserId ? { orgFundingActorUserId: attempt.createdByUserId ?? postCreditFundingDeps.orgFundingFallbackActorUserId } : {}),
 				metadata: {
 					paymentAttemptId: attempt.id,
 					txHash: attempt.txHash,
@@ -519,8 +480,6 @@ async function verifyAndSettle(
 				},
 			});
 
-			// After the credit commits; a failure is logged with its paymentRef, never fails the payment. The next status read of the CREDITED attempt runs it again.
-			await notifyCredited(attempt, clientPaymentId, log, postCreditFundingDeps);
 
 			if (isValidTransition(attempt.status, "CREDITED")) {
 				attempt = await serviceRepo.updateStatus(
