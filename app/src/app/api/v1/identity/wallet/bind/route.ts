@@ -47,7 +47,7 @@ export const POST = wrapRouteHandlerWithLogging(
 		} catch {
 			input = { json: false };
 		}
-		const result = await walletBindHttp(bindWallet, { userId: sessionUser.id, via: sessionUser.via }, input, () => ({
+		const result = await walletBindHttp(bindWallet, { userId: sessionUser.id, ...(sessionUser.via === undefined ? {} : { via: sessionUser.via }) }, input, () => ({
 			domain: siweIssued().domain, via: sessionUser.via ?? "session",
 		}));
 		const { name, ...event } = result.event;

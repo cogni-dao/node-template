@@ -34,7 +34,7 @@ export const POST = wrapRouteHandlerWithLogging(
 	},
 	async (ctx, _request, sessionUser) => {
 		const started = Date.now();
-		const result = await walletChallengeHttp(createWalletChallenge, { userId: sessionUser.id, via: sessionUser.via });
+		const result = await walletChallengeHttp(createWalletChallenge, { userId: sessionUser.id, ...(sessionUser.via === undefined ? {} : { via: sessionUser.via }) });
 		const { name, ...event } = result.event;
 		logEvent(ctx.log, name, {
 			...event, reqId: ctx.reqId, routeId: ctx.routeId, durationMs: Date.now() - started,
