@@ -3,9 +3,9 @@
 
 /**
  * Module: `@app/(app)/orgs/[orgId]/OrgAccount.client`
- * Purpose: Client mount of the package's `OrgAccountPage` with this org's session-only routes and this node's money format.
+ * Purpose: Client mount of the package's `OrgAccountPage` with this org's account routes and this node's money format.
  * Scope: Binding only; it decides nothing about who may act (the routes do).
- * Invariants: HUMAN_ROUTES_SESSION_ONLY. The Fund link opens /credits for this org's account and names the org id, so the credits page reads the name from the single org view.
+ * Invariants: The Fund link opens /credits for this org's account and names the org id, so the credits page reads the name from the single org view.
  * Side-effects: IO (the page's fetches)
  * Links: src/app/api/v1/orgs/[orgId]/route.ts
  * @internal

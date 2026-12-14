@@ -42,8 +42,6 @@ const MODE_NONE_SELF_AUTHENTICATED: Readonly<Record<string, string>> = {
   "agent.mine.preview": "human plane: refuseNonSession() then the signed-in person",
   "agent.mine.on": "human plane: refuseNonSession() then the signed-in person",
   "agent.mine.off": "human plane: refuseNonSession() then the signed-in person",
-  "orgs.spend.grant": "human plane: refuseNonSession() then the signed-in person, who must be an admin of the org by its signed statement",
-  "orgs.spend.remove": "human plane: refuseNonSession() then the signed-in person, who must be an admin of the org by its signed statement",
   "admin.orgs.set": "requireAdminSession(): the one admin check, for a session or a bearer",
   "admin.org-connections.connect": "requireAdminSession(): the one admin check, for a session or a bearer",
   "admin.org-connections.disconnect": "requireAdminSession(): the one admin check, for a session or a bearer",
@@ -108,12 +106,14 @@ function writeExports(file: string): WriteExport[] {
     const kind: Kind = callee === "wrapRouteHandlerWithLogging" ? "wrapped" : callee === "credentialBearerRoute" ? "credential" : "helper";
     // A helper builds the wrapper elsewhere in the file: its id is its first string argument and its mode is the file's.
     const routeId = kind === "helper" ? /^\s*"([^"]+)"/.exec(afterCall)?.[1] ?? `${path}#${method}` : /routeId:\s*"([^"]+)"/.exec(options)?.[1] ?? /routeId:\s*([\w.]+)/.exec(options)?.[1] ?? `${path}#${method}`;
-    const scanned = kind === "helper" ? src : options;
+    // Org spend routes delegate to the shared builder; inspect its actual wrapper instead of classifying them as self-authenticated.
+    const orgSpendBuilder = callee === "orgSpendRoute";
+    const scanned = orgSpendBuilder ? readFileSync(resolve(API, "../_lib/orgs/routes.ts"), "utf8") : kind === "helper" ? src : options;
     const mode = kind === "credential" ? "none" : (/mode:\s*"(required|optional|none)"/.exec(scanned)?.[1] as WriteExport["mode"]) ?? "none";
     // Bearer-capable: the route resolves identity with the agent-first resolver (`@/app/_lib/auth/session`), not the cookie-only one.
     const bearerCapable =
-      kind === "wrapped" && mode !== "none" && /from "@\/app\/_lib\/auth\/session"/.test(src) && !/getSessionUser:\s*getServerSessionUser/.test(options);
-    out.push({ path, method, kind, routeId, mode, bearerCapable, sameDoor: /sameDoor:\s*"/.test(options), bearerWrite: /bearerWrite:\s*"[^"]{12,}"/.test(options) });
+      (kind === "wrapped" || orgSpendBuilder) && mode !== "none" && /from "@\/app\/_lib\/auth\/session"/.test(orgSpendBuilder ? scanned : src) && !/getSessionUser:\s*getServerSessionUser/.test(options);
+    out.push({ path, method, kind, routeId, mode, bearerCapable, sameDoor: /sameDoor:\s*"/.test(options), bearerWrite: /bearerWrite:\s*"[^"]{12,}"/.test(orgSpendBuilder ? scanned : options) });
   }
   // `export { handler as POST }`
   for (const m of src.matchAll(/export\s*\{([^}]*)\}/g))
@@ -170,6 +170,9 @@ describe("DENY_BY_DEFAULT: every bearer-capable write route declares a door, an 
       // The service runs the one admin check on the caller itself, for a session and a bearer alike; close lets an owner close their own inbox without it (task.0144).
       "knowledge.contributions.close",
       "knowledge.contributions.merge",
+      // The org authority checks the caller's bound wallet against the org's signed admins.
+      "orgs.spend.grant",
+      "orgs.spend.remove",
       // A subject asks to be billed to an account for itself: grants nothing, an owner decides (PAYER_IS_AUTHORIZED, story.0038 phase 2).
       "payer-bindings.ask",
       // An owner of the account (an org's owners through its owner source) turns a binding On or dismisses it: the one gate is canApprove, never a node-admin session.

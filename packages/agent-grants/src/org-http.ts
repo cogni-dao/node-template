@@ -77,7 +77,7 @@ export const orgViewOperation = {
 
 export const orgSpendOperation = {
   id: "orgs.spend.v1",
-  /** POST grants `org:spend` to a wallet; DELETE takes it away. The org comes from the path, the approver from the session. */
+  /** POST grants `org:spend` to a wallet; DELETE takes it away. The org comes from the path, the approver from the authenticated principal. */
   input: z.object({ wallet }),
   output: z.object({ changed: z.boolean(), held: z.boolean() }),
 } as const;
