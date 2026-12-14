@@ -492,4 +492,34 @@ describe("the org page never truncates its audit trail", () => {
     expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/v1/orgs/o1?peopleAfter=2026-11-26%2000%3A00%3A00.5%2B00%7Cabc", expect.anything());
     expect(screen.getByText("0x0000…00b9")).toBeInTheDocument();
   });
+
+  it("renders a sibling org link beside the scope item when href is passed", async () => {
+    fetchMock.mockResolvedValueOnce(fake(200, { orgs: [org], next: null }));
+    render(
+      <YourOrgs
+        endpoint="/api/v1/orgs"
+        userId="u1"
+        href={(o) => `/orgs/${o.orgUserId}`}
+        LinkComponent={({ href, className, children }) => (
+          <a href={href} className={className} onClick={(e) => e.preventDefault()}>
+            {children}
+          </a>
+        )}
+      />,
+    );
+    await flush();
+    const link = screen.getByRole("link", { name: "Open toks5.example.com" });
+    expect(link).toHaveAttribute("href", "/orgs/o1");
+    expect(link.closest('[role="menuitemradio"]')).toBeNull();
+    await userEvent.click(link);
+    expect(screen.getByRole("menuitemradio", { name: /Personal/ })).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("hides the Grant spend row when canGrantSpend is false", async () => {
+    fetchMock.mockResolvedValueOnce(fake(200, view({ people: [] })));
+    render(<OrgAccountPage orgEndpoint="/api/v1/orgs/o1" spendEndpoint="/api/v1/orgs/o1/spend" canGrantSpend={false} />);
+    await flush();
+    expect(screen.queryByRole("button", { name: "Grant spend" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Wallet")).not.toBeInTheDocument();
+  });
 });

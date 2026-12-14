@@ -23,7 +23,7 @@
 "use client";
 
 import type { AdminOrgRow, MyOrgRow, OrgAccountView, OrgEventRow, OrgPersonRow } from "@cogni/agent-grants/org-accounts";
-import { Check, X } from "lucide-react";
+import { Check, ChevronRight, X } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { cn } from "./cn.js";
@@ -340,6 +340,10 @@ export interface YourOrgsProps {
   readonly userId: string | null;
   /** The host's own menu item for a row, More included (default: a button). It receives the row's classes in `className`. */
   readonly Row?: (props: ScopeRowProps) => ReactNode;
+  /** Where clicking an org's link goes (rendered as a sibling link beside the scope item, never nested inside it). */
+  readonly href?: (org: MyOrgRow) => string;
+  /** The node's link component when `href` is set (default `<a>`). */
+  readonly LinkComponent?: (props: { href: string; className?: string; children: ReactNode }) => ReactNode;
   readonly formatBalance?: (credits: number) => string;
   readonly className?: string;
 }
@@ -348,10 +352,11 @@ export interface YourOrgsProps {
  * Account menu, the scope switcher: Personal first, then each org as name · role badge · balance; a click switches the active scope and the active row shows a check.
  * Nothing at all while loading, on any failure and when the person holds no org.
  */
-export function YourOrgs({ endpoint, userId, Row, formatBalance = defaultBalance, className }: YourOrgsProps) {
+export function YourOrgs({ endpoint, userId, Row, href, LinkComponent, formatBalance = defaultBalance, className }: YourOrgsProps) {
   const scope = useActiveScope(endpoint, userId);
   if (scope.orgs.length === 0) return null;
   const Item = Row ?? DefaultScopeRow;
+  const Link = LinkComponent ?? DefaultLink;
   const check = (active: boolean) => <Check aria-hidden className={cn("size-4 shrink-0", !active && "invisible")} />;
   return (
     <div role="group" aria-label="Pay from" className={className}>
@@ -361,8 +366,8 @@ export function YourOrgs({ endpoint, userId, Row, formatBalance = defaultBalance
       </Item>
       {scope.orgs.map((org) => {
         const active = scope.org?.orgUserId === org.orgUserId;
-        return (
-          <Item key={org.orgUserId} active={active} disabled={org.status === "suspended"} onSelect={() => scope.select(org.orgUserId)} className={ROW_CLASS}>
+        const rowContent = (
+          <>
             <span className="min-w-0 max-w-full truncate">{org.name}</span>
             <span className="flex shrink-0 items-center gap-2">
               <Badge>{org.role}</Badge>
@@ -370,7 +375,28 @@ export function YourOrgs({ endpoint, userId, Row, formatBalance = defaultBalance
               <span className="tabular-nums text-muted-foreground">{formatBalance(org.balance)}</span>
               {check(active)}
             </span>
-          </Item>
+          </>
+        );
+        if (!href) {
+          return (
+            <Item key={org.orgUserId} active={active} disabled={org.status === "suspended"} onSelect={() => scope.select(org.orgUserId)} className={ROW_CLASS}>
+              {rowContent}
+            </Item>
+          );
+        }
+        return (
+          <div key={org.orgUserId} className="flex min-w-0 items-center gap-1">
+            <Item active={active} disabled={org.status === "suspended"} onSelect={() => scope.select(org.orgUserId)} className={cn(ROW_CLASS, "min-w-0 flex-1")}>
+              {rowContent}
+            </Item>
+            <Link
+              href={href(org)}
+              className="inline-flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+            >
+              <ChevronRight aria-hidden className="size-4" />
+              <span className="sr-only">Open {org.name}</span>
+            </Link>
+          </div>
         );
       })}
       {scope.next && (
@@ -440,6 +466,8 @@ export interface OrgAccountPageProps {
   readonly spendEndpoint: string;
   /** Billing's top-up link for THIS org account, given its billing account id. Absent = no Fund action. Fund shows only for an `org:admin` viewer. */
   readonly fundHref?: (billingAccountId: string) => string;
+  /** Show the raw-wallet Grant spend row when the viewer can manage (default true; v0 machine billing sets false). */
+  readonly canGrantSpend?: boolean;
   readonly formatBalance?: (credits: number) => string;
   readonly className?: string;
 }
@@ -463,7 +491,7 @@ function when(iso: string): string {
 }
 
 /** The org account page: who acts and spends here (grant or remove `org:spend`), Fund, and the history. A person with no role sees nothing (the route's one 404). */
-export function OrgAccountPage({ orgEndpoint, spendEndpoint, fundHref, formatBalance = defaultBalance, className }: OrgAccountPageProps) {
+export function OrgAccountPage({ orgEndpoint, spendEndpoint, fundHref, canGrantSpend = true, formatBalance = defaultBalance, className }: OrgAccountPageProps) {
   const { state, reload } = useGet<{ org: OrgAccountView }>(orgEndpoint);
   const [wallet, setWallet] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
@@ -539,43 +567,47 @@ export function OrgAccountPage({ orgEndpoint, spendEndpoint, fundHref, formatBal
 
       {org.canManage && (
         <>
-          <div className="overflow-x-auto">
-          <table className="mt-4 w-full text-left text-sm">
-            <tbody className="divide-y divide-border">
-              {[...org.people, ...morePeople].map((p) => (
-                <tr key={`${p.kind}:${p.who}:${p.role}:${p.held}`}>
-                  <td className="py-2 pr-3 font-mono">{short(p.who)}</td>
-                  <td className="py-2 pr-3">
-                    <Badge>{p.role}</Badge> {p.held && <Badge>waiting</Badge>}
-                  </td>
-                  <td className="py-2 text-right">
-                    {p.removable && (
-                      <Button variant="ghost" size="sm" disabled={busy !== null} onClick={() => void act(`rm:${p.who}`, "DELETE", p.who)}>
-                        Remove
-                      </Button>
-                    )}
-                  </td>
-                </tr>
-              ))}
-              <tr>
-                <td className="py-2 pr-3" colSpan={2}>
-                  <Input
-                    className="min-w-0 font-mono"
-                    placeholder="0x…"
-                    aria-label="Wallet"
-                    value={wallet}
-                    onChange={(event) => setWallet(event.target.value.trim())}
-                  />
-                </td>
-                <td className="py-2 text-right">
-                  <Button size="sm" disabled={busy !== null || wallet === ""} onClick={() => void act("grant", "POST", wallet)}>
-                    Grant spend
-                  </Button>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-          </div>
+          {(canGrantSpend || org.people.length > 0 || morePeople.length > 0) && (
+            <div className="overflow-x-auto">
+              <table className="mt-4 w-full text-left text-sm">
+                <tbody className="divide-y divide-border">
+                  {[...org.people, ...morePeople].map((p) => (
+                    <tr key={`${p.kind}:${p.who}:${p.role}:${p.held}`}>
+                      <td className="py-2 pr-3 font-mono">{short(p.who)}</td>
+                      <td className="py-2 pr-3">
+                        <Badge>{p.role}</Badge> {p.held && <Badge>waiting</Badge>}
+                      </td>
+                      <td className="py-2 text-right">
+                        {p.removable && (
+                          <Button variant="ghost" size="sm" disabled={busy !== null} onClick={() => void act(`rm:${p.who}`, "DELETE", p.who)}>
+                            Remove
+                          </Button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                  {canGrantSpend && (
+                    <tr>
+                      <td className="py-2 pr-3" colSpan={2}>
+                        <Input
+                          className="min-w-0 font-mono"
+                          placeholder="0x…"
+                          aria-label="Wallet"
+                          value={wallet}
+                          onChange={(event) => setWallet(event.target.value.trim())}
+                        />
+                      </td>
+                      <td className="py-2 text-right">
+                        <Button size="sm" disabled={busy !== null || wallet === ""} onClick={() => void act("grant", "POST", wallet)}>
+                          Grant spend
+                        </Button>
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          )}
           {peopleNext !== null && (
             <div className="pt-1 text-right">
               <Button variant="ghost" size="sm" disabled={busy !== null} onClick={() => void more("people")}>
