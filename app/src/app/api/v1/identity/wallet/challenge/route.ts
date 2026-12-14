@@ -30,9 +30,13 @@ export const POST = wrapRouteHandlerWithLogging(
 			"mints a nonce owned by the caller and touches no one else's data; binding it still needs the wallet's own signature",
 		auth: { mode: "required", getSessionUser },
 	},
-	async (_ctx, _request, sessionUser) => {
+	async (ctx, _request, sessionUser) => {
 		const { nonce, expiresAt, message } = await createWalletChallenge(
 			sessionUser.id,
+		);
+		ctx.log.info(
+			{ userId: sessionUser.id, via: sessionUser.via },
+			"[wallet-challenge] challenge issued",
 		);
 		return NextResponse.json(
 			{ nonce, expiresAt: expiresAt.toISOString(), message },
