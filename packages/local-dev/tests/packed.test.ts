@@ -17,6 +17,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
 const PKG_DIR = resolve(dirname(new URL(import.meta.url).pathname), "..");
+const REPO_ROOT = resolve(PKG_DIR, "../..");
 const tempDirs: string[] = [];
 
 afterEach(() => {
@@ -28,7 +29,27 @@ afterEach(() => {
 
 describe("@cogni-dao/local-dev packed tarball", () => {
 	it("packs cleanly, loads under plain Node ESM, and runs `check` on a fixture workspace", async () => {
+		execFileSync(
+			"pnpm",
+			["--filter", "@cogni-dao/doltgres-admission", "build"],
+			{
+				cwd: REPO_ROOT,
+				stdio: "pipe",
+			},
+		);
 		execFileSync("pnpm", ["build"], { cwd: PKG_DIR, stdio: "pipe" });
+		execFileSync(
+			"pnpm",
+			[
+				"exec",
+				"tsc",
+				"-b",
+				"--force",
+				"packages/doltgres-admission/tsconfig.json",
+				"packages/local-dev/tsconfig.json",
+			],
+			{ cwd: REPO_ROOT, stdio: "pipe" },
+		);
 
 		const packDir = mkdtempSync(join(tmpdir(), "local-dev-pack-"));
 		tempDirs.push(packDir);

@@ -27,8 +27,8 @@
 		"LICENSE"
 	],
 	"scripts": {
-		"build": "tsup && tsc -b --force",
-		"typecheck": "tsc --noEmit --emitDeclarationOnly false",
+		"build": "tsup",
+		"typecheck": "tsc --noEmit",
 		"test": "vitest run --config vitest.config.ts"
 	},
 	"dependencies": {

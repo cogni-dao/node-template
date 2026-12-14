@@ -18,7 +18,7 @@ export default defineConfig({
 	format: ["esm"],
 	splitting: false,
 	dts: false,
-	clean: true,
+	clean: false,
 	sourcemap: true,
 	platform: "node",
 	target: "node22",
