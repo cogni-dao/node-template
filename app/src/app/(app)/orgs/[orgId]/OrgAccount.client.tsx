@@ -24,6 +24,7 @@ export function OrgAccount({ orgId }: { orgId: string }): ReactElement {
     <OrgAccountPage
       orgEndpoint={base}
       spendEndpoint={`${base}/spend`}
+      canGrantSpend={false}
       formatBalance={(credits) => `$${creditsToUsd(credits).toFixed(2)}`}
       fundHref={(billingAccountId: string) => `/credits?billingAccountId=${encodeURIComponent(billingAccountId)}&orgId=${encodeURIComponent(orgId)}`}
     />
