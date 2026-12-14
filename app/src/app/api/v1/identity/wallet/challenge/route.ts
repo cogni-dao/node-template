@@ -14,12 +14,13 @@
  * @public
  */
 
+import { walletChallengeHttp } from "@cogni/agent-grants/wallet";
 import { NextResponse } from "next/server";
 
 import { createWalletChallenge } from "@/app/_facades/identity/operator-attested-binding.server";
 import { getSessionUser } from "@/app/_lib/auth/session";
-import { siweIssued } from "@/app/_lib/auth/siwe-verify";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
+import { logEvent } from "@/shared/observability";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -31,23 +32,13 @@ export const POST = wrapRouteHandlerWithLogging(
 			"mints a nonce owned by the caller and touches no one else's data; binding it still needs the wallet's own signature",
 		auth: { mode: "required", getSessionUser },
 	},
-	async (_ctx, _request, sessionUser) => {
-		const { nonce, expiresAt } = await createWalletChallenge(sessionUser.id);
-		return NextResponse.json(
-			{
-				nonce,
-				expiresAt: expiresAt.toISOString(),
-				// The fields of the EIP-4361 message to sign; the caller adds its own `address`.
-				message: {
-					...siweIssued(),
-					version: "1",
-					nonce,
-					statement: "Bind this wallet to my account on this node.",
-					issuedAt: new Date().toISOString(),
-					expirationTime: expiresAt.toISOString(),
-				},
-			},
-			{ headers: { "cache-control": "no-store" } },
-		);
+	async (ctx, _request, sessionUser) => {
+		const started = Date.now();
+		const result = await walletChallengeHttp(createWalletChallenge, { userId: sessionUser.id, ...(sessionUser.via === undefined ? {} : { via: sessionUser.via }) });
+		const { name, ...event } = result.event;
+		logEvent(ctx.log, name, {
+			...event, reqId: ctx.reqId, routeId: ctx.routeId, durationMs: Date.now() - started,
+		});
+		return NextResponse.json(result.body, { status: result.status, headers: { "cache-control": "no-store" } });
 	},
 );

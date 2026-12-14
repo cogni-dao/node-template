@@ -4,8 +4,8 @@
 /**
  * Module: `@app/api/v1/knowledge/route`
  * Purpose: GET /api/v1/knowledge — list knowledge entries across all domains for the human browse UI and external agent recall.
- * Scope: Signed-in human, or a bearer agent holding the knowledge:read role (sameDoor `knowledge.read`). Reads via container.knowledgeStorePort: listDomains then per-domain listKnowledge.
- * Invariants: VALIDATE_IO, AUTH_VIA_GETSESSIONUSER, KNOWLEDGE_READ_NEEDS_GRANT.
+ * Scope: Signed-in human, or any registered bearer agent (no role row; KNOWLEDGE_READ_OPEN). Reads via container.knowledgeStorePort: listDomains then per-domain listKnowledge.
+ * Invariants: VALIDATE_IO, AUTH_VIA_GETSESSIONUSER, KNOWLEDGE_READ_OPEN.
  * Side-effects: IO (HTTP response, Doltgres reads via container port)
  * Links: https://node-template.cognidao.org/knowledge/knowledge-write-contract
  * @public
@@ -24,15 +24,13 @@ export const runtime = "nodejs";
 export const GET = wrapRouteHandlerWithLogging(
   {
     routeId: "knowledge.list",
-    sameDoor: "knowledge.read",
     auth: { mode: "required", getSessionUser },
   },
   async (ctx, request, sessionUser) => {
     if (!sessionUser) {
       return NextResponse.json({ error: "unauthorized" }, { status: 401 });
     }
-    // A signed-in human reads. A bearer agent needs the knowledge:read role (sameDoor knowledge.read; KNOWLEDGE_READ_NEEDS_GRANT).
-    // The merged plane is not open to any registered key;
+    // A signed-in human or any registered bearer agent reads; no role row (KNOWLEDGE_READ_OPEN, bug.0101).
     // per-principal x402 metering for external readers remains future work.
 
     const port = getContainer().knowledgeStorePort;
