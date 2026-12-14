@@ -18,6 +18,7 @@ export const EVENT_NAMES = {
   ...NODE_SHARED_EVENT_NAMES,
   ATTRIBUTION_SETTLEMENT_LIFECYCLE_READ: "attribution.settlement_lifecycle.read",
   IDENTITY_WALLET_CHALLENGE_COMPLETE: "identity.wallet.challenge.complete",
+  IDENTITY_WALLET_BIND_COMPLETE: "identity.wallet.bind.complete",
   WORK_EXPECTATIONS_READ: "work.expectations.read",
   KNOWLEDGE_BROWSE_COMPLETE: "knowledge.browse.complete",
   KNOWLEDGE_OVERVIEW_COMPLETE: "knowledge.overview.complete",

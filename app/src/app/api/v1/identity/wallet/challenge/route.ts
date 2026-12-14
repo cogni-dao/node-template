@@ -14,12 +14,13 @@
  * @public
  */
 
+import { walletChallengeHttp } from "@cogni/agent-grants/wallet";
 import { NextResponse } from "next/server";
 
 import { createWalletChallenge } from "@/app/_facades/identity/operator-attested-binding.server";
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
-import { EVENT_NAMES, logEvent } from "@/shared/observability";
+import { logEvent } from "@/shared/observability";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -33,21 +34,11 @@ export const POST = wrapRouteHandlerWithLogging(
 	},
 	async (ctx, _request, sessionUser) => {
 		const started = Date.now();
-		const { nonce, expiresAt, message } = await createWalletChallenge(
-			sessionUser.id,
-		);
-		logEvent(ctx.log, EVENT_NAMES.IDENTITY_WALLET_CHALLENGE_COMPLETE, {
-			reqId: ctx.reqId,
-			routeId: ctx.routeId,
-			status: 200,
-			durationMs: Date.now() - started,
-			outcome: "success",
-			userId: sessionUser.id,
-			via: sessionUser.via,
+		const result = await walletChallengeHttp(createWalletChallenge, { userId: sessionUser.id, via: sessionUser.via });
+		const { name, ...event } = result.event;
+		logEvent(ctx.log, name, {
+			...event, reqId: ctx.reqId, routeId: ctx.routeId, durationMs: Date.now() - started,
 		});
-		return NextResponse.json(
-			{ nonce, expiresAt: expiresAt.toISOString(), message },
-			{ headers: { "cache-control": "no-store" } },
-		);
+		return NextResponse.json(result.body, { status: result.status, headers: { "cache-control": "no-store" } });
 	},
 );

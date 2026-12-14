@@ -15,6 +15,7 @@
  */
 
 import { SiweMessage } from "siwe";
+import { z } from "zod";
 
 export type SiweVerifyResult =
 	| {
@@ -195,5 +196,55 @@ export function createWalletBindingService(deps: {
 			});
 			return { status, address: verified.walletKey };
 		},
+	};
+}
+
+/** Stable terminal events owned by the wallet operation, emitted by the host. */
+export const WALLET_EVENTS = {
+	challenge: "identity.wallet.challenge.complete",
+	bind: "identity.wallet.bind.complete",
+} as const;
+
+type WalletActor = { userId: string; via?: string };
+type WalletService = ReturnType<typeof createWalletBindingService>;
+
+/** Framework-independent challenge response; unexpected failures propagate to the host. */
+export async function walletChallengeHttp(
+	challenge: WalletService["challenge"],
+	actor: WalletActor,
+) {
+	const { nonce, expiresAt, message } = await challenge(actor.userId);
+	return {
+		status: 200,
+		body: { nonce, expiresAt: expiresAt.toISOString(), message },
+		event: { name: WALLET_EVENTS.challenge, ...actor, status: 200, outcome: "success" as const },
+	};
+}
+
+const walletBindBody = z.object({ message: z.string().min(1), signature: z.string().min(1) }).strict();
+
+/** Framework-independent bind response; never include request bodies or verification errors in events. */
+export async function walletBindHttp(
+	bind: WalletService["bind"],
+	actor: WalletActor,
+	input: { json: true; body: unknown } | { json: false },
+	evidence: () => Record<string, unknown>,
+) {
+	const refused = (status: number, errorCode: string, body: unknown) => ({
+		status, body,
+		event: { name: WALLET_EVENTS.bind, ...actor, status, outcome: "error" as const, errorCode },
+	});
+	if (!input.json) return refused(400, "invalid_json", { error: "Invalid JSON body" });
+	const parsed = walletBindBody.safeParse(input.body);
+	if (!parsed.success) return refused(400, "invalid_body", { error: "Invalid request body", details: parsed.error.issues });
+	const result = await bind({ userId: actor.userId, ...parsed.data, evidence: evidence() });
+	if (result.status === "invalid_signature") return refused(401, result.status, { errorCode: result.status });
+	if (result.status === "invalid_nonce") return refused(400, result.status, { errorCode: result.status });
+	if (result.status === "already_linked") return refused(409, result.status, { errorCode: result.status });
+	const created = result.status === "created";
+	return {
+		status: 200,
+		body: { address: result.address, bound: true, created },
+		event: { name: WALLET_EVENTS.bind, ...actor, status: 200, outcome: "success" as const, created },
 	};
 }

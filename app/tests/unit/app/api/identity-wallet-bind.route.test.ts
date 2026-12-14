@@ -17,6 +17,8 @@ import { NextRequest, type NextResponse } from "next/server";
 import { SiweMessage } from "siwe";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { WALLET_EVENTS } from "@cogni/agent-grants/wallet";
+import { EVENT_NAMES } from "@/shared/observability";
 import { createAdminCheck } from "@/bootstrap/agent-authority";
 import type { IdentityBindingRepositoryPort, IdentityBindingTransactionPort } from "@/ports";
 
@@ -107,6 +109,10 @@ beforeEach(() => {
 });
 
 describe("POST /api/v1/identity/wallet/{challenge,bind}", () => {
+  it("keeps host event names equal to the wallet package", () => {
+    expect(EVENT_NAMES.IDENTITY_WALLET_CHALLENGE_COMPLETE).toBe(WALLET_EVENTS.challenge);
+    expect(EVENT_NAMES.IDENTITY_WALLET_BIND_COMPLETE).toBe(WALLET_EVENTS.bind);
+  });
   it("a bearer agent binds a wallet it signs for, and the one admin check then sees it (defect: AI wallets invisible to adminCheck)", async () => {
     as("agent-1", "bearer");
     const check = adminCheckOver(wallet.account.address.toLowerCase());

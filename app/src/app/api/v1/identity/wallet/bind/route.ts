@@ -20,20 +20,17 @@
  * @public
  */
 
+import { walletBindHttp } from "@cogni/agent-grants/wallet";
 import { NextResponse } from "next/server";
-import { z } from "zod";
 
 import { bindWallet } from "@/app/_facades/identity/operator-attested-binding.server";
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { siweIssued } from "@/app/_lib/auth/siwe-verify";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
+import { logEvent } from "@/shared/observability";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
-
-const bodySchema = z
-	.object({ message: z.string().min(1), signature: z.string().min(1) })
-	.strict();
 
 export const POST = wrapRouteHandlerWithLogging(
 	{
@@ -43,57 +40,23 @@ export const POST = wrapRouteHandlerWithLogging(
 		auth: { mode: "required", getSessionUser },
 	},
 	async (ctx, request, sessionUser) => {
-		let body: unknown;
+		const started = Date.now();
+		let input: { json: true; body: unknown } | { json: false };
 		try {
-			body = await request.json();
+			input = { json: true, body: await request.json() };
 		} catch {
-			return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+			input = { json: false };
 		}
-		const parsed = bodySchema.safeParse(body);
-		if (!parsed.success) {
-			return NextResponse.json(
-				{ error: "Invalid request body", details: parsed.error.issues },
-				{ status: 400 },
-			);
-		}
-
-		const result = await bindWallet({
-			userId: sessionUser.id,
-			...parsed.data,
-			evidence: {
-				domain: siweIssued().domain,
-				via: sessionUser.via ?? "session",
-			},
+		const result = await walletBindHttp(bindWallet, { userId: sessionUser.id, via: sessionUser.via }, input, () => ({
+			domain: siweIssued().domain, via: sessionUser.via ?? "session",
+		}));
+		const { name, ...event } = result.event;
+		logEvent(ctx.log, name, {
+			...event, reqId: ctx.reqId, routeId: ctx.routeId, durationMs: Date.now() - started,
 		});
-		if (result.status === "invalid_signature") {
-			ctx.log.warn({ error: result.error }, "[wallet-bind] signature refused");
-			return NextResponse.json(
-				{ errorCode: "invalid_signature" },
-				{ status: 401 },
-			);
-		}
-		if (result.status === "invalid_nonce")
-			return NextResponse.json({ errorCode: "invalid_nonce" }, { status: 400 });
-		if (result.status === "already_linked")
-			return NextResponse.json(
-				{ errorCode: "already_linked" },
-				{ status: 409 },
-			);
-		ctx.log.info(
-			{
-				userId: sessionUser.id,
-				via: sessionUser.via,
-				created: result.status === "created",
-			},
-			"[wallet-bind] wallet bound",
-		);
-		return NextResponse.json(
-			{
-				address: result.address,
-				bound: true,
-				created: result.status === "created",
-			},
-			{ headers: { "cache-control": "no-store" } },
-		);
+		return NextResponse.json(result.body, {
+			status: result.status,
+			...(result.status === 200 ? { headers: { "cache-control": "no-store" } } : {}),
+		});
 	},
 );
