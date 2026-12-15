@@ -20,6 +20,7 @@ import {
 	createWriteStream,
 	existsSync,
 	mkdirSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	statSync,
@@ -45,6 +46,90 @@ import {
 } from "./shared-worker";
 
 export type StackMode = "stack" | "app" | "graph" | "check" | "migrate";
+
+export interface StackRunOptions {
+	/** Force running `pnpm packages:build` even when built package `dist` outputs already exist. */
+	build?: boolean;
+}
+
+function collectDistTargets(value: unknown, out: Set<string>): void {
+	if (typeof value === "string") {
+		if (
+			(value.startsWith("./dist/") || value.startsWith("dist/")) &&
+			!value.includes("*")
+		) {
+			out.add(value);
+		}
+		return;
+	}
+	if (value && typeof value === "object") {
+		for (const nested of Object.values(value)) {
+			collectDistTargets(nested, out);
+		}
+	}
+}
+
+/**
+ * Inspect `<root>/packages/<pkg>` and return package names whose declared build outputs are missing.
+ * Allows `dev:stack` to build once on a cold checkout and start immediately during normal edits.
+ */
+export function findMissingWorkspacePackageBuilds(root: string): string[] {
+	const packagesDir = resolve(root, "packages");
+	if (!existsSync(packagesDir)) return [];
+
+	const missing: string[] = [];
+	for (const entry of readdirSync(packagesDir, { withFileTypes: true })) {
+		if (!entry.isDirectory()) continue;
+		const pkgDir = join(packagesDir, entry.name);
+		const pkgPath = join(pkgDir, "package.json");
+		if (!existsSync(pkgPath)) continue;
+
+		const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as {
+			name?: string;
+			scripts?: Record<string, string>;
+			exports?: unknown;
+			main?: unknown;
+			module?: unknown;
+			types?: unknown;
+		};
+		if (!pkg.scripts?.build) continue;
+
+		const targets = new Set<string>();
+		collectDistTargets(pkg.exports, targets);
+		collectDistTargets(pkg.main, targets);
+		collectDistTargets(pkg.module, targets);
+		collectDistTargets(pkg.types, targets);
+		if (targets.size === 0 && existsSync(join(pkgDir, "src/index.ts"))) {
+			targets.add("dist/index.js");
+		}
+
+		const pkgLabel = pkg.name ?? entry.name;
+		if ([...targets].some((rel) => !existsSync(join(pkgDir, rel)))) {
+			missing.push(pkgLabel);
+		}
+	}
+	return missing;
+}
+
+function ensureWorkspacePackagesBuilt(
+	root: string,
+	env: Record<string, string>,
+	forceBuild = false,
+): void {
+	const force = forceBuild || env.COGNI_LOCAL_BUILD === "1";
+	const missing = force ? [] : findMissingWorkspacePackageBuilds(root);
+	if (!force && missing.length === 0) {
+		console.log(
+			"Workspace package builds present; skipping full rebuild (pass --build to force).",
+		);
+		return;
+	}
+	execFileSync("pnpm", ["packages:build"], {
+		cwd: root,
+		env,
+		stdio: "inherit",
+	});
+}
 
 async function isPortListening(host: string, port: number): Promise<boolean> {
 	const normalizedHost = host.replace(/^\[|\]$/g, "");
@@ -221,6 +306,7 @@ function acquireStackLock(
 export async function runLocalStack(
 	root: string,
 	mode: StackMode = "stack",
+	options: StackRunOptions = {},
 ): Promise<number> {
 	const resolvedRoot = resolve(root);
 	const primary = resolvePrimaryCheckout(resolvedRoot);
@@ -241,11 +327,7 @@ export async function runLocalStack(
 
 	if (mode === "migrate") {
 		ensureWorkspaceDependencies(resolvedRoot, appEnv);
-		execFileSync("pnpm", ["packages:build"], {
-			cwd: resolvedRoot,
-			env: appEnv,
-			stdio: "inherit",
-		});
+		ensureWorkspacePackagesBuilt(resolvedRoot, appEnv, options.build);
 		await runLocalMigrations(config, appEnv);
 		return 0;
 	}
@@ -417,11 +499,7 @@ export async function runLocalStack(
 			]);
 
 			ensureWorkspaceDependencies(resolvedRoot, appEnv);
-			execFileSync("pnpm", ["packages:build"], {
-				cwd: resolvedRoot,
-				env: appEnv,
-				stdio: "inherit",
-			});
+			ensureWorkspacePackagesBuilt(resolvedRoot, appEnv, options.build);
 
 			const dbPort = Number(config.urls.db.port || 5432);
 			if (!(await isPortListening(config.urls.db.hostname, dbPort))) {
@@ -563,11 +641,7 @@ export async function runLocalStack(
 				await assertPortFree(port === config.appPort ? "app" : "graph", port);
 			}
 			ensureWorkspaceDependencies(resolvedRoot, appEnv);
-			execFileSync("pnpm", ["packages:build"], {
-				cwd: resolvedRoot,
-				env: appEnv,
-				stdio: "inherit",
-			});
+			ensureWorkspacePackagesBuilt(resolvedRoot, appEnv, options.build);
 			if (mode === "app") {
 				await runLocalMigrations(config, appEnv);
 			}

@@ -84,6 +84,8 @@ class HttpStatusError extends Error {
 	}
 }
 
+class ActionableVerifyError extends Error {}
+
 function fingerprint(text: unknown): { bytes: number; sha256: string } {
 	if (typeof text !== "string" || !text.trim()) {
 		throw new Error("Missing body");
@@ -185,7 +187,7 @@ export async function verifyLocalStack(
 		} catch (error) {
 			const err = error as Error;
 			const reason =
-				err instanceof HttpStatusError
+				err instanceof HttpStatusError || err instanceof ActionableVerifyError
 					? err.message
 					: err.name === "TimeoutError"
 						? "timeout"
@@ -253,7 +255,11 @@ export async function verifyLocalStack(
 			};
 		}),
 		check("authenticated node graph discovery", async () => {
-			if (!apiKey) throw new Error("Local identity required");
+			if (!apiKey) {
+				throw new ActionableVerifyError(
+					"Local identity required (create .context/local-dev-identity.json or pass --identity <path>)",
+				);
+			}
 			const [registry, assistants] = await Promise.all([
 				request<{ agents?: Array<{ agentId: string }> }>(
 					app,
@@ -294,7 +300,11 @@ export async function verifyLocalStack(
 			};
 		}),
 		check("authenticated knowledge body", async () => {
-			if (!apiKey) throw new Error("Local identity required");
+			if (!apiKey) {
+				throw new ActionableVerifyError(
+					"Local identity required (create .context/local-dev-identity.json or pass --identity <path>)",
+				);
+			}
 			let id = options.knowledge;
 			if (!id) {
 				try {
@@ -325,7 +335,11 @@ export async function verifyLocalStack(
 			return { id, body: fingerprint(result.content) };
 		}),
 		check("authenticated work-item body", async () => {
-			if (!apiKey) throw new Error("Local identity required");
+			if (!apiKey) {
+				throw new ActionableVerifyError(
+					"Local identity required (create .context/local-dev-identity.json or pass --identity <path>)",
+				);
+			}
 			const id =
 				options.workItem ||
 				(

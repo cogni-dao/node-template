@@ -15,6 +15,7 @@
  * @public
  */
 
+import { billToRefusalHttp } from "@cogni/agent-grants/http";
 import { isAiExecutionError } from "@cogni/ai-core";
 import {
   type ChatCompletionChunk,
@@ -69,6 +70,19 @@ function handleRouteError(
   ctx: RequestContext,
   error: unknown
 ): NextResponse | null {
+  // Bill to (task.0181): org refusals map to explicit 403/503 OpenAI errors, never 500 or a silent fallback payer.
+  const billToRefusal = billToRefusalHttp(error);
+  if (billToRefusal) {
+    const body = billToRefusal.body as { error: string; reason?: string };
+    logRequestWarn(ctx.log, error, body.error.toUpperCase());
+    const message = body.reason ? `${body.error}: ${body.reason}` : body.error;
+    const type = billToRefusal.status === 503 ? "server_error" : "permission_error";
+    return NextResponse.json(
+      { error: { message, type, param: null, code: body.error } },
+      { status: billToRefusal.status, headers: billToRefusal.headers }
+    );
+  }
+
   if (error instanceof CompletionIdempotencyConflictError) {
     logRequestWarn(ctx.log, error, "IDEMPOTENCY_CONFLICT");
     return openAiError(

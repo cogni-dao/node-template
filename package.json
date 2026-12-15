@@ -17,6 +17,7 @@
 		"check:design-tokens": "node packages/ui-theme/check.js app/src/styles/tailwind.css",
 		"conductor:setup": "bash scripts/conductor-worktree-setup.sh",
 		"codex:cognition:install": "bash scripts/agent/install-codex-cognition-hook.sh",
+		"agy:cognition:install": "bash scripts/agent/install-agy-cognition-hook.sh",
 		"db:generate": "tsx node_modules/drizzle-kit/bin.cjs generate --config=drizzle.config.ts",
 		"db:generate:node-template:doltgres": "dotenv -e .env.local -- bash -c 'DATABASE_URL=$DOLTGRES_URL_NODE_TEMPLATE tsx node_modules/drizzle-kit/bin.cjs generate --config=drizzle.doltgres.config.ts'",
 		"db:check": "pnpm db:check:drizzle && pnpm db:check:node-template:doltgres && pnpm db:check:generate-clean",

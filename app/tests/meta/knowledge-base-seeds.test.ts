@@ -14,7 +14,6 @@ import {
 	GOALS_BOOTSTRAP_INSTRUCTION,
 	selectGoverningIndex,
 } from "@cogni/knowledge-store";
-import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { renderBundleMarkdown } from "@/app/api/v1/cognition/_bundle";
 import { BASE_KNOWLEDGE_SEEDS } from "../../../packages/knowledge-base/src/seeds/base";
@@ -62,42 +61,18 @@ describe("knowledge base seeds", () => {
 		);
 	});
 
-	it("preserves the shared process and status contracts", () => {
+	it("preserves the shared five-rule agent contract without retired status-contract", () => {
 		const content = BASE_KNOWLEDGE_SEEDS.find(
 			({ id }) => id === "cogni-agent-orientation",
 		)?.content;
-		expect(content).toContain(
-			'<agent-contract rule="How you work plus how you communicate.',
-		);
-		expect(content).toContain("<process-contract rule=");
-		expect(content).toContain("<status-contract rule=");
-		expect(content).toContain("| 🎯 **Goal** |");
-		expect(content).toContain("| **Done when** |");
-		expect(content).toContain("| **Followed** |");
-		expect(content).toContain("Only three legal stop states");
+		expect(content).toContain("<agent-contract>");
+		expect(content).toContain("1. **Ground decisions in knowledge.**");
+		expect(content).toContain("5. **Improve the shared knowledge.**");
+		expect(content).toContain("End the reply with `Following:`");
 		expect(content).toContain("</agent-contract>");
-
-		const terminal =
-			"| technical anything | never | research → compare → record → act |";
-		const start = content?.indexOf("## The agent-contract") ?? -1;
-		const terminalStart = content?.indexOf(terminal) ?? -1;
-		expect(start).toBeGreaterThanOrEqual(0);
-		expect(terminalStart).toBeGreaterThan(start);
-		const sharedContract = `${content?.slice(
-			start,
-			terminalStart + terminal.length,
-		)}\n`;
-		const nodeWorkItemUrl = "https://<node-slug>.cognidao.org/work/items/{id}";
-		const operatorWorkItemUrl = "https://cognidao.org/work/items/{id}";
-		expect(sharedContract.split(nodeWorkItemUrl)).toHaveLength(2);
-		expect(sharedContract).not.toContain(operatorWorkItemUrl);
-		const operatorNormalizedContract = sharedContract.replace(
-			nodeWorkItemUrl,
-			operatorWorkItemUrl,
-		);
-		expect(
-			createHash("sha256").update(operatorNormalizedContract).digest("hex"),
-		).toBe("5b31d2166c819002120bb1c3b88ab1c9fd299510c5a160b1bf7fa3a20a91a914");
+		expect(content).not.toContain("<status-contract");
+		expect(content).not.toContain("<process-contract");
+		expect(content).not.toContain("status-contract");
 	});
 
 	it("preserves complete starter orientation and contract beside canonical governing discovery", () => {

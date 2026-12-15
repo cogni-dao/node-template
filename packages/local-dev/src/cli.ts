@@ -24,11 +24,11 @@ import { runVerifyCli } from "./verify";
 const HELP_TEXT = `Usage: cogni-local-dev <command> [options]
 
 Commands:
-  stack         Validate, build packages, start native services + migrations + LangGraph + Next.js
-  app           Build packages, migrate, and run LangGraph + Next.js against existing infra
-  graph         Build packages and run LangGraph dev server only
+  stack         Validate, build missing packages, start native services + migrations + LangGraph + Next.js (--build to force rebuild)
+  app           Build missing packages, migrate, and run LangGraph + Next.js against existing infra (--build to force rebuild)
+  graph         Build missing packages and run LangGraph dev server only (--build to force rebuild)
   check         Validate .env.local and .cogni/repo-spec.yaml without starting services
-  migrate       Build packages and run Postgres (and optional Doltgres) migrations
+  migrate       Build missing packages and run Postgres (and optional Doltgres) migrations (--build to force rebuild)
   verify        Run read-only HTTP checks against a running local stack
   siwe-login    Mint a NextAuth storageState in .local-auth/ (--pk or --pk-env)
   restore-hub   Restore knowledge, cognition, and graph JSON snapshots into local Doltgres
@@ -50,8 +50,10 @@ export async function main(
 		case "app":
 		case "graph":
 		case "check":
-		case "migrate":
-			return await runLocalStack(root, command);
+		case "migrate": {
+			const build = rest.includes("--build");
+			return await runLocalStack(root, command, { build });
+		}
 		case "verify":
 			return await runVerifyCli(rest, root);
 		case "siwe-login":

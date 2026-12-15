@@ -903,7 +903,7 @@ const MAX_PAYMENT_REF_CHARS = 200;
 const PAYMENT_REF = /^[\x20-\x7e]+$/;
 
 /**
- * Append `org.funded` to the org's history for a payment that credited its account (run in the credit transaction), EXACTLY ONCE per (org, `paymentRef`): a unique partial index makes a repeated
+ * Append `org.funded` to the org's history for a payment that credited its account (run it in its own transaction), EXACTLY ONCE per (org, `paymentRef`): a unique partial index makes a repeated
  * payment id write nothing and answer `recorded: false`. Refuses, writing nothing: an amount that is not a positive whole number (`invalid_amount`); a `paymentRef` that is empty after trimming,
  * longer than 200 characters or not ASCII-printable (`invalid_payment_ref`, never truncated); an account that is not an org's, or an actor that is no user (`not_allowed`, the actor read in
  * this same transaction). Returns whether a row was written, with the org's user id.
