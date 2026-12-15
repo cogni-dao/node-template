@@ -11,7 +11,7 @@ const pkgRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const cliPath = resolve(pkgRoot, "dist/cli.js");
 
 if (!existsSync(cliPath)) {
-	execFileSync("pnpm", ["--filter", "@cogni-dao/local-dev", "build"], {
+	execFileSync("pnpm", ["--filter", "@cogni-dao/local-dev...", "build"], {
 		cwd: resolve(pkgRoot, "../.."),
 		stdio: "inherit",
 	});

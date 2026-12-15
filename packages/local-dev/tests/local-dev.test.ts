@@ -20,6 +20,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
 	buildLocalEnvContent,
+	findMissingWorkspacePackageBuilds,
 	generateLocalSecrets,
 	loadAndValidateLocalConfig,
 	planNativeInit,
@@ -508,5 +509,113 @@ describe("@cogni-dao/local-dev siwe-login", () => {
 				value: "sess-tok-abc",
 			});
 		}
+	});
+});
+
+describe("@cogni-dao/local-dev build detection and verify errors", () => {
+	it("detects missing dist outputs and skips rebuild when built outputs exist", () => {
+		const dir = makeTempDir("build-detect-");
+		mkdirSync(join(dir, "packages/built-lib/dist"), { recursive: true });
+		mkdirSync(join(dir, "packages/built-lib/src"), { recursive: true });
+		writeFileSync(
+			join(dir, "packages/built-lib/package.json"),
+			JSON.stringify({
+				name: "@cogni/built-lib",
+				scripts: { build: "tsup" },
+				exports: {
+					".": { import: "./dist/index.js", types: "./dist/index.d.ts" },
+				},
+			}),
+		);
+		writeFileSync(
+			join(dir, "packages/built-lib/dist/index.js"),
+			"export {};\n",
+		);
+
+		mkdirSync(join(dir, "packages/source-only/src"), { recursive: true });
+		writeFileSync(
+			join(dir, "packages/source-only/package.json"),
+			JSON.stringify({
+				name: "@cogni/node-ui-kit",
+				exports: { ".": "./src/index.ts" },
+			}),
+		);
+
+		expect(findMissingWorkspacePackageBuilds(dir)).toEqual([
+			"@cogni/built-lib",
+		]);
+		writeFileSync(
+			join(dir, "packages/built-lib/dist/index.d.ts"),
+			"export {};\n",
+		);
+		expect(findMissingWorkspacePackageBuilds(dir)).toEqual([]);
+	});
+
+	it("surfaces an actionable identity reason when no local identity is configured", async () => {
+		const dir = makeTempDir("verify-no-id-");
+		writeRepoSpec(dir);
+		const srv = createServer((req, res) => {
+			if (req.url === "/") {
+				res
+					.writeHead(200, { "content-type": "text/html" })
+					.end("<html></html>");
+				return;
+			}
+			if (req.url === "/version") {
+				res
+					.writeHead(200, { "content-type": "application/json" })
+					.end(JSON.stringify({ version: "0.1.0", buildSha: "abc" }));
+				return;
+			}
+			if (req.url === "/readyz?deep=1") {
+				res
+					.writeHead(200, { "content-type": "application/json" })
+					.end(JSON.stringify({ status: "healthy" }));
+				return;
+			}
+			if (req.url === "/readyz") {
+				res.writeHead(200, { "content-type": "text/plain" }).end("ok");
+				return;
+			}
+			if (req.url === "/v1/models") {
+				res
+					.writeHead(200, { "content-type": "application/json" })
+					.end(JSON.stringify({ data: [{ id: "local-dev-mini" }] }));
+				return;
+			}
+			if (req.url === "/info") {
+				res
+					.writeHead(200, { "content-type": "application/json" })
+					.end(
+						JSON.stringify({ version: "1.4.1", flags: { langsmith: false } }),
+					);
+				return;
+			}
+			if (req.url === "/assistants/search") {
+				res
+					.writeHead(200, { "content-type": "application/json" })
+					.end(JSON.stringify([{ graph_id: "cogni" }]));
+				return;
+			}
+			res.writeHead(404).end();
+		});
+		servers.push(srv);
+		await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+		const addr = srv.address();
+		if (!addr || typeof addr === "string") throw new Error("No port");
+		const origin = `http://127.0.0.1:${addr.port}`;
+
+		const report = await verifyLocalStack({
+			root: dir,
+			app: origin,
+			worker: origin,
+			langgraph: origin,
+			gateway: origin,
+		});
+		expect(report.ok).toBe(false);
+		const authCheck = report.checks.find(
+			(c) => c.name === "authenticated node graph discovery",
+		);
+		expect(authCheck?.reason).toContain("Local identity required");
 	});
 });
