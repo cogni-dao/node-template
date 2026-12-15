@@ -46,6 +46,21 @@ const liveRowAlreadyExists = (error: unknown): null => {
   if (e?.code === "23505" && name === "agent_roles_live_account_unique") return null;
   throw error;
 };
+
+type SqlTagWithSavepoint = SqlTag & {
+  savepoint?: <T>(fn: (tx: SqlTag) => Promise<T> | T) => Promise<T>;
+};
+
+/**
+ * Isolates `liveRowAlreadyExists` against `postgres.js` transactions: inside `sql.begin(tx)`, a query error marks `tx` aborted and rethrows `uncaughtError` at commit even when caught by `.then(..., onRejected)`. Using `tx.savepoint` when available rolls back only the savepoint on a concurrent race.
+ */
+const runSafeAccountApprove = async (sql: SqlTag, query: (qSql: SqlTag) => ReturnType<SqlTag>): Promise<boolean> => {
+  const spSql = sql as SqlTagWithSavepoint;
+  const rows = await (typeof spSql.savepoint === "function"
+    ? spSql.savepoint((sp) => Promise.resolve(query(sp))).then((result) => result, liveRowAlreadyExists)
+    : query(sql).then((result) => result, liveRowAlreadyExists));
+  return rows !== null && rows.length > 0;
+};
 /** An ISO timestamp, whether the driver hands back a Date or its text form. */
 const iso = (value: unknown): string => {
   const date = value instanceof Date ? value : typeof value === "string" ? new Date(value) : null;
@@ -366,7 +381,8 @@ export function createPostgresAgentGrantsStore(sql: SqlTag): AgentGrantsStore {
     },
     async approveAccountByLink({ linkHash, approvedBy }) {
       // ONE statement: the owner join (billing_accounts.owner_user_id = approver) is what makes the row name an account the approver owns.
-      const rows = await sql`
+      // `NOT EXISTS` leaves a duplicate pending ask untouched cleanly inside `sql.begin(...)`; `runSafeAccountApprove` isolates concurrent `23505` races.
+      return runSafeAccountApprove(sql, (qSql) => qSql`
         UPDATE agent_roles r
         SET approved_by = ${approvedBy}, granted_at = now(), account_id = b.id,
             expires_at = NULL,
@@ -376,8 +392,14 @@ export function createPostgresAgentGrantsStore(sql: SqlTag): AgentGrantsStore {
           AND r.approved_by IS NULL AND r.revoked_at IS NULL
           AND r.link_consumed_at IS NULL AND r.link_expires_at > now()
           AND b.owner_user_id = ${approvedBy} AND r.principal_user_id <> ${approvedBy}
-        RETURNING r.id`.then((result) => result, liveRowAlreadyExists);
-      return rows !== null && rows.length > 0;
+          AND NOT EXISTS (
+            SELECT 1 FROM agent_roles live
+            WHERE live.principal_user_id = r.principal_user_id
+              AND live.scope = r.scope
+              AND live.account_id = b.id
+              AND live.revoked_at IS NULL
+          )
+        RETURNING r.id`);
     },
     async denyAccountByLink({ linkHash, deniedBy }) {
       const rows = await sql`
@@ -425,7 +447,7 @@ export function createPostgresAgentGrantsStore(sql: SqlTag): AgentGrantsStore {
     async approveAccountByLinkOnOrg({ linkHash, approvedBy, accountId }) {
       // ORG_DECISION_SQL: the owner list lives in the owner source, so `canApprove` (with `owners`) already said yes; this statement pins the row to ONE account
       // whose owner user is an org (never a person's account), and keeps the same link, self-approval and single-use rules as `approveAccountByLink`.
-      const rows = await sql`
+      return runSafeAccountApprove(sql, (qSql) => qSql`
         UPDATE agent_roles r
         SET approved_by = ${approvedBy}, granted_at = now(), account_id = b.id,
             expires_at = NULL,
@@ -436,8 +458,14 @@ export function createPostgresAgentGrantsStore(sql: SqlTag): AgentGrantsStore {
           AND r.link_consumed_at IS NULL AND r.link_expires_at > now()
           AND b.id = ${accountId} AND r.principal_user_id <> ${approvedBy}
           AND EXISTS (SELECT 1 FROM agent_principals p WHERE p.user_id = b.owner_user_id AND p.kind = 'org')
-        RETURNING r.id`.then((result) => result, liveRowAlreadyExists);
-      return rows !== null && rows.length > 0;
+          AND NOT EXISTS (
+            SELECT 1 FROM agent_roles live
+            WHERE live.principal_user_id = r.principal_user_id
+              AND live.scope = r.scope
+              AND live.account_id = b.id
+              AND live.revoked_at IS NULL
+          )
+        RETURNING r.id`);
     },
     async denyAccountByLinkOnOrg({ linkHash, deniedBy, accountId }) {
       const rows = await sql`
