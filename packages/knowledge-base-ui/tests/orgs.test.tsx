@@ -72,6 +72,14 @@ describe("the active scope", () => {
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
   });
 
+  it("truncates long org names and exposes the full name as a title", async () => {
+    const longName = "very-long-node-name-that-would-widen-menu.example.com";
+    fetchMock.mockResolvedValue(fake(200, { orgs: [{ ...org, name: longName }] }));
+    render(surfaces());
+    await flush();
+    expect(screen.getByTitle(longName)).toHaveClass("truncate");
+  });
+
   it("shows the chip only while an org is the active scope, and its back button is a 24px target", async () => {
     fetchMock.mockResolvedValue(fake(200, { orgs: [org, spendOrg] }));
     render(surfaces());
