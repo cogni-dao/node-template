@@ -3,7 +3,7 @@
 
 /**
  * Module: `@cogni-dao/agent-grants/tests/org-http`
- * Purpose: Unit tests for all org HTTP route cores exported by `@cogni-dao/agent-grants/http` (`orgsMineHttp`, `orgViewHttp`, `orgSpendHttp`, `orgConnectionsHttp`, `adminOrgsHttp`, `billToRefusalHttp`).
+ * Purpose: Unit tests for all org HTTP route cores exported by `@cogni-dao/agent-grants/http` (`orgsMineHttp`, `orgViewHttp`, `orgSpendHttp`, `orgConnectHttp`, `orgConnectionsHttp`, `adminOrgsHttp`, `billToRefusalHttp`).
  * Scope: Fake authority objects. No framework, no database, no network.
  * Side-effects: none
  * @internal
@@ -14,8 +14,11 @@ import { describe, expect, it, vi } from "vitest";
 import {
 	adminOrgsHttp,
 	billToRefusalHttp,
+	ORG_CONNECT_SCOPE,
+	ORG_CONNECT_SERVICE,
 	type OrgAuthority,
 	type OrgConnectionsAuthority,
+	orgConnectHttp,
 	orgConnectionsHttp,
 	orgSpendHttp,
 	orgsMineHttp,
@@ -455,5 +458,52 @@ describe("billToRefusalHttp", () => {
 			billToRefusalHttp(new OrgAccountError("not_found", "other")),
 		).toBeNull();
 		expect(billToRefusalHttp(new Error("boom"))).toBeNull();
+	});
+});
+
+describe("orgConnectHttp", () => {
+	it("maps not_in_directory and wrong_node to 403, node_id_taken to 409, and statement outages to 502", async () => {
+		const verify = vi.fn().mockResolvedValue({
+			ok: true as const,
+			issuer: "https://org.example",
+			service: ORG_CONNECT_SERVICE,
+			clientId: "https://org.example#org-connect",
+			scope: ORG_CONNECT_SCOPE,
+			jti: "jti-1",
+		});
+		const callErr = (err: unknown) =>
+			orgConnectHttp(deps, "connect", {
+				authorization: "Bearer assertion-jwt",
+				verify,
+				authority: {
+					connectOrg: vi.fn().mockRejectedValue(err),
+					disconnectOrg: vi.fn(),
+				},
+			});
+
+		expect(
+			await callErr(new OrgAccountError("not_in_directory", "nope")),
+		).toMatchObject({
+			status: 403,
+			body: { error: "not_in_directory" },
+		});
+		expect(
+			await callErr(new OrgAccountError("wrong_node", "mismatch")),
+		).toMatchObject({
+			status: 403,
+			body: { error: "wrong_node" },
+		});
+		expect(
+			await callErr(new OrgAccountError("node_id_taken", "taken")),
+		).toMatchObject({
+			status: 409,
+			body: { error: "node_id_taken" },
+		});
+		expect(
+			await callErr(new OwnerSourceUnavailableError("unreachable")),
+		).toMatchObject({
+			status: 502,
+			body: { error: "statement_unavailable", reason: "unreachable" },
+		});
 	});
 });
