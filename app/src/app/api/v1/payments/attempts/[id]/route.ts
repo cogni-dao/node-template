@@ -5,7 +5,7 @@
  * Module: `@app/api/v1/payments/attempts/[id]`
  * Purpose: HTTP endpoint to retrieve payment attempt status with throttled verification.
  * Scope: Validates response with contract, enforces SIWE session, delegates to facade; does not perform verification directly.
- * Invariants: Ownership enforced via session billing account; verification throttled to 10-second intervals server-side.
+ * Invariants: Ownership enforced via session billing account (or an org account identity's resolveFundingAccount admits for org:admin); verification throttled to 10-second intervals server-side.
  * Side-effects: IO (reads payment_attempts, may trigger verification and update status).
  * Notes: Returns 404 if attempt not found or not owned; polling endpoint for client to check status.
  * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/payments-design.md
@@ -39,6 +39,12 @@ function handleRouteError(
   if (fundingRefusal) {
     logRequestWarn(ctx.log, error, (fundingRefusal.body as { error: string }).error.toUpperCase());
     return NextResponse.json(fundingRefusal.body, { status: fundingRefusal.status, headers: fundingRefusal.headers });
+  }
+
+  // Zod validation errors
+  if (error && typeof error === "object" && "issues" in error) {
+    logRequestWarn(ctx.log, error, "VALIDATION_ERROR");
+    return NextResponse.json({ error: "Invalid query" }, { status: 400 });
   }
 
   // Auth errors
@@ -77,12 +83,15 @@ export const GET = wrapRouteHandlerWithLogging<{
 
       // Call facade with context
       if (!sessionUser) throw new Error("sessionUser required"); // Enforced by wrapper
+      const { searchParams } = new URL(request.url);
+      const input = paymentStatusOperation.input.parse({
+        billingAccountId: searchParams.get("billingAccountId") ?? undefined,
+      });
       const result = await getPaymentStatusFacade(
         {
           sessionUser,
           attemptId,
-          billingAccountId:
-            new URL(request.url).searchParams.get("billingAccountId") ?? undefined,
+          billingAccountId: input.billingAccountId,
         },
         ctx
       );

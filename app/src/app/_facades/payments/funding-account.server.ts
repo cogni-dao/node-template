@@ -57,7 +57,10 @@ export async function resolvePaymentAccount(
 	if (billingAccountId) {
 		// Org funding is a person's act: a bearer agent (API key) never funds or reads an org's payments.
 		if (sessionUser.via !== "session") {
-			throw new OrgAccountError("not_allowed", "not allowed to fund this account");
+			throw new OrgAccountError(
+				"not_allowed",
+				"not allowed to fund this account",
+			);
 		}
 		const funding = await container.agentAuthority.resolveFundingAccount({
 			userId: sessionUser.id,
@@ -67,7 +70,9 @@ export async function resolvePaymentAccount(
 	}
 	const rlsUserId = toUserId(scope);
 	const own = scope === sessionUser.id;
-	const ownWallet = own ? await resolveBoundWallet(container, sessionUser) : null;
+	const ownWallet = own
+		? await resolveBoundWallet(container, sessionUser)
+		: null;
 	try {
 		const billingAccount = await getOrCreateBillingAccountForUser(
 			container.accountsForUser(rlsUserId),
@@ -77,7 +82,10 @@ export async function resolvePaymentAccount(
 			},
 		);
 		if (billingAccountId && billingAccount.id !== billingAccountId) {
-			throw new OrgAccountError("not_allowed", "not allowed to fund this account");
+			throw new OrgAccountError(
+				"not_allowed",
+				"not allowed to fund this account",
+			);
 		}
 		return { rlsUserId, billingAccount, orgFunding: !own };
 	} catch (error) {
@@ -90,7 +98,9 @@ export async function resolvePaymentAccount(
 				error.message.includes("billing_accounts_owner_user_id_users_id_fk")) ||
 				("cause" in error &&
 					error.cause instanceof Error &&
-					error.cause.message.includes("billing_accounts_owner_user_id_users_id_fk")))
+					error.cause.message.includes(
+						"billing_accounts_owner_user_id_users_id_fk",
+					)))
 		) {
 			throw new AuthUserNotFoundError(sessionUser.id);
 		}

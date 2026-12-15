@@ -83,6 +83,23 @@ describe("creditsSummaryClient", () => {
       expect(result.ok).toBe(true);
     });
 
+    it("includes limit and billingAccountId query parameters when provided", async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => mockSuccessResponse,
+      });
+
+      const result = await creditsSummaryClient.getSummary({
+        limit: 10,
+        billingAccountId: "ba-org-1",
+      });
+
+      expect(mockFetch).toHaveBeenCalledWith(
+        "http://localhost/api/v1/payments/credits/summary?limit=10&billingAccountId=ba-org-1"
+      );
+      expect(result.ok).toBe(true);
+    });
+
     it("omits query parameters when limit is undefined", async () => {
       mockFetch.mockResolvedValueOnce({
         ok: true,

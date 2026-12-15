@@ -18,8 +18,9 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Info } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { useSession } from "next-auth/react";
 import type { ReactElement } from "react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useAccount } from "wagmi";
 import {
 	Button,
@@ -135,27 +136,39 @@ export function CreditsPageClient(): ReactElement {
 	const router = useRouter();
 	const pathname = usePathname();
 	const params = useSearchParams();
-	const urlBillingAccountId = params.get("billingAccountId") ?? undefined;
+	const urlBillingAccountId = params.get("billingAccountId") || undefined;
 	const [billingAccountId, setBillingAccountId] = useState<string | undefined>(
 		urlBillingAccountId,
 	);
-	useEffect(() => {
-		setBillingAccountId(urlBillingAccountId);
-	}, [urlBillingAccountId]);
+	const prevUrlBillingAccountIdRef = useRef(urlBillingAccountId);
 
+	const { data: session } = useSession();
 	const adminOrgs = useAdminOrgs();
 	const boundWallets = useBoundWallets();
 	const { address: connectedAddress, isConnected } = useAccount();
 
+	const sessionWallet = session?.user?.walletAddress ?? null;
+	const expectedWallet = (() => {
+		if (Array.isArray(boundWallets) && boundWallets.length > 0) {
+			const normalizedSession = sessionWallet?.toLowerCase();
+			if (
+				normalizedSession &&
+				boundWallets.some((w) => w.toLowerCase() === normalizedSession)
+			) {
+				return normalizedSession;
+			}
+			return boundWallets[0]?.toLowerCase() ?? null;
+		}
+		return sessionWallet?.toLowerCase() ?? null;
+	})();
 	const needsBoundWallet =
-		Array.isArray(boundWallets) && boundWallets.length === 0;
+		Array.isArray(boundWallets) && boundWallets.length === 0 && !sessionWallet;
 	const normalizedConnected = connectedAddress?.toLowerCase();
 	const isWrongWallet =
 		isConnected &&
-		Array.isArray(boundWallets) &&
-		boundWallets.length > 0 &&
+		Boolean(expectedWallet) &&
 		Boolean(normalizedConnected) &&
-		!boundWallets.some((w) => w.toLowerCase() === normalizedConnected);
+		normalizedConnected !== expectedWallet;
 
 	const matchedOrg = billingAccountId
 		? adminOrgs.find((org) => org.billingAccountId === billingAccountId)
@@ -183,12 +196,22 @@ export function CreditsPageClient(): ReactElement {
 		},
 	});
 
+	const { reset: resetPaymentFlow } = paymentFlow;
+	useEffect(() => {
+		if (prevUrlBillingAccountIdRef.current !== urlBillingAccountId) {
+			prevUrlBillingAccountIdRef.current = urlBillingAccountId;
+			resetPaymentFlow();
+			setBillingAccountId(urlBillingAccountId);
+		}
+	}, [urlBillingAccountId, resetPaymentFlow]);
+
 	const flowLocked =
 		paymentFlow.state.txHash !== null || paymentFlow.state.result !== null;
 
 	const handlePayForChange = (value: string) => {
-		paymentFlow.reset();
+		resetPaymentFlow();
 		const nextAccountId = value === PERSONAL_OPTION ? undefined : value;
+		prevUrlBillingAccountIdRef.current = nextAccountId;
 		setBillingAccountId(nextAccountId);
 		const nextParams = new URLSearchParams(params.toString());
 		if (nextAccountId) {
@@ -208,8 +231,9 @@ export function CreditsPageClient(): ReactElement {
 	};
 
 	const balance = summaryQuery.data?.balanceCredits ?? 0;
-	const balanceDisplay = summaryQuery.isLoading ? "—" : formatDollars(balance);
-	const isNegative = balance < 0;
+	const balanceUnavailable = summaryQuery.isLoading || summaryQuery.isError;
+	const balanceDisplay = balanceUnavailable ? "—" : formatDollars(balance);
+	const isNegative = !balanceUnavailable && balance < 0;
 	const ledger = summaryQuery.data?.ledger ?? [];
 
 	return (
@@ -274,12 +298,19 @@ export function CreditsPageClient(): ReactElement {
 
 				{isWrongWallet ? (
 					<HintText icon={<Info size={16} />}>
-						Connected wallet is not bound to your account. Switch wallet or bind
-						it on your{" "}
+						Connected wallet does not match your paying wallet ({expectedWallet}
+						). Switch wallet or update bindings on your{" "}
 						<Link href="/profile" className="underline">
 							profile
 						</Link>{" "}
 						before funding with USDC.
+					</HintText>
+				) : null}
+
+				{summaryQuery.isError ? (
+					<HintText icon={<Info size={16} />}>
+						Could not verify this billing account. Select another account or
+						retry before funding.
 					</HintText>
 				) : null}
 
@@ -306,7 +337,7 @@ export function CreditsPageClient(): ReactElement {
 						state={paymentFlow.state}
 						onStartPayment={paymentFlow.startPayment}
 						onReset={handleResetAndClear}
-						disabled={summaryQuery.isLoading}
+						disabled={balanceUnavailable || needsBoundWallet || isWrongWallet}
 					/>
 				) : (
 					<Button type="button" variant="secondary" disabled className="w-full">

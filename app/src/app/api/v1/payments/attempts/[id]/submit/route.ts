@@ -5,7 +5,7 @@
  * Module: `@app/api/v1/payments/attempts/[id]/submit`
  * Purpose: HTTP endpoint to submit transaction hash for payment verification.
  * Scope: Validates request/response with contract, enforces SIWE session, delegates to facade; does not perform verification or settlement directly.
- * Invariants: Ownership enforced via session billing account; idempotent on same txHash for same attempt.
+ * Invariants: Ownership enforced via session billing account (or an org account identity's resolveFundingAccount admits for org:admin); idempotent on same txHash for same attempt.
  * Side-effects: IO (binds txHash, updates payment_attempts, logs payment_events, initiates verification).
  * Notes: Returns 404 if attempt not found or not owned; 409 if txHash already bound to different attempt.
  * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/payments-design.md
