@@ -92,7 +92,7 @@ export function memoryStore(init?: {
   const liveAccount = (r: MemoryRole) =>
     r.resource === "account" && !r.revoked && !!r.approvedBy && (r.expiresAt === null || r.expiresAt > clock.now);
   const openRow = (principal: string, scope: string) =>
-    roles.find((r) => r.principal === principal && r.scope === scope && !r.revoked);
+    roles.find((r) => r.principal === principal && r.scope === scope && r.accountId === null && !r.revoked);
   const slugOf = (id: string) => Object.entries(init?.principals ?? {}).find(([, v]) => v === id)?.[0] ?? null;
   const nameOf = (id: string): string | null => {
     const slug = slugOf(id);
@@ -269,6 +269,7 @@ export function memoryStore(init?: {
       const r = byLink(linkHash, "account");
       const account = init?.accounts?.[approvedBy];
       if (!r || !account || r.principal === approvedBy) return false;
+      if (roles.some((x) => x.principal === r.principal && x.scope === r.scope && x.accountId === account && !x.revoked)) return false;
       r.approvedBy = approvedBy;
       r.grantedAt = clock.now;
       r.accountId = account;
@@ -306,6 +307,7 @@ export function memoryStore(init?: {
       guard();
       const r = byLink(linkHash, "account");
       if (!r || !init?.orgAccounts?.[accountId] || r.principal === approvedBy) return false;
+      if (roles.some((x) => x.principal === r.principal && x.scope === r.scope && x.accountId === accountId && !x.revoked)) return false;
       r.approvedBy = approvedBy;
       r.grantedAt = clock.now;
       r.accountId = accountId;
