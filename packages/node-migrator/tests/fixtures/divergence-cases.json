@@ -961,6 +961,228 @@
       ],
       "throws": "migration_reset_request_invalid",
       "packageOnly": true
+    },
+    {
+      "name": "ahead: whole journal plus a newer row",
+      "fn": "ledgerAheadBy",
+      "args": [
+        [
+          {
+            "hash": "a",
+            "when": 1
+          },
+          {
+            "hash": "b",
+            "when": 2
+          },
+          {
+            "hash": "c",
+            "when": 3
+          },
+          {
+            "hash": "x",
+            "when": 4
+          }
+        ],
+        [
+          {
+            "hash": "a",
+            "when": 1
+          },
+          {
+            "hash": "b",
+            "when": 2
+          },
+          {
+            "hash": "c",
+            "when": 3
+          }
+        ]
+      ],
+      "returns": 1
+    },
+    {
+      "name": "ahead: equal ledger is not ahead",
+      "fn": "ledgerAheadBy",
+      "args": [
+        [
+          {
+            "hash": "a",
+            "when": 1
+          },
+          {
+            "hash": "b",
+            "when": 2
+          },
+          {
+            "hash": "c",
+            "when": 3
+          }
+        ],
+        [
+          {
+            "hash": "a",
+            "when": 1
+          },
+          {
+            "hash": "b",
+            "when": 2
+          },
+          {
+            "hash": "c",
+            "when": 3
+          }
+        ]
+      ],
+      "returns": 0
+    },
+    {
+      "name": "ahead: prefix ledger is not ahead",
+      "fn": "ledgerAheadBy",
+      "args": [
+        [
+          {
+            "hash": "a",
+            "when": 1
+          },
+          {
+            "hash": "b",
+            "when": 2
+          }
+        ],
+        [
+          {
+            "hash": "a",
+            "when": 1
+          },
+          {
+            "hash": "b",
+            "when": 2
+          },
+          {
+            "hash": "c",
+            "when": 3
+          }
+        ]
+      ],
+      "returns": 0
+    },
+    {
+      "name": "ahead: a mismatch in the build's slot is not ahead",
+      "fn": "ledgerAheadBy",
+      "args": [
+        [
+          {
+            "hash": "a",
+            "when": 1
+          },
+          {
+            "hash": "x",
+            "when": 2
+          },
+          {
+            "hash": "c",
+            "when": 3
+          },
+          {
+            "hash": "d",
+            "when": 4
+          }
+        ],
+        [
+          {
+            "hash": "a",
+            "when": 1
+          },
+          {
+            "hash": "b",
+            "when": 2
+          },
+          {
+            "hash": "c",
+            "when": 3
+          }
+        ]
+      ],
+      "returns": 0
+    },
+    {
+      "name": "ahead: a journal row the ledger lacks is not ahead",
+      "fn": "ledgerAheadBy",
+      "args": [
+        [
+          {
+            "hash": "a",
+            "when": 1
+          },
+          {
+            "hash": "b",
+            "when": 2
+          },
+          {
+            "hash": "x",
+            "when": 4
+          },
+          {
+            "hash": "y",
+            "when": 5
+          }
+        ],
+        [
+          {
+            "hash": "a",
+            "when": 1
+          },
+          {
+            "hash": "b",
+            "when": 2
+          },
+          {
+            "hash": "c",
+            "when": 3
+          }
+        ]
+      ],
+      "returns": 0
+    },
+    {
+      "name": "ahead: an extra row not newer than the journal is not ahead",
+      "fn": "ledgerAheadBy",
+      "args": [
+        [
+          {
+            "hash": "a",
+            "when": 1
+          },
+          {
+            "hash": "b",
+            "when": 2
+          },
+          {
+            "hash": "c",
+            "when": 3
+          },
+          {
+            "hash": "x",
+            "when": 3
+          }
+        ],
+        [
+          {
+            "hash": "a",
+            "when": 1
+          },
+          {
+            "hash": "b",
+            "when": 2
+          },
+          {
+            "hash": "c",
+            "when": 3
+          }
+        ]
+      ],
+      "returns": 0
     }
   ]
 }
