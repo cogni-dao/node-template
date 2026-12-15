@@ -19,16 +19,16 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { createPostgresAgentGrantsStore, type SqlTag } from "@cogni/agent-grants";
+import { approveAccountAsk, createPostgresAgentGrantsStore, requestAccess, type SqlTag } from "@cogni/agent-grants";
 import { runAgentWalletGuardConformance, runGrantConformance } from "@cogni/agent-grants/grants-conformance";
 import { toUserId } from "@cogni/ids";
 import { NODE_AI_PRINCIPAL_USER_ID } from "@cogni/node-shared";
 import postgres, { type Sql } from "postgres";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { getServiceDb } from "@/adapters/server/db/drizzle.service-client";
 import { UserDrizzleAccountService } from "@/adapters/server/accounts/drizzle.adapter";
 import { getAppDb } from "@/adapters/server/db/client";
+import { getServiceDb } from "@/adapters/server/db/drizzle.service-client";
 import { isBillingAccountNotFoundPortError } from "@/ports";
 
 export function runAccountGrantSuites(): void {
@@ -471,6 +471,35 @@ describe("account grants (real Postgres, real roles)", () => {
       expect(viaNew).toHaveLength(0);
       expect(await service`SELECT indexname FROM pg_indexes WHERE indexname = 'agent_roles_live_unique'`).toHaveLength(0);
       expect(await service`SELECT indexname FROM pg_indexes WHERE indexname = 'agent_roles_live_account_unique'`).toHaveLength(1);
+    });
+
+    it("duplicate account ask approval inside service.begin returns approved: false without aborting the transaction", async () => {
+      const owner = await makeOwner();
+      const agent = await makeUser();
+      const ask = () =>
+        requestAccess(storeOf(), {
+          principalUserId: agent,
+          scope: "account:read",
+          declaredScopes: ["account:read"],
+          askableScopes: ["account:read"],
+          scopeKinds: { "account:read": "account" },
+        });
+      const tokenOf = (approvalPath: string | null | undefined): string => {
+        const token = approvalPath?.split("#agent-request=")[1];
+        if (!token) throw new Error("expected approvalPath token");
+        return token;
+      };
+      const t1 = tokenOf((await ask()).approvalPath);
+      expect(await approveAccountAsk(storeOf(), { me: { userId: owner.userId, admin: null }, token: t1 })).toEqual({ approved: true });
+      const t2 = tokenOf((await ask()).approvalPath);
+      // Real production calls execute inside `sql.begin(tx => ...)` where an unhandled SQL 23505 poisons the transaction.
+      const res = await service.begin(async (tx) => {
+        const txStore = createPostgresAgentGrantsStore(tx as unknown as SqlTag);
+        const approved = await approveAccountAsk(txStore, { me: { userId: owner.userId, admin: null }, token: t2 });
+        const alive = await tx`SELECT 1 AS ok`;
+        return { approved, ok: alive.length === 1 };
+      });
+      expect(res).toEqual({ approved: { approved: false }, ok: true });
     });
   });
 
