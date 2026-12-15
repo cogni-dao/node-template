@@ -368,8 +368,10 @@ export function YourOrgs({ endpoint, userId, Row, href, LinkComponent, formatBal
         const active = scope.org?.orgUserId === org.orgUserId;
         const rowContent = (
           <>
-            <span className="min-w-0 max-w-full truncate">{org.name}</span>
-            <span className="flex shrink-0 items-center gap-2">
+            <span className="min-w-0 max-w-full truncate" title={org.name}>
+              {org.name}
+            </span>
+            <span className="flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5">
               <Badge>{org.role}</Badge>
               {org.status === "suspended" && <Badge tone="bad">suspended</Badge>}
               <span className="tabular-nums text-muted-foreground">{formatBalance(org.balance)}</span>
@@ -385,7 +387,7 @@ export function YourOrgs({ endpoint, userId, Row, href, LinkComponent, formatBal
           );
         }
         return (
-          <div key={org.orgUserId} className="flex min-w-0 items-center gap-1">
+          <div key={org.orgUserId} className="flex min-w-0 items-center gap-0.5">
             <Item active={active} disabled={org.status === "suspended"} onSelect={() => scope.select(org.orgUserId)} className={cn(ROW_CLASS, "min-w-0 flex-1")}>
               {rowContent}
             </Item>

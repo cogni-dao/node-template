@@ -36,7 +36,7 @@ const DEFAULT_AVATAR_COLOR = "hsl(var(--primary))";
 
 // Radix animation classes for dropdown content
 const DROPDOWN_CONTENT_CLASSES =
-  "data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 z-overlay origin-[var(--radix-dropdown-menu-content-transform-origin)] overflow-hidden rounded-xl border border-border bg-popover p-0 text-popover-foreground shadow-md data-[state=closed]:animate-out data-[state=open]:animate-in w-64 max-w-[calc(100vw-2rem)]";
+  "data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 z-overlay origin-[var(--radix-dropdown-menu-content-transform-origin)] overflow-hidden rounded-xl border border-border bg-popover p-0 text-popover-foreground shadow-md data-[state=closed]:animate-out data-[state=open]:animate-in w-32";
 
 const MENU_ITEM_CLASSES =
   "group mx-1 flex h-9 cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-sm outline-none transition-colors hover:bg-accent focus:bg-accent data-[disabled]:pointer-events-none data-[disabled]:opacity-50";
@@ -48,7 +48,7 @@ function ScopeMenuRow({ active, disabled, onSelect, children }: ScopeRowProps): 
       {...(active === undefined ? {} : { role: "menuitemradio", "aria-checked": active })}
       {...(disabled ? { disabled: true } : {})}
       onSelect={onSelect}
-      className={cn(MENU_ITEM_CLASSES, "h-auto min-w-0 flex-1 flex-wrap justify-between py-1.5")}
+      className={cn(MENU_ITEM_CLASSES, "h-auto min-h-9 min-w-0 flex-1 flex-wrap justify-between gap-x-2 gap-y-0.5 py-1.5")}
     >
       {children}
     </DropdownMenuPrimitive.Item>
@@ -131,7 +131,6 @@ export function UserAvatarMenu(): ReactElement | null {
             href={(org) => `/orgs/${org.orgUserId}`}
             LinkComponent={Link}
             formatBalance={(credits) => `$${creditsToUsd(credits).toFixed(2)}`}
-            className="mx-1"
           />
 
           {/* Sign out */}
