@@ -105,13 +105,36 @@ function readDeclaredStudioGraphs(root: string): string[] | undefined {
 	if (!existsSync(langgraphPath)) return undefined;
 	try {
 		const parsed = JSON.parse(readFileSync(langgraphPath, "utf8")) as {
-			graphs?: Record<string, unknown>;
+			graphs?: unknown;
 		};
-		return parsed.graphs && typeof parsed.graphs === "object"
-			? Object.keys(parsed.graphs)
+		return parsed.graphs &&
+			typeof parsed.graphs === "object" &&
+			!Array.isArray(parsed.graphs)
+			? Object.keys(parsed.graphs as Record<string, unknown>)
 			: undefined;
 	} catch {
 		return undefined;
+	}
+}
+
+async function resolveOptionalDoltgresFixtureId(
+	explicitId: string | undefined,
+	doltgresConfigured: boolean,
+	fetchList: () => Promise<{ items?: Array<{ id: string }> }>,
+): Promise<{ id?: string; skipped?: string }> {
+	if (explicitId) return { id: explicitId };
+	try {
+		const list = await fetchList();
+		return { id: list.items?.[0]?.id };
+	} catch (error) {
+		if (
+			error instanceof HttpStatusError &&
+			error.status === 503 &&
+			!doltgresConfigured
+		) {
+			return { skipped: "DOLTGRES_URL unset" };
+		}
+		throw error;
 	}
 }
 
@@ -341,34 +364,25 @@ export async function verifyLocalStack(
 					"Local identity required (create .context/local-dev-identity.json or pass --identity <path>)",
 				);
 			}
-			let id = options.knowledge;
-			if (!id) {
-				try {
-					const list = await request<{ items?: Array<{ id: string }> }>(
+			const fixture = await resolveOptionalDoltgresFixtureId(
+				options.knowledge,
+				doltgresConfigured,
+				() =>
+					request<{ items?: Array<{ id: string }> }>(
 						app,
 						"/api/v1/knowledge?limit=1",
 						appHeaders,
-					);
-					id = list.items?.[0]?.id;
-				} catch (error) {
-					if (
-						error instanceof HttpStatusError &&
-						error.status === 503 &&
-						!doltgresConfigured
-					) {
-						return { skipped: "DOLTGRES_URL unset" };
-					}
-					throw error;
-				}
-			}
-			if (!id) return { skipped: "no local knowledge fixture" };
+					),
+			);
+			if (fixture.skipped) return { skipped: fixture.skipped };
+			if (!fixture.id) return { skipped: "no local knowledge fixture" };
 			const result = await request<{ id: string; content: string }>(
 				app,
-				`/api/v1/knowledge/${encodeURIComponent(id)}`,
+				`/api/v1/knowledge/${encodeURIComponent(fixture.id)}`,
 				appHeaders,
 			);
-			if (result.id !== id) throw new Error("Wrong source");
-			return { id, body: fingerprint(result.content) };
+			if (result.id !== fixture.id) throw new Error("Wrong source");
+			return { id: fixture.id, body: fingerprint(result.content) };
 		}),
 		check("authenticated work-item body", async () => {
 			if (!apiKey) {
@@ -376,25 +390,31 @@ export async function verifyLocalStack(
 					"Local identity required (create .context/local-dev-identity.json or pass --identity <path>)",
 				);
 			}
-			const id =
-				options.workItem ||
-				(
-					await request<{ items?: Array<{ id: string }> }>(
+			const fixture = await resolveOptionalDoltgresFixtureId(
+				options.workItem,
+				doltgresConfigured,
+				() =>
+					request<{ items?: Array<{ id: string }> }>(
 						app,
 						"/api/v1/work/items?limit=1",
 						appHeaders,
-					)
-				).items?.[0]?.id;
-			if (!id) return { skipped: "no local work-item fixture" };
+					),
+			);
+			if (fixture.skipped) return { skipped: fixture.skipped };
+			if (!fixture.id) return { skipped: "no local work-item fixture" };
 			const result = await request<{
 				id: string;
 				revision: number;
 				summary: string;
 				outcome: string;
-			}>(app, `/api/v1/work/items/${encodeURIComponent(id)}`, appHeaders);
-			if (result.id !== id) throw new Error("Wrong source");
+			}>(
+				app,
+				`/api/v1/work/items/${encodeURIComponent(fixture.id)}`,
+				appHeaders,
+			);
+			if (result.id !== fixture.id) throw new Error("Wrong source");
 			return {
-				id,
+				id: fixture.id,
 				revision: result.revision,
 				summary: fingerprint(result.summary),
 				outcome: fingerprint(result.outcome),

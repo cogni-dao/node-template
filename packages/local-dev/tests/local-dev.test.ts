@@ -675,9 +675,7 @@ describe("@cogni-dao/local-dev build detection and verify errors", () => {
 				return;
 			}
 			if (req.url?.startsWith("/api/v1/work/items")) {
-				res
-					.writeHead(200, { "content-type": "application/json" })
-					.end(JSON.stringify({ items: [] }));
+				res.writeHead(503).end();
 				return;
 			}
 			res.writeHead(404).end();
