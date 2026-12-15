@@ -52,6 +52,7 @@ export interface CreateIntentInput {
 	billingAccountId: string;
 	fromAddress: string; // SIWE wallet address (checksummed via getAddress())
 	amountUsdCents: number;
+	createdByUserId: string; // the person creating the attempt (an org top-up's history actor)
 }
 
 export interface CreateIntentResult {
@@ -144,6 +145,7 @@ export async function createIntent(
 		amountRaw,
 		amountUsdCents: input.amountUsdCents,
 		expiresAt,
+		createdByUserId: input.createdByUserId,
 	});
 
 	if (!attempt.expiresAt) {
@@ -305,6 +307,7 @@ export async function getStatus(
 	if (!attempt) {
 		throw new PaymentNotFoundError(input.attemptId, input.billingAccountId);
 	}
+
 
 	if (attempt.status === "CREATED_INTENT" && isIntentExpired(attempt, now)) {
 		if (isValidTransition(attempt.status, "FAILED")) {
@@ -468,6 +471,7 @@ async function verifyAndSettle(
 				clientPaymentId,
 				// revenueShare is governance config from repo-spec (payments_in); default 0 mints no system bonus.
 				revenueShare: getPaymentConfig()?.revenueShare ?? 0,
+				...(postCreditFundingDeps?.orgFundingFallbackActorUserId ? { orgFundingActorUserId: attempt.createdByUserId ?? postCreditFundingDeps.orgFundingFallbackActorUserId } : {}),
 				metadata: {
 					paymentAttemptId: attempt.id,
 					txHash: attempt.txHash,
@@ -475,6 +479,7 @@ async function verifyAndSettle(
 					fromAddress: attempt.fromAddress,
 				},
 			});
+
 
 			if (isValidTransition(attempt.status, "CREDITED")) {
 				attempt = await serviceRepo.updateStatus(

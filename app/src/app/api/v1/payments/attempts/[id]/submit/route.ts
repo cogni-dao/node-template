@@ -5,13 +5,14 @@
  * Module: `@app/api/v1/payments/attempts/[id]/submit`
  * Purpose: HTTP endpoint to submit transaction hash for payment verification.
  * Scope: Validates request/response with contract, enforces SIWE session, delegates to facade; does not perform verification or settlement directly.
- * Invariants: Ownership enforced via session billing account; idempotent on same txHash for same attempt.
+ * Invariants: Ownership enforced via session billing account (or an org account identity's resolveFundingAccount admits for org:admin); idempotent on same txHash for same attempt.
  * Side-effects: IO (binds txHash, updates payment_attempts, logs payment_events, initiates verification).
  * Notes: Returns 404 if attempt not found or not owned; 409 if txHash already bound to different attempt.
  * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/payments-design.md
  * @public
  */
 
+import { fundingRefusalHttp } from "@cogni/agent-grants/http";
 import { paymentSubmitOperation } from "@cogni/node-contracts";
 import { NextResponse } from "next/server";
 import { submitPaymentTxHashFacade } from "@/app/_facades/payments/attempts.server";
@@ -34,6 +35,13 @@ function handleRouteError(
   ctx: RequestContext,
   error: unknown
 ): NextResponse | null {
+  // Funding an org account (story.0080): identity's refusal keeps its own code and status.
+  const fundingRefusal = fundingRefusalHttp(error);
+  if (fundingRefusal) {
+    logRequestWarn(ctx.log, error, (fundingRefusal.body as { error: string }).error.toUpperCase());
+    return NextResponse.json(fundingRefusal.body, { status: fundingRefusal.status, headers: fundingRefusal.headers });
+  }
+
   // Zod validation errors
   if (error && typeof error === "object" && "issues" in error) {
     logRequestWarn(ctx.log, error, "VALIDATION_ERROR");

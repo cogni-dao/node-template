@@ -148,7 +148,7 @@ export type ChargeReceiptParams = {
   ingressRequestId?: string;
   /** Credits debited from user balance */
   chargedCredits: bigint;
-  /** Observational USD cost from LiteLLM (header or usage.cost) - null if unavailable */
+  /** Observational USD cost from LiteLLM (stream usage.cost or the callback's response_cost) - null if unavailable */
   responseCostUsd: number | null;
   /** LiteLLM call ID for forensic correlation (x-litellm-call-id header) */
   litellmCallId: string | null;
@@ -171,6 +171,9 @@ export type ChargeReceiptParams = {
  * Exposes methods needed by auth mapping, internal routes, and system tenant operations.
  */
 export interface ServiceAccountService {
+  /** Atomically credit an org account and append its funding history. */
+  creditOrgAccount?(params: { billingAccountId: string; actorUserId: string; amount: number; reference: string; virtualKeyId: string; metadata?: Record<string, unknown> | undefined }): Promise<{ newBalance: number }>;
+
   getBillingAccountById(
     billingAccountId: string
   ): Promise<BillingAccount | null>;

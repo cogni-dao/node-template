@@ -27,6 +27,7 @@ function createMockServiceAccountService(): ServiceAccountService {
     getBillingAccountById: vi.fn(),
     getOrCreateBillingAccountForUser: vi.fn(),
     creditAccount: vi.fn().mockResolvedValue({ newBalance: 0 }),
+    creditOrgAccount: vi.fn().mockResolvedValue({ newBalance: 0 }),
     findCreditLedgerEntryByReference: vi.fn().mockResolvedValue(null),
   };
 }
@@ -295,6 +296,68 @@ describe("features/payments/services/creditsConfirm", () => {
       expect(result.creditsApplied).toBe(20_000_000);
       expect(svcFindByReference).not.toHaveBeenCalled();
       expect(svcCreditAccount).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("org account atomic credit", () => {
+    it("routes org funding through serviceAccountService.creditOrgAccount with actorUserId", async () => {
+      const { accountService, serviceAccountService, findByReference, creditAccount } =
+        createMocks();
+      const creditOrgAccount = serviceAccountService.creditOrgAccount as ReturnType<
+        typeof vi.fn
+      >;
+      findByReference.mockResolvedValue(null);
+      creditOrgAccount.mockResolvedValue({ newBalance: 20_000_000 });
+
+      const result = await confirmCreditsPayment(accountService, serviceAccountService, {
+        billingAccountId: "ba-org",
+        defaultVirtualKeyId: "vk-org",
+        amountUsdCents: 200,
+        clientPaymentId: "payment-org-1",
+        revenueShare: 0,
+        orgFundingActorUserId: "user-admin-1",
+        metadata: { txHash: "0xorg" },
+      });
+
+      expect(creditAccount).not.toHaveBeenCalled();
+      expect(creditOrgAccount).toHaveBeenCalledWith({
+        billingAccountId: "ba-org",
+        actorUserId: "user-admin-1",
+        amount: 20_000_000,
+        reference: "payment-org-1",
+        virtualKeyId: "vk-org",
+        metadata: {
+          provider: "depay",
+          amountUsdCents: 200,
+          txHash: "0xorg",
+        },
+      });
+      expect(result).toEqual({
+        billingAccountId: "ba-org",
+        balanceCredits: 20_000_000,
+        creditsApplied: 20_000_000,
+      });
+    });
+
+    it("propagates atomic failure when creditOrgAccount rejects", async () => {
+      const { accountService, serviceAccountService, findByReference } =
+        createMocks();
+      const creditOrgAccount = serviceAccountService.creditOrgAccount as ReturnType<
+        typeof vi.fn
+      >;
+      findByReference.mockResolvedValue(null);
+      creditOrgAccount.mockRejectedValue(new Error("atomic org event write failed"));
+
+      await expect(
+        confirmCreditsPayment(accountService, serviceAccountService, {
+          billingAccountId: "ba-org",
+          defaultVirtualKeyId: "vk-org",
+          amountUsdCents: 200,
+          clientPaymentId: "payment-org-fail",
+          revenueShare: 0,
+          orgFundingActorUserId: "user-admin-1",
+        }),
+      ).rejects.toThrow("atomic org event write failed");
     });
   });
 });

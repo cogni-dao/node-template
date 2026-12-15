@@ -247,5 +247,31 @@ describe("useCreditsSummary", () => {
       ]);
       expect(cachedData).toEqual(mockSuccessResponse);
     });
+
+    it("includes billingAccountId in query key and forwards it to client when defined", async () => {
+      vi.mocked(creditsSummaryClient.getSummary).mockResolvedValueOnce({
+        ok: true,
+        data: mockSuccessResponse,
+      });
+
+      const { result } = renderHook(
+        () => useCreditsSummary({ limit: 10, billingAccountId: "ba-org-1" }),
+        {
+          wrapper: createWrapper(),
+        }
+      );
+
+      await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+      expect(creditsSummaryClient.getSummary).toHaveBeenCalledWith({
+        limit: 10,
+        billingAccountId: "ba-org-1",
+      });
+      const cachedData = queryClient.getQueryData([
+        "payments-summary",
+        { limit: 10, billingAccountId: "ba-org-1" },
+      ]);
+      expect(cachedData).toEqual(mockSuccessResponse);
+    });
   });
 });

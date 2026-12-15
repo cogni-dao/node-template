@@ -5,13 +5,14 @@
  * Module: `@app/api/v1/payments/intents`
  * Purpose: HTTP endpoint to create payment intents with on-chain transfer parameters.
  * Scope: Validates request/response with contract, enforces SIWE session, delegates to facade; does not perform database access directly.
- * Invariants: Billing account derived from session only; amount bounds validated at contract level.
+ * Invariants: Billing account derived from session (or an org account identity's resolveFundingAccount admits for org:admin); amount bounds validated at contract level.
  * Side-effects: IO (creates payment_attempts record and payment_events log via PaymentAttemptRepository port).
  * Notes: Returns on-chain transfer params (chainId, token, to, amountRaw) for client to execute USDC transfer.
  * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/payments-design.md
  * @public
  */
 
+import { fundingRefusalHttp } from "@cogni/agent-grants/http";
 import { paymentIntentOperation } from "@cogni/node-contracts";
 import { NextResponse } from "next/server";
 import { createPaymentIntentFacade } from "@/app/_facades/payments/attempts.server";
@@ -33,6 +34,13 @@ function handleRouteError(
   ctx: RequestContext,
   error: unknown
 ): NextResponse | null {
+  // Funding an org account (story.0080): identity's refusal keeps its own code and status.
+  const fundingRefusal = fundingRefusalHttp(error);
+  if (fundingRefusal) {
+    logRequestWarn(ctx.log, error, (fundingRefusal.body as { error: string }).error.toUpperCase());
+    return NextResponse.json(fundingRefusal.body, { status: fundingRefusal.status, headers: fundingRefusal.headers });
+  }
+
   // Zod validation errors
   if (error && typeof error === "object" && "issues" in error) {
     logRequestWarn(ctx.log, error, "VALIDATION_ERROR");

@@ -22,6 +22,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { GraphId } from "@cogni/ai-core";
+import { recordOrgFunded } from "@cogni/agent-grants/org-accounts";
 import { withTenantScope } from "@cogni/db-client";
 import type { FinancialLedgerPort } from "@cogni/financial-ledger";
 import {
@@ -813,6 +814,20 @@ export class ServiceDrizzleAccountService implements ServiceAccountService {
         defaultVirtualKeyId: createdKey.id,
       };
     });
+  }
+
+  async creditOrgAccount(params: { billingAccountId: string; actorUserId: string; amount: number; reference: string; virtualKeyId: string; metadata?: Record<string, unknown> | undefined }): Promise<{ newBalance: number }> {
+    const result = await this.db.$client.begin(async (tx) => {
+      const amount = String(normalizeAmount(params.amount));
+      const [updated] = await tx`UPDATE billing_accounts SET balance_credits = balance_credits + ${amount}::bigint WHERE id = ${params.billingAccountId} RETURNING balance_credits`;
+      if (!updated) throw new BillingAccountNotFoundPortError(params.billingAccountId);
+      await tx`INSERT INTO credit_ledger (id, billing_account_id, virtual_key_id, amount, balance_after, reason, reference, metadata) VALUES (${randomUUID()}, ${params.billingAccountId}, ${params.virtualKeyId}, ${amount}::bigint, ${String(updated.balance_credits)}::bigint, 'widget_payment', ${params.reference}, ${JSON.stringify(params.metadata ?? null)}::jsonb)`;
+      const event = await recordOrgFunded(tx, { orgBillingAccountId: params.billingAccountId, actorUserId: params.actorUserId, amountCredits: params.amount, paymentRef: params.reference });
+      if (!event.recorded) throw new Error("Org funding event already exists without its credit");
+      return { newBalance: toNumber(updated.balance_credits), orgUserId: event.orgUserId };
+    }) as { newBalance: number; orgUserId: string };
+    logger.info({ event: EVENT_NAMES.ORG_ACT, act: "org.funded", orgUserId: result.orgUserId, actor: params.actorUserId, amountCredits: params.amount }, EVENT_NAMES.ORG_ACT);
+    return { newBalance: result.newBalance };
   }
 
   async creditAccount({

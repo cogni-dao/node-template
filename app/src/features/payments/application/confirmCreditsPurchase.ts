@@ -68,6 +68,8 @@ export interface PostCreditFundingDeps {
 	treasurySettlement: TreasurySettlementPort | undefined;
 	financialLedger: FinancialLedgerPort | undefined;
 	log: Logger;
+	/** Fallback actor for org attempts created before creator tracking. */
+	orgFundingFallbackActorUserId?: string;
 }
 
 export interface PostCreditFundingResult {

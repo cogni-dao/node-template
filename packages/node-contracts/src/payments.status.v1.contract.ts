@@ -39,7 +39,10 @@ export const paymentStatusOperation = {
   summary: "Get payment attempt status",
   description:
     "Retrieves current status of payment attempt with throttled on-chain verification",
-  input: z.object({}), // No input body - attemptId from URL params
+  input: z.object({
+    /** An org account to inspect instead of the caller's own; identity decides (org:admin only). */
+    billingAccountId: z.string().min(1).max(128).optional(),
+  }),
   output: z.object({
     attemptId: z.string().uuid(),
     status: paymentStatusEnum,
