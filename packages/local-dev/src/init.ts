@@ -126,7 +126,7 @@ export function buildLocalEnvContent(
 		"LANGSMITH_TRACING=false",
 		"MCP_CONFIG_PATH=./config/mcp.servers.json",
 		`LOCAL_DATA_DIR=${plan.dataDir}`,
-		`LOCAL_SHARED_WORKER_SOURCE=${plan.workerSource ?? "/absolute/path/to/cogni-checkout"}`,
+		`LOCAL_SHARED_WORKER_SOURCE=${plan.workerSource ?? ""}`,
 		"LOCAL_LITELLM_VERSION=1.113.4",
 		`OPENROUTER_API_KEY=${plan.openrouterApiKey}`,
 		"",
@@ -242,18 +242,33 @@ export function planNativeInit(
 	};
 }
 
-async function assertPortFreeForInit(port: number): Promise<void> {
-	await new Promise<void>((accept, reject) => {
+async function isLoopbackPortFree(port: number): Promise<boolean> {
+	return new Promise<boolean>((accept) => {
 		const server = createServer();
-		server.once("error", () =>
-			reject(
-				new Error(
-					`Postgres init port ${port} is occupied; pass a free --pg-port`,
-				),
-			),
-		);
-		server.listen(port, "127.0.0.1", () => server.close(() => accept()));
+		server.once("error", () => accept(false));
+		server.listen(port, "127.0.0.1", () => server.close(() => accept(true)));
 	});
+}
+
+/** Find the first unbound loopback port starting at `preferred` not in `reserved`. */
+export async function findFreeLoopbackPort(
+	preferred: number,
+	reserved: ReadonlySet<number> = new Set(),
+): Promise<number> {
+	for (let port = preferred; port <= 65535; port++) {
+		if (!reserved.has(port) && (await isLoopbackPortFree(port))) {
+			return port;
+		}
+	}
+	throw new Error(`No free loopback port available starting at ${preferred}`);
+}
+
+async function assertPortFreeForInit(port: number): Promise<void> {
+	if (!(await isLoopbackPortFree(port))) {
+		throw new Error(
+			`Postgres init port ${port} is occupied; pass a free --pg-port`,
+		);
+	}
 }
 
 export async function runInitCli(
@@ -277,14 +292,50 @@ export async function runInitCli(
 		},
 	});
 
+	const reserved = new Set<number>();
+	const pickPort = async (
+		explicit: string | undefined,
+		fallback: number,
+		flag: string,
+	): Promise<string> => {
+		if (explicit !== undefined) {
+			const port = parseInitPort(explicit, fallback, flag);
+			reserved.add(port);
+			return String(port);
+		}
+		const chosen = await findFreeLoopbackPort(fallback, reserved);
+		reserved.add(chosen);
+		return String(chosen);
+	};
+
+	const appPort = await pickPort(values["app-port"], 3200, "--app-port");
+	const graphPort = await pickPort(values["graph-port"], 2025, "--graph-port");
+	const pgPort = await pickPort(values["pg-port"], 55432, "--pg-port");
+	const redisPort = await pickPort(values["redis-port"], 6379, "--redis-port");
+	const temporalPort = await pickPort(
+		values["temporal-port"],
+		7233,
+		"--temporal-port",
+	);
+	const gatewayPort = await pickPort(
+		values["gateway-port"],
+		4001,
+		"--gateway-port",
+	);
+	const workerPort = await pickPort(
+		values["worker-port"],
+		9001,
+		"--worker-port",
+	);
+
 	const plan = planNativeInit(root, {
-		appPort: values["app-port"],
-		graphPort: values["graph-port"],
-		pgPort: values["pg-port"],
-		redisPort: values["redis-port"],
-		temporalPort: values["temporal-port"],
-		gatewayPort: values["gateway-port"],
-		workerPort: values["worker-port"],
+		appPort,
+		graphPort,
+		pgPort,
+		redisPort,
+		temporalPort,
+		gatewayPort,
+		workerPort,
 		dataDir: values["data-dir"],
 		workerSource: values["worker-source"],
 		openrouterKey: values["openrouter-key"],
@@ -400,6 +451,10 @@ export async function runInitCli(
 				pgPort: plan.pgPort,
 				appPort: plan.appPort,
 				graphPort: plan.graphPort,
+				redisPort: plan.redisPort,
+				temporalPort: plan.temporalPort,
+				gatewayPort: plan.gatewayPort,
+				workerPort: plan.workerPort,
 				needsOpenRouterKey: !plan.openrouterApiKey,
 				needsWorkerSource: !plan.workerSource,
 			},

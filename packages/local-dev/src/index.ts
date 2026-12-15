@@ -27,6 +27,7 @@ export {
 } from "./config";
 export {
 	buildLocalEnvContent,
+	findFreeLoopbackPort,
 	type GeneratedSecrets,
 	generateLocalSecrets,
 	type InitPlan,

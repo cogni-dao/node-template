@@ -20,6 +20,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs, parseEnv } from "node:util";
+import { resolvePrimaryCheckout } from "./config";
 
 export interface VerifyCheckResult {
 	name: string;
@@ -96,16 +97,38 @@ function fingerprint(text: unknown): { bytes: number; sha256: string } {
 	};
 }
 
+function readDeclaredStudioGraphs(root: string): string[] | undefined {
+	const langgraphPath = resolve(
+		root,
+		"packages/langgraph-graphs/langgraph.json",
+	);
+	if (!existsSync(langgraphPath)) return undefined;
+	try {
+		const parsed = JSON.parse(readFileSync(langgraphPath, "utf8")) as {
+			graphs?: Record<string, unknown>;
+		};
+		return parsed.graphs && typeof parsed.graphs === "object"
+			? Object.keys(parsed.graphs)
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 /** Run read-only local stack checks and return the structured JSON report. */
 export async function verifyLocalStack(
 	options: VerifyOptions = {},
 ): Promise<VerifyReport> {
 	const root = resolve(options.root ?? process.cwd());
-	const envFilePath = resolve(root, ".env.local");
+	const primaryEnvPath = resolve(resolvePrimaryCheckout(root), ".env.local");
+	const envFilePath = existsSync(resolve(root, ".env.local"))
+		? resolve(root, ".env.local")
+		: primaryEnvPath;
 	const fileEnv = existsSync(envFilePath)
 		? parseEnv(readFileSync(envFilePath, "utf8"))
 		: {};
 	const mergedEnv = { ...process.env, ...fileEnv };
+	const declaredStudioGraphs = readDeclaredStudioGraphs(root);
 
 	const app = assertLoopbackOrigin(
 		options.app ?? mergedEnv.APP_BASE_URL,
@@ -247,7 +270,20 @@ export async function verifyLocalStack(
 			const graphs = [
 				...new Set(assistants.map((a) => a.graph_id).filter(Boolean)),
 			];
-			if (graphs.length === 0) throw new Error("No graph registered");
+			if (graphs.length === 0) {
+				if (
+					declaredStudioGraphs !== undefined &&
+					declaredStudioGraphs.length === 0
+				) {
+					return {
+						skipped: "langgraph.json declares no Studio graphs",
+						version: info.version,
+						langsmith: info.flags?.langsmith === true,
+						graphs,
+					};
+				}
+				throw new Error("No graph registered");
+			}
 			return {
 				version: info.version,
 				langsmith: info.flags?.langsmith === true,
