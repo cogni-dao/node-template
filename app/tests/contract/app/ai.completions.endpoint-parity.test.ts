@@ -15,6 +15,7 @@
  * @public
  */
 
+import { OrgAccountError } from "@cogni/agent-grants/org-accounts";
 import { chatCompletionsContract } from "@cogni/node-contracts";
 import { ChatErrorCode, ChatValidationError } from "@cogni/node-shared";
 import {
@@ -55,7 +56,7 @@ vi.mock("@/bootstrap/container", () => ({
       child: vi.fn().mockReturnThis(),
     },
     clock: { now: () => new Date("2025-01-15T12:00:00.000Z") },
-    agentAuthority: { payerFor: async () => null },
+    agentAuthority: { resolveBillTo: async ({ own }: { own: { ownerUserId?: string } }) => ({ account: own, source: "own", chargeScopeUserId: own.ownerUserId }) },
     serviceAccountService: { getBillingAccountById: async () => null },
     runStream: {
       subscribe: async function* () {
@@ -154,7 +155,7 @@ function setupMocks(
       child: vi.fn().mockReturnThis(),
     },
     clock: fakeClock,
-    agentAuthority: { payerFor: async () => null },
+    agentAuthority: { resolveBillTo: async ({ own }: { own: { ownerUserId?: string } }) => ({ account: own, source: "own", chargeScopeUserId: own.ownerUserId }) },
     serviceAccountService: { getBillingAccountById: async () => null },
     executionRequestPort,
     runStream,
@@ -199,7 +200,7 @@ function setupMocksWithError(error: Error) {
       child: vi.fn().mockReturnThis(),
     },
     clock: fakeClock,
-    agentAuthority: { payerFor: async () => null },
+    agentAuthority: { resolveBillTo: async ({ own }: { own: { ownerUserId?: string } }) => ({ account: own, source: "own", chargeScopeUserId: own.ownerUserId }) },
     serviceAccountService: { getBillingAccountById: async () => null },
     executionRequestPort: createExecutionRequestPortMock(),
     runStream: createRunStreamMock({ responseContent: "" }),
@@ -1374,6 +1375,34 @@ describe("OpenAI Endpoint Parity (POST /v1/chat/completions)", () => {
       const response = await POST(req);
       const json = await response.json();
       expect(json.model).toBe(TEST_MODEL_ID);
+    });
+  });
+
+  describe("billTo org refusal parity (task.0181)", () => {
+    it.each([
+      { code: "org_suspended" as const, reason: "past due balance", expectedStatus: 403, expectedType: "permission_error" },
+      { code: "org_disconnected" as const, reason: "disconnected by admin", expectedStatus: 403, expectedType: "permission_error" },
+      { code: "not_allowed" as const, reason: "not allowed", expectedStatus: 403, expectedType: "permission_error", expectedCode: "bill_to_not_allowed" },
+      { code: "statement_unavailable" as const, reason: "jwks unreachable", expectedStatus: 503, expectedType: "server_error" },
+    ])("maps $code to HTTP $expectedStatus OpenAI error instead of 500 (streaming and non-streaming)", async ({ code, reason, expectedStatus, expectedType, expectedCode }) => {
+      for (const stream of [false, true]) {
+        setupMocks();
+        (mockGetContainer().agentAuthority as { resolveBillTo: () => Promise<never> }).resolveBillTo = async () => {
+          throw new OrgAccountError(code, reason);
+        };
+
+        const { POST } = await import("@/app/api/v1/chat/completions/route");
+        const req = new NextRequest("http://localhost:3000/api/v1/chat/completions", {
+          method: "POST",
+          body: JSON.stringify(createCompletionRequest({ stream })),
+        });
+
+        const response = await POST(req);
+        expect(response.status).toBe(expectedStatus);
+        const json = await response.json();
+        expect(json.error.type).toBe(expectedType);
+        expect(json.error.code).toBe(expectedCode ?? code);
+      }
     });
   });
 });

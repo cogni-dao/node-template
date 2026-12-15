@@ -19,323 +19,579 @@ const BILLING_ID = "20000000-0000-4000-a000-000000000001";
 const VIRTUAL_KEY_ID = "30000000-0000-4000-a000-000000000001";
 
 const mocks = vi.hoisted(() => ({
-  runGraph: vi.fn(),
-  scopedSignal: undefined as AbortSignal | undefined,
-  scopedRunKind: "unset" as string | undefined,
-  checkIdempotency: vi.fn().mockResolvedValue({ status: "new" }),
-  createPendingRequest: vi.fn().mockResolvedValue({
-    status: "claimed",
-    request: { runId: "a0000000-0000-4000-a000-000000000001" },
-  }),
-  heartbeatRequest: vi.fn().mockResolvedValue(undefined),
-  finalizeRequest: vi.fn(),
-  markRunCompleted: vi.fn().mockResolvedValue(undefined),
-  getRunByRunId: vi.fn().mockResolvedValue(null),
-  publish: vi.fn(async (_runId: string, event: { type: string }) => {
-    if (event.type === "done") throw new Error("redis unavailable");
-  }),
-  saveThread: vi.fn().mockResolvedValue(undefined),
+	runGraph: vi.fn(),
+	scopedSignal: undefined as AbortSignal | undefined,
+	scopedRunKind: "unset" as string | undefined,
+	checkIdempotency: vi.fn().mockResolvedValue({ status: "new" }),
+	createPendingRequest: vi.fn().mockResolvedValue({
+		status: "claimed",
+		request: { runId: "a0000000-0000-4000-a000-000000000001" },
+	}),
+	heartbeatRequest: vi.fn().mockResolvedValue(undefined),
+	finalizeRequest: vi.fn(),
+	markRunCompleted: vi.fn().mockResolvedValue(undefined),
+	getRunByRunId: vi.fn().mockResolvedValue(null),
+	publish: vi.fn(async (_runId: string, event: { type: string }) => {
+		if (event.type === "done") throw new Error("redis unavailable");
+	}),
+	saveThread: vi.fn().mockResolvedValue(undefined),
+	billToScope: vi.fn(),
 }));
 
 vi.mock("@/bootstrap/http", () => ({
-  wrapRouteHandlerWithLogging:
-    (_options: unknown, handler: (...args: never[]) => unknown) =>
-    (request: NextRequest, context?: unknown) =>
-      handler(
-        {
-          reqId: "request-1",
-          traceId: "00000000000000000000000000000001",
-          routeId: "graphs.run.internal",
-          clock: { now: () => "2025-01-01T00:00:00.000Z" },
-          log: {
-            info: vi.fn(),
-            warn: vi.fn(),
-            error: vi.fn(),
-            debug: vi.fn(),
-          },
-        } as never,
-        request as never,
-        null as never,
-        context as never
-      ),
+	wrapRouteHandlerWithLogging:
+		(_options: unknown, handler: (...args: never[]) => unknown) =>
+		(request: NextRequest, context?: unknown) =>
+			handler(
+				{
+					reqId: "request-1",
+					traceId: "00000000000000000000000000000001",
+					routeId: "graphs.run.internal",
+					clock: { now: () => "2025-01-01T00:00:00.000Z" },
+					log: {
+						info: vi.fn(),
+						warn: vi.fn(),
+						error: vi.fn(),
+						debug: vi.fn(),
+					},
+				} as never,
+				request as never,
+				null as never,
+				context as never,
+			),
 }));
 
 vi.mock("@/shared/env", () => ({
-  serverEnv: () => ({ SCHEDULER_API_TOKEN: "scheduler-secret-value-1234567890" }),
+	serverEnv: () => ({
+		SCHEDULER_API_TOKEN: "scheduler-secret-value-1234567890",
+	}),
 }));
 
 vi.mock("@/bootstrap/graph-executor.factory", () => {
-  const executor = {
-    runGraph: mocks.runGraph.mockImplementation(() => ({
-      stream: (async function* () {
-        yield { type: "assistant_final" as const, content: "answer" };
-        yield { type: "done" as const };
-      })(),
-      final: Promise.resolve({
-        ok: true as const,
-        requestId: "a0000000-0000-4000-a000-000000000001",
-        usage: { promptTokens: 1, completionTokens: 1 },
-        finishReason: "stop" as const,
-      }),
-    })),
-  };
-  return {
-    createGraphExecutor: () => executor,
-    createScopedGraphExecutor: (params: { abortSignal?: AbortSignal; runKind: string | undefined }) => {
-      mocks.scopedSignal = params.abortSignal;
-      mocks.scopedRunKind = params.runKind;
-      return executor;
-    },
-  };
+	const executor = {
+		runGraph: mocks.runGraph.mockImplementation(() => ({
+			stream: (async function* () {
+				yield { type: "assistant_final" as const, content: "answer" };
+				yield { type: "done" as const };
+			})(),
+			final: Promise.resolve({
+				ok: true as const,
+				requestId: "a0000000-0000-4000-a000-000000000001",
+				usage: { promptTokens: 1, completionTokens: 1 },
+				finishReason: "stop" as const,
+			}),
+		})),
+	};
+	return {
+		createGraphExecutor: () => executor,
+		createScopedGraphExecutor: (params: {
+			abortSignal?: AbortSignal;
+			runKind: string | undefined;
+		}) => {
+			mocks.scopedSignal = params.abortSignal;
+			mocks.scopedRunKind = params.runKind;
+			return executor;
+		},
+	};
 });
 
 vi.mock("@/bootstrap/container", () => ({
-  getContainer: () => ({
-    executionRequestPort: {
-      checkIdempotency: mocks.checkIdempotency,
-      createPendingRequest: mocks.createPendingRequest,
-      heartbeatRequest: mocks.heartbeatRequest,
-      finalizeRequest: mocks.finalizeRequest,
-    },
-    graphRunRepository: {
-      markRunCompleted: mocks.markRunCompleted,
-      getRunByRunId: mocks.getRunByRunId,
-    },
-    accountsForUser: () => ({}),
-    executionGrantWorkerPort: { validateGrantForGraph: vi.fn().mockResolvedValue({ userId: USER_ID, billingAccountId: BILLING_ID }) },
-    serviceAccountService: { getBillingAccountById: vi.fn().mockResolvedValue({ defaultVirtualKeyId: VIRTUAL_KEY_ID }) },
-    providerResolver: {},
-    connectionBroker: undefined,
-    runStream: {
-      publish: mocks.publish,
-      expire: vi.fn().mockResolvedValue(undefined),
-    },
-    threadPersistenceForUser: () => ({
-      loadThread: vi.fn().mockResolvedValue([
-        { id: "message-1", role: "user", parts: [{ type: "text", text: "hello" }] },
-      ]),
-      saveThread: mocks.saveThread,
-      softDelete: vi.fn(),
-      listThreads: vi.fn(),
-    }),
-  }),
+	getContainer: () => ({
+		executionRequestPort: {
+			checkIdempotency: mocks.checkIdempotency,
+			createPendingRequest: mocks.createPendingRequest,
+			heartbeatRequest: mocks.heartbeatRequest,
+			finalizeRequest: mocks.finalizeRequest,
+		},
+		graphRunRepository: {
+			markRunCompleted: mocks.markRunCompleted,
+			getRunByRunId: mocks.getRunByRunId,
+		},
+		accountsForUser: () => ({}),
+		agentAuthority: {
+			billToScopeUserFor: (input: unknown) => mocks.billToScope(input),
+			assertChargeable: async () => undefined,
+		},
+		executionGrantWorkerPort: {
+			validateGrantForGraph: vi
+				.fn()
+				.mockResolvedValue({ userId: USER_ID, billingAccountId: BILLING_ID }),
+		},
+		serviceAccountService: {
+			getBillingAccountById: vi
+				.fn()
+				.mockResolvedValue({ defaultVirtualKeyId: VIRTUAL_KEY_ID }),
+		},
+		providerResolver: {},
+		connectionBroker: undefined,
+		runStream: {
+			publish: mocks.publish,
+			expire: vi.fn().mockResolvedValue(undefined),
+		},
+		threadPersistenceForUser: () => ({
+			loadThread: vi.fn().mockResolvedValue([
+				{
+					id: "message-1",
+					role: "user",
+					parts: [{ type: "text", text: "hello" }],
+				},
+			]),
+			saveThread: mocks.saveThread,
+			softDelete: vi.fn(),
+			listThreads: vi.fn(),
+		}),
+	}),
 }));
 
 import { POST } from "@/app/api/internal/graphs/[graphId]/runs/route";
 
 describe("POST /api/internal/graphs/{graphId}/runs terminal publication", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    mocks.scopedSignal = undefined;
-    mocks.scopedRunKind = "unset";
-    mocks.checkIdempotency.mockResolvedValue({ status: "new" });
-    mocks.getRunByRunId.mockResolvedValue(null);
-  });
+	beforeEach(() => {
+		vi.clearAllMocks();
+		mocks.scopedSignal = undefined;
+		mocks.scopedRunKind = "unset";
+		mocks.checkIdempotency.mockResolvedValue({ status: "new" });
+		mocks.getRunByRunId.mockResolvedValue(null);
+		mocks.billToScope.mockImplementation(
+			async ({ actorUserId }: { actorUserId: string }) => actorUserId,
+		);
+	});
 
-  it.each(["cogni", "work-prioritizer"])("marks only a validated schedule of %s unattended", async (graph) => {
-    for (const scheduled of [false, true]) {
-      mocks.runGraph.mockClear();
-      mocks.getRunByRunId.mockResolvedValue(scheduled ? { runKind: "system_scheduled", triggerSource: "temporal_schedule", graphId: `langgraph:${graph}`, triggerRef: "schedule", scheduledFor: new Date("2026-01-01T00:00:00.000Z") } : null);
-      await POST(new NextRequest(`http://localhost/api/internal/graphs/langgraph:${graph}/runs`, {
-        method: "POST",
-        headers: { authorization: "Bearer scheduler-secret-value-1234567890", "content-type": "application/json", "idempotency-key": scheduled ? "schedule:2026-01-01T00:00:00.000Z" : "api:test" },
-        body: JSON.stringify({ executionGrantId: scheduled ? "40000000-0000-4000-a000-000000000001" : null, runId: RUN_ID, input: { messages: [{ role: "user", content: "decide" }], modelRef: { providerKey: "platform", modelId: "test-model" }, actorUserId: USER_ID, billingAccountId: BILLING_ID, virtualKeyId: VIRTUAL_KEY_ID } }),
-      }), { params: Promise.resolve({ graphId: `langgraph:${graph}` }) });
-      expect(mocks.runGraph).toHaveBeenCalledWith(expect.anything(), scheduled ? expect.objectContaining({ unattended: true }) : expect.not.objectContaining({ unattended: expect.anything() }));
-      expect(mocks.scopedSignal).toBeInstanceOf(AbortSignal);
-      expect(mocks.scopedSignal?.aborted).toBe(false);
-    }
-  });
+	it.each(["cogni", "work-prioritizer"])(
+		"marks only a validated schedule of %s unattended",
+		async (graph) => {
+			for (const scheduled of [false, true]) {
+				mocks.runGraph.mockClear();
+				mocks.getRunByRunId.mockResolvedValue(
+					scheduled
+						? {
+								runKind: "system_scheduled",
+								triggerSource: "temporal_schedule",
+								graphId: `langgraph:${graph}`,
+								triggerRef: "schedule",
+								scheduledFor: new Date("2026-01-01T00:00:00.000Z"),
+							}
+						: null,
+				);
+				await POST(
+					new NextRequest(
+						`http://localhost/api/internal/graphs/langgraph:${graph}/runs`,
+						{
+							method: "POST",
+							headers: {
+								authorization: "Bearer scheduler-secret-value-1234567890",
+								"content-type": "application/json",
+								"idempotency-key": scheduled
+									? "schedule:2026-01-01T00:00:00.000Z"
+									: "api:test",
+							},
+							body: JSON.stringify({
+								executionGrantId: scheduled
+									? "40000000-0000-4000-a000-000000000001"
+									: null,
+								runId: RUN_ID,
+								input: {
+									messages: [{ role: "user", content: "decide" }],
+									modelRef: { providerKey: "platform", modelId: "test-model" },
+									actorUserId: USER_ID,
+									billingAccountId: BILLING_ID,
+									virtualKeyId: VIRTUAL_KEY_ID,
+								},
+							}),
+						},
+					),
+					{ params: Promise.resolve({ graphId: `langgraph:${graph}` }) },
+				);
+				expect(mocks.runGraph).toHaveBeenCalledWith(
+					expect.anything(),
+					scheduled
+						? expect.objectContaining({ unattended: true })
+						: expect.not.objectContaining({ unattended: expect.anything() }),
+				);
+				expect(mocks.scopedSignal).toBeInstanceOf(AbortSignal);
+				expect(mocks.scopedSignal?.aborted).toBe(false);
+			}
+		},
+	);
 
-  it.each([
-    { runKind: "system_webhook", triggerSource: "webhook", graphId: "langgraph:work-prioritizer", triggerRef: "schedule", scheduledFor: new Date("2026-01-01T00:00:00.000Z") },
-    { runKind: "system_scheduled", triggerSource: "temporal_schedule", graphId: "langgraph:other", triggerRef: "schedule", scheduledFor: new Date("2026-01-01T00:00:00.000Z") },
-    null,
-  ])("does not mark unverified grant-backed runs unattended", async (record) => {
-    mocks.getRunByRunId.mockResolvedValue(record);
-    await POST(new NextRequest("http://localhost/api/internal/graphs/langgraph:work-prioritizer/runs", {
-      method: "POST", headers: { authorization: "Bearer scheduler-secret-value-1234567890", "content-type": "application/json", "idempotency-key": "schedule:2026-01-01T00:00:00.000Z" },
-      body: JSON.stringify({ executionGrantId: "40000000-0000-4000-a000-000000000001", runId: RUN_ID, input: { messages: [{ role: "user", content: "decide" }], modelRef: { providerKey: "platform", modelId: "test-model" } } }),
-    }), { params: Promise.resolve({ graphId: "langgraph:work-prioritizer" }) });
-    expect(mocks.runGraph).toHaveBeenCalledWith(expect.anything(), expect.not.objectContaining({ unattended: expect.anything() }));
-  });
+	it.each([
+		{
+			runKind: "system_webhook",
+			triggerSource: "webhook",
+			graphId: "langgraph:work-prioritizer",
+			triggerRef: "schedule",
+			scheduledFor: new Date("2026-01-01T00:00:00.000Z"),
+		},
+		{
+			runKind: "system_scheduled",
+			triggerSource: "temporal_schedule",
+			graphId: "langgraph:other",
+			triggerRef: "schedule",
+			scheduledFor: new Date("2026-01-01T00:00:00.000Z"),
+		},
+		null,
+	])(
+		"does not mark unverified grant-backed runs unattended",
+		async (record) => {
+			mocks.getRunByRunId.mockResolvedValue(record);
+			await POST(
+				new NextRequest(
+					"http://localhost/api/internal/graphs/langgraph:work-prioritizer/runs",
+					{
+						method: "POST",
+						headers: {
+							authorization: "Bearer scheduler-secret-value-1234567890",
+							"content-type": "application/json",
+							"idempotency-key": "schedule:2026-01-01T00:00:00.000Z",
+						},
+						body: JSON.stringify({
+							executionGrantId: "40000000-0000-4000-a000-000000000001",
+							runId: RUN_ID,
+							input: {
+								messages: [{ role: "user", content: "decide" }],
+								modelRef: { providerKey: "platform", modelId: "test-model" },
+							},
+						}),
+					},
+				),
+				{ params: Promise.resolve({ graphId: "langgraph:work-prioritizer" }) },
+			);
+			expect(mocks.runGraph).toHaveBeenCalledWith(
+				expect.anything(),
+				expect.not.objectContaining({ unattended: expect.anything() }),
+			);
+		},
+	);
 
-  const runChat = () =>
-    POST(new NextRequest("http://localhost/api/internal/graphs/langgraph:default/runs", {
-      method: "POST",
-      headers: { authorization: "Bearer scheduler-secret-value-1234567890", "content-type": "application/json", "idempotency-key": "api:kind" },
-      body: JSON.stringify({ executionGrantId: null, runId: RUN_ID, input: {
-        messages: [{ role: "user", content: "hello" }], modelRef: { providerKey: "platform", modelId: "test-model" },
-        actorUserId: USER_ID, billingAccountId: BILLING_ID, virtualKeyId: VIRTUAL_KEY_ID,
-      } }),
-    }), { params: Promise.resolve({ graphId: "langgraph:default" }) });
+	const runChat = () =>
+		POST(
+			new NextRequest(
+				"http://localhost/api/internal/graphs/langgraph:default/runs",
+				{
+					method: "POST",
+					headers: {
+						authorization: "Bearer scheduler-secret-value-1234567890",
+						"content-type": "application/json",
+						"idempotency-key": "api:kind",
+					},
+					body: JSON.stringify({
+						executionGrantId: null,
+						runId: RUN_ID,
+						input: {
+							messages: [{ role: "user", content: "hello" }],
+							modelRef: { providerKey: "platform", modelId: "test-model" },
+							actorUserId: USER_ID,
+							billingAccountId: BILLING_ID,
+							virtualKeyId: VIRTUAL_KEY_ID,
+						},
+					}),
+				},
+			),
+			{ params: Promise.resolve({ graphId: "langgraph:default" }) },
+		);
 
-  it.each(["user_immediate", "system_scheduled", "system_webhook"])(
-    "forwards the run record's kind %s into the run scope, for a run that has no grant (task.0133)",
-    async (runKind) => {
-      mocks.getRunByRunId.mockResolvedValue({ runKind, triggerSource: "api", graphId: "langgraph:default", triggerRef: null, scheduledFor: null });
-      await runChat();
-      expect(mocks.getRunByRunId).toHaveBeenCalledWith(expect.anything(), RUN_ID);
-      expect(mocks.scopedRunKind).toBe(runKind);
-    }
-  );
+	it.each(["user_immediate", "system_scheduled", "system_webhook"])(
+		"forwards the run record's kind %s into the run scope, for a run that has no grant (task.0133)",
+		async (runKind) => {
+			mocks.getRunByRunId.mockResolvedValue({
+				runKind,
+				triggerSource: "api",
+				graphId: "langgraph:default",
+				triggerRef: null,
+				scheduledFor: null,
+			});
+			await runChat();
+			expect(mocks.getRunByRunId).toHaveBeenCalledWith(
+				expect.anything(),
+				RUN_ID,
+			);
+			expect(mocks.scopedRunKind).toBe(runKind);
+		},
+	);
 
-  it("an unreadable run record never fails the run: it runs with no run kind (task.0133)", async () => {
-    mocks.getRunByRunId.mockRejectedValue(new Error("ledger down"));
-    const response = await runChat();
-    expect(response.status).toBe(200);
-    expect(mocks.runGraph).toHaveBeenCalled();
-    expect(mocks.scopedRunKind).toBeUndefined();
-  });
+	it.each([
+		{
+			code: "org_suspended" as const,
+			reason: "chargeback",
+			expectedStatus: 403,
+			expectedError: "org_suspended",
+			expectedBody: { error: "org_suspended", reason: "chargeback" },
+		},
+		{
+			code: "org_disconnected" as const,
+			reason: "disconnected",
+			expectedStatus: 403,
+			expectedError: "org_disconnected",
+			expectedBody: { error: "org_disconnected", reason: "disconnected" },
+		},
+		{
+			code: "not_allowed" as const,
+			reason: "denied",
+			expectedStatus: 403,
+			expectedError: "bill_to_not_allowed",
+			expectedBody: { error: "bill_to_not_allowed" },
+		},
+		{
+			code: "statement_unavailable" as const,
+			reason: "timeout",
+			expectedStatus: 503,
+			expectedError: "statement_unavailable",
+			expectedBody: { error: "statement_unavailable" },
+		},
+	])(
+		"an org billing refusal ($code) is explicit ($expectedStatus $expectedError), the run is finalized as failed, no fallback to another scope and nothing executed",
+		async ({ code, reason, expectedStatus, expectedError, expectedBody }) => {
+			const { OrgAccountError } = await import(
+				"@cogni/agent-grants/org-accounts"
+			);
+			mocks.billToScope.mockRejectedValue(new OrgAccountError(code, reason));
+			mocks.finalizeRequest.mockResolvedValueOnce(undefined);
+			mocks.publish.mockResolvedValueOnce(undefined);
+			const response = await runChat();
+			expect(response.status).toBe(expectedStatus);
+			expect(await response.json()).toMatchObject({
+				ok: false,
+				...expectedBody,
+			});
+			expect(mocks.finalizeRequest).toHaveBeenCalledWith(expect.anything(), {
+				ok: false,
+				errorCode: "internal",
+			});
+			expect(mocks.markRunCompleted).toHaveBeenCalledWith(
+				expect.anything(),
+				RUN_ID,
+				"error",
+				`Refused: ${expectedError}`,
+				"internal",
+			);
+			expect(mocks.publish).toHaveBeenCalledWith(RUN_ID, {
+				type: "error",
+				error: "internal",
+			});
+			expect(mocks.runGraph).not.toHaveBeenCalled();
+		},
+	);
 
-  it("a missing run record or one with a null kind runs with no run kind (task.0133)", async () => {
-    for (const record of [null, { runKind: null, triggerSource: "api", graphId: "langgraph:default", triggerRef: null, scheduledFor: null }]) {
-      mocks.scopedRunKind = "unset";
-      mocks.getRunByRunId.mockResolvedValue(record);
-      await runChat();
-      expect(mocks.scopedRunKind).toBeUndefined();
-    }
-  });
+	it("an unreadable run record never fails the run: it runs with no run kind (task.0133)", async () => {
+		mocks.getRunByRunId.mockRejectedValue(new Error("ledger down"));
+		const response = await runChat();
+		expect(response.status).toBe(200);
+		expect(mocks.runGraph).toHaveBeenCalled();
+		expect(mocks.scopedRunKind).toBeUndefined();
+	});
 
-  it("aborts cooperative execution at the host deadline", async () => {
-    vi.useFakeTimers();
-    try {
-      mocks.runGraph.mockImplementationOnce(() => {
-        const final = new Promise<{ ok: false; error: "timeout"; requestId: string }>((resolve) => {
-          mocks.scopedSignal?.addEventListener("abort", () => resolve({ ok: false, error: "timeout", requestId: RUN_ID }), { once: true });
-        });
-        return {
-          stream: (async function* () { await final; yield { type: "error" as const, error: "timeout" as const }; })(),
-          final,
-        };
-      });
-      const pending = POST(new NextRequest("http://localhost/api/internal/graphs/langgraph:default/runs", {
-        method: "POST",
-        headers: { authorization: "Bearer scheduler-secret-value-1234567890", "content-type": "application/json", "idempotency-key": "api:deadline" },
-        body: JSON.stringify({ executionGrantId: null, runId: RUN_ID, input: {
-          messages: [{ role: "user", content: "hello" }], modelRef: { providerKey: "platform", modelId: "test-model" },
-          actorUserId: USER_ID, billingAccountId: BILLING_ID, virtualKeyId: VIRTUAL_KEY_ID,
-        } }),
-      }), { params: Promise.resolve({ graphId: "langgraph:default" }) });
-      await vi.waitFor(() => expect(mocks.scopedSignal).toBeDefined());
-      await vi.advanceTimersByTimeAsync(15 * 60_000);
-      expect(mocks.scopedSignal?.reason).toMatchObject({ name: "AiExecutionError", code: "timeout" });
-      expect(await (await pending).json()).toMatchObject({ ok: false, error: "timeout" });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+	it("a missing run record or one with a null kind runs with no run kind (task.0133)", async () => {
+		for (const record of [
+			null,
+			{
+				runKind: null,
+				triggerSource: "api",
+				graphId: "langgraph:default",
+				triggerRef: null,
+				scheduledFor: null,
+			},
+		]) {
+			mocks.scopedRunKind = "unset";
+			mocks.getRunByRunId.mockResolvedValue(record);
+			await runChat();
+			expect(mocks.scopedRunKind).toBeUndefined();
+		}
+	});
 
-  it("passes a host deadline and clears its timer after execution", async () => {
-    const setTimer = vi.spyOn(globalThis, "setTimeout");
-    const clearTimer = vi.spyOn(globalThis, "clearTimeout");
-    try {
-      await POST(new NextRequest("http://localhost/api/internal/graphs/langgraph:default/runs", {
-        method: "POST",
-        headers: { authorization: "Bearer scheduler-secret-value-1234567890", "content-type": "application/json", "idempotency-key": "api:timer" },
-        body: JSON.stringify({ executionGrantId: null, runId: RUN_ID, input: {
-          messages: [{ role: "user", content: "hello" }], modelRef: { providerKey: "platform", modelId: "test-model" },
-          actorUserId: USER_ID, billingAccountId: BILLING_ID, virtualKeyId: VIRTUAL_KEY_ID,
-        } }),
-      }), { params: Promise.resolve({ graphId: "langgraph:default" }) });
-      const index = setTimer.mock.calls.findIndex((args) => args[1] === 15 * 60_000);
-      expect(index).toBeGreaterThanOrEqual(0);
-      expect(clearTimer).toHaveBeenCalledWith(setTimer.mock.results[index]?.value);
-      expect(mocks.scopedSignal?.aborted).toBe(false);
-    } finally {
-      setTimer.mockRestore();
-      clearTimer.mockRestore();
-    }
-  });
+	it("aborts cooperative execution at the host deadline", async () => {
+		vi.useFakeTimers();
+		try {
+			mocks.runGraph.mockImplementationOnce(() => {
+				const final = new Promise<{
+					ok: false;
+					error: "timeout";
+					requestId: string;
+				}>((resolve) => {
+					mocks.scopedSignal?.addEventListener(
+						"abort",
+						() => resolve({ ok: false, error: "timeout", requestId: RUN_ID }),
+						{ once: true },
+					);
+				});
+				return {
+					stream: (async function* () {
+						await final;
+						yield { type: "error" as const, error: "timeout" as const };
+					})(),
+					final,
+				};
+			});
+			const pending = POST(
+				new NextRequest(
+					"http://localhost/api/internal/graphs/langgraph:default/runs",
+					{
+						method: "POST",
+						headers: {
+							authorization: "Bearer scheduler-secret-value-1234567890",
+							"content-type": "application/json",
+							"idempotency-key": "api:deadline",
+						},
+						body: JSON.stringify({
+							executionGrantId: null,
+							runId: RUN_ID,
+							input: {
+								messages: [{ role: "user", content: "hello" }],
+								modelRef: { providerKey: "platform", modelId: "test-model" },
+								actorUserId: USER_ID,
+								billingAccountId: BILLING_ID,
+								virtualKeyId: VIRTUAL_KEY_ID,
+							},
+						}),
+					},
+				),
+				{ params: Promise.resolve({ graphId: "langgraph:default" }) },
+			);
+			await vi.waitFor(() => expect(mocks.scopedSignal).toBeDefined());
+			await vi.advanceTimersByTimeAsync(15 * 60_000);
+			expect(mocks.scopedSignal?.reason).toMatchObject({
+				name: "AiExecutionError",
+				code: "timeout",
+			});
+			expect(await (await pending).json()).toMatchObject({
+				ok: false,
+				error: "timeout",
+			});
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 
-  it("finalizes failure when durable done publication rejects", async () => {
-    const response = await POST(
-      new NextRequest(
-        "http://localhost/api/internal/graphs/langgraph:default/runs",
-        {
-          method: "POST",
-          headers: {
-            authorization: "Bearer scheduler-secret-value-1234567890",
-            "content-type": "application/json",
-            "idempotency-key": "ai:scoped-key",
-          },
-          body: JSON.stringify({
-            executionGrantId: null,
-            runId: RUN_ID,
-            input: {
-              messages: [{ role: "user", content: "hello" }],
-              modelRef: { providerKey: "platform", modelId: "test-model" },
-              actorUserId: USER_ID,
-              billingAccountId: BILLING_ID,
-              virtualKeyId: VIRTUAL_KEY_ID,
-              stateKey: "thread-1",
-            },
-          }),
-        }
-      ),
-      { params: Promise.resolve({ graphId: "langgraph:default" }) }
-    );
+	it("passes a host deadline and clears its timer after execution", async () => {
+		const setTimer = vi.spyOn(globalThis, "setTimeout");
+		const clearTimer = vi.spyOn(globalThis, "clearTimeout");
+		try {
+			await POST(
+				new NextRequest(
+					"http://localhost/api/internal/graphs/langgraph:default/runs",
+					{
+						method: "POST",
+						headers: {
+							authorization: "Bearer scheduler-secret-value-1234567890",
+							"content-type": "application/json",
+							"idempotency-key": "api:timer",
+						},
+						body: JSON.stringify({
+							executionGrantId: null,
+							runId: RUN_ID,
+							input: {
+								messages: [{ role: "user", content: "hello" }],
+								modelRef: { providerKey: "platform", modelId: "test-model" },
+								actorUserId: USER_ID,
+								billingAccountId: BILLING_ID,
+								virtualKeyId: VIRTUAL_KEY_ID,
+							},
+						}),
+					},
+				),
+				{ params: Promise.resolve({ graphId: "langgraph:default" }) },
+			);
+			const index = setTimer.mock.calls.findIndex(
+				(args) => args[1] === 15 * 60_000,
+			);
+			expect(index).toBeGreaterThanOrEqual(0);
+			expect(clearTimer).toHaveBeenCalledWith(
+				setTimer.mock.results[index]?.value,
+			);
+			expect(mocks.scopedSignal?.aborted).toBe(false);
+		} finally {
+			setTimer.mockRestore();
+			clearTimer.mockRestore();
+		}
+	});
 
-    expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({
-      ok: false,
-      runId: RUN_ID,
-      error: "internal",
-    });
-    expect(mocks.saveThread).toHaveBeenCalledOnce();
-    expect(mocks.finalizeRequest).toHaveBeenCalledWith("ai:scoped-key", {
-      ok: false,
-      errorCode: "internal",
-    });
-  });
+	it("finalizes failure when durable done publication rejects", async () => {
+		const response = await POST(
+			new NextRequest(
+				"http://localhost/api/internal/graphs/langgraph:default/runs",
+				{
+					method: "POST",
+					headers: {
+						authorization: "Bearer scheduler-secret-value-1234567890",
+						"content-type": "application/json",
+						"idempotency-key": "ai:scoped-key",
+					},
+					body: JSON.stringify({
+						executionGrantId: null,
+						runId: RUN_ID,
+						input: {
+							messages: [{ role: "user", content: "hello" }],
+							modelRef: { providerKey: "platform", modelId: "test-model" },
+							actorUserId: USER_ID,
+							billingAccountId: BILLING_ID,
+							virtualKeyId: VIRTUAL_KEY_ID,
+							stateKey: "thread-1",
+						},
+					}),
+				},
+			),
+			{ params: Promise.resolve({ graphId: "langgraph:default" }) },
+		);
 
-  it("rejects a matching live pending run without executing it", async () => {
-    const requestHash = "a".repeat(64);
-    mocks.checkIdempotency.mockResolvedValue({
-      status: "pending",
-      request: {
-        idempotencyKey: "ai:scoped-key",
-        requestHash,
-        runId: RUN_ID,
-        traceId: null,
-        ok: null,
-        errorCode: null,
-        createdAt: new Date(),
-      },
-    });
+		expect(response.status).toBe(200);
+		expect(await response.json()).toMatchObject({
+			ok: false,
+			runId: RUN_ID,
+			error: "internal",
+		});
+		expect(mocks.saveThread).toHaveBeenCalledOnce();
+		expect(mocks.finalizeRequest).toHaveBeenCalledWith("ai:scoped-key", {
+			ok: false,
+			errorCode: "internal",
+		});
+	});
 
-    const response = await POST(
-      new NextRequest(
-        "http://localhost/api/internal/graphs/langgraph:default/runs",
-        {
-          method: "POST",
-          headers: {
-            authorization: "Bearer scheduler-secret-value-1234567890",
-            "content-type": "application/json",
-            "idempotency-key": "ai:scoped-key",
-          },
-          body: JSON.stringify({
-            executionGrantId: null,
-            runId: RUN_ID,
-            input: {
-              messages: [{ role: "user", content: "hello" }],
-              modelRef: { providerKey: "platform", modelId: "test-model" },
-              actorUserId: USER_ID,
-              billingAccountId: BILLING_ID,
-              virtualKeyId: VIRTUAL_KEY_ID,
-              stateKey: "thread-1",
-              executionRequestHash: requestHash,
-            },
-          }),
-        }
-      ),
-      { params: Promise.resolve({ graphId: "langgraph:default" }) }
-    );
+	it("rejects a matching live pending run without executing it", async () => {
+		const requestHash = "a".repeat(64);
+		mocks.checkIdempotency.mockResolvedValue({
+			status: "pending",
+			request: {
+				idempotencyKey: "ai:scoped-key",
+				requestHash,
+				runId: RUN_ID,
+				traceId: null,
+				ok: null,
+				errorCode: null,
+				createdAt: new Date(),
+			},
+		});
 
-    expect(response.status).toBe(409);
-    expect(mocks.createPendingRequest).not.toHaveBeenCalled();
-    expect(mocks.heartbeatRequest).not.toHaveBeenCalled();
-    expect(mocks.finalizeRequest).not.toHaveBeenCalled();
-    expect(mocks.runGraph).not.toHaveBeenCalled();
-  });
+		const response = await POST(
+			new NextRequest(
+				"http://localhost/api/internal/graphs/langgraph:default/runs",
+				{
+					method: "POST",
+					headers: {
+						authorization: "Bearer scheduler-secret-value-1234567890",
+						"content-type": "application/json",
+						"idempotency-key": "ai:scoped-key",
+					},
+					body: JSON.stringify({
+						executionGrantId: null,
+						runId: RUN_ID,
+						input: {
+							messages: [{ role: "user", content: "hello" }],
+							modelRef: { providerKey: "platform", modelId: "test-model" },
+							actorUserId: USER_ID,
+							billingAccountId: BILLING_ID,
+							virtualKeyId: VIRTUAL_KEY_ID,
+							stateKey: "thread-1",
+							executionRequestHash: requestHash,
+						},
+					}),
+				},
+			),
+			{ params: Promise.resolve({ graphId: "langgraph:default" }) },
+		);
+
+		expect(response.status).toBe(409);
+		expect(mocks.createPendingRequest).not.toHaveBeenCalled();
+		expect(mocks.heartbeatRequest).not.toHaveBeenCalled();
+		expect(mocks.finalizeRequest).not.toHaveBeenCalled();
+		expect(mocks.runGraph).not.toHaveBeenCalled();
+	});
 });
