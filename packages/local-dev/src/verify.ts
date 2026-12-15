@@ -20,6 +20,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs, parseEnv } from "node:util";
+import { resolvePrimaryCheckout } from "./config";
 
 export interface VerifyCheckResult {
 	name: string;
@@ -96,16 +97,61 @@ function fingerprint(text: unknown): { bytes: number; sha256: string } {
 	};
 }
 
+function readDeclaredStudioGraphs(root: string): string[] | undefined {
+	const langgraphPath = resolve(
+		root,
+		"packages/langgraph-graphs/langgraph.json",
+	);
+	if (!existsSync(langgraphPath)) return undefined;
+	try {
+		const parsed = JSON.parse(readFileSync(langgraphPath, "utf8")) as {
+			graphs?: unknown;
+		};
+		return parsed.graphs &&
+			typeof parsed.graphs === "object" &&
+			!Array.isArray(parsed.graphs)
+			? Object.keys(parsed.graphs as Record<string, unknown>)
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+async function resolveOptionalDoltgresFixtureId(
+	explicitId: string | undefined,
+	doltgresConfigured: boolean,
+	fetchList: () => Promise<{ items?: Array<{ id: string }> }>,
+): Promise<{ id?: string; skipped?: string }> {
+	if (explicitId) return { id: explicitId };
+	try {
+		const list = await fetchList();
+		return { id: list.items?.[0]?.id };
+	} catch (error) {
+		if (
+			error instanceof HttpStatusError &&
+			error.status === 503 &&
+			!doltgresConfigured
+		) {
+			return { skipped: "DOLTGRES_URL unset" };
+		}
+		throw error;
+	}
+}
+
 /** Run read-only local stack checks and return the structured JSON report. */
 export async function verifyLocalStack(
 	options: VerifyOptions = {},
 ): Promise<VerifyReport> {
 	const root = resolve(options.root ?? process.cwd());
-	const envFilePath = resolve(root, ".env.local");
+	const primaryEnvPath = resolve(resolvePrimaryCheckout(root), ".env.local");
+	const envFilePath = existsSync(resolve(root, ".env.local"))
+		? resolve(root, ".env.local")
+		: primaryEnvPath;
 	const fileEnv = existsSync(envFilePath)
 		? parseEnv(readFileSync(envFilePath, "utf8"))
 		: {};
 	const mergedEnv = { ...process.env, ...fileEnv };
+	const declaredStudioGraphs = readDeclaredStudioGraphs(root);
 
 	const app = assertLoopbackOrigin(
 		options.app ?? mergedEnv.APP_BASE_URL,
@@ -247,7 +293,20 @@ export async function verifyLocalStack(
 			const graphs = [
 				...new Set(assistants.map((a) => a.graph_id).filter(Boolean)),
 			];
-			if (graphs.length === 0) throw new Error("No graph registered");
+			if (graphs.length === 0) {
+				if (
+					declaredStudioGraphs !== undefined &&
+					declaredStudioGraphs.length === 0
+				) {
+					return {
+						skipped: "langgraph.json declares no Studio graphs",
+						version: info.version,
+						langsmith: info.flags?.langsmith === true,
+						graphs,
+					};
+				}
+				throw new Error("No graph registered");
+			}
 			return {
 				version: info.version,
 				langsmith: info.flags?.langsmith === true,
@@ -305,34 +364,25 @@ export async function verifyLocalStack(
 					"Local identity required (create .context/local-dev-identity.json or pass --identity <path>)",
 				);
 			}
-			let id = options.knowledge;
-			if (!id) {
-				try {
-					const list = await request<{ items?: Array<{ id: string }> }>(
+			const fixture = await resolveOptionalDoltgresFixtureId(
+				options.knowledge,
+				doltgresConfigured,
+				() =>
+					request<{ items?: Array<{ id: string }> }>(
 						app,
 						"/api/v1/knowledge?limit=1",
 						appHeaders,
-					);
-					id = list.items?.[0]?.id;
-				} catch (error) {
-					if (
-						error instanceof HttpStatusError &&
-						error.status === 503 &&
-						!doltgresConfigured
-					) {
-						return { skipped: "DOLTGRES_URL unset" };
-					}
-					throw error;
-				}
-			}
-			if (!id) return { skipped: "no local knowledge fixture" };
+					),
+			);
+			if (fixture.skipped) return { skipped: fixture.skipped };
+			if (!fixture.id) return { skipped: "no local knowledge fixture" };
 			const result = await request<{ id: string; content: string }>(
 				app,
-				`/api/v1/knowledge/${encodeURIComponent(id)}`,
+				`/api/v1/knowledge/${encodeURIComponent(fixture.id)}`,
 				appHeaders,
 			);
-			if (result.id !== id) throw new Error("Wrong source");
-			return { id, body: fingerprint(result.content) };
+			if (result.id !== fixture.id) throw new Error("Wrong source");
+			return { id: fixture.id, body: fingerprint(result.content) };
 		}),
 		check("authenticated work-item body", async () => {
 			if (!apiKey) {
@@ -340,25 +390,31 @@ export async function verifyLocalStack(
 					"Local identity required (create .context/local-dev-identity.json or pass --identity <path>)",
 				);
 			}
-			const id =
-				options.workItem ||
-				(
-					await request<{ items?: Array<{ id: string }> }>(
+			const fixture = await resolveOptionalDoltgresFixtureId(
+				options.workItem,
+				doltgresConfigured,
+				() =>
+					request<{ items?: Array<{ id: string }> }>(
 						app,
 						"/api/v1/work/items?limit=1",
 						appHeaders,
-					)
-				).items?.[0]?.id;
-			if (!id) return { skipped: "no local work-item fixture" };
+					),
+			);
+			if (fixture.skipped) return { skipped: fixture.skipped };
+			if (!fixture.id) return { skipped: "no local work-item fixture" };
 			const result = await request<{
 				id: string;
 				revision: number;
 				summary: string;
 				outcome: string;
-			}>(app, `/api/v1/work/items/${encodeURIComponent(id)}`, appHeaders);
-			if (result.id !== id) throw new Error("Wrong source");
+			}>(
+				app,
+				`/api/v1/work/items/${encodeURIComponent(fixture.id)}`,
+				appHeaders,
+			);
+			if (result.id !== fixture.id) throw new Error("Wrong source");
 			return {
-				id,
+				id: fixture.id,
 				revision: result.revision,
 				summary: fingerprint(result.summary),
 				outcome: fingerprint(result.outcome),

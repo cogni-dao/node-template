@@ -20,6 +20,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
 	buildLocalEnvContent,
+	findFreeLoopbackPort,
 	findMissingWorkspacePackageBuilds,
 	generateLocalSecrets,
 	loadAndValidateLocalConfig,
@@ -617,5 +618,147 @@ describe("@cogni-dao/local-dev build detection and verify errors", () => {
 			(c) => c.name === "authenticated node graph discovery",
 		);
 		expect(authCheck?.reason).toContain("Local identity required");
+	});
+
+	it("handles empty Studio graphs when langgraph.json declares graphs: {}, while failing when graphs are declared", async () => {
+		const srv = createServer((req, res) => {
+			if (req.url === "/") {
+				res
+					.writeHead(200, { "content-type": "text/html" })
+					.end("<html></html>");
+				return;
+			}
+			if (req.url === "/version") {
+				res
+					.writeHead(200, { "content-type": "application/json" })
+					.end(JSON.stringify({ version: "0.1.0", buildSha: "abc" }));
+				return;
+			}
+			if (req.url === "/readyz?deep=1") {
+				res
+					.writeHead(200, { "content-type": "application/json" })
+					.end(JSON.stringify({ status: "healthy" }));
+				return;
+			}
+			if (req.url === "/readyz") {
+				res.writeHead(200, { "content-type": "text/plain" }).end("ok");
+				return;
+			}
+			if (req.url === "/v1/models") {
+				res
+					.writeHead(200, { "content-type": "application/json" })
+					.end(JSON.stringify({ data: [{ id: "local-dev-mini" }] }));
+				return;
+			}
+			if (req.url === "/info") {
+				res
+					.writeHead(200, { "content-type": "application/json" })
+					.end(
+						JSON.stringify({ version: "1.4.1", flags: { langsmith: false } }),
+					);
+				return;
+			}
+			if (req.url === "/assistants/search") {
+				res.writeHead(200, { "content-type": "application/json" }).end("[]");
+				return;
+			}
+			if (req.url === "/api/v1/ai/agents") {
+				res
+					.writeHead(200, { "content-type": "application/json" })
+					.end(
+						JSON.stringify({ agents: [{ agentId: "langgraph:poly-brain" }] }),
+					);
+				return;
+			}
+			if (req.url?.startsWith("/api/v1/knowledge")) {
+				res.writeHead(503).end();
+				return;
+			}
+			if (req.url?.startsWith("/api/v1/work/items")) {
+				res.writeHead(503).end();
+				return;
+			}
+			res.writeHead(404).end();
+		});
+		servers.push(srv);
+		await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+		const addr = srv.address();
+		if (!addr || typeof addr === "string") throw new Error("No port");
+		const origin = `http://127.0.0.1:${addr.port}`;
+
+		const polyDir = makeTempDir("verify-poly-empty-studio-");
+		writeValidEnv(polyDir, "poly");
+		mkdirSync(join(polyDir, "packages/langgraph-graphs"), { recursive: true });
+		writeFileSync(
+			join(polyDir, "packages/langgraph-graphs/langgraph.json"),
+			JSON.stringify({ node_version: "20", graphs: {} }),
+		);
+		const polyReport = await verifyLocalStack({
+			root: polyDir,
+			app: origin,
+			worker: origin,
+			langgraph: origin,
+			gateway: origin,
+			apiKey: "test-key",
+			doltgresConfigured: false,
+		});
+		expect(polyReport.ok).toBe(true);
+		const polyStudio = polyReport.checks.find(
+			(c) => c.name === "Studio graph discovery",
+		);
+		expect(polyStudio?.skipped).toBe(
+			"langgraph.json declares no Studio graphs",
+		);
+
+		const strictDir = makeTempDir("verify-strict-studio-");
+		writeValidEnv(strictDir, "beacon");
+		mkdirSync(join(strictDir, "packages/langgraph-graphs"), {
+			recursive: true,
+		});
+		writeFileSync(
+			join(strictDir, "packages/langgraph-graphs/langgraph.json"),
+			JSON.stringify({
+				node_version: "22",
+				graphs: { cogni: "./src/graphs/cogni/server.ts:cogni" },
+			}),
+		);
+		const strictReport = await verifyLocalStack({
+			root: strictDir,
+			app: origin,
+			worker: origin,
+			langgraph: origin,
+			gateway: origin,
+			apiKey: "test-key",
+			doltgresConfigured: false,
+		});
+		expect(strictReport.ok).toBe(false);
+		const strictStudio = strictReport.checks.find(
+			(c) => c.name === "Studio graph discovery",
+		);
+		expect(strictStudio?.ok).toBe(false);
+	});
+
+	it("skips bound loopback ports when selecting free init ports and omits bogus worker path placeholders", async () => {
+		const occupied = createServer();
+		servers.push(occupied);
+		await new Promise<void>((r) => occupied.listen(0, "127.0.0.1", () => r()));
+		const addr = occupied.address();
+		if (!addr || typeof addr === "string") throw new Error("No port");
+
+		const chosen = await findFreeLoopbackPort(
+			addr.port,
+			new Set([addr.port + 1]),
+		);
+		expect(chosen).toBeGreaterThanOrEqual(addr.port + 2);
+
+		const dir = makeTempDir("init-blank-worker-");
+		writeRepoSpec(dir, "beacon", "f97f68f2-8406-4a3b-b5a9-d579b779f19d");
+		const plan = planNativeInit(dir, { dataDir: join(dir, "data") }, {});
+		const content = buildLocalEnvContent(
+			{ ...plan, workerSource: undefined },
+			generateLocalSecrets(),
+		);
+		expect(content).toContain("LOCAL_SHARED_WORKER_SOURCE=\n");
+		expect(content).not.toContain("/absolute/path/to");
 	});
 });
