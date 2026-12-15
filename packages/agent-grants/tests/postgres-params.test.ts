@@ -37,6 +37,33 @@ describe("approving an ask onto an account where the AI already holds the scope"
     const other = createPostgresAgentGrantsStore(failing(Object.assign(new Error("dup"), { code: "23505", constraint_name: "some_other_unique" })));
     await expect(other.approveAccountByLink({ linkHash: "h", approvedBy: "u" })).rejects.toThrow("dup");
   });
+
+  it("guards sequential duplicates with NOT EXISTS in SQL and isolates races via savepoint when available", async () => {
+    const queries: string[] = [];
+    const base = ((strings: TemplateStringsArray) => {
+      queries.push(strings.join("?"));
+      return Promise.resolve([]);
+    }) as unknown as SqlTag & { savepoint: <T>(fn: (tx: SqlTag) => Promise<T>) => Promise<T> };
+    let usedSavepoint = 0;
+    base.savepoint = async (fn) => {
+      usedSavepoint += 1;
+      return fn((() => Promise.reject(duplicate)) as unknown as SqlTag);
+    };
+    const store = createPostgresAgentGrantsStore(base);
+    await expect(store.approveAccountByLink({ linkHash: "h", approvedBy: "u" })).resolves.toBe(false);
+    await expect(store.approveAccountByLinkOnOrg?.({ linkHash: "h", approvedBy: "u", accountId: "a" })).resolves.toBe(false);
+    expect(usedSavepoint).toBe(2);
+
+    const recorder = ((strings: TemplateStringsArray) => {
+      queries.push(strings.join("?"));
+      return Promise.resolve([]);
+    }) as unknown as SqlTag;
+    const recStore = createPostgresAgentGrantsStore(recorder);
+    await recStore.approveAccountByLink({ linkHash: "h", approvedBy: "u" });
+    await recStore.approveAccountByLinkOnOrg?.({ linkHash: "h", approvedBy: "u", accountId: "a" });
+    expect(queries).toHaveLength(2);
+    for (const q of queries) expect(q).toContain("NOT EXISTS");
+  });
 });
 
 describe("the Postgres store passes no JS Date as a parameter", () => {
