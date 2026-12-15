@@ -18,7 +18,9 @@ import type {
 	PaymentErrorCode,
 } from "@cogni/node-core";
 import {
+	InvalidStateTransitionError,
 	isIntentExpired,
+	isTerminalState,
 	isValidPaymentAmount,
 	isValidTransition,
 	isVerificationTimedOut,
@@ -178,6 +180,7 @@ export async function createIntent(
  * @returns Current attempt status with error details if failed
  * @throws PaymentAttemptNotFoundPortError if attempt not found or not owned
  * @throws TxHashAlreadyBoundPortError if txHash already bound to different attempt
+ * @throws InvalidStateTransitionError if a different txHash is submitted on a terminal attempt
  */
 export async function submitTxHash(
 	userRepo: PaymentAttemptUserRepository,
@@ -231,6 +234,19 @@ export async function submitTxHash(
 			errorCode: "INTENT_EXPIRED",
 			errorMessage: "Payment intent expired before transaction submission",
 		};
+	}
+
+	// A terminal attempt (CREDITED/REJECTED/FAILED) must never be rebound to a
+	// new txHash: bindTxHash would move it back to PENDING_UNVERIFIED, overwrite
+	// the audited hash and re-run settlement. PENDING_UNVERIFIED keeps today's
+	// rebind behavior (a wallet "speed up" replaces the hash) until the payments
+	// design decides that case.
+	if (isTerminalState(attempt.status)) {
+		throw new InvalidStateTransitionError(
+			attempt.id,
+			attempt.status,
+			"PENDING_UNVERIFIED",
+		);
 	}
 
 	attempt = await serviceRepo.bindTxHash(
