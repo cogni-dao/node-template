@@ -11,20 +11,17 @@ deployment, observability, durable knowledge, and agent infrastructure included.
 
 Use this node's [local environment example](.env.local.example) and the
 [local agent development guide](https://cognidao.org/knowledge/local-agent-development).
-The current local proof uses an explicitly configured shared local substrate.
-This repository does not include a cold-machine infrastructure installer. The guide
-lists the required databases, roles, namespace, model provider and callback bindings;
-[agent infrastructure](https://cognidao.org/knowledge/agent-infrastructure-expert)
-owns the existing execution contract.
+Local orchestration lives in `@cogni-dao/local-dev` (`cogni-local-dev`).
+Native prerequisites: Node 22, pnpm 9, PostgreSQL 15 (`pg_ctl`/`initdb`), `redis-server`,
+`temporal` CLI, `uv`/`uvx`, and a sibling `cogni` checkout (`LOCAL_SHARED_WORKER_SOURCE`).
+`DOLTGRES_URL` is optional; leave it unset to run Postgres-only local dev.
 
 ```bash
 pnpm install --offline --frozen-lockfile || pnpm install --frozen-lockfile
-test -f .env.local || cp .env.local.example .env.local
-# Fill local secrets and provision this node's substrate as described in the guide.
-# With approved local Docker templates, pnpm dev:runtime creates owned bindings;
-# use the guide's five explicit arguments before starting the app.
+# First time on a machine (only when .env.local and LOCAL_DATA_DIR/pg do not exist):
+# pnpm dev:init --openrouter-key "$OPENROUTER_API_KEY"
 pnpm dev:preflight                 # validate env fail-closed (starts nothing)
-pnpm dev:stack                     # build packages, migrate, run app + LangGraph dev (stays running)
+pnpm dev:stack                     # build packages, start native services, migrate, run app + LangGraph dev
 
 # In a second terminal: mint a local identity, then verify the whole stack.
 mkdir -p .context
@@ -35,15 +32,20 @@ if [ ! -s .context/local-dev-identity.json ]; then
     -H 'content-type: application/json' -d '{"name":"local"}' > .context/local-dev-identity.json
 fi
 pnpm dev:verify --identity .context/local-dev-identity.json   # → { "ok": true }
+# Optional browser session cookie for Playwright/curl:
+# node --env-file=.env.cogni node_modules/.bin/cogni-local-dev siwe-login "$BASE" --slug local-owner --pk-env NODE_LOCAL_OWNER_PK
 ```
 
-`dev:stack` builds this repo's workspace packages first (so dist-importing steps resolve),
-applies this node's existing migrations, then runs this checkout's app and LangGraph dev
-together until Ctrl-C. It does not seed knowledge, and refuses remote storage or occupied
-ports. `pnpm langgraph:dev` starts only the graph server. `dev:verify`'s authenticated
-checks need the minted identity above; its knowledge/work-item body reads are skipped on a
-fresh empty node, while deep readiness and authenticated graph discovery still prove the
-stack. A green readiness check or Studio graph listing alone does not prove a working run.
+`dev:stack` installs missing workspace deps, builds workspace packages first, verifies or
+starts native Postgres (refusing occupied foreign ports), launches Redis, Temporal,
+`uvx litellm[proxy]`, and the compiled shared scheduler worker, applies this node's
+migrations (skipping Doltgres when `DOLTGRES_URL` is unset), and runs LangGraph dev +
+Next.js until Ctrl-C. It strips `DATABASE_MIGRATION_URL` and `OPENROUTER_API_KEY` from
+runtime app/graph/worker processes. `pnpm langgraph:dev` starts only the graph server, and
+`pnpm dev:app` runs app + graph against already-running local services. `dev:verify` skips
+the `/api/v1/knowledge` body check when `DOLTGRES_URL` is unset, while deep readiness and
+authenticated graph discovery still prove the stack. A green readiness check or Studio graph
+listing alone does not prove a working run.
 
 To recover an existing node's local knowledge and goals, download its authenticated
 knowledge, cognition and graph snapshots as described in the guide, then run
