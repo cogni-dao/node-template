@@ -483,8 +483,6 @@ describe("account grants (real Postgres, real roles)", () => {
           declaredScopes: ["account:read"],
           askableScopes: ["account:read"],
           scopeKinds: { "account:read": "account" },
-          maxPending: 5,
-          maxPendingTotal: 100,
         });
       const tokenOf = (approvalPath: string | null | undefined): string => {
         const token = approvalPath?.split("#agent-request=")[1];
