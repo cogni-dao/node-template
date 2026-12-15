@@ -1,0 +1,512 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+import {
+	chmodSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	readlinkSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+	buildLocalEnvContent,
+	generateLocalSecrets,
+	loadAndValidateLocalConfig,
+	planNativeInit,
+	resolveLitellmConfigPath,
+	resolveMigrationRunnerEntry,
+	resolveSharedWorkerSource,
+	runSiweLoginCli,
+	sanitizeAppChildEnv,
+	sanitizeGatewayChildEnv,
+	sanitizeWorkerChildEnv,
+	syncWorktreeEnvFiles,
+	verifyLocalStack,
+} from "../src/index";
+
+const tempDirs: string[] = [];
+const servers: Array<ReturnType<typeof createServer>> = [];
+
+function makeTempDir(prefix = "local-dev-test-"): string {
+	const dir = mkdtempSync(join(tmpdir(), prefix));
+	tempDirs.push(dir);
+	return dir;
+}
+
+function writeRepoSpec(
+	dir: string,
+	slug = "beacon",
+	nodeId = "f97f68f2-8406-4a3b-b5a9-d579b779f19d",
+) {
+	mkdirSync(join(dir, ".cogni"), { recursive: true });
+	writeFileSync(
+		join(dir, ".cogni/repo-spec.yaml"),
+		`node_id: "${nodeId}"\nintent:\n  name: ${slug}\n`,
+	);
+}
+
+function writeValidEnv(
+	dir: string,
+	slug = "beacon",
+	extras: Record<string, string> = {},
+) {
+	const dbSlug = slug.replaceAll("-", "_");
+	const base: Record<string, string> = {
+		NODE_ENV: "development",
+		TZ: "UTC",
+		APP_ENV: "production",
+		DEPLOY_ENVIRONMENT: "local",
+		PORT: "3200",
+		LANGGRAPH_PORT: "2025",
+		APP_BASE_URL: "http://127.0.0.1:3200",
+		NEXTAUTH_URL: "http://127.0.0.1:3200",
+		LANGGRAPH_DEV_URL: "http://127.0.0.1:2025",
+		DATABASE_URL: `postgresql://app_${dbSlug}:secret-pass@127.0.0.1:55432/cogni_${dbSlug}`,
+		DATABASE_SERVICE_URL: `postgresql://service_${dbSlug}:secret-pass@127.0.0.1:55432/cogni_${dbSlug}`,
+		DATABASE_MIGRATION_URL: `postgresql://migration_${dbSlug}:secret-pass@127.0.0.1:55432/cogni_${dbSlug}`,
+		REDIS_URL: "redis://127.0.0.1:6379",
+		TEMPORAL_ADDRESS: "127.0.0.1:7233",
+		TEMPORAL_NAMESPACE: "cogni-local",
+		TEMPORAL_TASK_QUEUE: `${slug}-local-scheduler`,
+		SCHEDULER_WORKER_HEALTH_URL: "http://127.0.0.1:9001",
+		SCHEDULER_API_TOKEN: "a".repeat(32),
+		AUTH_SECRET: "b".repeat(32),
+		BILLING_INGEST_TOKEN: "c".repeat(32),
+		LITELLM_BASE_URL: "http://127.0.0.1:4001",
+		LITELLM_MASTER_KEY: "sk-local-valid-gateway-key-1234567890",
+		OPENROUTER_API_KEY: "sk-or-v1-secret-upstream",
+		...extras,
+	};
+	writeFileSync(
+		join(dir, ".env.local"),
+		Object.entries(base)
+			.filter(([, v]) => v !== "")
+			.map(([k, v]) => `${k}=${v}`)
+			.join("\n"),
+	);
+}
+
+afterEach(async () => {
+	while (servers.length) {
+		const srv = servers.pop();
+		if (srv) {
+			await new Promise<void>((resolve) => srv.close(() => resolve()));
+		}
+	}
+	while (tempDirs.length) {
+		const dir = tempDirs.pop();
+		if (dir) rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+describe("@cogni-dao/local-dev config & env isolation", () => {
+	it("validates a generic node without DOLTGRES_URL and isolates secrets per child process", () => {
+		const dir = makeTempDir();
+		writeRepoSpec(dir, "my-node", "11111111-2222-3333-4444-555555555555");
+		writeValidEnv(dir, "my-node");
+
+		const cfg = loadAndValidateLocalConfig(dir, {});
+		expect(cfg.slug).toBe("my-node");
+		expect(cfg.dbSlug).toBe("my_node");
+		expect(cfg.doltgresUrl).toBeUndefined();
+
+		const appEnv = sanitizeAppChildEnv(cfg, "deadbeef");
+		expect(appEnv.DATABASE_MIGRATION_URL).toBeUndefined();
+		expect(appEnv.OPENROUTER_API_KEY).toBeUndefined();
+		expect(appEnv.APP_BUILD_SHA).toBe("deadbeef");
+		expect(appEnv.COGNI_REPO_SHA).toBe("deadbeef");
+		expect(appEnv.COGNI_LOCAL_INPROC).toBe("true");
+		expect(appEnv.COGNI_REPO_PATH).toBe(cfg.root);
+		expect(appEnv.TZ).toBe("UTC");
+		expect(appEnv.NODE_OPTIONS).toContain(
+			"--network-family-autoselection-attempt-timeout=2000",
+		);
+
+		const workerEnv = sanitizeWorkerChildEnv(cfg, {
+			tsconfig: "/tmp/worker.tsconfig.json",
+		});
+		expect(workerEnv.OPENROUTER_API_KEY).toBeUndefined();
+		expect(workerEnv.DATABASE_MIGRATION_URL).toBeUndefined();
+		expect(workerEnv.NODE_OPTIONS).toContain(
+			"--network-family-autoselection-attempt-timeout=2000",
+		);
+		expect(workerEnv.COGNI_NODE_ENDPOINTS).toBe(
+			"11111111-2222-3333-4444-555555555555=http://127.0.0.1:3200",
+		);
+		expect(workerEnv.SERVICE_NAME).toBe("my-node-local-scheduler");
+
+		const gatewayEnv = sanitizeGatewayChildEnv(cfg);
+		expect(gatewayEnv.OPENROUTER_API_KEY).toBe("sk-or-v1-secret-upstream");
+		expect(gatewayEnv.LITELLM_MASTER_KEY).toBe(
+			"sk-local-valid-gateway-key-1234567890",
+		);
+		expect(gatewayEnv.DATABASE_URL).toBeUndefined();
+		expect(gatewayEnv.AUTH_SECRET).toBeUndefined();
+	});
+
+	it("rejects mismatched node database roles, non-UTC TZ, remote URLs, and DoltHub remote", () => {
+		const dir = makeTempDir();
+		writeRepoSpec(dir, "toks5");
+
+		writeValidEnv(dir, "node-template");
+		expect(() => loadAndValidateLocalConfig(dir, {})).toThrow(
+			/database and consumer role/,
+		);
+
+		writeValidEnv(dir, "toks5", { TZ: "America/Los_Angeles" });
+		expect(() => loadAndValidateLocalConfig(dir, {})).toThrow(/TZ=UTC/);
+
+		writeValidEnv(dir, "toks5", { LITELLM_BASE_URL: "https://example.com" });
+		expect(() => loadAndValidateLocalConfig(dir, {})).toThrow(/loopback/);
+
+		writeValidEnv(dir, "toks5", {
+			DOLTHUB_REMOTE_URL: "https://doltremoteapi.dolthub.com/foo/bar",
+		});
+		expect(() => loadAndValidateLocalConfig(dir, {})).toThrow(/DoltHub remote/);
+	});
+
+	it("copies missing worktree env files without overwriting existing files or symlinks", () => {
+		const primary = makeTempDir("primary-");
+		const worktree = makeTempDir("worktree-");
+		writeFileSync(join(primary, ".env.local"), "PORT=3200\n", { mode: 0o600 });
+		writeFileSync(
+			join(primary, ".env.cogni"),
+			"COGNI_NODE_API_KEY=primary-key\n",
+			{ mode: 0o600 },
+		);
+
+		symlinkSync(join(primary, ".env.cogni"), join(worktree, ".env.cogni"));
+		const copied = syncWorktreeEnvFiles(worktree, primary);
+		expect(copied).toEqual([".env.local"]);
+		expect(readFileSync(join(worktree, ".env.local"), "utf8")).toBe(
+			"PORT=3200\n",
+		);
+		expect(lstatSync(join(worktree, ".env.cogni")).isSymbolicLink()).toBe(true);
+		expect(readlinkSync(join(worktree, ".env.cogni"))).toBe(
+			join(primary, ".env.cogni"),
+		);
+
+		// Existing file in worktree is never clobbered on rerun.
+		writeFileSync(join(worktree, ".env.local"), "PORT=3299\n");
+		chmodSync(join(worktree, ".env.local"), 0o600);
+		expect(syncWorktreeEnvFiles(worktree, primary)).toEqual([]);
+		expect(readFileSync(join(worktree, ".env.local"), "utf8")).toBe(
+			"PORT=3299\n",
+		);
+	});
+});
+
+describe("@cogni-dao/local-dev shared worker & litellm resolution", () => {
+	it("resolves sibling cogni-template when explicit env is absent and fails closed if missing", () => {
+		const parent = makeTempDir("fleet-");
+		const primary = join(parent, "node-template");
+		const sibling = join(parent, "cogni-template");
+		mkdirSync(primary, { recursive: true });
+		expect(() => resolveSharedWorkerSource(undefined, primary)).toThrow(
+			/LOCAL_SHARED_WORKER_SOURCE is required/,
+		);
+
+		mkdirSync(join(sibling, "services/scheduler-worker/src"), {
+			recursive: true,
+		});
+		mkdirSync(join(sibling, "packages/temporal-workflows/src"), {
+			recursive: true,
+		});
+		mkdirSync(join(sibling, "packages/temporal-workflows/node_modules"), {
+			recursive: true,
+		});
+		writeFileSync(join(sibling, "services/scheduler-worker/src/main.ts"), "");
+		writeFileSync(
+			join(sibling, "packages/temporal-workflows/src/scheduler.ts"),
+			"",
+		);
+
+		expect(resolveSharedWorkerSource(undefined, primary)).toBe(sibling);
+	});
+
+	it("prefers repo config/local-litellm.yaml and falls back to bundled default", () => {
+		const dir = makeTempDir();
+		const runtimeDir = join(dir, ".context/tmp/native-runtime");
+		const fallback = resolveLitellmConfigPath(dir, runtimeDir);
+		expect(fallback).toBe(join(runtimeDir, "local-litellm.yaml"));
+		expect(readFileSync(fallback, "utf8")).toContain("local-dev-mini");
+
+		mkdirSync(join(dir, "config"), { recursive: true });
+		const repoOverride = join(dir, "config/local-litellm.yaml");
+		writeFileSync(repoOverride, "model_list: []\n");
+		expect(resolveLitellmConfigPath(dir, runtimeDir)).toBe(repoOverride);
+	});
+});
+
+describe("@cogni-dao/local-dev verify skip semantics", () => {
+	async function startMockServer(knowledgeStatus: number): Promise<string> {
+		const srv = createServer((req, res) => {
+			const url = new URL(req.url ?? "/", "http://127.0.0.1");
+			if (url.pathname === "/") {
+				res
+					.writeHead(200, { "content-type": "text/html" })
+					.end("<html><body>ok</body></html>");
+				return;
+			}
+			if (url.pathname === "/version") {
+				res
+					.writeHead(200, { "content-type": "application/json" })
+					.end(JSON.stringify({ version: "0.1.0", buildSha: "abc123" }));
+				return;
+			}
+			if (url.pathname === "/readyz") {
+				const deep = url.searchParams.get("deep") === "1";
+				if (deep) {
+					res
+						.writeHead(200, { "content-type": "application/json" })
+						.end(JSON.stringify({ status: "healthy" }));
+				} else {
+					res.writeHead(200, { "content-type": "text/plain" }).end("ok");
+				}
+				return;
+			}
+			if (url.pathname === "/v1/models") {
+				res
+					.writeHead(200, { "content-type": "application/json" })
+					.end(JSON.stringify({ data: [{ id: "local-dev-mini" }] }));
+				return;
+			}
+			if (url.pathname === "/info") {
+				res
+					.writeHead(200, { "content-type": "application/json" })
+					.end(JSON.stringify({ version: "0.1", flags: { langsmith: false } }));
+				return;
+			}
+			if (url.pathname === "/assistants/search") {
+				res
+					.writeHead(200, { "content-type": "application/json" })
+					.end(JSON.stringify([{ graph_id: "cogni" }]));
+				return;
+			}
+			if (url.pathname === "/api/v1/ai/agents") {
+				res
+					.writeHead(200, { "content-type": "application/json" })
+					.end(JSON.stringify({ agents: [{ agentId: "langgraph:cogni" }] }));
+				return;
+			}
+			if (url.pathname === "/api/v1/knowledge") {
+				res
+					.writeHead(knowledgeStatus, { "content-type": "application/json" })
+					.end(JSON.stringify({ error: "knowledge store not configured" }));
+				return;
+			}
+			if (url.pathname === "/api/v1/work/items") {
+				res
+					.writeHead(200, { "content-type": "application/json" })
+					.end(JSON.stringify({ items: [] }));
+				return;
+			}
+			res.writeHead(404).end();
+		});
+		servers.push(srv);
+		await new Promise<void>((resolve) =>
+			srv.listen(0, "127.0.0.1", () => resolve()),
+		);
+		const address = srv.address();
+		if (!address || typeof address === "string")
+			throw new Error("Expected numeric port");
+		return `http://127.0.0.1:${address.port}`;
+	}
+
+	it("skips knowledge check on HTTP 503 when DOLTGRES_URL is unset, and fails when DOLTGRES_URL is set", async () => {
+		const base = await startMockServer(503);
+		const dir = makeTempDir();
+		writeValidEnv(dir, "beacon");
+
+		const skippedReport = await verifyLocalStack({
+			root: dir,
+			app: base,
+			worker: base,
+			langgraph: base,
+			gateway: base,
+			apiKey: "test-key",
+			litellmMasterKey: "sk-test",
+			doltgresConfigured: false,
+		});
+		expect(skippedReport.ok).toBe(true);
+		const knowledgeSkip = skippedReport.checks.find(
+			(c) => c.name === "authenticated knowledge body",
+		);
+		expect(knowledgeSkip?.ok).toBe(true);
+		expect(knowledgeSkip?.skipped).toBe("DOLTGRES_URL unset");
+
+		const failedReport = await verifyLocalStack({
+			root: dir,
+			app: base,
+			worker: base,
+			langgraph: base,
+			gateway: base,
+			apiKey: "test-key",
+			litellmMasterKey: "sk-test",
+			doltgresConfigured: true,
+		});
+		expect(failedReport.ok).toBe(false);
+		const knowledgeFail = failedReport.checks.find(
+			(c) => c.name === "authenticated knowledge body",
+		);
+		expect(knowledgeFail?.ok).toBe(false);
+		expect(knowledgeFail?.reason).toBe("HTTP 503");
+	});
+});
+
+describe("@cogni-dao/local-dev opt-in init planner", () => {
+	it("generates a valid .env.local config and refuses to overwrite existing files or PG_VERSION", () => {
+		const dir = makeTempDir();
+		const dataDir = join(dir, "data");
+		writeRepoSpec(dir, "red", "921b1d1d-4ded-4a6d-b3f1-f7d6affa406a");
+
+		const plan = planNativeInit(
+			dir,
+			{ dataDir, openrouterKey: "sk-or-v1-dev" },
+			{},
+		);
+		const secrets = generateLocalSecrets();
+		const content = buildLocalEnvContent(plan, secrets);
+		writeFileSync(join(dir, ".env.local"), content, { mode: 0o600 });
+
+		const validated = loadAndValidateLocalConfig(dir, {});
+		expect(validated.slug).toBe("red");
+		expect(validated.appPort).toBe(3200);
+		expect(existsSync(join(dir, ".env.local"))).toBe(true);
+
+		expect(() => planNativeInit(dir, { dataDir }, {})).toThrow(
+			/already exists/,
+		);
+
+		rmSync(join(dir, ".env.local"));
+		mkdirSync(join(dataDir, "pg"), { recursive: true });
+		writeFileSync(join(dataDir, "pg/PG_VERSION"), "15\n");
+		expect(() => planNativeInit(dir, { dataDir }, {})).toThrow(
+			/Persistent Postgres cluster/,
+		);
+	});
+});
+
+describe("@cogni-dao/local-dev migration runner resolution", () => {
+	it("resolves @cogni-dao/node-migrator/cli from app/package.json when migrate.mjs imports it, and preserves plain scripts", () => {
+		const dir = makeTempDir();
+		mkdirSync(join(dir, "scripts/db"), { recursive: true });
+		mkdirSync(join(dir, "app/node_modules/@cogni-dao/node-migrator/dist"), {
+			recursive: true,
+		});
+		writeFileSync(
+			join(dir, "app/package.json"),
+			JSON.stringify({ name: "app" }),
+		);
+		writeFileSync(
+			join(dir, "app/node_modules/@cogni-dao/node-migrator/package.json"),
+			JSON.stringify({
+				name: "@cogni-dao/node-migrator",
+				exports: { "./cli": "./dist/cli.js" },
+			}),
+		);
+		const cliPath = join(
+			dir,
+			"app/node_modules/@cogni-dao/node-migrator/dist/cli.js",
+		);
+		writeFileSync(cliPath, "export {};\n");
+
+		const migrateWrapper = join(dir, "scripts/db/migrate.mjs");
+		writeFileSync(migrateWrapper, 'import "@cogni-dao/node-migrator/cli";\n');
+		expect(resolveMigrationRunnerEntry(dir, migrateWrapper)).toBe(
+			realpathSync(cliPath),
+		);
+
+		const plainScript = join(dir, "scripts/db/migrate-doltgres.mjs");
+		writeFileSync(plainScript, "console.log('custom runner');\n");
+		expect(resolveMigrationRunnerEntry(dir, plainScript)).toBe(plainScript);
+	});
+});
+
+describe("@cogni-dao/local-dev siwe-login", () => {
+	it("saves storageState for both next-auth.session-token (NextAuth v4) and authjs.session-token (Auth.js v5)", async () => {
+		for (const cookieName of [
+			"next-auth.session-token",
+			"authjs.session-token",
+		]) {
+			const dir = makeTempDir("siwe-");
+			mkdirSync(join(dir, "node_modules/viem/accounts"), { recursive: true });
+			writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "t" }));
+			writeFileSync(
+				join(dir, "node_modules/viem/package.json"),
+				JSON.stringify({
+					name: "viem",
+					exports: { "./accounts": "./accounts/index.mjs" },
+				}),
+			);
+			writeFileSync(
+				join(dir, "node_modules/viem/accounts/index.mjs"),
+				[
+					"export function generatePrivateKey() { return '0x' + '11'.repeat(32); }",
+					"export function privateKeyToAccount() { return { address: '0x0000000000000000000000000000000000000001', async signMessage({ message }) { return '0xsig-' + message.length; } }; }",
+				].join("\n"),
+			);
+
+			const srv = createServer((req, res) => {
+				if (req.url === "/api/auth/csrf") {
+					res
+						.writeHead(200, { "content-type": "application/json" })
+						.end(JSON.stringify({ csrfToken: "nonce-123" }));
+					return;
+				}
+				if (req.url === "/api/auth/callback/credentials") {
+					res.setHeader(
+						"set-cookie",
+						`${cookieName}=sess-tok-abc; Path=/; HttpOnly; SameSite=Lax`,
+					);
+					res.writeHead(200, { "content-type": "application/json" }).end("{}");
+					return;
+				}
+				if (req.url === "/api/auth/session") {
+					res
+						.writeHead(200, { "content-type": "application/json" })
+						.end(JSON.stringify({ user: { id: "user-1" } }));
+					return;
+				}
+				res.writeHead(404).end();
+			});
+			servers.push(srv);
+			await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+			const addr = srv.address();
+			if (!addr || typeof addr === "string") throw new Error("No port");
+
+			const prev = process.env.SIWE_VIEM_DIR;
+			process.env.SIWE_VIEM_DIR = dir;
+			try {
+				const code = await runSiweLoginCli(
+					[`http://127.0.0.1:${addr.port}`, "--slug", "test-node"],
+					dir,
+				);
+				expect(code).toBe(0);
+			} finally {
+				if (prev === undefined) delete process.env.SIWE_VIEM_DIR;
+				else process.env.SIWE_VIEM_DIR = prev;
+			}
+			const saved = JSON.parse(
+				readFileSync(
+					join(dir, ".local-auth/test-node.storageState.json"),
+					"utf8",
+				),
+			) as { cookies: Array<{ name: string; value: string }> };
+			expect(saved.cookies[0]).toMatchObject({
+				name: cookieName,
+				value: "sess-tok-abc",
+			});
+		}
+	});
+});

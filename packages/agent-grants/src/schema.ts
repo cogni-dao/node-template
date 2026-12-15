@@ -11,7 +11,7 @@
  *   - REFS_INJECTED: the factory imports no node table. `drizzle-orm` is a peer dependency, so the node's drizzle-kit and the factory share one instance.
  *   - An internal principal row points at a seeded `users` row that has no credential.
  *   - CREDENTIALS_ONLY_ON_AGENT_PRINCIPALS: `agent_credentials` rows belong only to a user with an `external` `agent_principals` row (a trigger in `migrations/agent_credentials.sql` enforces it).
- *   - ROLE_ROWS_ARE_SOFT_REVOKED: a role row is never deleted; `revoked_at` ends it. One live row per (principal, scope).
+ *   - ROLE_ROWS_ARE_SOFT_REVOKED: a role row is never deleted; `revoked_at` ends it. One live row per (principal, scope, account).
  *   - ONE_GRANT_ROW (task.5465): node and account grants are one table, `agent_roles`; `resource` and `account_id` say which.
  *   - TOKEN_HASH_ONLY / STATE_IS_DERIVED: `agent_credentials` stores sha256 of the key and timestamps only; state is derived by the SQL function `agent_credential_state`, never stored.
  *   - SERVICE_ROLE_ONLY_WRITES: `agent_credentials` has ENABLE + FORCE RLS and no policy. `agent_roles` has ENABLE + FORCE RLS and ONE narrow select policy; no write policy.
