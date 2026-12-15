@@ -11,7 +11,7 @@
  *   - REFS_INJECTED: the factory imports no node table. `drizzle-orm` is a peer dependency, so the node's drizzle-kit and the factory share one instance.
  *   - An internal principal row points at a seeded `users` row that has no credential.
  *   - CREDENTIALS_ONLY_ON_AGENT_PRINCIPALS: `agent_credentials` rows belong only to a user with an `external` `agent_principals` row (a trigger in `migrations/agent_credentials.sql` enforces it).
- *   - ROLE_ROWS_ARE_SOFT_REVOKED: a role row is never deleted; `revoked_at` ends it. One live row per (principal, scope).
+ *   - ROLE_ROWS_ARE_SOFT_REVOKED: a role row is never deleted; `revoked_at` ends it. One live row per (principal, scope, account).
  *   - ONE_GRANT_ROW (task.5465): node and account grants are one table, `agent_roles`; `resource` and `account_id` say which.
  *   - TOKEN_HASH_ONLY / STATE_IS_DERIVED: `agent_credentials` stores sha256 of the key and timestamps only; state is derived by the SQL function `agent_credential_state`, never stored.
  *   - SERVICE_ROLE_ONLY_WRITES: `agent_credentials` has ENABLE + FORCE RLS and no policy. `agent_roles` has ENABLE + FORCE RLS and ONE narrow select policy; no write policy.
@@ -123,14 +123,9 @@ export function defineAgentAuthoritySchema(refs: AgentAuthorityRefs) {
       linkConsumedAt: timestamp("link_consumed_at", { withTimezone: true }),
     },
     (table) => [
-      // RELEASE A of two (task.0181 / task.5484): the old (principal, scope) index stays for a pod on the previous release's ON CONFLICT target and for
-      // rollback; the account-aware index is added beside it. Every writer in this package now says a bare `ON CONFLICT DO NOTHING`, which arbitrates BOTH
-      // indexes: until release B a second account for one (principal, scope) is still refused by the old index (the v0 limit, answered `false`, never an
-      // error), and when B drops the old index no writer names a missing one. After B one principal may hold the same scope on several accounts (an org
-      // spender on two orgs). A node row and a pending account row have no account (the '' key).
-      uniqueIndex("agent_roles_live_unique")
-        .on(table.principalUserId, table.scope)
-        .where(sql`${table.revokedAt} IS NULL`),
+      // RELEASE B of two (task.0181 / task.5484): the old (principal, scope) index is gone. One live row per (principal, scope, account): one principal may hold the same
+      // scope on several accounts (an org spender on two orgs). A node row and a pending account row have no account (the '' key). Every writer says a bare
+      // `ON CONFLICT DO NOTHING`, so none names an index.
       uniqueIndex("agent_roles_live_account_unique")
         .on(table.principalUserId, table.scope, sql`coalesce(${table.accountId}, '')`)
         .where(sql`${table.revokedAt} IS NULL`),

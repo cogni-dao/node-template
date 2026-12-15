@@ -21,6 +21,51 @@ const refusesDates = (seen: unknown[][]): SqlTag =>
     return Promise.resolve([]);
   }) as unknown as SqlTag;
 
+describe("approving an ask onto an account where the AI already holds the scope", () => {
+  const failing = (error: unknown): SqlTag => (() => Promise.reject(error)) as unknown as SqlTag;
+  const duplicate = Object.assign(new Error("duplicate key"), { code: "23505", constraint_name: "agent_roles_live_account_unique" });
+
+  it("answers false (nothing to approve), never a 503, for the live-row unique violation, on the person's own account and an org's", async () => {
+    const store = createPostgresAgentGrantsStore(failing(duplicate));
+    await expect(store.approveAccountByLink({ linkHash: "h", approvedBy: "u" })).resolves.toBe(false);
+    await expect(store.approveAccountByLinkOnOrg?.({ linkHash: "h", approvedBy: "u", accountId: "a" })).resolves.toBe(false);
+  });
+
+  it("still throws every other error, so an outage stays a 503", async () => {
+    const store = createPostgresAgentGrantsStore(failing(Object.assign(new Error("down"), { code: "CONNECTION_CLOSED" })));
+    await expect(store.approveAccountByLink({ linkHash: "h", approvedBy: "u" })).rejects.toThrow("down");
+    const other = createPostgresAgentGrantsStore(failing(Object.assign(new Error("dup"), { code: "23505", constraint_name: "some_other_unique" })));
+    await expect(other.approveAccountByLink({ linkHash: "h", approvedBy: "u" })).rejects.toThrow("dup");
+  });
+
+  it("guards sequential duplicates with NOT EXISTS in SQL and isolates races via savepoint when available", async () => {
+    const queries: string[] = [];
+    const base = ((strings: TemplateStringsArray) => {
+      queries.push(strings.join("?"));
+      return Promise.resolve([]);
+    }) as unknown as SqlTag & { savepoint: <T>(fn: (tx: SqlTag) => Promise<T>) => Promise<T> };
+    let usedSavepoint = 0;
+    base.savepoint = async (fn) => {
+      usedSavepoint += 1;
+      return fn((() => Promise.reject(duplicate)) as unknown as SqlTag);
+    };
+    const store = createPostgresAgentGrantsStore(base);
+    await expect(store.approveAccountByLink({ linkHash: "h", approvedBy: "u" })).resolves.toBe(false);
+    await expect(store.approveAccountByLinkOnOrg?.({ linkHash: "h", approvedBy: "u", accountId: "a" })).resolves.toBe(false);
+    expect(usedSavepoint).toBe(2);
+
+    const recorder = ((strings: TemplateStringsArray) => {
+      queries.push(strings.join("?"));
+      return Promise.resolve([]);
+    }) as unknown as SqlTag;
+    const recStore = createPostgresAgentGrantsStore(recorder);
+    await recStore.approveAccountByLink({ linkHash: "h", approvedBy: "u" });
+    await recStore.approveAccountByLinkOnOrg?.({ linkHash: "h", approvedBy: "u", accountId: "a" });
+    expect(queries).toHaveLength(2);
+    for (const q of queries) expect(q).toContain("NOT EXISTS");
+  });
+});
+
 describe("the Postgres store passes no JS Date as a parameter", () => {
   it("an ask (new row, and a re-ask) sends the link end as an ISO string", async () => {
     const seen: unknown[][] = [];
@@ -68,22 +113,5 @@ describe("the Postgres store passes no JS Date as a parameter", () => {
     await store.approve({ id: "b", approvedBy: "o" });
     await store.close({ id: "b", closedBy: "o" });
     expect(seen.flat().some((v) => v instanceof Date)).toBe(false);
-  });
-});
-
-describe("Release A approveAccountByLink 23505 handling", () => {
-  it("returns false when 23505 hits either agent_roles_live_unique or agent_roles_live_account_unique", async () => {
-    for (const constraint of ["agent_roles_live_unique", "agent_roles_live_account_unique"]) {
-      const store = createPostgresAgentGrantsStore((() =>
-        Promise.reject(Object.assign(new Error("duplicate"), { code: "23505", constraint_name: constraint }))) as unknown as SqlTag);
-      await expect(store.approveAccountByLink({ linkHash: "h", approvedBy: "a" })).resolves.toBe(false);
-      await expect(store.approveAccountByLinkOnOrg?.({ linkHash: "h", approvedBy: "a", accountId: "acct" })).resolves.toBe(false);
-    }
-  });
-
-  it("rethrows unrelated Postgres errors", async () => {
-    const store = createPostgresAgentGrantsStore((() =>
-      Promise.reject(Object.assign(new Error("boom"), { code: "23505", constraint_name: "other_constraint" }))) as unknown as SqlTag);
-    await expect(store.approveAccountByLink({ linkHash: "h", approvedBy: "a" })).rejects.toThrow("boom");
   });
 });
