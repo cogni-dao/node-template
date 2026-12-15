@@ -21,7 +21,7 @@ pnpm install --offline --frozen-lockfile || pnpm install --frozen-lockfile
 # First time on a machine (only when .env.local and LOCAL_DATA_DIR/pg do not exist):
 # pnpm dev:init --openrouter-key "$OPENROUTER_API_KEY"
 pnpm dev:preflight                 # validate env fail-closed (starts nothing)
-pnpm dev:stack                     # build packages, start native services, migrate, run app + LangGraph dev
+pnpm dev:stack                     # build missing packages, start native services, migrate, run app + LangGraph dev
 
 # In a second terminal: mint a local identity, then verify the whole stack.
 mkdir -p .context
@@ -36,7 +36,7 @@ pnpm dev:verify --identity .context/local-dev-identity.json   # → { "ok": true
 # node --env-file=.env.cogni node_modules/.bin/cogni-local-dev siwe-login "$BASE" --slug local-owner --pk-env NODE_LOCAL_OWNER_PK
 ```
 
-`dev:stack` installs missing workspace deps, builds workspace packages first, verifies or
+`dev:stack` installs missing workspace deps, builds missing workspace packages once on a cold checkout (skipping rebuilds once `dist/` exists; pass `--build` to force), verifies or
 starts native Postgres (refusing occupied foreign ports), launches Redis, Temporal,
 `uvx litellm[proxy]`, and the compiled shared scheduler worker, applies this node's
 migrations (skipping Doltgres when `DOLTGRES_URL` is unset), and runs LangGraph dev +
@@ -57,9 +57,12 @@ It never copies work items or pushes a remote. A public DoltHub mirror can be st
 verify its contents before using it as recovery data.
 
 The standalone launcher uses the billed in-process graph runtime for real node tools;
-Studio runs separately for isolated graph experiments. Rebuild packages after changing
-graph source used by the app. Browser UI compilation is included in `dev:verify`;
-verify wallet sign-in and an actual chat separately before calling development complete.
+Studio runs separately for isolated graph experiments. `next dev` hot-reloads `app/`
+edits (and `transpilePackages`) directly, while `langgraphjs dev` hot-reloads
+`packages/langgraph-graphs/src` for Studio; editing `packages/*` or `graphs/` source used by
+the in-process app still requires rebuilding (`pnpm packages:build` or `dev:stack --build`).
+Browser UI compilation is included in `dev:verify`; verify wallet sign-in and an actual chat
+separately before calling development complete.
 
 ## Continue with your AI agent
 
