@@ -11,9 +11,9 @@
  *   - NO_DATE_PARAMETERS: a timestamp is written with `now()`, SQL interval arithmetic or an ISO string, never a JS Date. The node's client is drizzle's postgres.js
  *     client, which replaces the timestamp serializers; timestamps read back as strings too (`iso()` accepts both).
  *   - RESOURCE_SPLIT (R1): every node-plane statement names `resource = 'node'`; every account statement names `resource = 'account'`.
- *     The expand-phase live index stays (principal, scope), so one open row exists per AI and scope.
+ *     The live index is `(principal, scope, coalesce(account_id, ''))`, so one live row exists per (AI, scope, account).
  *   - ACCOUNT_LIVE (R1, R14, durable): an account row is live when approved, unrevoked and (`expires_at` is null, i.e. until Off, or in the future); expired is read, and an expired live
- *     row is closed (`revoked_at = now()`) before an ask or a direct On on the same (AI, scope), so the old index frees.
+ *     row is closed (`revoked_at = now()`) before an ask or a direct On on the same `(AI, scope)` pending/expired slot.
  *   - The decision statements carry the owner join themselves (`billing_accounts.owner_user_id = approver`), so a caller cannot widen them.
  *   - ORG_DECISION_SQL (story.0038 phase 2): an org's owners are read from its owner source at decision time, so the `...OnOrg` statements cannot join them; `canApprove` with `owners` is the
  *     gate and each statement pins the write to one account whose owner user is an `org` principal. The human-owned statements above are unchanged.
@@ -256,7 +256,7 @@ export function createPostgresAgentGrantsStore(sql: SqlTag): AgentGrantsStore {
       await closeExpired(principalUserId, scope);
       const open = await sql`
         SELECT id, approved_by FROM agent_roles
-        WHERE principal_user_id = ${principalUserId} AND scope = ${scope} AND revoked_at IS NULL LIMIT 1`;
+        WHERE principal_user_id = ${principalUserId} AND scope = ${scope} AND account_id IS NULL AND revoked_at IS NULL LIMIT 1`;
       if (open[0]) {
         if (open[0].approved_by) return "granted";
         // A re-ask rotates the link: the agent always gets a working link, and the old one stops working.
@@ -289,7 +289,7 @@ export function createPostgresAgentGrantsStore(sql: SqlTag): AgentGrantsStore {
       if (rotated.length > 0) return "pending";
       const live = await sql`
         SELECT 1 AS ok FROM agent_roles
-        WHERE principal_user_id = ${principalUserId} AND scope = ${scope} AND approved_by IS NOT NULL AND revoked_at IS NULL LIMIT 1`;
+        WHERE principal_user_id = ${principalUserId} AND scope = ${scope} AND account_id IS NULL AND approved_by IS NOT NULL AND revoked_at IS NULL LIMIT 1`;
       if (live.length > 0) return "granted";
       throw new Error("ask_raced");
     },
@@ -461,8 +461,8 @@ export function createPostgresAgentGrantsStore(sql: SqlTag): AgentGrantsStore {
         WHERE r.id = ${rowId} AND r.resource = 'account' AND r.approved_by IS NOT NULL AND r.revoked_at IS NULL
           AND r.account_id = ${accountId} AND b.id = r.account_id
           AND EXISTS (SELECT 1 FROM agent_principals p WHERE p.user_id = b.owner_user_id AND p.kind = 'org')
-        RETURNING r.id`.then((result) => result, liveRowAlreadyExists);
-      return rows !== null && rows.length > 0;
+        RETURNING r.id`;
+      return rows.length > 0;
     },
   };
 }

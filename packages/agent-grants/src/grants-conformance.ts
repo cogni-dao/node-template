@@ -254,6 +254,18 @@ export function runGrantConformance(h: GrantConformanceHarness): void {
       expect(await store.hasLiveAccountGrant(ids["node-ai"] as string, SCOPE, accounts.bob as string)).toBe(true);
     });
 
+    it("an outside agent asks and receives approval across two accounts independently, and a duplicate ask on the same account returns approved: false", async () => {
+      const { store, ids, accounts } = await h.setup(spec);
+      const t1 = await asker(store, ids.agent as string);
+      expect(await approveAccountAsk(store, { me: person(ids.alice as string), token: t1 })).toEqual({ approved: true });
+      const t2 = await asker(store, ids.agent as string);
+      expect(await approveAccountAsk(store, { me: person(ids.bob as string), token: t2 })).toEqual({ approved: true });
+      const t3 = await asker(store, ids.agent as string);
+      expect(await approveAccountAsk(store, { me: person(ids.alice as string), token: t3 })).toEqual({ approved: false });
+      expect(await store.hasLiveAccountGrant(ids.agent as string, SCOPE, accounts.alice as string)).toBe(true);
+      expect(await store.hasLiveAccountGrant(ids.agent as string, SCOPE, accounts.bob as string)).toBe(true);
+    });
+
     it("an account row is invisible to the node plane, and a node row to the account plane", async () => {
       const { store, ids, accounts } = await h.setup(spec);
       await grantInternalOnAccount(store, { me: person(ids.alice as string), principalUserId: ids["node-ai"] as string, scope: SCOPE, declaredScopes, scopeKinds });

@@ -1,0 +1,46 @@
+{
+	"name": "@cogni-dao/local-dev",
+	"version": "0.1.0",
+	"description": "Shared native local development CLI and helpers for Cogni nodes: stack, check, migrate, verify, siwe-login, restore-hub, capture-auth, and init.",
+	"license": "LicenseRef-PolyForm-Shield-1.0.0",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/Cogni-DAO/node-template.git",
+		"directory": "packages/local-dev"
+	},
+	"type": "module",
+	"sideEffects": false,
+	"bin": {
+		"cogni-local-dev": "./bin/cogni-local-dev.mjs"
+	},
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js",
+			"default": "./dist/index.js"
+		}
+	},
+	"types": "./dist/index.d.ts",
+	"files": [
+		"dist",
+		"bin",
+		"LICENSE"
+	],
+	"scripts": {
+		"build": "tsup",
+		"typecheck": "tsc --noEmit",
+		"test": "vitest run --config vitest.config.ts"
+	},
+	"dependencies": {
+		"esbuild": "^0.25.12",
+		"postgres": "^3.4.5",
+		"yaml": "^2.8.3"
+	},
+	"devDependencies": {
+		"@cogni-dao/doltgres-admission": "workspace:*",
+		"@types/node": "^22",
+		"tsup": "^8.5.1",
+		"typescript": "^5",
+		"vitest": "^4.0.9"
+	}
+}
