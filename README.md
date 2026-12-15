@@ -57,11 +57,12 @@ It never copies work items or pushes a remote. A public DoltHub mirror can be st
 verify its contents before using it as recovery data.
 
 The standalone launcher uses the billed in-process graph runtime for real node tools;
-Studio runs separately for isolated graph experiments. `next dev` and `langgraphjs dev`
-hot-reload `app/` and `graphs/` edits directly; pass `--build` to `dev:stack` (or run
-`pnpm packages:build`) only after editing shared `packages/*` source. Browser UI compilation
-is included in `dev:verify`; verify wallet sign-in and an actual chat separately before
-calling development complete.
+Studio runs separately for isolated graph experiments. `next dev` hot-reloads `app/`
+edits (and `transpilePackages`) directly, while `langgraphjs dev` hot-reloads
+`packages/langgraph-graphs/src` for Studio; editing `packages/*` or `graphs/` source used by
+the in-process app still requires rebuilding (`pnpm packages:build` or `dev:stack --build`).
+Browser UI compilation is included in `dev:verify`; verify wallet sign-in and an actual chat
+separately before calling development complete.
 
 ## Continue with your AI agent
 
