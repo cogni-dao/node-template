@@ -143,12 +143,12 @@ jobs:
           node-version: 22
 
       - name: Install
-        run: pnpm --filter @cogni/repo-spec... install --frozen-lockfile --ignore-scripts --config.dedupe-peer-dependents=false
+        run: pnpm --filter @cogni-dao/repo-spec... install --frozen-lockfile --ignore-scripts --config.dedupe-peer-dependents=false
 
       # Detection imports repo-spec/dist, not the app or its test suites.
       # Required static/unit/component checks run independently in ci.yaml.
       - name: Build repo-spec contract
-        run: pnpm --filter @cogni/repo-spec build
+        run: pnpm --filter @cogni-dao/repo-spec build
 
       - name: Detect node image targets
         id: detect
@@ -285,10 +285,10 @@ jobs:
           node-version: 22
 
       - name: Install
-        run: pnpm --filter @cogni/repo-spec... install --frozen-lockfile --ignore-scripts --config.dedupe-peer-dependents=false
+        run: pnpm --filter @cogni-dao/repo-spec... install --frozen-lockfile --ignore-scripts --config.dedupe-peer-dependents=false
 
       - name: Build repo-spec contract
-        run: pnpm --filter @cogni/repo-spec build
+        run: pnpm --filter @cogni-dao/repo-spec build
 
       - name: Set up ORAS
         if: needs.resolve.outputs.should_push == 'true'

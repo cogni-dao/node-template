@@ -57,7 +57,7 @@ const edit = (file, from, to) => ({ read, write }) => {
 const actionEdit = (from, to) => Object.assign(edit(ACTION, from, to), { needsAction: true });
 
 const contractInstall =
-  "pnpm --filter @cogni/repo-spec... install --frozen-lockfile --ignore-scripts --config.dedupe-peer-dependents=false";
+  "pnpm --filter @cogni-dao/repo-spec... install --frozen-lockfile --ignore-scripts --config.dedupe-peer-dependents=false";
 const mainCacheExport =
   "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('type=gha,mode=max,scope=node-template-{0}', matrix.target.artifact) || '' }}";
 const editPrBuildJob = (job, from, to) => ({ read, write }) => {
@@ -127,7 +127,7 @@ const CASES = [
     name: "detection must build the contract its target reader imports",
     mutate: edit(
       ".github/workflows/pr-build.yml",
-      "      - name: Build repo-spec contract\n        run: pnpm --filter @cogni/repo-spec build",
+      "      - name: Build repo-spec contract\n        run: pnpm --filter @cogni-dao/repo-spec build",
       "      - name: Build repo-spec contract\n        run: pnpm check"
     ),
     expectExit: 1,

@@ -16,10 +16,12 @@ import { defineConfig } from "tsup";
 export const tsupConfig = defineConfig({
   entry: ["src/index.ts", "src/testing.ts"],
   format: ["esm"],
+  splitting: false,
   dts: false,
-  clean: false,
+  clean: true,
   sourcemap: true,
   platform: "neutral",
+  external: ["yaml", "zod"],
 });
 
 export default tsupConfig;

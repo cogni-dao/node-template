@@ -1,9 +1,10 @@
-# repo-spec · AGENTS.md
+# @cogni-dao/repo-spec · AGENTS.md
 
 > Scope: this directory only. Keep ≤150 lines. Do not restate root policies.
 
 ## Metadata
 
+- **Package:** `@cogni-dao/repo-spec` (aliased as `@cogni/repo-spec` in workspace consumers)
 - **Owners:** @Cogni-DAO
 - **Status:** stable
 
@@ -46,7 +47,8 @@ Pure parsing and typed extraction for `.cogni/repo-spec.yaml` — the governance
   - `extractLedgerApprovers(spec)` — Lowercased EVM approver addresses
   - `extractKnowledgeConfig(spec)` — Node-local knowledge DB + Cogni-owned DoltHub mirror declaration
   - `extractNodeId(spec)` — Node identity UUID
-  - `extractNodeServices(spec)` — Provider-neutral app service graph with legacy one-app default
+  - `extractNodeServices(spec)` — Provider-neutral app service graph (forwards optional `envs` on private services) with legacy one-app default
+  - `extractNodeDeploymentEnvs(spec)` — Declared `deployment.envs` array (`candidate-a | preview | production`), or `undefined` when omitted
   - `extractNodeArtifactBuilds(spec)` — Unique declared artifact build instructions for CI
   - `buildNodeArtifactBundle(...)` / `resolveNodeArtifactBundle(...)` — Atomic immutable source-SHA service bundle
   - `extractNodes(spec)` — Node registry entries (operator-only, returns `[]` for non-operator specs)
@@ -55,9 +57,9 @@ Pure parsing and typed extraction for `.cogni/repo-spec.yaml` — the governance
   - `resolveRulePath(owningNode)` — Single source of truth for "where do this domain's `.cogni/rules/` live." Returns `<owningNode.path>/.cogni/rules` for every `single`-kind result — operator and sovereign nodes alike, no special case. Throws on `conflict`/`miss`. Routing code (e.g. `fetchPrContextActivity`) calls this rather than building paths inline.
   - `extractScopeId(spec)` — Scope identity UUID (throws if missing)
   - `extractChainId(spec)` — Numeric chain ID from governance section
-  - Zod schemas: `repoSpecSchema`, `nodeRegistryEntrySchema`, `creditsTopupSpecSchema`, `governanceScheduleSchema`, etc.
-  - Types: `RepoSpec`, `NodeDeploymentSpec`, `NodeArtifactBundle`, `NodeRegistryEntry`, `InboundPaymentConfig`, `GovernanceConfig`, `GovernanceSchedule`, `LedgerConfig`, `LedgerPoolConfig`
-- **Subpath `@cogni/repo-spec/testing`** — test-only fixtures; never imported from production code:
+  - Zod schemas: `repoSpecSchema`, `deploymentEnvNameSchema`, `nodeDeploymentSchema`, `nodeRegistryEntrySchema`, `creditsTopupSpecSchema`, `governanceScheduleSchema`, etc.
+  - Types: `RepoSpec`, `DeploymentEnvName`, `NodeDeploymentSpec`, `NodeArtifactBundle`, `NodeRegistryEntry`, `InboundPaymentConfig`, `GovernanceConfig`, `GovernanceSchedule`, `LedgerConfig`, `LedgerPoolConfig`
+- **Subpath `@cogni-dao/repo-spec/testing`** (aliased as `@cogni/repo-spec/testing`) — test-only fixtures; never imported from production code:
   - `TEST_NODE_IDS`, `TEST_NODE_ENTRIES`, `TEST_SCOPE_ID`, `TEST_CHAIN_ID`, `TEST_RECEIVING_ADDRESS`, `TEST_APPROVER_ADDRESS`
   - `buildTestRepoSpec(overrides?)` — parsed `RepoSpec` from minimal-valid input + overrides
   - `buildTestRepoSpecYaml(opts?)` — YAML string variant for tests that round-trip through `parseRepoSpec`
@@ -77,8 +79,9 @@ Pure parsing and typed extraction for `.cogni/repo-spec.yaml` — the governance
 ## Usage
 
 ```bash
-pnpm --filter @cogni/repo-spec typecheck
-pnpm --filter @cogni/repo-spec build
+pnpm --filter @cogni-dao/repo-spec typecheck
+pnpm --filter @cogni-dao/repo-spec build
+pnpm --filter @cogni-dao/repo-spec test
 ```
 
 ## Standards

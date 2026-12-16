@@ -12,6 +12,7 @@
  */
 
 import type {
+  DeploymentEnvName,
   GateConfig,
   KnowledgeSpec,
   NodeDeploymentSpec,
@@ -117,6 +118,7 @@ export interface NodeServiceConfig {
   readonly args?: readonly string[];
   readonly port: number;
   readonly visibility: "public" | "private";
+  readonly envs?: readonly DeploymentEnvName[];
   readonly runtimeProfile?: "cogni-node-app-v1";
   readonly bindings: Readonly<Record<string, string>>;
   readonly secretRefs: readonly { readonly key: string }[];
@@ -183,6 +185,7 @@ export function extractNodeServices(
     ...(service.args ? { args: service.args } : {}),
     port: service.port,
     visibility: service.visibility,
+    ...(service.envs ? { envs: service.envs } : {}),
     ...(service.runtime_profile
       ? { runtimeProfile: service.runtime_profile }
       : {}),
@@ -196,6 +199,16 @@ export function extractNodeServices(
       storageMi: service.resources.storage_mi,
     },
   }));
+}
+
+/**
+ * Extract declared deployment environments from `deployment.envs`.
+ * Returns `undefined` when omitted so callers preserve operator catalog fallback.
+ */
+export function extractNodeDeploymentEnvs(
+  spec: Pick<RepoSpec, "deployment">
+): readonly DeploymentEnvName[] | undefined {
+  return spec.deployment?.envs;
 }
 
 /** One-line node mission from `intent.mission`, or null when undeclared. */

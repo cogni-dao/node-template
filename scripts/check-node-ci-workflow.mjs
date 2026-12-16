@@ -8,7 +8,7 @@ const PR_LINT_WORKFLOW_PATH = ".github/workflows/pr-lint.yaml";
 const PUBLISH_WORKFLOW_PATH = ".github/workflows/publish-packages.yml";
 const REPO_POLICY_PATH = ".cogni/repo-policy.json";
 const CONTRACT_INSTALL_COMMAND =
-  "pnpm --filter @cogni/repo-spec... install --frozen-lockfile --ignore-scripts --config.dedupe-peer-dependents=false";
+  "pnpm --filter @cogni-dao/repo-spec... install --frozen-lockfile --ignore-scripts --config.dedupe-peer-dependents=false";
 const MAIN_CACHE_EXPORT =
   "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('type=gha,mode=max,scope=node-template-{0}', matrix.target.artifact) || '' }}";
 
@@ -591,7 +591,7 @@ if (IS_TEMPLATE) {
   expectEqual(
     PR_BUILD_WORKFLOW_PATH,
     detectBuildStep?.run,
-    "pnpm --filter @cogni/repo-spec build",
+    "pnpm --filter @cogni-dao/repo-spec build",
     "detect dependency build"
   );
   // The image path consumes a build contract; ci.yaml owns verification. Catch

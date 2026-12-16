@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
-import { extractNodeServices, parseRepoSpec } from "@cogni/repo-spec";
+import {
+  deploymentEnvNameSchema,
+  extractNodeDeploymentEnvs,
+  extractNodeServices,
+  parseRepoSpec,
+} from "@cogni/repo-spec";
 import { buildTestRepoSpec } from "@cogni/repo-spec/testing";
 import { describe, expect, it } from "vitest";
 
@@ -245,5 +250,129 @@ describe("node deployment repo-spec", () => {
         },
       })
     ).not.toThrow();
+  });
+
+  it("returns undefined from extractNodeDeploymentEnvs when omitted", () => {
+    expect(extractNodeDeploymentEnvs(buildTestRepoSpec())).toBeUndefined();
+    expect(
+      extractNodeDeploymentEnvs(
+        buildTestRepoSpec({ deployment: { services: [APP] } })
+      )
+    ).toBeUndefined();
+  });
+
+  it.each([
+    [["candidate-a"]],
+    [["candidate-a", "production"]],
+    [["candidate-a", "preview", "production"]],
+  ])("parses and extracts deployment.envs %j via object and YAML", (envs) => {
+    expect(deploymentEnvNameSchema.parse(envs[0])).toBe(envs[0]);
+
+    const fromObject = buildTestRepoSpec({
+      deployment: { envs, services: [APP] },
+    });
+    expect(extractNodeDeploymentEnvs(fromObject)).toEqual(envs);
+
+    const fromYaml = parseRepoSpec(`node_id: "00000000-0000-4000-8000-000000000001"
+governance: {}
+deployment:
+  envs: [${envs.join(", ")}]
+  services:
+    - name: app
+      artifact: { name: app }
+      port: 3200
+      visibility: public
+      resources: { cpu_units: 1, memory_mi: 2048, storage_mi: 4096 }
+`);
+    expect(extractNodeDeploymentEnvs(fromYaml)).toEqual(envs);
+  });
+
+  it.each([
+    {
+      name: "empty deployment.envs",
+      deployment: { envs: [], services: [APP] },
+      message: /at least one environment/,
+    },
+    {
+      name: "unknown deployment.envs (staging)",
+      deployment: { envs: ["staging"], services: [APP] },
+      message: /Invalid repo-spec structure/,
+    },
+    {
+      name: "unknown deployment.envs (prod)",
+      deployment: { envs: ["prod"], services: [APP] },
+      message: /Invalid repo-spec structure/,
+    },
+    {
+      name: "duplicate deployment.envs",
+      deployment: { envs: ["candidate-a", "candidate-a"], services: [APP] },
+      message: /Duplicate deployment environment names/,
+    },
+    {
+      name: "unknown field under deployment",
+      deployment: { envs: ["candidate-a"], extra: 1, services: [APP] },
+      message: /Invalid repo-spec structure/,
+    },
+    {
+      name: "public service declaring envs",
+      deployment: { services: [{ ...APP, envs: ["candidate-a"] }] },
+      message: /cannot declare `envs`/,
+    },
+    {
+      name: "empty private service envs",
+      deployment: {
+        services: [
+          APP,
+          { ...APP, name: "worker", visibility: "private", envs: [] },
+        ],
+      },
+      message: /at least one environment/,
+    },
+    {
+      name: "duplicate private service envs",
+      deployment: {
+        services: [
+          APP,
+          {
+            ...APP,
+            name: "worker",
+            visibility: "private",
+            envs: ["candidate-a", "candidate-a"],
+          },
+        ],
+      },
+      message: /Duplicate deployment environment names/,
+    },
+  ])("rejects $name", ({ deployment, message }) => {
+    expect(() =>
+      parseRepoSpec({
+        node_id: "00000000-0000-4000-8000-000000000001",
+        governance: {},
+        deployment,
+      })
+    ).toThrow(message);
+  });
+
+  it("forwards private services[].envs in extractNodeServices (poly pattern)", () => {
+    const services = extractNodeServices(
+      buildTestRepoSpec({
+        deployment: {
+          envs: ["candidate-a", "preview", "production"],
+          services: [
+            APP,
+            {
+              ...APP,
+              name: "paper-trader",
+              artifact: { name: "paper-trader" },
+              port: 9100,
+              visibility: "private",
+              envs: ["candidate-a", "preview"],
+            },
+          ],
+        },
+      })
+    );
+    expect(services[0]).not.toHaveProperty("envs");
+    expect(services[1]?.envs).toEqual(["candidate-a", "preview"]);
   });
 });

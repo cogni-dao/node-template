@@ -1,7 +1,13 @@
 {
-  "name": "@cogni/repo-spec",
-  "private": true,
-  "version": "0.0.0",
+  "name": "@cogni-dao/repo-spec",
+  "version": "0.1.0",
+  "description": "Pure schema validation, parsing, and typed accessors for Cogni node .cogni/repo-spec.yaml declarations.",
+  "license": "LicenseRef-PolyForm-Shield-1.0.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Cogni-DAO/node-template.git",
+    "directory": "packages/repo-spec"
+  },
   "type": "module",
   "sideEffects": false,
   "exports": {
@@ -18,19 +24,23 @@
   },
   "types": "./dist/index.d.ts",
   "files": [
-    "dist"
+    "dist",
+    "LICENSE"
   ],
   "scripts": {
-    "build": "tsup",
-    "postbuild": "node -e \"const fs=require('fs'); if(!fs.existsSync('dist/index.js')){console.error('ERROR: dist/index.js missing'); process.exit(1)}\"",
-    "typecheck": "tsc --noEmit"
+    "build": "tsup && tsc -b --force",
+    "postbuild": "node -e \"const fs=require('fs'); for (const file of ['dist/index.js', 'dist/testing.js']) { if (!fs.existsSync(file)) { console.error('ERROR: ' + file + ' missing'); process.exit(1); } }\"",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --config vitest.config.ts"
   },
   "dependencies": {
     "yaml": "^2.8.3",
     "zod": "^3.24.0"
   },
   "devDependencies": {
+    "@types/node": "^22",
     "tsup": "^8.5.1",
-    "typescript": "^5"
+    "typescript": "^5",
+    "vitest": "^4.0.9"
   }
 }
