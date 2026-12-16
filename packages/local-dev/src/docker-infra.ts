@@ -336,7 +336,7 @@ export function buildDockerComposeArtifacts(
 			image: LITELLM_IMAGE,
 			init: true,
 			restart: "no",
-			mem_limit: "512m",
+			mem_limit: "768m",
 			labels,
 			ports: [`127.0.0.1:${gatewayPort}:4000`],
 			extra_hosts: ["host.docker.internal:host-gateway"],

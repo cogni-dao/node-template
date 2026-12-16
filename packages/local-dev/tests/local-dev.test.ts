@@ -1049,7 +1049,7 @@ setInterval(() => {}, 60000);
 			GOMAXPROCS: "2",
 			GOMEMLIMIT: "256MiB",
 		});
-		expect(parsed.services.litellm.mem_limit).toBe("512m");
+		expect(parsed.services.litellm.mem_limit).toBe("768m");
 		expect(parsed.services.doltgres.shm_size).toBe("256mb");
 		expect(parsed.services.doltgres.mem_limit).toBe("1g");
 		expect(artifacts.env.OPENROUTER_API_KEY).toBe("sk-or-test-key");

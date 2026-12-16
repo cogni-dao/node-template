@@ -259,11 +259,6 @@ export async function verifyLocalStack(
 			if (!result.version) throw new Error("Missing version");
 			return { version: result.version, buildSha: result.buildSha ?? null };
 		}),
-		check("deep readiness", async () => {
-			const result = await request<{ status?: string }>(app, "/readyz?deep=1");
-			if (result.status !== "healthy") throw new Error("Unhealthy");
-			return { status: result.status };
-		}),
 		check("worker readiness", async () => {
 			const result = await request<string>(worker, "/readyz");
 			if (result !== "ok") throw new Error("Unhealthy worker");
@@ -428,6 +423,13 @@ export async function verifyLocalStack(
 			};
 		}),
 	]);
+
+	// Run /readyz?deep=1 after concurrent route compilations finish so Turbopack does not starve its 3s probe budget.
+	await check("deep readiness", async () => {
+		const result = await request<{ status?: string }>(app, "/readyz?deep=1");
+		if (result.status !== "healthy") throw new Error("Unhealthy");
+		return { status: result.status };
+	});
 
 	return {
 		ok: checks.every((item) => item.ok),
