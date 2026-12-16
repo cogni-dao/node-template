@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2025 Cogni-DAO
 
 /**
- * Module: `@cogni/repo-spec`
+ * Module: `@cogni-dao/repo-spec`
  * Purpose: Pure parsing and typed extraction for .cogni/repo-spec.yaml — governance-managed node configuration.
  * Scope: Zod schemas, parseRepoSpec() function, typed accessor functions. Does not perform I/O, caching, or side effects.
  * Invariants: REPO_SPEC_AUTHORITY — single canonical parser for Node and Operator code. NO_CROSS_IMPORTS — no src/ or services/ imports.
@@ -26,6 +26,7 @@ export {
   extractLedgerConfig,
   extractNodeBrandColor,
   extractNodeBrandIcon,
+  extractNodeDeploymentEnvs,
   extractNodeHook,
   extractNodeId,
   extractNodeMission,
@@ -85,6 +86,8 @@ export {
   aiRuleGateSchema,
   type CreditsTopupSpec,
   creditsTopupSpecSchema,
+  type DeploymentEnvName,
+  deploymentEnvNameSchema,
   type GateConfig,
   type GovernanceScheduleSpec,
   type GovernanceSpec,

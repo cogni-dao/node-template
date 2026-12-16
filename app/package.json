@@ -50,7 +50,7 @@
     "@cogni/node-ui-kit": "workspace:*",
     "@cogni/ui-theme": "workspace:@cogni-dao/ui-theme@*",
     "@cogni/operator-wallet": "workspace:*",
-    "@cogni/repo-spec": "workspace:*",
+    "@cogni/repo-spec": "workspace:@cogni-dao/repo-spec@*",
     "@cogni/sandbox": "workspace:@cogni-dao/sandbox@*",
     "@cogni/scheduler-core": "workspace:*",
     "@cogni/substrate-health": "workspace:@cogni-dao/substrate-health@*",

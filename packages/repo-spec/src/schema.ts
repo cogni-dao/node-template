@@ -344,6 +344,22 @@ export type NodeServiceRuntimeProfileSpec = z.infer<
   typeof nodeServiceRuntimeProfileSchema
 >;
 
+/** Canonical Cogni deployment environments a node or private service may target. */
+export const deploymentEnvNameSchema = z.enum([
+  "candidate-a",
+  "preview",
+  "production",
+]);
+
+export type DeploymentEnvName = z.infer<typeof deploymentEnvNameSchema>;
+
+const deploymentEnvsSchema = z
+  .array(deploymentEnvNameSchema)
+  .min(1, "deployment envs must list at least one environment")
+  .refine((envs) => new Set(envs).size === envs.length, {
+    message: "Duplicate deployment environment names",
+  });
+
 /**
  * One app-tier service declared by a sovereign node.
  *
@@ -358,6 +374,8 @@ export const nodeServiceSpecSchema = z
     args: z.array(z.string().max(4096)).max(64).optional(),
     port: z.number().int().min(1).max(65535),
     visibility: z.enum(["public", "private"]),
+    /** Optional environment restriction for private services; absent deploys everywhere. */
+    envs: deploymentEnvsSchema.optional(),
     /** Explicit non-provider compatibility selector; absent stays generic. */
     runtime_profile: nodeServiceRuntimeProfileSchema.optional(),
     /** Git-owned environment variable → sibling service references. */
@@ -387,6 +405,8 @@ export type NodeServiceSpec = z.infer<typeof nodeServiceSpecSchema>;
 /** Exactly one service owns public ingress; siblings use service-name DNS. */
 export const nodeDeploymentSchema = z
   .object({
+    /** Optional target environments for this node; omitted defers to operator catalog. */
+    envs: deploymentEnvsSchema.optional(),
     services: z.array(nodeServiceSpecSchema).min(1).max(8),
   })
   .strict()
@@ -462,6 +482,14 @@ export const nodeDeploymentSchema = z
           path: ["services", index, "runtime_profile"],
           message:
             "cogni-node-app-v1 runtime_profile requires the public service",
+        });
+      }
+      if (service.visibility === "public" && service.envs !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["services", index, "envs"],
+          message:
+            "the public service must deploy to every environment and cannot declare `envs`",
         });
       }
     });

@@ -63,6 +63,7 @@ on:
       - "ui-theme-v*"
       - "node-migrator-v*"
       - "local-dev-v*"
+      - "repo-spec-v*"
   # Rehearsal only. Every publishing step below is gated on `push`, so a
   # dispatch packs the tarball and runs the artifact assertions against it
   # without creating a Release, attesting anything, or moving a version. A
@@ -119,7 +120,8 @@ env:
      {"name":"@cogni-dao/attribution","dir":"packages/attribution-ledger","tagPrefix":"attribution-v"},
      {"name":"@cogni-dao/ui-theme","dir":"packages/ui-theme","tagPrefix":"ui-theme-v"},
      {"name":"@cogni-dao/node-migrator","dir":"packages/node-migrator","tagPrefix":"node-migrator-v"},
-     {"name":"@cogni-dao/local-dev","dir":"packages/local-dev","tagPrefix":"local-dev-v"}]
+     {"name":"@cogni-dao/local-dev","dir":"packages/local-dev","tagPrefix":"local-dev-v"},
+     {"name":"@cogni-dao/repo-spec","dir":"packages/repo-spec","tagPrefix":"repo-spec-v"}]
 
 jobs:
   # Resolve WHICH packages this run acts on, before anything is built. A push
