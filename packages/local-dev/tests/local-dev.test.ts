@@ -365,7 +365,7 @@ describe("@cogni-dao/local-dev verify skip semantics", () => {
 					.end(JSON.stringify({ agents: [{ agentId: "langgraph:cogni" }] }));
 				return;
 			}
-			if (url.pathname === "/api/v1/knowledge") {
+			if (url.pathname.startsWith("/api/v1/knowledge")) {
 				res
 					.writeHead(knowledgeStatus, { "content-type": "application/json" })
 					.end(JSON.stringify({ error: "knowledge store not configured" }));
@@ -427,6 +427,66 @@ describe("@cogni-dao/local-dev verify skip semantics", () => {
 		);
 		expect(knowledgeFail?.ok).toBe(false);
 		expect(knowledgeFail?.reason).toBe("HTTP 503");
+	});
+
+	it("skips knowledge check on HTTP 403 when DOLTGRES_URL is unset, and fails when DOLTGRES_URL is set or explicit id is provided", async () => {
+		const base = await startMockServer(403);
+		const dir = makeTempDir();
+		writeValidEnv(dir, "beacon");
+
+		const skippedReport = await verifyLocalStack({
+			root: dir,
+			app: base,
+			worker: base,
+			langgraph: base,
+			gateway: base,
+			apiKey: "test-key",
+			litellmMasterKey: "sk-test",
+			doltgresConfigured: false,
+		});
+		expect(skippedReport.ok).toBe(true);
+		const knowledgeSkip = skippedReport.checks.find(
+			(c) => c.name === "authenticated knowledge body",
+		);
+		expect(knowledgeSkip?.ok).toBe(true);
+		expect(knowledgeSkip?.skipped).toBe(
+			"DOLTGRES_URL unset (read scope not granted to fresh local identity)",
+		);
+
+		const failedDoltgresReport = await verifyLocalStack({
+			root: dir,
+			app: base,
+			worker: base,
+			langgraph: base,
+			gateway: base,
+			apiKey: "test-key",
+			litellmMasterKey: "sk-test",
+			doltgresConfigured: true,
+		});
+		expect(failedDoltgresReport.ok).toBe(false);
+		expect(
+			failedDoltgresReport.checks.find(
+				(c) => c.name === "authenticated knowledge body",
+			)?.reason,
+		).toBe("HTTP 403");
+
+		const failedExplicitReport = await verifyLocalStack({
+			root: dir,
+			app: base,
+			worker: base,
+			langgraph: base,
+			gateway: base,
+			apiKey: "test-key",
+			litellmMasterKey: "sk-test",
+			doltgresConfigured: false,
+			knowledge: "sample-atom",
+		});
+		expect(failedExplicitReport.ok).toBe(false);
+		expect(
+			failedExplicitReport.checks.find(
+				(c) => c.name === "authenticated knowledge body",
+			)?.reason,
+		).toBe("HTTP 403");
 	});
 });
 

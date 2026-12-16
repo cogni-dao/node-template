@@ -61,11 +61,19 @@ jobs:
 
   component:
     runs-on: ubuntu-latest # GitHub-hosted runners provide Docker for testcontainers
+    env:
+      # Route Docker Hub image substitution through Google's mirror to avoid anonymous Hub 401/429 failures.
+      TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
         with:
           # The classifier diffs a PR against its base, so it needs the merge base history.
           fetch-depth: 0
+
+      - name: Preload Doltgres 0.57.3 from mirror
+        run: |
+          docker pull mirror.gcr.io/dolthub/doltgresql:0.57.3
+          docker tag mirror.gcr.io/dolthub/doltgresql:0.57.3 dolthub/doltgresql:0.57.3
 
       - uses: ./.github/actions/node-ci
         with:
