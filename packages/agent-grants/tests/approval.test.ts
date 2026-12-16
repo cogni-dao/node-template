@@ -41,23 +41,27 @@ describe("approval page by declared kind", () => {
 
 describe("canApprove: the one gate", () => {
   const s = memoryStore({ accounts: { alice: "acct-a", bob: "acct-b" } });
-  it("a node row needs an admin session, whoever you are", async () => {
+  const ROOT = { basis: "root" } as const;
+  const ROLE = { basis: "role" } as const;
+  it("a node row needs a root admin session, whoever you are (role basis or forged empty object is refused)", async () => {
     expect(await canApprove(s, { userId: "alice", admin: null }, { resource: "node", principalUserId: "agent" })).toBe(false);
-    expect(await canApprove(s, { userId: "alice", admin: {} }, { resource: "node", principalUserId: "agent" })).toBe(true);
+    expect(await canApprove(s, { userId: "alice", admin: ROLE }, { resource: "node", principalUserId: "agent" })).toBe(false);
+    expect(await canApprove(s, { userId: "alice", admin: {} as never }, { resource: "node", principalUserId: "agent" })).toBe(false);
+    expect(await canApprove(s, { userId: "alice", admin: ROOT }, { resource: "node", principalUserId: "agent" })).toBe(true);
   });
   it("an account row needs the owner of that account; an admin session adds nothing", async () => {
     const row = { resource: "account" as const, principalUserId: "agent", accountId: "acct-a" };
     expect(await canApprove(s, { userId: "alice", admin: null }, row)).toBe(true);
-    expect(await canApprove(s, { userId: "bob", admin: {} }, row)).toBe(false);
-    expect(await canApprove(s, { userId: "carol", admin: {} }, row)).toBe(false);
+    expect(await canApprove(s, { userId: "bob", admin: ROOT }, row)).toBe(false);
+    expect(await canApprove(s, { userId: "carol", admin: ROOT }, row)).toBe(false);
   });
   it("an account ask with no account yet needs an approver who owns an account", async () => {
     const row = { resource: "account" as const, principalUserId: "agent" };
     expect(await canApprove(s, { userId: "alice", admin: null }, row)).toBe(true);
-    expect(await canApprove(s, { userId: "carol", admin: {} }, row)).toBe(false);
+    expect(await canApprove(s, { userId: "carol", admin: ROOT }, row)).toBe(false);
   });
   it("never the asking principal, for any row", async () => {
-    expect(await canApprove(s, { userId: "alice", admin: {} }, { resource: "node", principalUserId: "alice" })).toBe(false);
+    expect(await canApprove(s, { userId: "alice", admin: ROOT }, { resource: "node", principalUserId: "alice" })).toBe(false);
     expect(await canApprove(s, { userId: "alice", admin: null }, { resource: "account", principalUserId: "alice", accountId: "acct-a" })).toBe(false);
   });
   it("a store failure throws; it is never a yes", async () => {

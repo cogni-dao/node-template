@@ -49,6 +49,6 @@ export async function requireAdminSession(_request: Request, action: string): Pr
   if (allowed === "unavailable") return refuse("authz_unavailable", 503);
   if (allowed !== "allow") return refuse("authz_denied", 403);
 
-  container.log.info({ event: EVENT_NAMES.ADMIN_ACTION, action, adminUserId: user.id, via }, EVENT_NAMES.ADMIN_ACTION);
-  return { ok: true, session: Object.freeze({ userId: user.id }) as AdminSession };
+  container.log.info({ event: EVENT_NAMES.ADMIN_ACTION, action, adminUserId: user.id, via, basis: "root" }, EVENT_NAMES.ADMIN_ACTION);
+  return { ok: true, session: Object.freeze({ userId: user.id, basis: "root" as const }) as AdminSession };
 }

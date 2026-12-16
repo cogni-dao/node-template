@@ -54,7 +54,7 @@ export type GrantResource = "node" | "account";
 export type DenialCode = "policy_denied" | "authz_unavailable";
 
 export type AuthzDecision =
-  | { readonly decision: "allow"; readonly basis: string }
+  | { readonly decision: "allow"; readonly basis: string; readonly code?: string | undefined }
   | {
       readonly decision: "deny";
       readonly code: DenialCode;
@@ -142,6 +142,10 @@ export interface AgentGrantsStore {
   findInternalPrincipal(slug: string): Promise<{ userId: string } | null>;
   /** Every internal principal (user id and slug). The slug is its name. */
   listInternalPrincipals(): Promise<Array<{ userId: string; slug: string }>>;
+  /** Registered external AI principals (bounded by `limit`, newest first) for direct-On scoped admin roles (`ADMIN_ACT_CAPABILITIES`). */
+  listExternalPrincipals?(
+    limit: number
+  ): Promise<{ principals: Array<{ userId: string; name: string | null; hint: string | null }>; more: number }>;
   /** Every live node role row with its principal's slug. Never cached. */
   listLiveRoles(): Promise<Array<{ principalSlug: string; scope: string }>>;
   /**
@@ -180,11 +184,13 @@ export interface AgentGrantsStore {
   approvePending(input: { principalUserId: string; scope: string; approvedBy: string }): Promise<boolean>;
   /** Denies the pending NODE row (soft: `revoked_at` set, never approved). False when no pending node row exists. */
   denyPending(input: { principalUserId: string; scope: string }): Promise<boolean>;
-  /** Inserts a live NODE role row an admin writes directly (approved at once); false when a live or pending row exists. */
+  /** Inserts a live NODE role row an admin writes directly (approved at once); false when a live/pending row exists or the principal kind is disallowed. */
   insertRole(input: {
     principalUserId: string;
     scope: string;
     approvedBy: string;
+    /** True only when `grantRole` grants a scope listed in `directGrantableScopes` (`knowledge:merge`), permitting `external` alongside `internal` principals. */
+    allowExternal?: boolean | undefined;
   }): Promise<boolean>;
   /** Revokes the live (approved) NODE role row; false when none exists. A pending row is not touched. */
   revokeRole(input: { principalUserId: string; scope: string }): Promise<boolean>;

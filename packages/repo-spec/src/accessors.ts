@@ -420,6 +420,16 @@ export function extractLedgerApprovers(spec: RepoSpec): string[] {
   return (spec.activity_ledger?.approvers ?? []).map((a) => a.toLowerCase());
 }
 
+/**
+ * Extract scoped epoch-signer allowlist from repo-spec (`activity_ledger.epoch_signers`).
+ * Returns lowercased, deduplicated EVM addresses; excludes root `approvers`.
+ */
+export function extractLedgerEpochSigners(spec: RepoSpec): string[] {
+  return [
+    ...new Set((spec.activity_ledger?.epoch_signers ?? []).map((a) => a.toLowerCase())),
+  ];
+}
+
 // ---------------------------------------------------------------------------
 // Gate config accessors
 // ---------------------------------------------------------------------------

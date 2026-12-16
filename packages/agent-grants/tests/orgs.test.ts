@@ -182,7 +182,7 @@ describe("canApprove and authorizeAccount for an org-owned account", () => {
 
   it("an owner of the org approves; a non-owner is refused, an admin session adds nothing", async () => {
     expect(await canApprove(store, { userId: "bob", admin: null }, row, owners(["bob", "carol"]))).toBe(true);
-    expect(await canApprove(store, { userId: "dave", admin: {} }, row, owners(["bob", "carol"]))).toBe(false);
+    expect(await canApprove(store, { userId: "dave", admin: { basis: "root" } }, row, owners(["bob", "carol"]))).toBe(false);
   });
 
   it("an owner who is the asking principal is refused (NO_SELF_APPROVAL)", async () => {

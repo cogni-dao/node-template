@@ -207,10 +207,11 @@ export interface KnowledgeContributionPort {
   }): Promise<void>;
 }
 
-/** Raw ids a contribution touches between its base and `headCommit`. */
+/** Raw ids and entry types a contribution touches between its base and `headCommit`. */
 export interface ContributionTouchedIds {
   readonly headCommit: string;
   readonly knowledgeIds: readonly string[];
+  readonly entryTypes?: readonly string[];
   readonly citations: readonly {
     readonly citingId: string;
     readonly citedId: string;

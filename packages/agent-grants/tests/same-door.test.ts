@@ -72,14 +72,18 @@ describe("authorizeCaller (the route door)", () => {
     expect(requires).toMatchObject({ scope: "knowledge:read", kind: "node", subject: "member" });
     expect(await authorizeCaller(memoryStore(), denyAdmin, { userId: "h", via: "session", requires })).toMatchObject({ decision: "allow", basis: "signed_in" });
     expect(await authorizeCaller(memoryStore(), denyAdmin, { userId: "a", via: "bearer", requires })).toMatchObject({ decision: "deny", code: "policy_denied", reason: "no_role" });
+    expect(await authorizeCaller(memoryStore(), allowAdmin, { userId: "admin-bot", via: "bearer", requires })).toEqual({ decision: "allow", code: "admin_implied", basis: "root" });
+    expect(await authorizeCaller(memoryStore(), async () => "unavailable", { userId: "admin-bot", via: "bearer", requires })).toEqual({ decision: "deny", code: "authz_unavailable", reason: "no_admin_authority" });
+    expect(await authorizeCaller(memoryStore(), async () => { throw new Error("down"); }, { userId: "admin-bot", via: "bearer", requires })).toEqual({ decision: "deny", code: "authz_unavailable", reason: "admin_check_failed" });
     expect(await authorizeCaller(memoryStore({ roles: [{ principal: "a", scope: "knowledge:contribute" }] }), denyAdmin, { userId: "a", via: "bearer", requires })).toMatchObject({ decision: "deny" });
     expect(await authorizeCaller(memoryStore({ roles: [{ principal: "a", scope: "knowledge:read" }] }), denyAdmin, { userId: "a", via: "bearer", requires })).toMatchObject({ decision: "allow" });
     expect(ROUTE_ONLY_CAPABILITIES["knowledge.read"]!.routes).toEqual(expect.arrayContaining(["knowledge.list", "knowledge.get", "knowledge.graph"]));
   });
 
-  it("knowledge.contribute: a human proposes unchanged, a bearer needs a role row", async () => {
+  it("knowledge.contribute: a human proposes unchanged, a bearer needs a role row (root admin is not implied)", async () => {
     const requires = ROUTE_ONLY_CAPABILITIES["knowledge.contribute"]!.requires;
     expect(await authorizeCaller(memoryStore(), denyAdmin, { userId: "h", via: "session", requires })).toMatchObject({ decision: "allow" });
+    expect(await authorizeCaller(memoryStore(), allowAdmin, { userId: "admin-bot", via: "bearer", requires })).toMatchObject({ decision: "deny", code: "policy_denied", reason: "no_role" });
     expect(await authorizeCaller(memoryStore(), denyAdmin, { userId: "a", via: "bearer", requires })).toMatchObject({ decision: "deny", reason: "no_role" });
     expect(await authorizeCaller(memoryStore({ roles: [{ principal: "a", scope: "knowledge:contribute" }] }), denyAdmin, { userId: "a", via: "bearer", requires })).toMatchObject({ decision: "allow" });
   });

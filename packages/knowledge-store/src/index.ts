@@ -78,11 +78,14 @@ export {
 // Node-admin seam (GOAL_CHANGE_IS_NODE_ADMIN · P0P1_IS_NODE_ADMIN) — one injected authority per node
 export {
   checkNodeAdmin,
+  checkNodeAdminScoped,
   isPrivilegedPriority,
   type NodeAdminActor,
   type NodeAdminAuthority,
   type NodeAdminDecision,
   NodeAdminRequiredError,
+  type NodeAdminScopedAct,
+  type NodeAdminScopedDecision,
   type TouchedCitation,
   touchesGoalLayer,
 } from "./domain/node-admin.js";

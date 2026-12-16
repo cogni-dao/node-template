@@ -73,4 +73,36 @@ describe("buildNodeAiView: one row per grant row, in three blocks", () => {
     const text = JSON.stringify(rows.map((r) => [r.who, r.label, r.description, r.hint]));
     expect(text).not.toMatch(/:|\/api\/|token|curl|\bjobs?\b/i);
   });
+
+  it("renders direct-On outside toggles from listExternalPrincipals without evicting live/pending agent_roles rows", async () => {
+    const decls = {
+      ...declarations,
+      "knowledge:merge": { label: "Merge knowledge contributions", description: "Merge non-goal inboxes." },
+    };
+    const store = memoryStore({
+      principals: { "node-ai": "u1" },
+      names: { "ext-1": "Helper bot" },
+      roles: [{ principal: "ext-1", scope: "work_item:transition", pending: true }],
+      externalPrincipals: [
+        { userId: "ext-1", name: "Helper bot", hint: "GitHub id 42" },
+        { userId: "ext-spam-1", name: "Spam 1" },
+        { userId: "ext-spam-2", name: "Spam 2" },
+      ],
+    });
+    const external = await store.listExternalPrincipals!(2);
+    const view = buildNodeAiView({
+      declarations: decls,
+      scopesByPrincipal,
+      internal: [{ userId: "u1", slug: "node-ai" }],
+      external: external.principals,
+      directGrantableScopes: ["knowledge:merge"],
+      rows: (await store.listRoleRows(100)).rows,
+    });
+    // Pending ask survives regardless of listExternalPrincipals cap, plus bounded direct-On toggles appear in outside section.
+    expect(view.filter((r) => r.section === "pending")).toHaveLength(1);
+    expect(external.more).toBe(1);
+    const mergeRows = view.filter((r) => r.scope === "knowledge:merge");
+    expect(mergeRows).toHaveLength(2);
+    expect(mergeRows[0]).toMatchObject({ section: "outside", principalUserId: "ext-1", who: "Helper bot", hint: "GitHub id 42", on: false, rowId: null });
+  });
 });

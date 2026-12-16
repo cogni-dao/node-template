@@ -94,17 +94,24 @@ describe("ADMIN_ACTS_IN_ADMIN", () => {
     expect(files.filter((f) => /\b(isLedgerApprover|checkApprover)\b/.test(code(f.text))).map((f) => f.rel)).toEqual([]);
   });
 
-  it("reads the approver list (getLedgerApprovers) or builds the roster authority only where listed, so `getLedgerApprovers().includes(wallet)` cannot re-derive admin", () => {
+  it("reads the approver list (getLedgerApprovers) or epoch signers only where listed, so `getLedgerApprovers().includes(wallet)` cannot re-derive admin", () => {
     // Defect: re-deriving admin from the roster with a login wallet bypasses the one admin check and the lock above.
     const ROSTER_READERS: Record<string, string> = {
-      "app/api/v1/attribution/epochs/[id]/review/route.ts": "pins the approver set on the epoch (data, not authority)",
-      "app/api/internal/attribution/collect/route.ts": "passes the approver set to the collect workflow as data",
+      "app/api/v1/attribution/_lib/admin-guard.ts": "reads getLedgerEpochSigners() on bound wallets only when root adminCheck does not allow (task.0244 scoped epoch signers)",
+      "app/api/v1/attribution/epochs/[id]/review/route.ts": "pins the approver + epoch_signer set on the epoch (data, not authority)",
+      "app/api/internal/attribution/collect/route.ts": "passes the approver + epoch_signer set to the collect workflow as data",
       "bootstrap/node-admin-gate.ts": "the roster authority beneath adminCheck",
       "shared/config/repoSpec.server.ts": "definition, and the isDaoAdmin roster lookup",
       "bootstrap/container.ts": "builds the roster once and hands it to the agent authority",
       "bootstrap/org-identity.ts": "lists the approvers as DATA in the org statement this node signs (its admins by its own repo-spec); an admin decision still runs the one adminCheck",
     };
-    const callers = files.filter((f) => /\b(getLedgerApprovers|createApproversNodeAdminAuthority)\(/.test(code(f.text))).map((f) => f.rel);
+    const callers = files
+      .filter((f) =>
+        /\b(getLedgerApprovers|getLedgerEpochSigners|getLedgerApproversAndSigners|createApproversNodeAdminAuthority)\(/.test(
+          code(f.text)
+        )
+      )
+      .map((f) => f.rel);
     expect(callers.filter((rel) => !(rel in ROSTER_READERS))).toEqual([]);
     expect(Object.keys(ROSTER_READERS).filter((rel) => !callers.includes(rel))).toEqual([]);
   });

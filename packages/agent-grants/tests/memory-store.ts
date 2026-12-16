@@ -47,6 +47,8 @@ export function memoryStore(init?: {
   accounts?: Record<string, string>;
   /** billing account id -> the owner source of the org that owns it (the account's owner user is an org). */
   orgAccounts?: Record<string, OrgSource>;
+  /** registered external agent principals (`kind = 'external'`) for `listExternalPrincipals` and `allowExternal` `insertRole`. */
+  externalPrincipals?: ReadonlyArray<{ readonly userId: string; readonly name?: string | null; readonly hint?: string | null }>;
   failing?: boolean;
 }): AgentGrantsStore & { roles: MemoryRole[]; clock: MemoryClock } {
   const clock: MemoryClock = { now: Date.now() };
@@ -170,6 +172,15 @@ export function memoryStore(init?: {
     async listInternalPrincipals() {
       return Object.entries(init?.principals ?? {}).map(([slug, userId]) => ({ userId, slug }));
     },
+    async listExternalPrincipals(limit) {
+      guard();
+      const all = (init?.externalPrincipals ?? []).map((p) => ({
+        userId: p.userId,
+        name: p.name ?? init?.names?.[p.userId] ?? null,
+        hint: p.hint ?? null,
+      }));
+      return { principals: all.slice(0, limit), more: Math.max(0, all.length - limit) };
+    },
     async listRoleRows(limit) {
       const all = roles.filter((r) => r.resource === "node" && !r.revoked).map(toView);
       // Same contract as the SQL: this node's own AI always in full; outside rows bounded, pending first.
@@ -233,9 +244,11 @@ export function memoryStore(init?: {
       const userId = init?.principals?.[slug];
       return userId ? { userId } : null;
     },
-    async insertRole({ principalUserId, scope, approvedBy }) {
+    async insertRole({ principalUserId, scope, approvedBy, allowExternal }) {
       guard();
-      if (!isInternal(principalUserId) || principalUserId === approvedBy) return false;
+      if (principalUserId === approvedBy) return false;
+      const isExt = (init?.externalPrincipals ?? []).some((p) => p.userId === principalUserId);
+      if (!isInternal(principalUserId) && !(allowExternal === true && isExt)) return false;
       if (openRow(principalUserId, scope)) return false;
       roles.push(mk({ principal: principalUserId, scope, approvedBy, grantedAt: clock.now }));
       return true;

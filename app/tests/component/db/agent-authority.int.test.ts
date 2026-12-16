@@ -218,6 +218,8 @@ describe("agent authority (real Postgres)", () => {
         toolBundle: [],
       });
 
+const ROOT_ADMIN = { basis: "root" as const };
+
     it("grants once, is idempotent, and revokes softly", async () => {
       const admin = await makeUser();
       const a = createAgentToolAuthority({
@@ -226,24 +228,24 @@ describe("agent authority (real Postgres)", () => {
         log: makeLogger({ component: "agent-authority-test" }),
         toolBundle: (await import("@cogni/ai-tools")).CORE_TOOL_BUNDLE as never,
       });
-      const first = await a.grantRole({ principalSlug: "node-ai", scope: "knowledge:write", me: { userId: admin, admin: {} } });
+      const first = await a.grantRole({ principalSlug: "node-ai", scope: "knowledge:write", me: { userId: admin, admin: ROOT_ADMIN } });
       expect(first).toEqual({ principalUserId: NODE_AI_PRINCIPAL_USER_ID, created: true });
-      expect((await a.grantRole({ principalSlug: "node-ai", scope: "knowledge:write", me: { userId: admin, admin: {} } })).created).toBe(false);
+      expect((await a.grantRole({ principalSlug: "node-ai", scope: "knowledge:write", me: { userId: admin, admin: ROOT_ADMIN } })).created).toBe(false);
       const live = await service`SELECT 1 FROM agent_roles WHERE principal_user_id = ${NODE_AI_PRINCIPAL_USER_ID} AND scope = 'knowledge:write' AND revoked_at IS NULL`;
       expect(live).toHaveLength(1);
-      expect((await a.revokeRole({ principalSlug: "node-ai", scope: "knowledge:write", me: { userId: admin, admin: {} } })).revoked).toBe(true);
+      expect((await a.revokeRole({ principalSlug: "node-ai", scope: "knowledge:write", me: { userId: admin, admin: ROOT_ADMIN } })).revoked).toBe(true);
       const rows = await service`SELECT revoked_at FROM agent_roles WHERE principal_user_id = ${NODE_AI_PRINCIPAL_USER_ID} AND scope = 'knowledge:write'`;
       expect(rows).toHaveLength(1);
       expect(rows[0]?.revoked_at).not.toBeNull();
       // After a revoke the same role can be granted again as a new live row.
-      expect((await a.grantRole({ principalSlug: "node-ai", scope: "knowledge:write", me: { userId: admin, admin: {} } })).created).toBe(true);
-      await a.revokeRole({ principalSlug: "node-ai", scope: "knowledge:write", me: { userId: admin, admin: {} } });
+      expect((await a.grantRole({ principalSlug: "node-ai", scope: "knowledge:write", me: { userId: admin, admin: ROOT_ADMIN } })).created).toBe(true);
+      await a.revokeRole({ principalSlug: "node-ai", scope: "knowledge:write", me: { userId: admin, admin: ROOT_ADMIN } });
     });
 
     it("rejects an undeclared scope and an unknown principal", async () => {
       const admin = await makeUser();
       await expect(
-        authority().grantRole({ principalSlug: "node-ai", scope: "made:up", me: { userId: admin, admin: {} } })
+        authority().grantRole({ principalSlug: "node-ai", scope: "made:up", me: { userId: admin, admin: ROOT_ADMIN } })
       ).rejects.toMatchObject({ code: "invalid_scope" });
       const a = createAgentToolAuthority({
         sql: service as unknown as AgentAuthoritySql,
@@ -252,7 +254,7 @@ describe("agent authority (real Postgres)", () => {
         toolBundle: (await import("@cogni/ai-tools")).CORE_TOOL_BUNDLE as never,
       });
       await expect(
-        a.grantRole({ principalSlug: "ghost", scope: "knowledge:write", me: { userId: admin, admin: {} } })
+        a.grantRole({ principalSlug: "ghost", scope: "knowledge:write", me: { userId: admin, admin: ROOT_ADMIN } })
       ).rejects.toMatchObject({ code: "principal_not_found" });
     });
 
@@ -341,10 +343,10 @@ describe("agent authority (real Postgres)", () => {
         (guarded(principalId).exec as (a: unknown, c: unknown, k: unknown) => Promise<unknown>)({}, { runId: "r" }, {});
 
       await expect(call(PRIORITIZER_PRINCIPAL_USER_ID)).rejects.toBeInstanceOf(ToolAuthorityError);
-      await authority.grantRole({ principalSlug: "prioritizer", scope: "work_item:transition", me: { userId: admin, admin: {} } });
+      await authority.grantRole({ principalSlug: "prioritizer", scope: "work_item:transition", me: { userId: admin, admin: { basis: "root" } } });
       await expect(call(PRIORITIZER_PRINCIPAL_USER_ID)).resolves.toBe("ran");
       await expect(call(undefined)).rejects.toMatchObject({ receipt: { code: "policy_denied" } });
-      await authority.revokeRole({ principalSlug: "prioritizer", scope: "work_item:transition", me: { userId: admin, admin: {} } });
+      await authority.revokeRole({ principalSlug: "prioritizer", scope: "work_item:transition", me: { userId: admin, admin: { basis: "root" } } });
       await expect(call(PRIORITIZER_PRINCIPAL_USER_ID)).rejects.toMatchObject({ receipt: { code: "policy_denied", retryable: false } });
     });
   });

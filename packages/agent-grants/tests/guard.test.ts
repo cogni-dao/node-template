@@ -15,7 +15,7 @@ import {
 } from "../src";
 import { memoryStore } from "./memory-store";
 
-const ADMIN = { userId: "admin", admin: {} };
+const ADMIN = { userId: "admin", admin: { basis: "root" as const } };
 
 const requiresById: Record<string, ToolRequires> = {
   write_tool: { scope: "knowledge:write", kind: "node", subject: "admin" },
@@ -120,8 +120,8 @@ describe("roles", () => {
   });
   it("rejects an undeclared scope and an unknown principal before any write", async () => {
     const store = base();
-    await expect(grantRole(store, { principalSlug: "node-ai", scope: "made:up", me: { userId: "a", admin: {} }, declaredScopes: ["knowledge:write"], scopeKinds: {} })).rejects.toMatchObject({ code: "invalid_scope" });
-    await expect(grantRole(store, { principalSlug: "ghost", scope: "knowledge:write", me: { userId: "a", admin: {} }, declaredScopes: ["knowledge:write"], scopeKinds: {} })).rejects.toBeInstanceOf(AgentRolesError);
+    await expect(grantRole(store, { principalSlug: "node-ai", scope: "made:up", me: { userId: "a", admin: { basis: "root" } }, declaredScopes: ["knowledge:write"], scopeKinds: {} })).rejects.toMatchObject({ code: "invalid_scope" });
+    await expect(grantRole(store, { principalSlug: "ghost", scope: "knowledge:write", me: { userId: "a", admin: { basis: "root" } }, declaredScopes: ["knowledge:write"], scopeKinds: {} })).rejects.toBeInstanceOf(AgentRolesError);
     expect(store.roles).toHaveLength(0);
   });
   it("resolves a seeded principal and returns null for a missing seed row", async () => {

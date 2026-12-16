@@ -1973,12 +1973,13 @@ export class DoltgresKnowledgeContributionAdapter
       );
     }
     const knowledgeRows = await this.sql.unsafe(
-      `SELECT from_id, to_id FROM dolt_diff(${escapeRef(rec.baseCommit)}, ${escapeRef(headCommit)}, 'knowledge')`
+      `SELECT from_id, to_id, from_entry_type, to_entry_type FROM dolt_diff(${escapeRef(rec.baseCommit)}, ${escapeRef(headCommit)}, 'knowledge')`
     );
     const citationRows = await this.sql.unsafe(
       `SELECT from_citing_id, to_citing_id, from_cited_id, to_cited_id, from_citation_type, to_citation_type FROM dolt_diff(${escapeRef(rec.baseCommit)}, ${escapeRef(headCommit)}, 'citations')`
     );
     const knowledgeIds = new Set<string>();
+    const entryTypes = new Set<string>();
     for (const r of knowledgeRows) {
       const row = r as Record<string, unknown>;
       const ids = [row.from_id, row.to_id].filter((id) => id != null);
@@ -1991,6 +1992,17 @@ export class DoltgresKnowledgeContributionAdapter
         );
       }
       for (const id of ids) knowledgeIds.add(id as string);
+      for (const side of ["from", "to"] as const) {
+        const sideId = row[`${side}_id`];
+        const entryType = row[`${side}_entry_type`];
+        if (sideId == null || entryType === undefined || entryType === null) continue;
+        if (typeof entryType !== "string" || !entryType.trim()) {
+          throw new ContributionConflictError(
+            "Contribution authorization diff is unproven"
+          );
+        }
+        entryTypes.add(entryType.trim());
+      }
     }
     const citations: { citingId: string; citedId: string; citationType: string }[] = [];
     for (const r of citationRows) {
@@ -2022,7 +2034,12 @@ export class DoltgresKnowledgeContributionAdapter
         );
       }
     }
-    return { headCommit, knowledgeIds: [...knowledgeIds], citations };
+    return {
+      headCommit,
+      knowledgeIds: [...knowledgeIds],
+      entryTypes: [...entryTypes],
+      citations,
+    };
   }
 
   async merge(input: {

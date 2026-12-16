@@ -67,6 +67,9 @@ const iso = (value: unknown): string => {
   return date && !Number.isNaN(date.getTime()) ? date.toISOString() : "";
 };
 
+/** Proven identity hint formatted consistently for pending asks, granted rows, and ungranted outside toggles. */
+const githubHint = (githubId: string | null): string | null => (githubId ? `GitHub id ${githubId}` : null);
+
 export function createPostgresAgentGrantsStore(sql: SqlTag): AgentGrantsStore {
   const toRow = (row: Record<string, unknown>): RoleRow | null => {
     const principalUserId = str(row.principal_user_id);
@@ -74,14 +77,13 @@ export function createPostgresAgentGrantsStore(sql: SqlTag): AgentGrantsStore {
     const rowId = str(row.id);
     if (!principalUserId || !scope || !rowId) return null;
     const internal = row.kind === "internal";
-    const githubId = str(row.github_id);
     return {
       principalUserId,
       slug: internal ? str(row.slug) : null,
       internal,
       name: internal ? str(row.slug) : str(row.user_name), // NAMES_ARE_IDENTIFIERS: the slug is the name
       // A proven binding, shown beside the agent's own (unproven) name.
-      hint: githubId ? `GitHub id ${githubId}` : null,
+      hint: githubHint(str(row.github_id)),
       scope,
       state: row.approved_by ? ("granted" as const) : ("pending" as const),
       at: iso(row.created_at),
@@ -165,6 +167,22 @@ export function createPostgresAgentGrantsStore(sql: SqlTag): AgentGrantsStore {
           ? [{ userId: row.user_id, slug: row.slug }]
           : []
       );
+    },
+    async listExternalPrincipals(limit) {
+      const rows = await sql`
+        SELECT p.user_id, u.name AS user_name,
+               (SELECT b.external_id FROM user_bindings b WHERE b.user_id = p.user_id AND b.provider = 'github' LIMIT 1) AS github_id
+        FROM agent_principals p
+        JOIN users u ON u.id = p.user_id
+        WHERE p.kind = 'external'
+        ORDER BY p.created_at DESC
+        LIMIT ${limit}`;
+      const total = await sql`SELECT count(*)::int AS n FROM agent_principals WHERE kind = 'external'`;
+      const principals = rows.flatMap((row) => {
+        const userId = str(row.user_id);
+        return userId ? [{ userId, name: str(row.user_name), hint: githubHint(str(row.github_id)) }] : [];
+      });
+      return { principals, more: Math.max(0, Number(total[0]?.n ?? 0) - principals.length) };
     },
     async listLiveRoles() {
       const rows = await sql`
@@ -329,13 +347,13 @@ export function createPostgresAgentGrantsStore(sql: SqlTag): AgentGrantsStore {
         RETURNING id`;
       return rows.length > 0;
     },
-    async insertRole({ principalUserId, scope, approvedBy }) {
-      // Direct On is for this node's own AI only (R8): the INSERT itself names the internal principal, so an outside agent cannot get
-      // a row this way whatever the caller does.
+    async insertRole({ principalUserId, scope, approvedBy, allowExternal }) {
+      // Direct On is for this node's own AI (R8), plus explicitly allowed scoped admin acts (`allowExternal`, e.g. `knowledge:merge`) for registered external AIs; humans and orgs are always rejected at SQL level.
+      const allowedKinds = allowExternal === true ? ["internal", "external"] : ["internal"];
       const rows = await sql`
         INSERT INTO agent_roles (principal_user_id, scope, approved_by, granted_at, resource)
         SELECT ${principalUserId}, ${scope}, ${approvedBy}, now(), 'node'
-        WHERE EXISTS (SELECT 1 FROM agent_principals ap WHERE ap.user_id = ${principalUserId} AND ap.kind = 'internal')
+        WHERE EXISTS (SELECT 1 FROM agent_principals ap WHERE ap.user_id = ${principalUserId} AND ap.kind = ANY(${allowedKinds}))
           AND ${principalUserId} <> ${approvedBy}
         ON CONFLICT DO NOTHING
         RETURNING id`;
@@ -366,13 +384,12 @@ export function createPostgresAgentGrantsStore(sql: SqlTag): AgentGrantsStore {
       const scope = str(row?.scope);
       if (!row || !principalUserId || !scope) return null;
       const internal = row.kind === "internal";
-      const githubId = str(row.github_id);
       const view: PendingAskView = {
         principalUserId,
         slug: internal ? str(row.slug) : null,
         internal,
         name: internal ? str(row.slug) : str(row.user_name),
-        hint: githubId ? `GitHub id ${githubId}` : null,
+        hint: githubHint(str(row.github_id)),
         scope,
         resource: row.resource === "account" ? "account" : "node",
         at: iso(row.created_at),

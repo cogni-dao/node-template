@@ -480,6 +480,18 @@ export async function handleClose(
     });
     return NextResponse.json({ contributionId, closed: true });
   } catch (e) {
+    if (e instanceof NodeAdminRequiredError) {
+      getContainer().log.warn(
+        {
+          errorCode: e.errorCode,
+          reason: e.reason,
+          action: e.action,
+          contributionId,
+          userId: sessionUser.id,
+        },
+        "knowledge.contributions.close_node_admin_refused"
+      );
+    }
     return mapError(e);
   }
 }

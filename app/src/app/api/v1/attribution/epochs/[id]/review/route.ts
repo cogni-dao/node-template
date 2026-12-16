@@ -21,12 +21,12 @@ import {
 import { reviewEpochOperation } from "@cogni/node-contracts";
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/app/_lib/auth/session";
-import { denyUnlessNodeAdmin } from "@/app/api/v1/attribution/_lib/admin-guard";
+import { denyUnlessEpochSigner } from "@/app/api/v1/attribution/_lib/admin-guard";
 import { toEpochDto } from "@/app/api/v1/public/attribution/_lib/attribution-dto";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import {
-  getLedgerApprovers,
+  getLedgerApproversAndSigners,
   getLedgerConfig,
   getNodeId,
 } from "@/shared/config";
@@ -42,8 +42,8 @@ export const POST = wrapRouteHandlerWithLogging<{
     auth: { mode: "required", getSessionUser },
   },
   async (ctx, _request, sessionUser, context) => {
-    // WRITE_ROUTES_APPROVER_GATED
-    const denied = await denyUnlessNodeAdmin(ctx, sessionUser);
+    // WRITE_ROUTES_APPROVER_GATED (admits root admin or scoped epoch_signers)
+    const denied = await denyUnlessEpochSigner(ctx, sessionUser);
     if (denied) return denied;
 
     if (!context) throw new Error("context required for dynamic routes");
@@ -55,8 +55,8 @@ export const POST = wrapRouteHandlerWithLogging<{
       return NextResponse.json({ error: "Invalid epoch ID" }, { status: 400 });
     }
 
-    // APPROVERS_PINNED_AT_REVIEW: pin current approver set + hash on the epoch
-    const approvers = getLedgerApprovers();
+    // APPROVERS_PINNED_AT_REVIEW: pin approvers ∪ epoch_signers + hash on the epoch
+    const approvers = getLedgerApproversAndSigners();
     const approverSetHash = await computeApproverSetHash(approvers);
 
     const container = getContainer();

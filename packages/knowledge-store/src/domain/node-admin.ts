@@ -23,7 +23,7 @@
  * @public
  */
 
-import { GOAL_ID_PREFIX, GOAL_RETIRING_EDGE } from "./dao-goals.js";
+import { GOAL_ENTRY_TYPE, GOAL_ID_PREFIX, GOAL_RETIRING_EDGE } from "./dao-goals.js";
 
 /** The acting principal. A SIWE session carries a wallet; an agent key does not. */
 export interface NodeAdminActor {
@@ -40,9 +40,24 @@ export type NodeAdminDecision =
       readonly reason: string;
     };
 
+export type NodeAdminScopedAct = "knowledge:merge";
+
+export type NodeAdminScopedDecision =
+  | { readonly ok: true; readonly basis: "root" | "role" }
+  | { readonly ok: false; readonly errorCode: "authz_denied" }
+  | {
+      readonly ok: false;
+      readonly errorCode: "authz_unavailable";
+      readonly reason: string;
+    };
+
 /** The one node-admin check a node injects (OpenFGA, repo-spec wallets, …). */
 export interface NodeAdminAuthority {
   check(actor: NodeAdminActor): Promise<NodeAdminDecision>;
+  /** Optional scoped check (e.g. `knowledge:merge`) returning whether access came from `root` or `role`. */
+  checkScoped?(
+    actor: NodeAdminActor & { readonly act: NodeAdminScopedAct }
+  ): Promise<NodeAdminScopedDecision>;
 }
 
 /** Thrown when a node-admin privilege is refused, before any side effect. */
@@ -100,6 +115,39 @@ export async function checkNodeAdmin(
   }
 }
 
+/** Run the injected scoped authority, falling back to root `check` if `checkScoped` is unimplemented. */
+export async function checkNodeAdminScoped(
+  authority: NodeAdminAuthority | undefined,
+  actor: NodeAdminActor & { readonly act: NodeAdminScopedAct }
+): Promise<NodeAdminScopedDecision> {
+  if (!authority) {
+    return {
+      ok: false,
+      errorCode: "authz_unavailable",
+      reason: "no_node_admin_authority",
+    };
+  }
+  if (typeof authority.checkScoped === "function") {
+    try {
+      return await authority.checkScoped(actor);
+    } catch (e) {
+      return {
+        ok: false,
+        errorCode: "authz_unavailable",
+        reason: e instanceof Error ? e.message : String(e),
+      };
+    }
+  }
+  const baseActor: NodeAdminActor = {
+    userId: actor.userId,
+    ...(actor.walletAddress !== undefined
+      ? { walletAddress: actor.walletAddress }
+      : {}),
+  };
+  const decision = await checkNodeAdmin(authority, baseActor);
+  return decision.ok ? { ok: true, basis: "root" } : decision;
+}
+
 /** One raw citation edge a contribution adds, changes or removes. */
 export interface TouchedCitation {
   readonly citingId: string;
@@ -109,16 +157,19 @@ export interface TouchedCitation {
 
 /**
  * True when a contribution's raw diff touches the goal layer: any `goal-*`
- * knowledge row, any edge leaving a goal, or a `supersedes` edge onto a goal
- * (which retires it). Other edges onto a goal (a bet `extends` it) stay open.
+ * knowledge row, any row whose `entryType` is `goal`, any edge leaving a goal,
+ * or a `supersedes` edge onto a goal (which retires it). Other edges onto a goal
+ * (a bet `extends` it) stay open.
  */
 export function touchesGoalLayer(touched: {
   readonly knowledgeIds: readonly string[];
   readonly citations: readonly TouchedCitation[];
+  readonly entryTypes?: readonly string[];
 }): boolean {
   const isGoal = (id: string) => id.startsWith(GOAL_ID_PREFIX);
   return (
     touched.knowledgeIds.some(isGoal) ||
+    (touched.entryTypes?.includes(GOAL_ENTRY_TYPE) ?? false) ||
     touched.citations.some(
       (c) =>
         isGoal(c.citingId) ||

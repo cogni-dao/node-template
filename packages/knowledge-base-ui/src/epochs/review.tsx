@@ -71,6 +71,8 @@ import {
 interface ReviewViewProps {
   readonly walletAddress: string | null;
   readonly isNodeAdmin: boolean;
+  /** Epoch-signer eligibility (`isNodeAdmin || isEpochSigner`) for `open_review` & `finalize`; `publish` always stays `isNodeAdmin`-only. */
+  readonly canSignEpochs?: boolean | undefined;
   readonly operatorSetupUrl: string;
 }
 
@@ -131,6 +133,7 @@ function workflowPhases(
 export function ReviewView({
   walletAddress,
   isNodeAdmin,
+  canSignEpochs,
   operatorSetupUrl,
 }: ReviewViewProps): ReactElement {
   const workspace = useFinishEpochWorkspace();
@@ -181,6 +184,7 @@ export function ReviewView({
         selection,
         walletAddress,
         isNodeAdmin,
+        canSignEpochs: canSignEpochs ?? isNodeAdmin,
       })
     : false;
   const period = selection

@@ -24,6 +24,7 @@ export {
   extractKnowledgeConfig,
   extractLedgerApprovers,
   extractLedgerConfig,
+  extractLedgerEpochSigners,
   extractNodeBrandColor,
   extractNodeBrandIcon,
   extractNodeHook,

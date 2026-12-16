@@ -107,6 +107,22 @@ export const ROUTE_ONLY_CAPABILITIES: Readonly<Record<string, RouteOnlyCapabilit
   },
 };
 
+/**
+ * Scoped admin capabilities declared in the permission catalog (`declaredScopes` and `declarations`), excluded from
+ * `askableScopes`, `sameDoorRoutes`, `routeOnlyCapabilities`, `permissions`, and `/.well-known/agent.json`.
+ * Only a root admin can turn them On directly (`directGrantableScopes`) on `/admin/ai-access`.
+ */
+export const ADMIN_ACT_CAPABILITIES: Readonly<Record<string, ToolRequires>> = {
+  "knowledge.merge": {
+    scope: "knowledge:merge",
+    kind: "node",
+    subject: "admin",
+    label: "Merge knowledge contributions",
+    description:
+      "Merge or close another principal's non-goal knowledge inbox. Cannot merge own inboxes or commits, goal changes, or admin grants.",
+  },
+};
+
 /** Tools that have no node route, with the reason. A new tool must be added here or to `SAME_DOOR_ROUTES`. */
 export const NO_ROUTE_TWIN: Readonly<Record<string, string>> = {
   // These call the operator's API with the node's identity; the operator's own deploy roles (operator OpenFGA) gate them.
@@ -246,11 +262,28 @@ export async function authorizeCaller(
   if (via === "bearer") {
     // The bearer IS the principal. `own` data belongs to it, so it is also the subject there. An `admin`-subject scope
     // runs the one admin check on the bearer's own bound wallet (ONE_ADMIN_CHECK), never a pass on the role row alone.
-    return authorize(store, adminCheck, {
+    const decision = await authorize(store, adminCheck, {
       principalId: userId,
       subjectUserId: requires.kind === "own" ? userId : undefined,
       requires,
     });
+    // Root admins always have implied read access to knowledge when `knowledge:read` is gated, avoiding NO_SELF_APPROVAL deadlocks.
+    if (
+      decision.decision === "deny" &&
+      decision.code === "policy_denied" &&
+      decision.reason === "no_role" &&
+      requires.scope === "knowledge:read"
+    ) {
+      let admin: Awaited<ReturnType<AdminCheck>>;
+      try {
+        admin = await adminCheck(userId);
+      } catch {
+        return { decision: "deny", code: "authz_unavailable", reason: "admin_check_failed" };
+      }
+      if (admin === "allow") return { decision: "allow", code: "admin_implied", basis: "root" };
+      if (admin === "unavailable") return { decision: "deny", code: "authz_unavailable", reason: "no_admin_authority" };
+    }
+    return decision;
   }
   if (requires.subject === "member") return { decision: "allow", basis: "signed_in" };
   if (requires.subject !== "admin")

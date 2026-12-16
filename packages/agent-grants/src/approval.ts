@@ -63,12 +63,12 @@ export async function hashLinkToken(token: string): Promise<string> {
 }
 
 /**
- * Who is deciding. `admin` is the node's `AdminSession` (made only by `requireAdminSession()`), or null for anyone else. The package never
- * looks inside it: its presence is the whole proof of node-admin.
+ * Who is deciding. `admin` is the node's `AdminSession` (made only by `requireAdminSession()`), or null for anyone else.
+ * Node-row decisions strictly require `admin.basis === "root"`; scoped role holders never decide grants.
  */
 export interface ApprovalCaller {
   readonly userId: string;
-  readonly admin: object | null;
+  readonly admin: { readonly basis: "root" | "role" } | null;
 }
 
 /** The row a decision is about. `accountId` is null for a node row and for an account ask that has no account yet. */
@@ -109,7 +109,7 @@ export async function canApprove(
   owners?: OrgOwners | undefined
 ): Promise<boolean> {
   if (me.userId === row.principalUserId) return false;
-  if (row.resource === "node") return me.admin !== null;
+  if (row.resource === "node") return me.admin !== null && me.admin.basis === "root";
   if (row.accountId) return ownsAccountOrOrg(store, me.userId, row.accountId, owners);
   return (await store.accountOf(me.userId)) !== null;
 }

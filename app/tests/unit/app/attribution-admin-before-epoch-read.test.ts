@@ -25,6 +25,7 @@ vi.mock("@/bootstrap/container", () => ({
   finalizeEpochInProcess: vi.fn(),
 }));
 vi.mock("@/bootstrap/settlement-runtime", () => ({ readLiveDistributionMerkleRoot: vi.fn() }));
+vi.mock("@/shared/config", () => ({ getLedgerEpochSigners: () => [] }));
 vi.mock("@/app/_lib/auth/session", () => ({ getSessionUser: vi.fn() }));
 vi.mock("@/bootstrap/http", () => ({
   wrapRouteHandlerWithLogging:

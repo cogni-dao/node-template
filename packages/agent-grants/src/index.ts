@@ -54,6 +54,7 @@ export {
 } from "./guard";
 export { addOnly, type Contribution } from "./add-only";
 export {
+  ADMIN_ACT_CAPABILITIES,
   type AgentRoutes,
   authorizeCaller,
   type BearerWriteInput,

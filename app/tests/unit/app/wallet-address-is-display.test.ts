@@ -64,7 +64,7 @@ const SIGNER_ONLY: Readonly<Record<string, string>> = {
   "app/src/app/api/v1/attribution/epochs/[id]/finalize/route.ts": "the EIP-712 signer address, verified against the epoch's pinned approvers; admin is decided by the one admin check above it",
   "app/src/app/(app)/gov/review/page.tsx": "hands the signer wallet to the Finish Epoch view; `isNodeAdmin` comes from the one admin check",
 };
-const ASKS_ADMIN = /\b(adminCheck|checkNodeAdmin|denyUnlessNodeAdmin|requireAdminSession)\(/;
+const ASKS_ADMIN = /\b(adminCheck|checkNodeAdmin|denyUnlessNodeAdmin|denyUnlessEpochSigner|requireAdminSession)\(/;
 const READS_SESSION_WALLET = /\b(sessionUser|user|session\.user)\??\.walletAddress\b/;
 const mixed = sourceFiles(join(ROOT, "app/src"))
   .map((file) => ({ rel: relative(ROOT, file), text: code(readFileSync(file, "utf8")) }))
