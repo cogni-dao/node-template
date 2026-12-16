@@ -5,7 +5,7 @@
 /**
  * Module: `@cogni-dao/local-dev/cli`
  * Purpose: Unified `cogni-local-dev` executable dispatching local development commands across every Cogni node.
- * Scope: Dispatches `stack | app | graph | check | migrate | verify | siwe-login | restore-hub | capture-auth | init`.
+ * Scope: Dispatches `stack | app | graph | down | status | check | migrate | verify | siwe-login | restore-hub | capture-auth | init`.
  * Invariants: Guarded by direct execution check so accidental ESM imports do not spawn services.
  * Side-effects: IO (delegates to the selected command).
  * Links: local-dev-package-design
@@ -19,6 +19,11 @@ import { runInitCli } from "./init";
 import { runLocalStack } from "./native-stack";
 import { runRestoreHubCli } from "./restore-hub";
 import { runSiweLoginCli } from "./siwe-login";
+import {
+	runStackDownCli,
+	runStackStatusCli,
+	runStackWatchdog,
+} from "./stack-state";
 import { runVerifyCli } from "./verify";
 
 const HELP_TEXT = `Usage: cogni-local-dev <command> [options]
@@ -27,6 +32,8 @@ Commands:
   stack         Validate, build missing packages, start native services + migrations + LangGraph + Next.js (--build to force rebuild)
   app           Build missing packages, migrate, and run LangGraph + Next.js against existing infra (--build to force rebuild)
   graph         Build missing packages and run LangGraph dev server only (--build to force rebuild)
+  down          Cleanly stop active or orphaned local stack processes and owned Postgres (--stop-pg, --json)
+  status        Show PID, port, and Postgres liveness for this node's local stack (--json, --require-running)
   check         Validate .env.local and .cogni/repo-spec.yaml without starting services
   migrate       Build missing packages and run Postgres (and optional Doltgres) migrations (--build to force rebuild)
   verify        Run read-only HTTP checks against a running local stack
@@ -53,6 +60,15 @@ export async function main(
 		case "migrate": {
 			const build = rest.includes("--build");
 			return await runLocalStack(root, command, { build });
+		}
+		case "down":
+			return await runStackDownCli(rest, root);
+		case "status":
+			return await runStackStatusCli(rest, root);
+		case "_watchdog": {
+			const [statePath] = rest;
+			if (!statePath) return 2;
+			return await runStackWatchdog(statePath);
 		}
 		case "verify":
 			return await runVerifyCli(rest, root);

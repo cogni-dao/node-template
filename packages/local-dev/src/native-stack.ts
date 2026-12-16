@@ -44,6 +44,16 @@ import {
 	prepareSharedWorker,
 	resolveSharedWorkerSource,
 } from "./shared-worker";
+import {
+	discoverStackStates,
+	isOwnedProcessAlive,
+	readPidStartTime,
+	resolveStateFilePaths,
+	type StackStateRecord,
+	spawnStackWatchdog,
+	teardownRecordedStack,
+	writeStackState,
+} from "./stack-state";
 
 export type StackMode = "stack" | "app" | "graph" | "check" | "migrate";
 
@@ -261,11 +271,11 @@ function verifyExistingPostgres(
 	}
 }
 
-function acquireStackLock(
+async function acquireStackLock(
 	primary: string,
 	root: string,
 	token: string,
-): string {
+): Promise<string> {
 	const lock = join(primary, ".context/tmp/cogni-native-stack.lock");
 	mkdirSync(dirname(lock), { recursive: true, mode: 0o700 });
 	if (existsSync(lock)) {
@@ -273,18 +283,25 @@ function acquireStackLock(
 		if (existsSync(ownerPath)) {
 			const owner = JSON.parse(readFileSync(ownerPath, "utf8")) as {
 				pid: number;
+				startTime?: string;
 				workspace: string;
 			};
-			let alive = true;
-			try {
-				process.kill(owner.pid, 0);
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code === "ESRCH") alive = false;
-			}
-			if (alive) {
+			if (isOwnedProcessAlive(owner.pid, undefined, owner.startTime)) {
 				throw new Error(
-					`Local stack already belongs to ${owner.workspace} (PID ${owner.pid})`,
+					`Local stack already belongs to ${owner.workspace} (PID ${owner.pid}). Run \`pnpm dev:down\` to stop it first.`,
 				);
+			}
+			const { states } = discoverStackStates(root);
+			for (const stale of states) {
+				if (
+					stale.mode === "stack" &&
+					!isOwnedProcessAlive(stale.ownerPid, undefined, stale.ownerStartTime)
+				) {
+					console.warn(
+						`Found stale stack from dead PID ${stale.ownerPid}; reaping stranded processes...`,
+					);
+					await teardownRecordedStack(stale);
+				}
 			}
 		} else if (Date.now() - statSync(lock).mtimeMs < 5000) {
 			throw new Error(
@@ -296,7 +313,12 @@ function acquireStackLock(
 	mkdirSync(lock, { mode: 0o700 });
 	writeFileSync(
 		join(lock, "owner.json"),
-		JSON.stringify({ pid: process.pid, workspace: root, token }),
+		JSON.stringify({
+			pid: process.pid,
+			startTime: readPidStartTime(process.pid),
+			workspace: root,
+			token,
+		}),
 		{ mode: 0o600 },
 	);
 	return lock;
@@ -337,77 +359,57 @@ export async function runLocalStack(
 	mkdirSync(logDir, { recursive: true, mode: 0o700 });
 	mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
 
-	const owned: ChildProcess[] = [];
-	const processGroups = new Set<number>();
+	const { randomUUID } = await import("node:crypto");
+	const lockToken = randomUUID();
+	const runMode = mode;
 	let pgStarted = false;
 	let pgPid = "";
-	let pgDataDir = "";
+	let pgDataDir = config.localDataDir ?? "";
 	let pgCtl = config.baseEnv.LOCAL_PG_CTL ?? "pg_ctl";
-	let lockDir: string | undefined;
-	let lockToken = "";
+	let watchdogChild: ChildProcess | undefined;
 	let stopping: Promise<number> | undefined;
+
+	const statePaths = resolveStateFilePaths({
+		mode: runMode,
+		workspace: resolvedRoot,
+		primary,
+		pgDataDir: config.localDataDir,
+	});
+	const stateRecord: StackStateRecord = {
+		version: 1,
+		slug: config.slug,
+		mode: runMode,
+		ownerPid: process.pid,
+		ownerStartTime: readPidStartTime(process.pid),
+		lockToken,
+		workspace: resolvedRoot,
+		primary,
+		appPort: config.appPort,
+		graphPort: config.graphPort,
+		pgDataDir: pgDataDir || undefined,
+		pgCtl,
+		startedPostgres: false,
+		children: [],
+		updatedAt: new Date().toISOString(),
+	};
 
 	const stop = (code: number): Promise<number> => {
 		if (stopping) return stopping;
 		stopping = (async () => {
-			for (const group of [...processGroups].reverse()) {
-				try {
-					process.kill(-group, "SIGTERM");
-				} catch {
-					// Process group already exited.
-				}
-			}
-			const deadline = Date.now() + 5000;
-			while (
-				Date.now() < deadline &&
-				owned.some(
-					(child) =>
-						child.pid !== undefined &&
-						child.exitCode === null &&
-						child.signalCode === null,
-				)
-			) {
-				await new Promise((r) => setTimeout(r, 100));
-			}
-			for (const group of processGroups) {
-				try {
-					process.kill(-group, "SIGKILL");
-				} catch {
-					// Process group already exited.
-				}
-			}
-			if (pgStarted && pgDataDir) {
-				const pidFile = join(pgDataDir, "pg/postmaster.pid");
-				if (
-					existsSync(pidFile) &&
-					readFileSync(pidFile, "utf8").split("\n")[0] === pgPid
-				) {
-					try {
-						execFileSync(
-							pgCtl,
-							["-D", join(pgDataDir, "pg"), "-m", "fast", "-w", "stop"],
-							{
-								stdio: "inherit",
-							},
-						);
-					} catch {
-						// Best-effort stop for owned Postgres.
-					}
-				}
-			}
-			if (lockDir && existsSync(join(lockDir, "owner.json"))) {
-				try {
-					const owner = JSON.parse(
-						readFileSync(join(lockDir, "owner.json"), "utf8"),
-					) as {
-						token?: string;
-					};
-					if (owner.token === lockToken) {
-						rmSync(lockDir, { recursive: true, force: true });
-					}
-				} catch {
-					// Ignore stale lock cleanup errors.
-				}
+			await teardownRecordedStack(
+				{
+					...stateRecord,
+					startedPostgres: pgStarted,
+					pgPid: pgPid || undefined,
+					pgDataDir: pgDataDir || undefined,
+					pgCtl,
+				},
+				{ stopOwnerFirst: false, signalTimeoutMs: 5000 },
+			);
+			try {
+				watchdogChild?.stdin?.end();
+			} catch {
+				// Ignore watchdog pipe close errors.
 			}
 			return code;
 		})();
@@ -432,6 +434,7 @@ export async function runLocalStack(
 		cwd: string,
 		childEnv: Record<string, string>,
 		mirrorStdio: boolean,
+		port?: number,
 	): ChildProcess => {
 		const log = createWriteStream(join(logDir, `${name}.log`), {
 			flags: "a",
@@ -450,7 +453,16 @@ export async function runLocalStack(
 		child.stdout.pipe(log, { end: false });
 		child.stderr.pipe(log, { end: false });
 		child.once("close", () => log.end());
-		if (child.pid) processGroups.add(child.pid);
+		if (child.pid) {
+			stateRecord.children.push({
+				name,
+				pid: child.pid,
+				pgid: child.pid,
+				command,
+				port,
+			});
+			writeStackState(statePaths, stateRecord);
+		}
 		child.once("error", (error) => {
 			console.error(`${name}: ${error.message}`);
 			void stop(1);
@@ -463,7 +475,6 @@ export async function runLocalStack(
 				void stop(code || 1);
 			}
 		});
-		owned.push(child);
 		return child;
 	};
 
@@ -485,9 +496,15 @@ export async function runLocalStack(
 				primary,
 			);
 
-			const { randomUUID } = await import("node:crypto");
-			lockToken = randomUUID();
-			lockDir = acquireStackLock(primary, resolvedRoot, lockToken);
+			await acquireStackLock(primary, resolvedRoot, lockToken);
+			stateRecord.pgDataDir = pgDataDir;
+			stateRecord.pgCtl = pgCtl;
+			writeStackState(statePaths, stateRecord);
+			watchdogChild = spawnStackWatchdog(statePaths[0]);
+			if (watchdogChild?.pid) {
+				stateRecord.watchdogPid = watchdogChild.pid;
+				writeStackState(statePaths, stateRecord);
+			}
 
 			await Promise.all([
 				assertPortFree("app", config.appPort),
@@ -520,10 +537,14 @@ export async function runLocalStack(
 					readFileSync(join(pgDataDir, "pg/postmaster.pid"), "utf8").split(
 						"\n",
 					)[0] ?? "";
+				stateRecord.startedPostgres = true;
+				stateRecord.pgPid = pgPid;
+				writeStackState(statePaths, stateRecord);
 			} else {
 				verifyExistingPostgres(pgDataDir, dbPort, pgCtl);
 			}
 
+			const redisPort = Number(config.urls.redis.port || 6379);
 			spawnTracked(
 				"redis",
 				"redis-server",
@@ -531,7 +552,7 @@ export async function runLocalStack(
 					"--bind",
 					"127.0.0.1",
 					"--port",
-					String(config.urls.redis.port || 6379),
+					String(redisPort),
 					"--maxmemory",
 					"64mb",
 					"--maxmemory-policy",
@@ -547,8 +568,10 @@ export async function runLocalStack(
 					...(config.baseEnv.HOME ? { HOME: config.baseEnv.HOME } : {}),
 				},
 				false,
+				redisPort,
 			);
 
+			const temporalPort = Number(config.urls.temporal.port || 7233);
 			spawnTracked(
 				"temporal",
 				"temporal",
@@ -558,7 +581,7 @@ export async function runLocalStack(
 					"--ip",
 					"127.0.0.1",
 					"--port",
-					String(config.urls.temporal.port || 7233),
+					String(temporalPort),
 					"--headless",
 					"--namespace",
 					config.baseEnv.TEMPORAL_NAMESPACE as string,
@@ -573,12 +596,14 @@ export async function runLocalStack(
 					GOMEMLIMIT: "192MiB",
 				},
 				false,
+				temporalPort,
 			);
 
 			const litellmConfigPath = resolveLitellmConfigPath(
 				resolvedRoot,
 				runtimeDir,
 			);
+			const gatewayPort = Number(config.urls.gateway.port || 4001);
 			spawnTracked(
 				"gateway",
 				"uvx",
@@ -593,13 +618,14 @@ export async function runLocalStack(
 					"--host",
 					"127.0.0.1",
 					"--port",
-					String(config.urls.gateway.port || 4001),
+					String(gatewayPort),
 					"--num_workers",
 					"1",
 				],
 				resolvedRoot,
 				gatewayEnv,
 				false,
+				gatewayPort,
 			);
 
 			await waitHttp(
@@ -616,6 +642,7 @@ export async function runLocalStack(
 				join(runtimeDir, "worker"),
 				resolvedRoot,
 			);
+			const workerPort = Number(config.urls.worker.port || 9001);
 			spawnTracked(
 				"scheduler-worker",
 				process.execPath,
@@ -623,6 +650,7 @@ export async function runLocalStack(
 				resolvedRoot,
 				sanitizeWorkerChildEnv(config, prepared),
 				false,
+				workerPort,
 			);
 			await waitHttp(
 				"scheduler worker",
@@ -633,6 +661,12 @@ export async function runLocalStack(
 
 			await runLocalMigrations(config, appEnv);
 		} else {
+			writeStackState(statePaths, stateRecord);
+			watchdogChild = spawnStackWatchdog(statePaths[0]);
+			if (watchdogChild?.pid) {
+				stateRecord.watchdogPid = watchdogChild.pid;
+				writeStackState(statePaths, stateRecord);
+			}
 			const portsToCheck =
 				mode === "graph"
 					? [config.graphPort]
@@ -663,6 +697,7 @@ export async function runLocalStack(
 			resolve(resolvedRoot, "packages/langgraph-graphs"),
 			appEnv,
 			true,
+			config.graphPort,
 		);
 
 		let primaryWaitTarget = graphChild;
@@ -682,6 +717,7 @@ export async function runLocalStack(
 				resolve(resolvedRoot, "app"),
 				appEnv,
 				true,
+				config.appPort,
 			);
 			primaryWaitTarget = appChild;
 			await waitHttp("app", new URL("/livez", config.urls.app), {}, () =>
@@ -693,7 +729,7 @@ export async function runLocalStack(
 		);
 
 		console.log(
-			`${config.slug} native services listening at ${config.urls.app.origin}; run \`pnpm dev:verify\` to confirm readiness. Ctrl-C stops only processes started by this command.`,
+			`${config.slug} native services listening at ${config.urls.app.origin}; run \`pnpm dev:verify\` to confirm readiness. Ctrl-C or \`pnpm dev:down\` stops processes started by this command.`,
 		);
 
 		const exitCode = await new Promise<number>((accept) => {

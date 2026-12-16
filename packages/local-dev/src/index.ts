@@ -17,6 +17,7 @@ export {
 	loadAndValidateLocalConfig,
 	loadRepoIdentity,
 	type RepoIdentity,
+	readOptionalLocalEnv,
 	resolveGitHeadSha,
 	resolvePrimaryCheckout,
 	sanitizeAppChildEnv,
@@ -57,6 +58,20 @@ export {
 	resolveTsxImportSpecifier,
 } from "./shared-worker";
 export { runSiweLoginCli } from "./siwe-login";
+export {
+	discoverStackStates,
+	isOwnedProcessAlive,
+	isPidAlive,
+	runStackDownCli,
+	runStackStatusCli,
+	runStackWatchdog,
+	type StackChildRecord,
+	type StackServiceStatus,
+	type StackStateRecord,
+	type StackStatusReport,
+	type TeardownReport,
+	teardownRecordedStack,
+} from "./stack-state";
 export {
 	assertLoopbackOrigin,
 	runVerifyCli,

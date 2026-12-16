@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
+import { spawn } from "node:child_process";
 import {
 	chmodSync,
 	existsSync,
@@ -15,29 +16,42 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
 	buildLocalEnvContent,
+	discoverStackStates,
 	findFreeLoopbackPort,
 	findMissingWorkspacePackageBuilds,
 	generateLocalSecrets,
+	isOwnedProcessAlive,
+	isPidAlive,
 	loadAndValidateLocalConfig,
 	planNativeInit,
 	resolveLitellmConfigPath,
 	resolveMigrationRunnerEntry,
 	resolveSharedWorkerSource,
 	runSiweLoginCli,
+	runStackDownCli,
+	runStackStatusCli,
 	sanitizeAppChildEnv,
 	sanitizeGatewayChildEnv,
 	sanitizeWorkerChildEnv,
 	syncWorktreeEnvFiles,
 	verifyLocalStack,
 } from "../src/index";
+import {
+	readPidStartTime,
+	resolveStateFilePaths,
+	writeStackState,
+} from "../src/stack-state";
 
 const tempDirs: string[] = [];
 const servers: Array<ReturnType<typeof createServer>> = [];
+const trackedTestPids: number[] = [];
 
 function makeTempDir(prefix = "local-dev-test-"): string {
 	const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -99,6 +113,21 @@ function writeValidEnv(
 }
 
 afterEach(async () => {
+	while (trackedTestPids.length) {
+		const pid = trackedTestPids.pop();
+		if (pid) {
+			try {
+				process.kill(-pid, "SIGKILL");
+			} catch {
+				// Process group already exited.
+			}
+			try {
+				process.kill(pid, "SIGKILL");
+			} catch {
+				// Process already exited.
+			}
+		}
+	}
 	while (servers.length) {
 		const srv = servers.pop();
 		if (srv) {
@@ -761,4 +790,159 @@ describe("@cogni-dao/local-dev build detection and verify errors", () => {
 		expect(content).toContain("LOCAL_SHARED_WORKER_SOURCE=\n");
 		expect(content).not.toContain("/absolute/path/to");
 	});
+
+	it("tracks active children, reports status, and reaps orphaned stacks via down", async () => {
+		const dir = makeTempDir("stack-down-");
+		const dataDir = makeTempDir("stack-down-data-");
+		writeRepoSpec(dir, "beacon", "f97f68f2-8406-4a3b-b5a9-d579b779f19d");
+		writeValidEnv(dir, "beacon", { LOCAL_DATA_DIR: dataDir });
+
+		const dummy = spawn(
+			process.execPath,
+			["-e", "setInterval(() => {}, 60000)"],
+			{
+				detached: true,
+				stdio: "ignore",
+			},
+		);
+		expect(dummy.pid).toBeTruthy();
+		const childPid = dummy.pid as number;
+		trackedTestPids.push(childPid);
+
+		const statePaths = resolveStateFilePaths({
+			mode: "stack",
+			workspace: dir,
+			primary: dir,
+			pgDataDir: dataDir,
+		});
+		writeStackState(statePaths, {
+			version: 1,
+			slug: "beacon",
+			mode: "stack",
+			ownerPid: 999_999_991,
+			lockToken: "tok-test-down",
+			workspace: dir,
+			primary: dir,
+			appPort: 3200,
+			graphPort: 2025,
+			pgDataDir: dataDir,
+			startedPostgres: false,
+			children: [
+				{
+					name: "app",
+					pid: childPid,
+					pgid: childPid,
+					command: process.execPath,
+					port: 3200,
+				},
+			],
+			updatedAt: new Date().toISOString(),
+		});
+
+		expect(discoverStackStates(dir).states).toHaveLength(1);
+		expect(await runStackStatusCli(["--require-running"], dir)).toBe(0);
+		expect(isOwnedProcessAlive(childPid, "totally-unrelated-binary")).toBe(
+			false,
+		);
+
+		expect(await runStackDownCli([], dir)).toBe(0);
+		expect(isPidAlive(childPid)).toBe(false);
+		expect(statePaths.some((p) => existsSync(p))).toBe(false);
+		expect(await runStackStatusCli(["--require-running"], dir)).toBe(1);
+		expect(await runStackDownCli([], dir)).toBe(0);
+	});
+
+	it("reaps detached child process groups automatically via watchdog even if parent receives SIGKILL", async () => {
+		const dir = makeTempDir("stack-watchdog-");
+		const dataDir = makeTempDir("stack-watchdog-data-");
+		writeRepoSpec(dir, "beacon", "f97f68f2-8406-4a3b-b5a9-d579b779f19d");
+		writeValidEnv(dir, "beacon", { LOCAL_DATA_DIR: dataDir });
+
+		const testDir = dirname(new URL(import.meta.url).pathname);
+		const tsxImport = createRequire(import.meta.url).resolve("tsx");
+		const stackStateModuleUrl = pathToFileURL(
+			resolve(testDir, "../src/stack-state.ts"),
+		).href;
+		const runner = spawn(
+			process.execPath,
+			[
+				"--import",
+				tsxImport,
+				"--input-type=module",
+				"-e",
+				`
+import { spawn } from "node:child_process";
+import { readPidStartTime, resolveStateFilePaths, spawnStackWatchdog, writeStackState } from ${JSON.stringify(stackStateModuleUrl)};
+const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], { detached: true, stdio: "ignore" });
+const statePaths = resolveStateFilePaths({ mode: "stack", workspace: ${JSON.stringify(dir)}, primary: ${JSON.stringify(dir)}, pgDataDir: ${JSON.stringify(dataDir)} });
+writeStackState(statePaths, {
+  version: 1,
+  slug: "beacon",
+  mode: "stack",
+  ownerPid: process.pid,
+  ownerStartTime: readPidStartTime(process.pid),
+  lockToken: "tok-watchdog",
+  workspace: ${JSON.stringify(dir)},
+  primary: ${JSON.stringify(dir)},
+  appPort: 3200,
+  graphPort: 2025,
+  pgDataDir: ${JSON.stringify(dataDir)},
+  startedPostgres: false,
+  children: [{ name: "app", pid: child.pid, pgid: child.pid, command: process.execPath, port: 3200 }],
+  updatedAt: new Date().toISOString(),
+});
+const wd = spawnStackWatchdog(statePaths[0]);
+console.log(JSON.stringify({ childPid: child.pid, watchdogPid: wd?.pid, statePath: statePaths[0] }));
+setInterval(() => {}, 60000);
+`,
+			],
+			{ cwd: dir, stdio: ["ignore", "pipe", "pipe"] },
+		);
+
+		expect(runner.pid).toBeTruthy();
+		trackedTestPids.push(runner.pid as number);
+
+		const info = await new Promise<{
+			childPid: number;
+			watchdogPid?: number;
+			statePath: string;
+		}>((resolveReady, rejectReady) => {
+			let stdout = "";
+			let stderr = "";
+			const timer = setTimeout(
+				() => rejectReady(new Error(`Watchdog harness timed out: ${stderr}`)),
+				10_000,
+			);
+			runner.stderr?.on("data", (chunk) => {
+				stderr += chunk.toString();
+			});
+			runner.stdout?.on("data", (chunk) => {
+				stdout += chunk.toString();
+				const line = stdout.split("\n").find((l) => l.includes("childPid"));
+				if (line) {
+					clearTimeout(timer);
+					resolveReady(JSON.parse(line));
+				}
+			});
+		});
+
+		trackedTestPids.push(info.childPid);
+		if (info.watchdogPid) trackedTestPids.push(info.watchdogPid);
+		expect(isPidAlive(info.childPid)).toBe(true);
+		expect(readPidStartTime(runner.pid as number)).toBeTruthy();
+
+		// Hard SIGKILL bypasses parent signal handlers completely.
+		process.kill(runner.pid as number, "SIGKILL");
+
+		const deadline = Date.now() + 8000;
+		while (
+			Date.now() < deadline &&
+			(isPidAlive(info.childPid) || existsSync(info.statePath))
+		) {
+			await new Promise((r) => setTimeout(r, 100));
+		}
+
+		expect(isPidAlive(info.childPid)).toBe(false);
+		expect(existsSync(info.statePath)).toBe(false);
+	}, 15_000);
 });

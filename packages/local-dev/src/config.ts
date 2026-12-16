@@ -194,6 +194,23 @@ function cleanEnvRecord(
 	return result;
 }
 
+/** Read `.env.local` values without failing on missing optional fields (checks worktree, then primary checkout). */
+export function readOptionalLocalEnv(
+	root: string,
+	primary = resolvePrimaryCheckout(resolve(root)),
+): Record<string, string> {
+	const candidates = [resolve(root, ".env.local")];
+	if (resolve(primary) !== resolve(root)) {
+		candidates.push(resolve(primary, ".env.local"));
+	}
+	for (const candidate of candidates) {
+		if (existsSync(candidate)) {
+			return cleanEnvRecord(parseEnv(readFileSync(candidate, "utf8")));
+		}
+	}
+	return {};
+}
+
 /** Validate `.env.local` + `.cogni/repo-spec.yaml` and return normalized local stack configuration. */
 export function loadAndValidateLocalConfig(
 	root: string,
