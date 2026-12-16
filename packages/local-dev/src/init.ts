@@ -30,7 +30,6 @@ import {
 } from "./config";
 import {
 	buildPostgresBootstrapQueries,
-	isDockerComposeAvailable,
 	parseRequestedBackend,
 	type ResolvedInfraBackend,
 } from "./docker-infra";
@@ -301,13 +300,7 @@ export async function runInitCli(
 
 	const requestedBackend = parseRequestedBackend(values.backend);
 	const resolvedBackend: ResolvedInfraBackend =
-		requestedBackend === "docker"
-			? "docker"
-			: requestedBackend === "native"
-				? "native"
-				: isDockerComposeAvailable()
-					? "docker"
-					: "native";
+		requestedBackend === "native" ? "native" : "docker";
 
 	const reserved = new Set<number>();
 	const pickPort = async (
@@ -363,10 +356,10 @@ export async function runInitCli(
 		backend: resolvedBackend,
 	};
 
+	await assertPortFreeForInit(plan.pgPort);
 	const secrets = generateLocalSecrets();
 
 	if (resolvedBackend === "native") {
-		await assertPortFreeForInit(plan.pgPort);
 		mkdirSync(plan.dataDir, { recursive: true, mode: 0o700 });
 		const initdbBin = process.env.LOCAL_INITDB ?? "initdb";
 		const pgCtl = process.env.LOCAL_PG_CTL ?? "pg_ctl";
