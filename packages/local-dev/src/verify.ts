@@ -9,8 +9,10 @@
  * Invariants:
  *   - PORTABLE_NO_GRAPH_NAME: discovers Studio graphs dynamically and asserts parity against `/api/v1/ai/agents`.
  *   - LOOPBACK_ONLY: rejects non-loopback probe targets.
- *   - DOLTGRES_SKIP_WHEN_UNSET: when `DOLTGRES_URL` is unset and `/api/v1/knowledge` returns HTTP 503,
- *     records `{ skipped: "DOLTGRES_URL unset" }`; when `DOLTGRES_URL` is set, HTTP 503 fails.
+ *   - DOLTGRES_SKIP_WHEN_UNSET: when `DOLTGRES_URL` is unset and no explicit fixture ID is provided,
+ *     HTTP 503 records `{ skipped: "DOLTGRES_URL unset" }` and HTTP 403 records
+ *     `{ skipped: "DOLTGRES_URL unset (read scope not granted to fresh local identity)" }`;
+ *     when `DOLTGRES_URL` is set or an explicit fixture ID is provided, HTTP 503 and 403 fail.
  * Side-effects: IO (read-only loopback HTTP calls; JSON summary).
  * Links: local-dev-package-design, https://cognidao.org/knowledge/local-agent-development
  * @public
@@ -111,10 +113,15 @@ async function resolveOptionalDoltgresFixtureId(
 	} catch (error) {
 		if (
 			error instanceof HttpStatusError &&
-			error.status === 503 &&
-			!doltgresConfigured
+			!doltgresConfigured &&
+			(error.status === 503 || error.status === 403)
 		) {
-			return { skipped: "DOLTGRES_URL unset" };
+			return {
+				skipped:
+					error.status === 403
+						? "DOLTGRES_URL unset (read scope not granted to fresh local identity)"
+						: "DOLTGRES_URL unset",
+			};
 		}
 		throw error;
 	}
