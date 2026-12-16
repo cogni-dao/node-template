@@ -29,14 +29,14 @@ import { runVerifyCli } from "./verify";
 const HELP_TEXT = `Usage: cogni-local-dev <command> [options]
 
 Commands:
-  stack         Validate, build missing packages, start backing infra (Docker Compose default or --backend native) + migrations + LangGraph + Next.js
-  app           Build missing packages, migrate, and run LangGraph + Next.js against existing infra (--build to force rebuild)
+  stack         Validate, build missing packages, start backing infra (Docker Compose default or --backend native) + migrations + Next.js (add --studio for LangGraph Studio)
+  app           Build missing packages, migrate, and run Next.js against existing infra (--build to force rebuild, --studio / --no-studio)
   graph         Build missing packages and run LangGraph dev server only (--build to force rebuild)
   down          Cleanly stop active or orphaned local stack processes, Docker infra, and owned Postgres (--all, --volumes, --stop-pg, --json)
   status        Show PID, container, port, and Postgres liveness for this node's local stack (--json, --require-running)
   check         Validate .env.local and .cogni/repo-spec.yaml without starting services
   migrate       Build missing packages and run Postgres (and optional Doltgres) migrations (--build to force rebuild)
-  verify        Run read-only HTTP checks against a running local stack
+  verify        Run read-only HTTP checks against a running local stack (--no-studio to skip Studio probes)
   siwe-login    Mint a NextAuth storageState in .local-auth/ (--pk or --pk-env)
   restore-hub   Restore knowledge, cognition, and graph JSON snapshots into local Doltgres
   capture-auth  Capture Playwright storageState from a CDP-debuggable Chrome tab
@@ -82,7 +82,13 @@ export async function main(
 		case "migrate": {
 			const build = rest.includes("--build");
 			const backend = parseBackendFlag(rest);
-			return await runLocalStack(root, command, { build, backend });
+			const hasStudio = rest.includes("--studio");
+			const hasNoStudio = rest.includes("--no-studio");
+			if (hasStudio && hasNoStudio) {
+				throw new Error("Cannot combine --studio and --no-studio");
+			}
+			const studio = hasStudio ? true : hasNoStudio ? false : undefined;
+			return await runLocalStack(root, command, { build, backend, studio });
 		}
 		case "down":
 			return await runStackDownCli(rest, root);

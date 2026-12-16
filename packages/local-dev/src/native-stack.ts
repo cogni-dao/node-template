@@ -29,7 +29,9 @@ import {
 import { createConnection, createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import {
+	DEFAULT_GRAPH_MAX_OLD_SPACE_MB,
 	loadAndValidateLocalConfig,
+	readDeclaredStudioGraphs,
 	resolveGitHeadSha,
 	resolvePrimaryCheckout,
 	sanitizeAppChildEnv,
@@ -70,6 +72,24 @@ export interface StackRunOptions {
 	build?: boolean;
 	/** Backing infra mode: `auto` (prefers Docker Compose when daemon is running), `docker`, or `native`. */
 	backend?: RequestedInfraBackend;
+	/** Start LangGraph Studio (`langgraphjs dev`). Defaults to `false` for `stack`/`app` (in-process mode), always `false` when `graphs: {}`. */
+	studio?: boolean;
+}
+
+/** Decide whether `langgraphjs dev` should be spawned for the requested stack mode and repository. */
+export function resolveShouldStartStudio(
+	mode: StackMode,
+	root: string,
+	studioOption?: boolean,
+	ambientEnv: Record<string, string | undefined> = {},
+): boolean {
+	if (mode === "check" || mode === "migrate") return false;
+	if (mode === "graph") return studioOption !== false;
+	const declared = readDeclaredStudioGraphs(root);
+	if (declared !== undefined && declared.length === 0) return false;
+	if (studioOption !== undefined) return studioOption;
+	const envVal = ambientEnv.LOCAL_DEV_STUDIO?.trim().toLowerCase();
+	return envVal === "1" || envVal === "true";
 }
 
 function collectDistTargets(value: unknown, out: Set<string>): void {
@@ -354,8 +374,23 @@ export async function runLocalStack(
 		return 0;
 	}
 
+	if (mode === "graph" && options.studio === false) {
+		throw new Error("Cannot combine --no-studio with the `graph` command");
+	}
+	const startStudio = resolveShouldStartStudio(
+		mode,
+		resolvedRoot,
+		options.studio,
+		config.baseEnv,
+	);
 	const headSha = resolveGitHeadSha(resolvedRoot);
-	const appEnv = sanitizeAppChildEnv(config, headSha);
+	const appEnv = sanitizeAppChildEnv(config, headSha, {
+		studioEnabled: startStudio,
+	});
+	const graphEnv = sanitizeAppChildEnv(config, headSha, {
+		maxOldSpaceMb: DEFAULT_GRAPH_MAX_OLD_SPACE_MB,
+		studioEnabled: true,
+	});
 
 	if (mode === "migrate") {
 		ensureWorkspaceDependencies(resolvedRoot, appEnv);
@@ -389,6 +424,7 @@ export async function runLocalStack(
 		version: 1,
 		slug: config.slug,
 		mode: runMode,
+		studioEnabled: startStudio,
 		ownerPid: process.pid,
 		ownerStartTime: readPidStartTime(process.pid),
 		lockToken,
@@ -547,7 +583,7 @@ export async function runLocalStack(
 
 			const portChecks = [
 				assertPortFree("app", config.appPort),
-				assertPortFree("graph", config.graphPort),
+				...(startStudio ? [assertPortFree("graph", config.graphPort)] : []),
 				assertPortFree("redis", redisPort),
 				assertPortFree("temporal", temporalPort),
 				assertPortFree("gateway", gatewayPort),
@@ -726,7 +762,9 @@ export async function runLocalStack(
 			const portsToCheck =
 				mode === "graph"
 					? [config.graphPort]
-					: [config.appPort, config.graphPort];
+					: startStudio
+						? [config.appPort, config.graphPort]
+						: [config.appPort];
 			for (const port of portsToCheck) {
 				await assertPortFree(port === config.appPort ? "app" : "graph", port);
 			}
@@ -737,26 +775,36 @@ export async function runLocalStack(
 			}
 		}
 
-		const graphChild = spawnTracked(
-			"langgraph",
-			"pnpm",
-			[
-				"exec",
-				"langgraphjs",
-				"dev",
-				"--host",
-				"127.0.0.1",
-				"--port",
-				String(config.graphPort),
-				"--no-browser",
-			],
-			resolve(resolvedRoot, "packages/langgraph-graphs"),
-			appEnv,
-			true,
-			config.graphPort,
-		);
+		let primaryWaitTarget: ChildProcess | undefined;
+		if (startStudio) {
+			const graphChild = spawnTracked(
+				"langgraph",
+				"pnpm",
+				[
+					"exec",
+					"langgraphjs",
+					"dev",
+					"--host",
+					"127.0.0.1",
+					"--port",
+					String(config.graphPort),
+					"--no-browser",
+				],
+				resolve(resolvedRoot, "packages/langgraph-graphs"),
+				graphEnv,
+				true,
+				config.graphPort,
+			);
+			primaryWaitTarget = graphChild;
+		} else {
+			const declared = readDeclaredStudioGraphs(resolvedRoot);
+			console.log(
+				declared !== undefined && declared.length === 0
+					? "LangGraph Studio skipped (langgraph.json declares graphs: {}); running app graphs in-process."
+					: "LangGraph Studio skipped (in-process mode; pass --studio or run `pnpm langgraph:dev` to start Studio).",
+			);
+		}
 
-		let primaryWaitTarget = graphChild;
 		if (mode === "stack" || mode === "app") {
 			const appChild = spawnTracked(
 				"app",
@@ -780,9 +828,14 @@ export async function runLocalStack(
 				Boolean(stopping),
 			);
 		}
-		await waitHttp("graph", new URL("/ok", config.urls.graph), {}, () =>
-			Boolean(stopping),
-		);
+		if (startStudio) {
+			await waitHttp("graph", new URL("/ok", config.urls.graph), {}, () =>
+				Boolean(stopping),
+			);
+		}
+		if (!primaryWaitTarget) {
+			throw new Error("No primary process started for local stack");
+		}
 
 		console.log(
 			`${config.slug} native services listening at ${config.urls.app.origin}; run \`pnpm dev:verify\` to confirm readiness. Ctrl-C or \`pnpm dev:down\` stops processes started by this command.`,

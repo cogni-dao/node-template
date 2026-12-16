@@ -14,9 +14,13 @@
 
 export { runCaptureAuthCli } from "./capture-auth";
 export {
+	DEFAULT_APP_MAX_OLD_SPACE_MB,
+	DEFAULT_GRAPH_MAX_OLD_SPACE_MB,
+	DEFAULT_WORKER_MAX_OLD_SPACE_MB,
 	loadAndValidateLocalConfig,
 	loadRepoIdentity,
 	type RepoIdentity,
+	readDeclaredStudioGraphs,
 	readOptionalLocalEnv,
 	resolveGitHeadSha,
 	resolvePrimaryCheckout,
@@ -25,6 +29,7 @@ export {
 	sanitizeWorkerChildEnv,
 	syncWorktreeEnvFiles,
 	type ValidatedLocalConfig,
+	withNodeMemoryLimit,
 } from "./config";
 export {
 	buildDockerComposeArtifacts,
@@ -68,6 +73,7 @@ export {
 } from "./migrate";
 export {
 	findMissingWorkspacePackageBuilds,
+	resolveShouldStartStudio,
 	runLocalStack,
 	type StackMode,
 	type StackRunOptions,

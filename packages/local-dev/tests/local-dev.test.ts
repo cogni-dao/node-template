@@ -26,6 +26,9 @@ import {
 	buildDockerComposeArtifacts,
 	buildLocalEnvContent,
 	buildPostgresInitScript,
+	DEFAULT_APP_MAX_OLD_SPACE_MB,
+	DEFAULT_GRAPH_MAX_OLD_SPACE_MB,
+	DEFAULT_WORKER_MAX_OLD_SPACE_MB,
 	discoverStackStates,
 	findFreeLoopbackPort,
 	findMissingWorkspacePackageBuilds,
@@ -39,6 +42,7 @@ import {
 	resolveLitellmConfigPath,
 	resolveMigrationRunnerEntry,
 	resolveSharedWorkerSource,
+	resolveShouldStartStudio,
 	runSiweLoginCli,
 	runStackDownCli,
 	runStackStatusCli,
@@ -47,6 +51,7 @@ import {
 	sanitizeWorkerChildEnv,
 	syncWorktreeEnvFiles,
 	verifyLocalStack,
+	withNodeMemoryLimit,
 	writeDockerComposeArtifacts,
 } from "../src/index";
 import {
@@ -168,6 +173,27 @@ describe("@cogni-dao/local-dev config & env isolation", () => {
 		expect(appEnv.NODE_OPTIONS).toContain(
 			"--network-family-autoselection-attempt-timeout=2000",
 		);
+		expect(appEnv.NODE_OPTIONS).toContain(
+			`--max-old-space-size=${DEFAULT_APP_MAX_OLD_SPACE_MB}`,
+		);
+		expect(appEnv.LANGGRAPH_DEV_URL).toBe("http://127.0.0.1:2025");
+
+		const inprocAppEnv = sanitizeAppChildEnv(cfg, "deadbeef", {
+			studioEnabled: false,
+		});
+		expect(inprocAppEnv.LANGGRAPH_DEV_URL).toBeUndefined();
+
+		const graphEnv = sanitizeAppChildEnv(cfg, "deadbeef", {
+			maxOldSpaceMb: DEFAULT_GRAPH_MAX_OLD_SPACE_MB,
+			studioEnabled: true,
+		});
+		expect(graphEnv.NODE_OPTIONS).toContain(
+			`--max-old-space-size=${DEFAULT_GRAPH_MAX_OLD_SPACE_MB}`,
+		);
+
+		expect(withNodeMemoryLimit("--max-old-space-size=4096", 2048)).toBe(
+			"--max-old-space-size=4096",
+		);
 
 		const workerEnv = sanitizeWorkerChildEnv(cfg, {
 			tsconfig: "/tmp/worker.tsconfig.json",
@@ -176,6 +202,9 @@ describe("@cogni-dao/local-dev config & env isolation", () => {
 		expect(workerEnv.DATABASE_MIGRATION_URL).toBeUndefined();
 		expect(workerEnv.NODE_OPTIONS).toContain(
 			"--network-family-autoselection-attempt-timeout=2000",
+		);
+		expect(workerEnv.NODE_OPTIONS).toContain(
+			`--max-old-space-size=${DEFAULT_WORKER_MAX_OLD_SPACE_MB}`,
 		);
 		expect(workerEnv.COGNI_NODE_ENDPOINTS).toBe(
 			"11111111-2222-3333-4444-555555555555=http://127.0.0.1:3200",
@@ -1005,12 +1034,24 @@ setInterval(() => {}, 60000);
 		]);
 		for (const svc of Object.values(parsed.services)) {
 			expect(svc.container_name).toBeUndefined();
+			expect(svc.mem_limit).toBeTruthy();
 			const labels = svc.labels as Record<string, string>;
 			expect(labels["com.cogni.local-dev"]).toBe("true");
 			expect(labels["com.cogni.node"]).toBe("node-template");
 			const ports = svc.ports as string[];
 			expect(ports.every((p) => p.startsWith("127.0.0.1:"))).toBe(true);
 		}
+		expect(parsed.services.postgres.shm_size).toBe("256mb");
+		expect(parsed.services.postgres.mem_limit).toBe("384m");
+		expect(parsed.services.redis.mem_limit).toBe("96m");
+		expect(parsed.services.temporal.mem_limit).toBe("384m");
+		expect(parsed.services.temporal.environment).toMatchObject({
+			GOMAXPROCS: "2",
+			GOMEMLIMIT: "256MiB",
+		});
+		expect(parsed.services.litellm.mem_limit).toBe("512m");
+		expect(parsed.services.doltgres.shm_size).toBe("256mb");
+		expect(parsed.services.doltgres.mem_limit).toBe("1g");
 		expect(artifacts.env.OPENROUTER_API_KEY).toBe("sk-or-test-key");
 		expect(artifacts.env.COGNI_NODE_ENDPOINTS).toBe(
 			"node-template=http://host.docker.internal:3200",
@@ -1063,5 +1104,145 @@ setInterval(() => {}, 60000);
 		expect(buildLocalEnvContent(plan, generateLocalSecrets())).toContain(
 			"LOCAL_DEV_BACKEND=docker\n",
 		);
+	});
+
+	it("skips LangGraph Studio by default for stack/app unless --studio or LOCAL_DEV_STUDIO=1 and always skips when graphs: {}", async () => {
+		const emptyDir = makeTempDir("studio-empty-");
+		mkdirSync(join(emptyDir, "packages/langgraph-graphs"), {
+			recursive: true,
+		});
+		writeFileSync(
+			join(emptyDir, "packages/langgraph-graphs/langgraph.json"),
+			JSON.stringify({ node_version: "22", graphs: {} }),
+		);
+		expect(
+			resolveShouldStartStudio("stack", emptyDir, true, {
+				LOCAL_DEV_STUDIO: "1",
+			}),
+		).toBe(false);
+
+		const normalDir = makeTempDir("studio-normal-");
+		mkdirSync(join(normalDir, "packages/langgraph-graphs"), {
+			recursive: true,
+		});
+		writeFileSync(
+			join(normalDir, "packages/langgraph-graphs/langgraph.json"),
+			JSON.stringify({ node_version: "22", graphs: { cogni: "./g.ts:cogni" } }),
+		);
+		expect(resolveShouldStartStudio("stack", normalDir)).toBe(false);
+		expect(resolveShouldStartStudio("app", normalDir)).toBe(false);
+		expect(resolveShouldStartStudio("stack", normalDir, true)).toBe(true);
+		expect(
+			resolveShouldStartStudio("stack", normalDir, undefined, {
+				LOCAL_DEV_STUDIO: "1",
+			}),
+		).toBe(true);
+		expect(
+			resolveShouldStartStudio("stack", normalDir, false, {
+				LOCAL_DEV_STUDIO: "1",
+			}),
+		).toBe(false);
+		expect(resolveShouldStartStudio("graph", normalDir)).toBe(true);
+		expect(resolveShouldStartStudio("check", normalDir, true)).toBe(false);
+		expect(resolveShouldStartStudio("migrate", normalDir, true)).toBe(false);
+
+		const srv = createServer((req, res) => {
+			if (req.url === "/") {
+				res
+					.writeHead(200, { "content-type": "text/html" })
+					.end("<html></html>");
+				return;
+			}
+			if (req.url === "/version") {
+				res
+					.writeHead(200, { "content-type": "application/json" })
+					.end(JSON.stringify({ version: "0.1.0", buildSha: "abc" }));
+				return;
+			}
+			if (req.url === "/readyz?deep=1") {
+				res
+					.writeHead(200, { "content-type": "application/json" })
+					.end(JSON.stringify({ status: "healthy" }));
+				return;
+			}
+			if (req.url === "/readyz") {
+				res.writeHead(200, { "content-type": "text/plain" }).end("ok");
+				return;
+			}
+			if (req.url === "/v1/models") {
+				res
+					.writeHead(200, { "content-type": "application/json" })
+					.end(JSON.stringify({ data: [{ id: "local-dev-mini" }] }));
+				return;
+			}
+			if (req.url === "/api/v1/ai/agents") {
+				res
+					.writeHead(200, { "content-type": "application/json" })
+					.end(JSON.stringify({ agents: [{ agentId: "langgraph:cogni" }] }));
+				return;
+			}
+			if (
+				req.url?.startsWith("/api/v1/knowledge") ||
+				req.url?.startsWith("/api/v1/work/items")
+			) {
+				res.writeHead(503).end();
+				return;
+			}
+			res.writeHead(404).end();
+		});
+		servers.push(srv);
+		await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+		const addr = srv.address();
+		if (!addr || typeof addr === "string") throw new Error("No port");
+		const origin = `http://127.0.0.1:${addr.port}`;
+
+		writeRepoSpec(normalDir, "beacon", "f97f68f2-8406-4a3b-b5a9-d579b779f19d");
+		const dataDir = makeTempDir("studio-verify-data-");
+		writeValidEnv(normalDir, "beacon", {
+			LOCAL_DATA_DIR: dataDir,
+			LANGGRAPH_DEV_URL: "http://127.0.0.1:19999",
+		});
+		const statePaths = resolveStateFilePaths({
+			mode: "stack",
+			workspace: normalDir,
+			primary: normalDir,
+			pgDataDir: dataDir,
+		});
+		writeStackState(statePaths, {
+			version: 1,
+			slug: "beacon",
+			mode: "stack",
+			studioEnabled: false,
+			ownerPid: process.pid,
+			ownerStartTime: readPidStartTime(process.pid),
+			lockToken: "tok-no-studio",
+			workspace: normalDir,
+			primary: normalDir,
+			appPort: 3200,
+			graphPort: 2025,
+			pgDataDir: dataDir,
+			startedPostgres: false,
+			children: [],
+			updatedAt: new Date().toISOString(),
+		});
+
+		const report = await verifyLocalStack({
+			root: normalDir,
+			app: origin,
+			worker: origin,
+			gateway: origin,
+			apiKey: "test-key",
+			doltgresConfigured: false,
+		});
+		expect(report.ok).toBe(true);
+		const studioCheck = report.checks.find(
+			(c) => c.name === "Studio graph discovery",
+		);
+		expect(studioCheck?.skipped).toContain("in-process mode");
+		const agentCheck = report.checks.find(
+			(c) => c.name === "authenticated node graph discovery",
+		);
+		expect(agentCheck?.ok).toBe(true);
+		expect(agentCheck?.exposedLanggraphAgents).toBe(1);
 	});
 });

@@ -50,6 +50,7 @@ export interface StackStateRecord {
 	slug: string;
 	mode: "stack" | "app" | "graph";
 	backend?: "docker" | "native";
+	studioEnabled?: boolean;
 	dockerProject?: string;
 	dockerComposeFile?: string;
 	ownerPid: number;
@@ -88,6 +89,7 @@ export interface StackStatusReport {
 	active: boolean;
 	mode?: "stack" | "app" | "graph";
 	backend?: "docker" | "native";
+	studioEnabled?: boolean;
 	workspace?: string;
 	ownerPid?: number;
 	ownerAlive?: boolean;
@@ -854,6 +856,7 @@ export async function runStackStatusCli(
 		active,
 		mode: primaryState?.mode,
 		backend: primaryState?.backend ?? (composeFile ? "docker" : undefined),
+		studioEnabled: primaryState?.studioEnabled,
 		workspace: primaryState?.workspace,
 		ownerPid: primaryState?.ownerPid,
 		ownerAlive: primaryState ? ownerAlive : undefined,
@@ -874,7 +877,7 @@ export async function runStackStatusCli(
 		console.log(`Local stack for ${status.slug}: stopped`);
 	} else {
 		console.log(
-			`Local stack for ${status.slug}: ${active ? "running" : "stale/stopped"}${primaryState ? ` (mode=${primaryState.mode}, backend=${status.backend ?? "native"}, owner=${primaryState.ownerPid}${ownerAlive ? "" : " dead"})` : ""}`,
+			`Local stack for ${status.slug}: ${active ? "running" : "stale/stopped"}${primaryState ? ` (mode=${primaryState.mode}, backend=${status.backend ?? "native"}${primaryState.studioEnabled !== undefined ? `, studio=${primaryState.studioEnabled ? "on" : "off"}` : ""}, owner=${primaryState.ownerPid}${ownerAlive ? "" : " dead"})` : ""}`,
 		);
 		if (containers && containers.length > 0) {
 			for (const c of containers) {
