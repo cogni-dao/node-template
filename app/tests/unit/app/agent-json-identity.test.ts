@@ -10,7 +10,11 @@
  * Side-effects: none
  */
 
-import { type AgentRoutes, composeAgentRoutes } from "@cogni/agent-grants";
+import {
+  AGENT_PERMISSION_GUIDE_URL,
+  type AgentRoutes,
+  composeAgentRoutes,
+} from "@cogni/agent-grants";
 import { buildPermissionCatalog, buildRequiresById } from "@cogni/agent-grants/host";
 import { CORE_TOOL_BUNDLE } from "@cogni/ai-tools";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -18,6 +22,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const ROUTE_ONLY_CAPABILITIES = composeAgentRoutes().routeOnlyCapabilities;
 /** Routes a test adds, the way a node's `node-extensions.ts` would. */
 const added = vi.hoisted(() => ({ routes: undefined as AgentRoutes | undefined, fail: false, reads: 0 }));
+const events = vi.hoisted(() => [] as Array<{ eventName: string; fields: Record<string, unknown> }>);
 
 // The route reads the authority's catalog from the container: the same derivation over the composed bundle and routes, with no database.
 vi.mock("@/bootstrap/container", () => ({
@@ -49,29 +54,51 @@ vi.mock("@/shared/config/repoSpec.server", () => ({
   getNodeThumbnail: () => null,
 }));
 
-const read = async () => {
+vi.mock("@/shared/observability", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/shared/observability")>();
+  return {
+    ...actual,
+    logEvent: (
+      logger: Parameters<typeof actual.logEvent>[0],
+      eventName: Parameters<typeof actual.logEvent>[1],
+      fields: Parameters<typeof actual.logEvent>[2],
+      message?: string
+    ) => {
+      events.push({ eventName, fields: fields as Record<string, unknown> });
+      actual.logEvent(logger, eventName, fields, message);
+    },
+  };
+});
+
+const readResponse = async (headers?: HeadersInit) => {
   const { GET } = await import("@/app/.well-known/agent.json/route");
-  return (
-    await GET(new Request("https://node.example/.well-known/agent.json"))
-  ).json();
+  return GET(new Request("https://node.example/.well-known/agent.json", headers ? { headers } : undefined));
 };
+
+const read = async (headers?: HeadersInit) => (await readResponse(headers)).json();
 
 describe("agent.json identity", () => {
   afterEach(() => {
     added.routes = undefined;
     added.fail = false;
     added.reads = 0;
+    events.length = 0;
     vi.useRealTimers();
     vi.resetModules();
   });
 
   it("lists the identity actions with their method and path", async () => {
-    const { actions } = await read();
+    const { actions, endpoints, permissionGuideUrl, permissionsHow } = await read();
     const base = "https://node.example/api/v1/agent";
+    expect(endpoints.agentMe).toBe(`${base}/me`);
+    expect(permissionGuideUrl).toBe(AGENT_PERMISSION_GUIDE_URL);
+    expect(permissionsHow).toContain("permissionGuideUrl");
+    expect(permissionsHow).toContain("whoAmI");
     expect(
       Object.fromEntries(
         [
           "register",
+          "whoAmI",
           "upgradeCredential",
           "confirmCredential",
           "rotateCredential",
@@ -82,6 +109,7 @@ describe("agent.json identity", () => {
       )
     ).toEqual({
       register: `POST ${base}/register`,
+      whoAmI: `GET ${base}/me`,
       upgradeCredential: `POST ${base}/credentials/upgrade`,
       confirmCredential: `POST ${base}/credentials/confirm`,
       rotateCredential: `POST ${base}/credentials/rotate`,
@@ -91,6 +119,37 @@ describe("agent.json identity", () => {
     });
     expect(actions.requestPermission.inputSchema.required).toEqual(["scope"]);
     expect(actions.register.inputSchema.required).toEqual(["name"]);
+    expect(actions.register.description).toContain("<github>-<for>");
+    expect(actions.register.inputSchema.properties.name.description).toContain("<github>-<for>");
+    expect(actions.whoAmI.outputSchema.required).toContain("name");
+  });
+
+  it("sanitizes empty or invalid x-request-id and emits meta.agent_json.complete", async () => {
+    const validRes = await readResponse({ "x-request-id": "req_valid-123" });
+    expect(validRes.headers.get("x-request-id")).toBe("req_valid-123");
+
+    const emptyRes = await readResponse({ "x-request-id": "" });
+    const emptyReqId = emptyRes.headers.get("x-request-id");
+    expect(emptyReqId).toBeTruthy();
+    expect(emptyReqId).toMatch(/^[a-zA-Z0-9_-]+$/);
+
+    const invalidRes = await readResponse({ "x-request-id": "bad req!id" });
+    const sanitizedReqId = invalidRes.headers.get("x-request-id");
+    expect(sanitizedReqId).toBeTruthy();
+    expect(sanitizedReqId).not.toBe("bad req!id");
+    expect(sanitizedReqId).toMatch(/^[a-zA-Z0-9_-]+$/);
+
+    expect(events.at(-1)).toEqual({
+      eventName: "meta.agent_json.complete",
+      fields: expect.objectContaining({
+        reqId: sanitizedReqId,
+        routeId: "meta.agent_json",
+        status: 200,
+        outcome: "success",
+        hasPermissionGuide: true,
+        permissionsDegraded: false,
+      }),
+    });
   });
 
   it("lists the grantable permissions from the declarations", async () => {
@@ -171,11 +230,13 @@ describe("agent.json identity", () => {
     expect(first.actions.register.endpoint).toBe("https://node.example/api/v1/agent/register");
     expect(first.permissions).toEqual([]);
     expect(added.reads).toBe(1);
+    expect(events.at(-1)?.fields).toMatchObject({ permissionsCount: 0, permissionsDegraded: true });
 
-    // Inside the back-off the container is not read again.
+    // Inside the back-off the container is not read again, and still reports degraded.
     vi.setSystemTime(new Date("2026-11-26T10:00:10Z"));
     expect((await read()).permissions).toEqual([]);
     expect(added.reads).toBe(1);
+    expect(events.at(-1)?.fields).toMatchObject({ permissionsCount: 0, permissionsDegraded: true });
 
     // After it, the route tries again, and a recovered container shows its permissions; nothing was cached from the failure.
     added.fail = false;
@@ -183,5 +244,6 @@ describe("agent.json identity", () => {
     const recovered = await read();
     expect(added.reads).toBe(2);
     expect(recovered.permissions.map((p: { scope: string }) => p.scope)).toContain("knowledge:contribute");
+    expect(events.at(-1)?.fields).toMatchObject({ permissionsDegraded: false });
   });
 });

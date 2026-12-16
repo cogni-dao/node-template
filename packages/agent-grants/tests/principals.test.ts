@@ -14,7 +14,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { classifyPrincipal, type SqlTag } from "../src/index";
+import { classifyPrincipal, principalNameOf, type SqlTag } from "../src/index";
 
 const SYSTEM = "00000000-0000-4000-a000-000000000001";
 
@@ -68,5 +68,32 @@ describe("classifyPrincipal (task.0133)", () => {
   });
   it("a system list that names nobody classifies the system id from its rows", async () => {
     expect(await classifyPrincipal(sql, SYSTEM, [])).toBe("internal");
+  });
+});
+
+describe("principalNameOf", () => {
+  const sqlWith = (rows: Array<Record<string, unknown>>, onQuery?: (sqlText: string, params: unknown[]) => void): SqlTag =>
+    ((strings: TemplateStringsArray, ...values: unknown[]) => {
+      onQuery?.(strings.join("?"), values);
+      return Promise.resolve(rows);
+    }) as unknown as SqlTag;
+
+  it("returns internal slug or users.name verbatim and null for blank or missing rows", async () => {
+    let seenSql = "";
+    let seenParams: unknown[] = [];
+    const sql = sqlWith([{ name: "node-ai" }], (text, params) => {
+      seenSql = text;
+      seenParams = params;
+    });
+    expect(await principalNameOf(sql, "u-internal")).toBe("node-ai");
+    expect(seenSql).toContain("CASE WHEN p.kind = 'internal' THEN p.slug ELSE u.name END");
+    expect(seenParams).toEqual(["u-internal"]);
+
+    expect(await principalNameOf(sqlWith([{ name: "alice-ops" }]), "u-external")).toBe("alice-ops");
+    expect(await principalNameOf(sqlWith([{ name: "Derek" }]), "u-human")).toBe("Derek");
+    expect(await principalNameOf(sqlWith([{ name: "org-slug" }]), "u-org")).toBe("org-slug");
+    expect(await principalNameOf(sqlWith([{ name: null }]), "u-null")).toBeNull();
+    expect(await principalNameOf(sqlWith([{ name: "   " }]), "u-blank")).toBeNull();
+    expect(await principalNameOf(sqlWith([]), "u-missing")).toBeNull();
   });
 });

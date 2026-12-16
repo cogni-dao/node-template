@@ -28,6 +28,23 @@ export async function principalKindOf(sql: SqlTag, userId: string): Promise<Prin
   return rows[0]?.kind === "org" ? "org" : "agent";
 }
 
+/**
+ * The registered identifier shown for `userId` (`slug` for internal AI, `users.name` for external agents, humans, and orgs;
+ * matches `/admin/ai-access`, `NAMES_ARE_IDENTIFIERS`). Returns `null` when missing or blank. Requires a BYPASSRLS `SqlTag`
+ * because `users` enforces `self_isolation` RLS.
+ */
+export async function principalNameOf(sql: SqlTag, userId: string): Promise<string | null> {
+  const rows = await sql`
+    SELECT CASE WHEN p.kind = 'internal' THEN p.slug ELSE u.name END AS name
+    FROM users u
+    LEFT JOIN agent_principals p ON p.user_id = u.id
+    WHERE u.id = ${userId}
+    LIMIT 1
+  `;
+  const raw = (rows[0] as { name?: unknown } | undefined)?.name;
+  return typeof raw === "string" && raw.trim().length > 0 ? raw : null;
+}
+
 /** What an actor recorded on a write is: this node's AI, an outside AI, a signed-in person, the node's own system principal, or unknown. */
 export type PrincipalClass = "internal" | "external" | "human" | "system" | "unclassified";
 

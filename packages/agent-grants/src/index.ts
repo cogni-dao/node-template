@@ -89,10 +89,16 @@ export {
   selectRunPayer,
 } from "./payer";
 export {
+  AGENT_PERMISSION_GUIDE_URL,
+  AGENT_PERMISSIONS_HOW,
+  AGENT_REGISTER_DESCRIPTION,
+} from "./http-contracts";
+export {
   classifyPrincipal,
   type PrincipalClass,
   type PrincipalKind,
   principalKindOf,
+  principalNameOf,
   writeExternalPrincipal,
 } from "./principals";
 export {
