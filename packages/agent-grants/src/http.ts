@@ -71,6 +71,7 @@ export interface AgentAccessAuthority {
   boundWallets(userId: string): Promise<string[]>;
   adminCheck(userId: string): Promise<AdminDecision>;
   principalKind(userId: string): Promise<PrincipalKind>;
+  principalName(userId: string): Promise<string | null>;
 }
 
 /** What the admin routes call: the node's admin port with the admin session already bound by the node. */
@@ -268,20 +269,26 @@ export async function accountCreditsHttp(input: {
 /** `GET /api/v1/agent/me`: the caller's own access, the same probe on every node. */
 export async function agentMeHttp(
   deps: AgentHttpDeps,
-  input: { userId: string; via: "bearer" | "session"; authority: Pick<AgentAccessAuthority, "boundWallets" | "adminCheck" | "listOwnAccess" | "principalKind"> }
+  input: {
+    userId: string;
+    via: "bearer" | "session";
+    authority: Pick<AgentAccessAuthority, "boundWallets" | "adminCheck" | "listOwnAccess" | "principalKind" | "principalName">;
+  }
 ): Promise<AgentHttpResponse> {
   try {
     const { authority, userId } = input;
-    const [wallets, admin, rows, kind] = await Promise.all([
+    const [wallets, admin, rows, kind, name] = await Promise.all([
       authority.boundWallets(userId),
       authority.adminCheck(userId),
       authority.listOwnAccess(userId),
       authority.principalKind(userId),
+      authority.principalName(userId),
     ]);
     if (admin === "unavailable") return respond({ error: "authz_unavailable" }, 503);
     return respond(
       agentMeOperation.output.parse({
         userId,
+        name,
         via: input.via,
         kind,
         wallets,

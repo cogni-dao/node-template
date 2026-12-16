@@ -15,6 +15,17 @@
 
 import { z } from "zod";
 
+/** Canonical permission-request guide published in every node's `/.well-known/agent.json`. */
+export const AGENT_PERMISSION_GUIDE_URL = "https://node-template.cognidao.org/knowledge/agent-ask-for-permission" as const;
+
+/** Shared `<github>-<for>` registration guidance published on `register` in contracts and `agent.json`. */
+export const AGENT_REGISTER_DESCRIPTION =
+  "Identifier formatted as <github>-<for> (e.g. alice-ops) so humans recognize who asks in /admin/ai-access; register once per node and reuse the saved key (see permissionGuideUrl)." as const;
+
+/** Compact onboarding and permission-request rule summary published in `/.well-known/agent.json`. */
+export const AGENT_PERMISSIONS_HOW =
+  "Read permissionGuideUrl before registering or asking. Never re-register with a live key; call whoAmI (GET /api/v1/agent/me) to verify your registered name and live grants. Ask with requestPermission: the answer carries approvalUrl (one link, one-time, 24 hours). Hand the approver a 4-part ask: your exact registered name from whoAmI (never a UUID), the scope and reason, the approvalUrl, and the approve-link note (a node admin for a node permission on /admin/ai-access; the account owner signed in on /profile for an account permission; if signed out, sign in first then open the link again because the URL fragment does not survive the sign-in redirect). Poll listMyPermissions for the state." as const;
+
 export const agentRolesOperation = {
   id: "agent.roles.v1",
   /**
@@ -185,6 +196,7 @@ export const agentMeOperation = {
   id: "agent.me.v1",
   output: z.object({
     userId: z.string(),
+    name: z.string().nullable(),
     via: z.enum(["bearer", "session"]),
     kind: z.enum(["human", "agent", "org"]),
     wallets: z.array(z.string()),

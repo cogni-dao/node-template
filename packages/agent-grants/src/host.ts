@@ -95,6 +95,7 @@ import {
   type PrincipalClass,
   type PrincipalKind,
   principalKindOf,
+  principalNameOf,
   writeExternalPrincipal,
 } from "./principals";
 import {
@@ -300,6 +301,7 @@ export interface AgentToolAuthority extends AgentAuthorityPort {
   /** Register an outside agent: its `users` row and its `external` principal row, in one transaction. */
   registerAgent(input: { userId: string; name: string }): Promise<void>;
   principalKind(userId: string): Promise<PrincipalKind>;
+  principalName(userId: string): Promise<string | null>;
   /** The one classifier of a write's actor (internal, external, human, system, unclassified). */
   principalClass(userId: string): Promise<PrincipalClass>;
   boundWallets(userId: string): Promise<string[]>;
@@ -793,6 +795,7 @@ export function createAgentToolAuthority(deps: AgentToolAuthorityDeps): AgentToo
       });
     },
     principalKind: (userId) => principalKindOf(deps.sql, userId),
+    principalName: (userId) => principalNameOf(deps.sql, userId),
     principalClass: (userId) => classifyPrincipal(deps.sql, userId, [...deps.systemUserIds]),
     async boundWallets(userId) {
       const rows = (await deps.sql`

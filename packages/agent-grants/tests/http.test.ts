@@ -14,6 +14,9 @@ import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
+  AGENT_PERMISSION_GUIDE_URL,
+  AGENT_PERMISSIONS_HOW,
+  AGENT_REGISTER_DESCRIPTION,
   accessRequestCreateHttp,
   accessRequestListHttp,
   accountCreditsHttp,
@@ -134,7 +137,7 @@ describe("the admin table", () => {
 });
 
 describe("agent/me", () => {
-  const authority = (admin: "allow" | "denied" | "unavailable") => ({
+  const authority = (admin: "allow" | "denied" | "unavailable", principalName = async () => "alice-ops" as string | null) => ({
     boundWallets: async () => ["0xa"],
     adminCheck: async () => admin,
     listOwnAccess: async () => [
@@ -142,15 +145,49 @@ describe("agent/me", () => {
       { scope: "b", state: "revoked" as const, at: "t", accountId: null },
     ],
     principalKind: async () => "agent" as const,
+    principalName,
   });
 
-  it("reports kind, wallets, admin and only the live grants", async () => {
+  it("reports name, kind, wallets, admin and only the live grants", async () => {
     const res = await agentMeHttp(deps, { userId: "u", via: "bearer", authority: authority("allow") });
-    expect(res.body).toEqual({ userId: "u", via: "bearer", kind: "agent", wallets: ["0xa"], isAdmin: true, grants: [{ scope: "a", accountId: null, since: "t" }] });
+    expect(res.body).toEqual({
+      userId: "u",
+      name: "alice-ops",
+      via: "bearer",
+      kind: "agent",
+      wallets: ["0xa"],
+      isAdmin: true,
+      grants: [{ scope: "a", accountId: null, since: "t" }],
+    });
+  });
+
+  it("returns null name when unset and 503 when principalName fails", async () => {
+    const res = await agentMeHttp(deps, { userId: "u", via: "session", authority: authority("denied", async () => null) });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ userId: "u", name: null, via: "session", isAdmin: false });
+    expect(
+      (
+        await agentMeHttp(deps, {
+          userId: "u",
+          via: "bearer",
+          authority: authority("allow", async () => {
+            throw new Error("down");
+          }),
+        })
+      ).status
+    ).toBe(503);
   });
 
   it("is 503 when the admin roster is unavailable", async () => {
     expect((await agentMeHttp(deps, { userId: "u", via: "session", authority: authority("unavailable") })).status).toBe(503);
+  });
+
+  it("exports canonical discovery constants pointing at agent-ask-for-permission", () => {
+    expect(AGENT_PERMISSION_GUIDE_URL).toBe("https://node-template.cognidao.org/knowledge/agent-ask-for-permission");
+    expect(AGENT_REGISTER_DESCRIPTION).toContain("<github>-<for>");
+    expect(AGENT_PERMISSIONS_HOW).toContain("whoAmI");
+    expect(AGENT_PERMISSIONS_HOW).toContain("requestPermission");
+    expect(AGENT_PERMISSIONS_HOW).toContain("approvalUrl");
   });
 });
 

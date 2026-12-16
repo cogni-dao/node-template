@@ -70,7 +70,7 @@ All require `Authorization: Bearer ${SCHEDULER_API_TOKEN}`.
 
 ## Dependencies
 
-- **Internal:** `@cogni/ai-core`, `@cogni/aragon-osx`, `@cogni/node-core`, `@cogni/scheduling` (published readback/contracts alias), `@cogni/work-items` (sort allowlists).
+- **Internal:** `@cogni/agent-grants`, `@cogni/ai-core`, `@cogni/aragon-osx`, `@cogni/node-core`, `@cogni/scheduling` (published readback/contracts alias), `@cogni/work-items` (sort allowlists).
 - **External:** `zod`, `@ts-rest/core`
 
 ## Notes

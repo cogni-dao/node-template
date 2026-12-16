@@ -23,18 +23,51 @@ import { httpDeps, send } from "@/app/_lib/agent-access/respond";
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
+import { EVENT_NAMES, logEvent } from "@/shared/observability";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
 export const GET = wrapRouteHandlerWithLogging(
   { routeId: "agent.me", auth: { mode: "required", getSessionUser } },
-  async (ctx, _request, sessionUser) =>
-    send(
-      await agentMeHttp(httpDeps(ctx.log), {
-        userId: sessionUser.id,
-        via: sessionUser.via === "session" ? "session" : "bearer",
-        authority: getContainer().agentAuthority,
-      })
-    )
+  async (ctx, _request, sessionUser) => {
+    const via = sessionUser.via === "session" ? "session" : "bearer";
+    const res = await agentMeHttp(httpDeps(ctx.log), {
+      userId: sessionUser.id,
+      via,
+      authority: getContainer().agentAuthority,
+    });
+    if (res.status === 200) {
+      const body = res.body as {
+        kind: string;
+        name: string | null;
+        isAdmin: boolean;
+        grants: unknown[];
+        wallets: unknown[];
+      };
+      logEvent(ctx.log, EVENT_NAMES.AGENT_ME_COMPLETE, {
+        reqId: ctx.reqId,
+        routeId: "agent.me",
+        status: 200,
+        outcome: "success",
+        via,
+        kind: body.kind,
+        hasName: body.name !== null,
+        isAdmin: body.isAdmin,
+        grantsCount: body.grants.length,
+        walletsCount: body.wallets.length,
+      });
+    } else {
+      const errBody = res.body as { error?: unknown } | null;
+      logEvent(ctx.log, EVENT_NAMES.AGENT_ME_COMPLETE, {
+        reqId: ctx.reqId,
+        routeId: "agent.me",
+        status: res.status,
+        outcome: "error",
+        errorCode: typeof errBody?.error === "string" ? errBody.error : "unknown",
+        via,
+      });
+    }
+    return send(res);
+  }
 );

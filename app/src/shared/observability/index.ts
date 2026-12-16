@@ -32,7 +32,9 @@ export const EVENT_NAMES = {
   AUTH_PERIMETER_DENIED: "auth.perimeter.denied",
   // /admin/payments money-plane snapshot: one terminal event per page read
   // (outcome success|error, durationMs, worst grade, per-plane grade enums).
-  MONEY_PLANE_SNAPSHOT: "money_plane.snapshot"
+  MONEY_PLANE_SNAPSHOT: "money_plane.snapshot",
+  META_AGENT_JSON_COMPLETE: "meta.agent_json.complete",
+  AGENT_ME_COMPLETE: "agent.me.complete"
 } as const;
 
 export { type FailureFields, failureFields } from "./db-error-fields";
