@@ -125,14 +125,19 @@ export function parseRequestedBackend(
 
 /** Return `true` when Docker daemon and Compose v2 are both reachable. */
 export function isDockerComposeAvailable(): boolean {
-	const info = spawnSync("docker", ["info"], {
+	// Use `docker version --format` instead of `docker info` because macOS Desktop plugin enumeration can exceed 4s.
+	const version = spawnSync(
+		"docker",
+		["version", "--format", "{{.Server.Version}}"],
+		{
+			stdio: "ignore",
+			timeout: 15_000,
+		},
+	);
+	if (version.status !== 0) return false;
+	const compose = spawnSync("docker", ["compose", "version", "--short"], {
 		stdio: "ignore",
-		timeout: 4000,
-	});
-	if (info.status !== 0) return false;
-	const compose = spawnSync("docker", ["compose", "version"], {
-		stdio: "ignore",
-		timeout: 4000,
+		timeout: 15_000,
 	});
 	return compose.status === 0;
 }
