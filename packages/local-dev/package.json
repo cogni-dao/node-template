@@ -1,7 +1,7 @@
 {
 	"name": "@cogni-dao/local-dev",
-	"version": "0.1.2",
-	"description": "Shared native local development CLI and helpers for Cogni nodes: stack, check, migrate, verify, siwe-login, restore-hub, capture-auth, and init.",
+	"version": "0.1.3",
+	"description": "Shared native local development CLI and helpers for Cogni nodes: stack, down, status, check, migrate, verify, siwe-login, restore-hub, capture-auth, and init.",
 	"license": "LicenseRef-PolyForm-Shield-1.0.0",
 	"repository": {
 		"type": "git",

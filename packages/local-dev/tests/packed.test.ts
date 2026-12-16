@@ -146,5 +146,31 @@ describe("@cogni-dao/local-dev packed tarball", () => {
 		expect(checkOut).toContain(
 			"Local node-template (b927a9dd-6132-4fc9-a51e-e3cee2568e3c)",
 		);
+
+		const statusOut = JSON.parse(
+			execFileSync(
+				process.execPath,
+				[join(unpackedPkg, "bin/cogni-local-dev.mjs"), "status", "--json"],
+				{
+					cwd: fixtureDir,
+					encoding: "utf8",
+				},
+			),
+		) as { slug: string; active: boolean };
+		expect(statusOut.slug).toBe("node-template");
+		expect(statusOut.active).toBe(false);
+
+		const downOut = JSON.parse(
+			execFileSync(
+				process.execPath,
+				[join(unpackedPkg, "bin/cogni-local-dev.mjs"), "down", "--json"],
+				{
+					cwd: fixtureDir,
+					encoding: "utf8",
+				},
+			),
+		) as { slug: string; stopped: boolean };
+		expect(downOut.slug).toBe("node-template");
+		expect(downOut.stopped).toBe(false);
 	}, 60_000);
 });

@@ -29,7 +29,9 @@ import {
 import { createConnection, createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import {
+	DEFAULT_GRAPH_MAX_OLD_SPACE_MB,
 	loadAndValidateLocalConfig,
+	readDeclaredStudioGraphs,
 	resolveGitHeadSha,
 	resolvePrimaryCheckout,
 	sanitizeAppChildEnv,
@@ -38,18 +40,56 @@ import {
 	syncWorktreeEnvFiles,
 	type ValidatedLocalConfig,
 } from "./config";
+import {
+	buildDockerComposeArtifacts,
+	parseRequestedBackend,
+	type RequestedInfraBackend,
+	resolveInfraBackend,
+	startDockerInfra,
+	writeDockerComposeArtifacts,
+} from "./docker-infra";
 import { resolveLitellmConfigPath } from "./litellm-config";
 import { runLocalMigrations } from "./migrate";
 import {
 	prepareSharedWorker,
 	resolveSharedWorkerSource,
 } from "./shared-worker";
+import {
+	discoverStackStates,
+	isOwnedProcessAlive,
+	readPidStartTime,
+	resolveStateFilePaths,
+	type StackStateRecord,
+	spawnStackWatchdog,
+	teardownRecordedStack,
+	writeStackState,
+} from "./stack-state";
 
 export type StackMode = "stack" | "app" | "graph" | "check" | "migrate";
 
 export interface StackRunOptions {
 	/** Force running `pnpm packages:build` even when built package `dist` outputs already exist. */
 	build?: boolean;
+	/** Backing infra mode: `auto` (prefers Docker Compose when daemon is running), `docker`, or `native`. */
+	backend?: RequestedInfraBackend;
+	/** Start LangGraph Studio (`langgraphjs dev`). Defaults to `false` for `stack`/`app` (in-process mode), always `false` when `graphs: {}`. */
+	studio?: boolean;
+}
+
+/** Decide whether `langgraphjs dev` should be spawned for the requested stack mode and repository. */
+export function resolveShouldStartStudio(
+	mode: StackMode,
+	root: string,
+	studioOption?: boolean,
+	ambientEnv: Record<string, string | undefined> = {},
+): boolean {
+	if (mode === "check" || mode === "migrate") return false;
+	if (mode === "graph") return studioOption !== false;
+	const declared = readDeclaredStudioGraphs(root);
+	if (declared !== undefined && declared.length === 0) return false;
+	if (studioOption !== undefined) return studioOption;
+	const envVal = ambientEnv.LOCAL_DEV_STUDIO?.trim().toLowerCase();
+	return envVal === "1" || envVal === "true";
 }
 
 function collectDistTargets(value: unknown, out: Set<string>): void {
@@ -261,11 +301,11 @@ function verifyExistingPostgres(
 	}
 }
 
-function acquireStackLock(
+async function acquireStackLock(
 	primary: string,
 	root: string,
 	token: string,
-): string {
+): Promise<string> {
 	const lock = join(primary, ".context/tmp/cogni-native-stack.lock");
 	mkdirSync(dirname(lock), { recursive: true, mode: 0o700 });
 	if (existsSync(lock)) {
@@ -273,18 +313,25 @@ function acquireStackLock(
 		if (existsSync(ownerPath)) {
 			const owner = JSON.parse(readFileSync(ownerPath, "utf8")) as {
 				pid: number;
+				startTime?: string;
 				workspace: string;
 			};
-			let alive = true;
-			try {
-				process.kill(owner.pid, 0);
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code === "ESRCH") alive = false;
-			}
-			if (alive) {
+			if (isOwnedProcessAlive(owner.pid, undefined, owner.startTime)) {
 				throw new Error(
-					`Local stack already belongs to ${owner.workspace} (PID ${owner.pid})`,
+					`Local stack already belongs to ${owner.workspace} (PID ${owner.pid}). Run \`pnpm dev:down\` to stop it first.`,
 				);
+			}
+			const { states } = discoverStackStates(root);
+			for (const stale of states) {
+				if (
+					stale.mode === "stack" &&
+					!isOwnedProcessAlive(stale.ownerPid, undefined, stale.ownerStartTime)
+				) {
+					console.warn(
+						`Found stale stack from dead PID ${stale.ownerPid}; reaping stranded processes...`,
+					);
+					await teardownRecordedStack(stale);
+				}
 			}
 		} else if (Date.now() - statSync(lock).mtimeMs < 5000) {
 			throw new Error(
@@ -296,7 +343,12 @@ function acquireStackLock(
 	mkdirSync(lock, { mode: 0o700 });
 	writeFileSync(
 		join(lock, "owner.json"),
-		JSON.stringify({ pid: process.pid, workspace: root, token }),
+		JSON.stringify({
+			pid: process.pid,
+			startTime: readPidStartTime(process.pid),
+			workspace: root,
+			token,
+		}),
 		{ mode: 0o600 },
 	);
 	return lock;
@@ -322,8 +374,23 @@ export async function runLocalStack(
 		return 0;
 	}
 
+	if (mode === "graph" && options.studio === false) {
+		throw new Error("Cannot combine --no-studio with the `graph` command");
+	}
+	const startStudio = resolveShouldStartStudio(
+		mode,
+		resolvedRoot,
+		options.studio,
+		config.baseEnv,
+	);
 	const headSha = resolveGitHeadSha(resolvedRoot);
-	const appEnv = sanitizeAppChildEnv(config, headSha);
+	const appEnv = sanitizeAppChildEnv(config, headSha, {
+		studioEnabled: startStudio,
+	});
+	const graphEnv = sanitizeAppChildEnv(config, headSha, {
+		maxOldSpaceMb: DEFAULT_GRAPH_MAX_OLD_SPACE_MB,
+		studioEnabled: true,
+	});
 
 	if (mode === "migrate") {
 		ensureWorkspaceDependencies(resolvedRoot, appEnv);
@@ -337,77 +404,58 @@ export async function runLocalStack(
 	mkdirSync(logDir, { recursive: true, mode: 0o700 });
 	mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
 
-	const owned: ChildProcess[] = [];
-	const processGroups = new Set<number>();
+	const { randomUUID } = await import("node:crypto");
+	const lockToken = randomUUID();
+	const runMode = mode;
 	let pgStarted = false;
 	let pgPid = "";
-	let pgDataDir = "";
+	let pgDataDir = config.localDataDir ?? "";
 	let pgCtl = config.baseEnv.LOCAL_PG_CTL ?? "pg_ctl";
-	let lockDir: string | undefined;
-	let lockToken = "";
+	let watchdogChild: ChildProcess | undefined;
 	let stopping: Promise<number> | undefined;
+
+	const statePaths = resolveStateFilePaths({
+		mode: runMode,
+		workspace: resolvedRoot,
+		primary,
+		pgDataDir: config.localDataDir,
+	});
+	const stateRecord: StackStateRecord = {
+		version: 1,
+		slug: config.slug,
+		mode: runMode,
+		studioEnabled: startStudio,
+		ownerPid: process.pid,
+		ownerStartTime: readPidStartTime(process.pid),
+		lockToken,
+		workspace: resolvedRoot,
+		primary,
+		appPort: config.appPort,
+		graphPort: config.graphPort,
+		pgDataDir: pgDataDir || undefined,
+		pgCtl,
+		startedPostgres: false,
+		children: [],
+		updatedAt: new Date().toISOString(),
+	};
 
 	const stop = (code: number): Promise<number> => {
 		if (stopping) return stopping;
 		stopping = (async () => {
-			for (const group of [...processGroups].reverse()) {
-				try {
-					process.kill(-group, "SIGTERM");
-				} catch {
-					// Process group already exited.
-				}
-			}
-			const deadline = Date.now() + 5000;
-			while (
-				Date.now() < deadline &&
-				owned.some(
-					(child) =>
-						child.pid !== undefined &&
-						child.exitCode === null &&
-						child.signalCode === null,
-				)
-			) {
-				await new Promise((r) => setTimeout(r, 100));
-			}
-			for (const group of processGroups) {
-				try {
-					process.kill(-group, "SIGKILL");
-				} catch {
-					// Process group already exited.
-				}
-			}
-			if (pgStarted && pgDataDir) {
-				const pidFile = join(pgDataDir, "pg/postmaster.pid");
-				if (
-					existsSync(pidFile) &&
-					readFileSync(pidFile, "utf8").split("\n")[0] === pgPid
-				) {
-					try {
-						execFileSync(
-							pgCtl,
-							["-D", join(pgDataDir, "pg"), "-m", "fast", "-w", "stop"],
-							{
-								stdio: "inherit",
-							},
-						);
-					} catch {
-						// Best-effort stop for owned Postgres.
-					}
-				}
-			}
-			if (lockDir && existsSync(join(lockDir, "owner.json"))) {
-				try {
-					const owner = JSON.parse(
-						readFileSync(join(lockDir, "owner.json"), "utf8"),
-					) as {
-						token?: string;
-					};
-					if (owner.token === lockToken) {
-						rmSync(lockDir, { recursive: true, force: true });
-					}
-				} catch {
-					// Ignore stale lock cleanup errors.
-				}
+			await teardownRecordedStack(
+				{
+					...stateRecord,
+					startedPostgres: pgStarted,
+					pgPid: pgPid || undefined,
+					pgDataDir: pgDataDir || undefined,
+					pgCtl,
+				},
+				{ stopOwnerFirst: false, signalTimeoutMs: 5000 },
+			);
+			try {
+				watchdogChild?.stdin?.end();
+			} catch {
+				// Ignore watchdog pipe close errors.
 			}
 			return code;
 		})();
@@ -432,6 +480,7 @@ export async function runLocalStack(
 		cwd: string,
 		childEnv: Record<string, string>,
 		mirrorStdio: boolean,
+		port?: number,
 	): ChildProcess => {
 		const log = createWriteStream(join(logDir, `${name}.log`), {
 			flags: "a",
@@ -450,7 +499,16 @@ export async function runLocalStack(
 		child.stdout.pipe(log, { end: false });
 		child.stderr.pipe(log, { end: false });
 		child.once("close", () => log.end());
-		if (child.pid) processGroups.add(child.pid);
+		if (child.pid) {
+			stateRecord.children.push({
+				name,
+				pid: child.pid,
+				pgid: child.pid,
+				command,
+				port,
+			});
+			writeStackState(statePaths, stateRecord);
+		}
 		child.once("error", (error) => {
 			console.error(`${name}: ${error.message}`);
 			void stop(1);
@@ -463,153 +521,214 @@ export async function runLocalStack(
 				void stop(code || 1);
 			}
 		});
-		owned.push(child);
 		return child;
 	};
 
 	try {
 		if (mode === "stack") {
-			if (
-				!config.localDataDir ||
-				!existsSync(join(config.localDataDir, "pg/PG_VERSION"))
-			) {
-				throw new Error(
-					"LOCAL_DATA_DIR must name an existing persistent native Postgres data directory (run `cogni-local-dev init` once to create it; never replace an existing database)",
-				);
-			}
-			pgDataDir = config.localDataDir;
-			pgCtl = config.baseEnv.LOCAL_PG_CTL ?? "pg_ctl";
-			const gatewayEnv = sanitizeGatewayChildEnv(config);
+			const backend = resolveInfraBackend(
+				parseRequestedBackend(options.backend, config.baseEnv),
+				{ localDataDir: config.localDataDir },
+			);
 			const workerSource = resolveSharedWorkerSource(
 				config.baseEnv.LOCAL_SHARED_WORKER_SOURCE,
 				primary,
 			);
-
-			const { randomUUID } = await import("node:crypto");
-			lockToken = randomUUID();
-			lockDir = acquireStackLock(primary, resolvedRoot, lockToken);
-
-			await Promise.all([
-				assertPortFree("app", config.appPort),
-				assertPortFree("graph", config.graphPort),
-				assertPortFree("redis", Number(config.urls.redis.port || 6379)),
-				assertPortFree("temporal", Number(config.urls.temporal.port || 7233)),
-				assertPortFree("gateway", Number(config.urls.gateway.port || 4001)),
-				assertPortFree("worker", Number(config.urls.worker.port || 9001)),
-			]);
-
-			ensureWorkspaceDependencies(resolvedRoot, appEnv);
-			ensureWorkspacePackagesBuilt(resolvedRoot, appEnv, options.build);
-
-			const dbPort = Number(config.urls.db.port || 5432);
-			if (!(await isPortListening(config.urls.db.hostname, dbPort))) {
-				execFileSync(
-					pgCtl,
-					[
-						"-D",
-						join(pgDataDir, "pg"),
-						"-l",
-						join(logDir, "postgres.log"),
-						"-w",
-						"start",
-					],
-					{ stdio: "inherit" },
-				);
-				pgStarted = true;
-				pgPid =
-					readFileSync(join(pgDataDir, "pg/postmaster.pid"), "utf8").split(
-						"\n",
-					)[0] ?? "";
-			} else {
-				verifyExistingPostgres(pgDataDir, dbPort, pgCtl);
-			}
-
-			spawnTracked(
-				"redis",
-				"redis-server",
-				[
-					"--bind",
-					"127.0.0.1",
-					"--port",
-					String(config.urls.redis.port || 6379),
-					"--maxmemory",
-					"64mb",
-					"--maxmemory-policy",
-					"noeviction",
-					"--dir",
-					pgDataDir,
-					"--dbfilename",
-					"dump.rdb",
-				],
-				resolvedRoot,
-				{
-					...(config.baseEnv.PATH ? { PATH: config.baseEnv.PATH } : {}),
-					...(config.baseEnv.HOME ? { HOME: config.baseEnv.HOME } : {}),
-				},
-				false,
-			);
-
-			spawnTracked(
-				"temporal",
-				"temporal",
-				[
-					"server",
-					"start-dev",
-					"--ip",
-					"127.0.0.1",
-					"--port",
-					String(config.urls.temporal.port || 7233),
-					"--headless",
-					"--namespace",
-					config.baseEnv.TEMPORAL_NAMESPACE as string,
-					"--db-filename",
-					join(pgDataDir, "temporal.db"),
-				],
-				resolvedRoot,
-				{
-					...(config.baseEnv.PATH ? { PATH: config.baseEnv.PATH } : {}),
-					...(config.baseEnv.HOME ? { HOME: config.baseEnv.HOME } : {}),
-					GOMAXPROCS: "2",
-					GOMEMLIMIT: "192MiB",
-				},
-				false,
-			);
-
 			const litellmConfigPath = resolveLitellmConfigPath(
 				resolvedRoot,
 				runtimeDir,
 			);
-			spawnTracked(
-				"gateway",
-				"uvx",
-				[
-					"--python",
-					"3.12",
-					"--from",
-					`litellm[proxy]==${config.litellmVersion}`,
-					"litellm",
-					"--config",
-					litellmConfigPath,
-					"--host",
-					"127.0.0.1",
-					"--port",
-					String(config.urls.gateway.port || 4001),
-					"--num_workers",
-					"1",
-				],
-				resolvedRoot,
-				gatewayEnv,
-				false,
-			);
+			const dockerArtifacts =
+				backend === "docker"
+					? buildDockerComposeArtifacts(config, {
+							composeDir: join(resolvedRoot, ".context/tmp/docker-infra"),
+							litellmConfigPath,
+						})
+					: undefined;
 
-			await waitHttp(
-				"gateway",
-				new URL("/model/info", config.urls.gateway),
-				{ Authorization: `Bearer ${config.baseEnv.LITELLM_MASTER_KEY}` },
-				() => Boolean(stopping),
-			);
-			await waitPort("Temporal", config.urls.temporal, () => Boolean(stopping));
-			await waitPort("Redis", config.urls.redis, () => Boolean(stopping));
+			if (backend === "native") {
+				if (
+					!config.localDataDir ||
+					!existsSync(join(config.localDataDir, "pg/PG_VERSION"))
+				) {
+					throw new Error(
+						"LOCAL_DATA_DIR must name an existing persistent native Postgres data directory (run `cogni-local-dev init --backend native` once, or start Docker Desktop)",
+					);
+				}
+				pgDataDir = config.localDataDir;
+				pgCtl = config.baseEnv.LOCAL_PG_CTL ?? "pg_ctl";
+				stateRecord.pgDataDir = pgDataDir;
+				stateRecord.pgCtl = pgCtl;
+			}
+
+			stateRecord.backend = backend;
+			if (dockerArtifacts) {
+				stateRecord.dockerProject = dockerArtifacts.project;
+				stateRecord.dockerComposeFile = dockerArtifacts.composePath;
+			}
+
+			await acquireStackLock(primary, resolvedRoot, lockToken);
+			writeStackState(statePaths, stateRecord);
+			watchdogChild = spawnStackWatchdog(statePaths[0]);
+			if (watchdogChild?.pid) {
+				stateRecord.watchdogPid = watchdogChild.pid;
+				writeStackState(statePaths, stateRecord);
+			}
+
+			const pgPort = Number(config.urls.db.port || 5432);
+			const redisPort = Number(config.urls.redis.port || 6379);
+			const temporalPort = Number(config.urls.temporal.port || 7233);
+			const gatewayPort = Number(config.urls.gateway.port || 4001);
+			const workerPort = Number(config.urls.worker.port || 9001);
+
+			const portChecks = [
+				assertPortFree("app", config.appPort),
+				...(startStudio ? [assertPortFree("graph", config.graphPort)] : []),
+				assertPortFree("redis", redisPort),
+				assertPortFree("temporal", temporalPort),
+				assertPortFree("gateway", gatewayPort),
+				assertPortFree("worker", workerPort),
+			];
+			if (dockerArtifacts) {
+				portChecks.push(assertPortFree("postgres", pgPort));
+				if (config.urls.doltgres) {
+					portChecks.push(
+						assertPortFree(
+							"doltgres",
+							Number(config.urls.doltgres.port || 5435),
+						),
+					);
+				}
+			}
+			await Promise.all(portChecks);
+
+			ensureWorkspaceDependencies(resolvedRoot, appEnv);
+			ensureWorkspacePackagesBuilt(resolvedRoot, appEnv, options.build);
+
+			if (dockerArtifacts) {
+				writeDockerComposeArtifacts(dockerArtifacts);
+				startDockerInfra(dockerArtifacts);
+				await waitHttp(
+					"gateway",
+					new URL("/model/info", config.urls.gateway),
+					{ Authorization: `Bearer ${config.baseEnv.LITELLM_MASTER_KEY}` },
+					() => Boolean(stopping),
+				);
+			} else {
+				const gatewayEnv = sanitizeGatewayChildEnv(config);
+				if (!(await isPortListening(config.urls.db.hostname, pgPort))) {
+					execFileSync(
+						pgCtl,
+						[
+							"-D",
+							join(pgDataDir, "pg"),
+							"-l",
+							join(logDir, "postgres.log"),
+							"-w",
+							"start",
+						],
+						{ stdio: "inherit" },
+					);
+					pgStarted = true;
+					pgPid =
+						readFileSync(join(pgDataDir, "pg/postmaster.pid"), "utf8").split(
+							"\n",
+						)[0] ?? "";
+					stateRecord.startedPostgres = true;
+					stateRecord.pgPid = pgPid;
+					writeStackState(statePaths, stateRecord);
+				} else {
+					verifyExistingPostgres(pgDataDir, pgPort, pgCtl);
+				}
+
+				spawnTracked(
+					"redis",
+					"redis-server",
+					[
+						"--bind",
+						"127.0.0.1",
+						"--port",
+						String(redisPort),
+						"--maxmemory",
+						"64mb",
+						"--maxmemory-policy",
+						"noeviction",
+						"--dir",
+						pgDataDir,
+						"--dbfilename",
+						"dump.rdb",
+					],
+					resolvedRoot,
+					{
+						...(config.baseEnv.PATH ? { PATH: config.baseEnv.PATH } : {}),
+						...(config.baseEnv.HOME ? { HOME: config.baseEnv.HOME } : {}),
+					},
+					false,
+					redisPort,
+				);
+
+				spawnTracked(
+					"temporal",
+					"temporal",
+					[
+						"server",
+						"start-dev",
+						"--ip",
+						"127.0.0.1",
+						"--port",
+						String(temporalPort),
+						"--headless",
+						"--namespace",
+						config.baseEnv.TEMPORAL_NAMESPACE as string,
+						"--db-filename",
+						join(pgDataDir, "temporal.db"),
+					],
+					resolvedRoot,
+					{
+						...(config.baseEnv.PATH ? { PATH: config.baseEnv.PATH } : {}),
+						...(config.baseEnv.HOME ? { HOME: config.baseEnv.HOME } : {}),
+						GOMAXPROCS: "2",
+						GOMEMLIMIT: "192MiB",
+					},
+					false,
+					temporalPort,
+				);
+
+				spawnTracked(
+					"gateway",
+					"uvx",
+					[
+						"--python",
+						"3.12",
+						"--from",
+						`litellm[proxy]==${config.litellmVersion}`,
+						"litellm",
+						"--config",
+						litellmConfigPath,
+						"--host",
+						"127.0.0.1",
+						"--port",
+						String(gatewayPort),
+						"--num_workers",
+						"1",
+					],
+					resolvedRoot,
+					gatewayEnv,
+					false,
+					gatewayPort,
+				);
+
+				await waitHttp(
+					"gateway",
+					new URL("/model/info", config.urls.gateway),
+					{ Authorization: `Bearer ${config.baseEnv.LITELLM_MASTER_KEY}` },
+					() => Boolean(stopping),
+				);
+				await waitPort("Temporal", config.urls.temporal, () =>
+					Boolean(stopping),
+				);
+				await waitPort("Redis", config.urls.redis, () => Boolean(stopping));
+			}
 
 			const prepared = await prepareSharedWorker(
 				workerSource,
@@ -623,6 +742,7 @@ export async function runLocalStack(
 				resolvedRoot,
 				sanitizeWorkerChildEnv(config, prepared),
 				false,
+				workerPort,
 			);
 			await waitHttp(
 				"scheduler worker",
@@ -633,10 +753,18 @@ export async function runLocalStack(
 
 			await runLocalMigrations(config, appEnv);
 		} else {
+			writeStackState(statePaths, stateRecord);
+			watchdogChild = spawnStackWatchdog(statePaths[0]);
+			if (watchdogChild?.pid) {
+				stateRecord.watchdogPid = watchdogChild.pid;
+				writeStackState(statePaths, stateRecord);
+			}
 			const portsToCheck =
 				mode === "graph"
 					? [config.graphPort]
-					: [config.appPort, config.graphPort];
+					: startStudio
+						? [config.appPort, config.graphPort]
+						: [config.appPort];
 			for (const port of portsToCheck) {
 				await assertPortFree(port === config.appPort ? "app" : "graph", port);
 			}
@@ -647,25 +775,36 @@ export async function runLocalStack(
 			}
 		}
 
-		const graphChild = spawnTracked(
-			"langgraph",
-			"pnpm",
-			[
-				"exec",
-				"langgraphjs",
-				"dev",
-				"--host",
-				"127.0.0.1",
-				"--port",
-				String(config.graphPort),
-				"--no-browser",
-			],
-			resolve(resolvedRoot, "packages/langgraph-graphs"),
-			appEnv,
-			true,
-		);
+		let primaryWaitTarget: ChildProcess | undefined;
+		if (startStudio) {
+			const graphChild = spawnTracked(
+				"langgraph",
+				"pnpm",
+				[
+					"exec",
+					"langgraphjs",
+					"dev",
+					"--host",
+					"127.0.0.1",
+					"--port",
+					String(config.graphPort),
+					"--no-browser",
+				],
+				resolve(resolvedRoot, "packages/langgraph-graphs"),
+				graphEnv,
+				true,
+				config.graphPort,
+			);
+			primaryWaitTarget = graphChild;
+		} else {
+			const declared = readDeclaredStudioGraphs(resolvedRoot);
+			console.log(
+				declared !== undefined && declared.length === 0
+					? "LangGraph Studio skipped (langgraph.json declares graphs: {}); running app graphs in-process."
+					: "LangGraph Studio skipped (in-process mode; pass --studio or run `pnpm langgraph:dev` to start Studio).",
+			);
+		}
 
-		let primaryWaitTarget = graphChild;
 		if (mode === "stack" || mode === "app") {
 			const appChild = spawnTracked(
 				"app",
@@ -682,18 +821,24 @@ export async function runLocalStack(
 				resolve(resolvedRoot, "app"),
 				appEnv,
 				true,
+				config.appPort,
 			);
 			primaryWaitTarget = appChild;
 			await waitHttp("app", new URL("/livez", config.urls.app), {}, () =>
 				Boolean(stopping),
 			);
 		}
-		await waitHttp("graph", new URL("/ok", config.urls.graph), {}, () =>
-			Boolean(stopping),
-		);
+		if (startStudio) {
+			await waitHttp("graph", new URL("/ok", config.urls.graph), {}, () =>
+				Boolean(stopping),
+			);
+		}
+		if (!primaryWaitTarget) {
+			throw new Error("No primary process started for local stack");
+		}
 
 		console.log(
-			`${config.slug} native services listening at ${config.urls.app.origin}; run \`pnpm dev:verify\` to confirm readiness. Ctrl-C stops only processes started by this command.`,
+			`${config.slug} native services listening at ${config.urls.app.origin}; run \`pnpm dev:verify\` to confirm readiness. Ctrl-C or \`pnpm dev:down\` stops processes started by this command.`,
 		);
 
 		const exitCode = await new Promise<number>((accept) => {

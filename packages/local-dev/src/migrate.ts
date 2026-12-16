@@ -88,6 +88,28 @@ export function resolveMigrationRunnerEntry(
 	return scriptPath;
 }
 
+async function ensureDoltgresDatabase(doltgresUrl: string): Promise<void> {
+	const parsed = new URL(doltgresUrl);
+	const dbName = parsed.pathname.replace(/^\//, "");
+	if (!dbName || dbName === "postgres") return;
+	const adminUrl = new URL(doltgresUrl);
+	adminUrl.pathname = "/postgres";
+	const sql = postgres(adminUrl.toString(), {
+		max: 1,
+		prepare: false,
+		onnotice: () => {},
+	});
+	try {
+		await sql.unsafe(`CREATE DATABASE ${quoteIdent(dbName)}`);
+	} catch (error) {
+		if (!/already exists/i.test(String(error))) {
+			throw error;
+		}
+	} finally {
+		await sql.end({ timeout: 2 });
+	}
+}
+
 /** Run this node's PostgreSQL migrations and, when `DOLTGRES_URL` is configured, Doltgres migrations. */
 export async function runLocalMigrations(
 	config: ValidatedLocalConfig,
@@ -97,6 +119,7 @@ export async function runLocalMigrations(
 		["migrate.mjs", "migrations", config.migrationUrl],
 	];
 	if (config.doltgresUrl) {
+		await ensureDoltgresDatabase(config.doltgresUrl);
 		targets.push([
 			"migrate-doltgres.mjs",
 			"doltgres-migrations",

@@ -20,7 +20,8 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs, parseEnv } from "node:util";
-import { resolvePrimaryCheckout } from "./config";
+import { readDeclaredStudioGraphs, resolvePrimaryCheckout } from "./config";
+import { discoverStackStates } from "./stack-state";
 
 export interface VerifyCheckResult {
 	name: string;
@@ -47,6 +48,7 @@ export interface VerifyOptions {
 	knowledge?: string;
 	workItem?: string;
 	doltgresConfigured?: boolean;
+	skipStudio?: boolean;
 	apiKey?: string;
 	litellmMasterKey?: string;
 }
@@ -97,26 +99,6 @@ function fingerprint(text: unknown): { bytes: number; sha256: string } {
 	};
 }
 
-function readDeclaredStudioGraphs(root: string): string[] | undefined {
-	const langgraphPath = resolve(
-		root,
-		"packages/langgraph-graphs/langgraph.json",
-	);
-	if (!existsSync(langgraphPath)) return undefined;
-	try {
-		const parsed = JSON.parse(readFileSync(langgraphPath, "utf8")) as {
-			graphs?: unknown;
-		};
-		return parsed.graphs &&
-			typeof parsed.graphs === "object" &&
-			!Array.isArray(parsed.graphs)
-			? Object.keys(parsed.graphs as Record<string, unknown>)
-			: undefined;
-	} catch {
-		return undefined;
-	}
-}
-
 async function resolveOptionalDoltgresFixtureId(
 	explicitId: string | undefined,
 	doltgresConfigured: boolean,
@@ -152,6 +134,21 @@ export async function verifyLocalStack(
 		: {};
 	const mergedEnv = { ...process.env, ...fileEnv };
 	const declaredStudioGraphs = readDeclaredStudioGraphs(root);
+	let studioSkipReason: string | undefined;
+	if (declaredStudioGraphs !== undefined && declaredStudioGraphs.length === 0) {
+		studioSkipReason = "langgraph.json declares no Studio graphs";
+	} else if (options.skipStudio === true) {
+		studioSkipReason = "Studio disabled (--no-studio)";
+	} else if (!options.langgraph) {
+		const runningStudioOff = discoverStackStates(root).states.some(
+			(s) =>
+				(s.mode === "stack" || s.mode === "app") && s.studioEnabled === false,
+		);
+		if (runningStudioOff) {
+			studioSkipReason =
+				"Studio not started (in-process mode; pass --studio to enable)";
+		}
+	}
 
 	const app = assertLoopbackOrigin(
 		options.app ?? mergedEnv.APP_BASE_URL,
@@ -161,10 +158,12 @@ export async function verifyLocalStack(
 		options.worker ?? mergedEnv.SCHEDULER_WORKER_HEALTH_URL,
 		"worker",
 	);
-	const langgraph = assertLoopbackOrigin(
-		options.langgraph ?? mergedEnv.LANGGRAPH_DEV_URL,
-		"langgraph",
-	);
+	const langgraph = studioSkipReason
+		? undefined
+		: assertLoopbackOrigin(
+				options.langgraph ?? mergedEnv.LANGGRAPH_DEV_URL,
+				"langgraph",
+			);
 	const gateway = assertLoopbackOrigin(
 		options.gateway ?? mergedEnv.LITELLM_BASE_URL,
 		"gateway",
@@ -260,11 +259,6 @@ export async function verifyLocalStack(
 			if (!result.version) throw new Error("Missing version");
 			return { version: result.version, buildSha: result.buildSha ?? null };
 		}),
-		check("deep readiness", async () => {
-			const result = await request<{ status?: string }>(app, "/readyz?deep=1");
-			if (result.status !== "healthy") throw new Error("Unhealthy");
-			return { status: result.status };
-		}),
 		check("worker readiness", async () => {
 			const result = await request<string>(worker, "/readyz");
 			if (result !== "ok") throw new Error("Unhealthy worker");
@@ -280,6 +274,9 @@ export async function verifyLocalStack(
 			return { modelCount: result.data.length };
 		}),
 		check("Studio graph discovery", async () => {
+			if (studioSkipReason || !langgraph) {
+				return { skipped: studioSkipReason ?? "Studio disabled" };
+			}
 			const info = await request<{
 				version?: string;
 				flags?: { langsmith?: boolean };
@@ -294,17 +291,6 @@ export async function verifyLocalStack(
 				...new Set(assistants.map((a) => a.graph_id).filter(Boolean)),
 			];
 			if (graphs.length === 0) {
-				if (
-					declaredStudioGraphs !== undefined &&
-					declaredStudioGraphs.length === 0
-				) {
-					return {
-						skipped: "langgraph.json declares no Studio graphs",
-						version: info.version,
-						langsmith: info.flags?.langsmith === true,
-						graphs,
-					};
-				}
 				throw new Error("No graph registered");
 			}
 			return {
@@ -318,6 +304,22 @@ export async function verifyLocalStack(
 				throw new ActionableVerifyError(
 					"Local identity required (create .context/local-dev-identity.json or pass --identity <path>)",
 				);
+			}
+			if (studioSkipReason || !langgraph) {
+				const registry = await request<{
+					agents?: Array<{ agentId: string }>;
+				}>(app, "/api/v1/ai/agents", appHeaders);
+				const exposed = new Set((registry.agents ?? []).map((a) => a.agentId));
+				const langgraphAgents = [...exposed].filter((id) =>
+					id.startsWith("langgraph:"),
+				);
+				if (langgraphAgents.length === 0) {
+					throw new Error("No LangGraph agent exposed");
+				}
+				return {
+					exposedLanggraphAgents: langgraphAgents.length,
+					studioSkipped: studioSkipReason ?? "Studio disabled",
+				};
 			}
 			const [registry, assistants] = await Promise.all([
 				request<{ agents?: Array<{ agentId: string }> }>(
@@ -422,6 +424,13 @@ export async function verifyLocalStack(
 		}),
 	]);
 
+	// Run /readyz?deep=1 after concurrent route compilations finish so Turbopack does not starve its 3s probe budget.
+	await check("deep readiness", async () => {
+		const result = await request<{ status?: string }>(app, "/readyz?deep=1");
+		if (result.status !== "healthy") throw new Error("Unhealthy");
+		return { status: result.status };
+	});
+
 	return {
 		ok: checks.every((item) => item.ok),
 		observedAt: new Date().toISOString(),
@@ -446,6 +455,7 @@ export async function runVerifyCli(
 			identity: { type: "string" },
 			knowledge: { type: "string" },
 			"work-item": { type: "string" },
+			"no-studio": { type: "boolean" },
 		},
 	});
 
@@ -458,6 +468,7 @@ export async function runVerifyCli(
 		identity: values.identity,
 		knowledge: values.knowledge,
 		workItem: values["work-item"],
+		skipStudio: values["no-studio"],
 	});
 	console.log(JSON.stringify(report, null, 2));
 	return report.ok ? 0 : 1;

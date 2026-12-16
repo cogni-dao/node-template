@@ -28,6 +28,11 @@ import {
 	resolvePrimaryCheckout,
 	syncWorktreeEnvFiles,
 } from "./config";
+import {
+	buildPostgresBootstrapQueries,
+	parseRequestedBackend,
+	type ResolvedInfraBackend,
+} from "./docker-infra";
 import { resolveSharedWorkerSource } from "./shared-worker";
 
 export interface InitPlan {
@@ -48,6 +53,7 @@ export interface InitPlan {
 	workerSource?: string;
 	openrouterApiKey: string;
 	evmRpcUrl: string;
+	backend?: ResolvedInfraBackend;
 }
 
 export interface GeneratedSecrets {
@@ -59,10 +65,6 @@ export interface GeneratedSecrets {
 	schedulerApiToken: string;
 	litellmMasterKey: string;
 }
-
-const quoteIdent = (ident: string): string =>
-	`"${ident.replaceAll('"', '""')}"`;
-const quoteLit = (value: string): string => `'${value.replaceAll("'", "''")}'`;
 
 function parseInitPort(
 	raw: string | undefined,
@@ -128,6 +130,7 @@ export function buildLocalEnvContent(
 		`LOCAL_DATA_DIR=${plan.dataDir}`,
 		`LOCAL_SHARED_WORKER_SOURCE=${plan.workerSource ?? ""}`,
 		"LOCAL_LITELLM_VERSION=1.113.4",
+		...(plan.backend ? [`LOCAL_DEV_BACKEND=${plan.backend}`] : []),
 		`OPENROUTER_API_KEY=${plan.openrouterApiKey}`,
 		"",
 	];
@@ -148,6 +151,7 @@ export function planNativeInit(
 		workerSource?: string;
 		openrouterKey?: string;
 		evmRpcUrl?: string;
+		backend?: ResolvedInfraBackend;
 	} = {},
 	ambientEnv: NodeJS.ProcessEnv = process.env,
 ): InitPlan {
@@ -171,7 +175,7 @@ export function planNativeInit(
 			join(homedir(), ".local/share", `cogni-${slug}`),
 	);
 	const pgDir = join(dataDir, "pg");
-	if (existsSync(join(pgDir, "PG_VERSION"))) {
+	if (options.backend !== "docker" && existsSync(join(pgDir, "PG_VERSION"))) {
 		throw new Error(
 			`Persistent Postgres cluster already exists at ${pgDir}; refusing to overwrite or replace an existing database`,
 		);
@@ -239,6 +243,7 @@ export function planNativeInit(
 			options.openrouterKey ?? ambientEnv.OPENROUTER_API_KEY ?? "",
 		evmRpcUrl:
 			options.evmRpcUrl ?? ambientEnv.EVM_RPC_URL ?? "https://mainnet.base.org",
+		...(options.backend ? { backend: options.backend } : {}),
 	};
 }
 
@@ -289,8 +294,13 @@ export async function runInitCli(
 			"worker-source": { type: "string" },
 			"openrouter-key": { type: "string" },
 			"evm-rpc-url": { type: "string" },
+			backend: { type: "string" },
 		},
 	});
+
+	const requestedBackend = parseRequestedBackend(values.backend);
+	const resolvedBackend: ResolvedInfraBackend =
+		requestedBackend === "native" ? "native" : "docker";
 
 	const reserved = new Set<number>();
 	const pickPort = async (
@@ -328,111 +338,101 @@ export async function runInitCli(
 		"--worker-port",
 	);
 
-	const plan = planNativeInit(root, {
-		appPort,
-		graphPort,
-		pgPort,
-		redisPort,
-		temporalPort,
-		gatewayPort,
-		workerPort,
-		dataDir: values["data-dir"],
-		workerSource: values["worker-source"],
-		openrouterKey: values["openrouter-key"],
-		evmRpcUrl: values["evm-rpc-url"],
-	});
+	const plan = {
+		...planNativeInit(root, {
+			appPort,
+			graphPort,
+			pgPort,
+			redisPort,
+			temporalPort,
+			gatewayPort,
+			workerPort,
+			dataDir: values["data-dir"],
+			workerSource: values["worker-source"],
+			openrouterKey: values["openrouter-key"],
+			evmRpcUrl: values["evm-rpc-url"],
+			backend: resolvedBackend,
+		}),
+		backend: resolvedBackend,
+	};
 
 	await assertPortFreeForInit(plan.pgPort);
 	const secrets = generateLocalSecrets();
 
-	mkdirSync(plan.dataDir, { recursive: true, mode: 0o700 });
-	const initdbBin = process.env.LOCAL_INITDB ?? "initdb";
-	const pgCtl = process.env.LOCAL_PG_CTL ?? "pg_ctl";
+	if (resolvedBackend === "native") {
+		mkdirSync(plan.dataDir, { recursive: true, mode: 0o700 });
+		const initdbBin = process.env.LOCAL_INITDB ?? "initdb";
+		const pgCtl = process.env.LOCAL_PG_CTL ?? "pg_ctl";
 
-	execFileSync(
-		initdbBin,
-		[
-			"-D",
-			plan.pgDir,
-			"--username=postgres",
-			"--auth=trust",
-			"--encoding=UTF8",
-			"--locale=C",
-		],
-		{
-			env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
-			stdio: "inherit",
-		},
-	);
-	appendFileSync(
-		join(plan.pgDir, "postgresql.conf"),
-		`\nlisten_addresses = '127.0.0.1'\nport = ${plan.pgPort}\nmax_connections = 32\nshared_buffers = '64MB'\ntimezone = 'UTC'\n`,
-	);
-
-	const pgLog = join(plan.dataDir, "postgres-init.log");
-	execFileSync(pgCtl, ["-D", plan.pgDir, "-l", pgLog, "-w", "start"], {
-		stdio: "inherit",
-	});
-
-	try {
-		const dbName = `cogni_${plan.dbSlug}`;
-		const appRole = `app_${plan.dbSlug}`;
-		const serviceRole = `service_${plan.dbSlug}`;
-		const migrationRole = `migration_${plan.dbSlug}`;
-
-		const adminSql = postgres(
-			`postgresql://postgres@127.0.0.1:${plan.pgPort}/postgres`,
+		execFileSync(
+			initdbBin,
+			[
+				"-D",
+				plan.pgDir,
+				"--username=postgres",
+				"--auth=trust",
+				"--encoding=UTF8",
+				"--locale=C",
+			],
 			{
-				max: 1,
-				prepare: false,
-				onnotice: () => {},
+				env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+				stdio: "inherit",
 			},
 		);
-		try {
-			await adminSql.unsafe(
-				`CREATE ROLE ${quoteIdent(appRole)} LOGIN PASSWORD ${quoteLit(secrets.appDbPassword)} NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`,
-			);
-			await adminSql.unsafe(
-				`CREATE ROLE ${quoteIdent(serviceRole)} LOGIN PASSWORD ${quoteLit(secrets.serviceDbPassword)} NOSUPERUSER NOCREATEDB NOCREATEROLE BYPASSRLS`,
-			);
-			await adminSql.unsafe(
-				`CREATE ROLE ${quoteIdent(migrationRole)} LOGIN PASSWORD ${quoteLit(secrets.migrationDbPassword)} NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`,
-			);
-			await adminSql.unsafe(
-				`CREATE DATABASE ${quoteIdent(dbName)} OWNER ${quoteIdent(migrationRole)}`,
-			);
-		} finally {
-			await adminSql.end({ timeout: 2 });
-		}
-
-		const dbSql = postgres(
-			`postgresql://postgres@127.0.0.1:${plan.pgPort}/${dbName}`,
-			{
-				max: 1,
-				prepare: false,
-				onnotice: () => {},
-			},
+		appendFileSync(
+			join(plan.pgDir, "postgresql.conf"),
+			`\nlisten_addresses = '127.0.0.1'\nport = ${plan.pgPort}\nmax_connections = 32\nshared_buffers = '64MB'\ntimezone = 'UTC'\n`,
 		);
-		try {
-			await dbSql.unsafe(
-				`GRANT USAGE ON SCHEMA public TO ${quoteIdent(appRole)}, ${quoteIdent(serviceRole)}`,
-			);
-			await dbSql.unsafe(
-				`GRANT USAGE, CREATE ON SCHEMA public TO ${quoteIdent(migrationRole)}`,
-			);
-			await dbSql.unsafe(
-				`ALTER DEFAULT PRIVILEGES FOR ROLE ${quoteIdent(migrationRole)} IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${quoteIdent(appRole)}, ${quoteIdent(serviceRole)}`,
-			);
-			await dbSql.unsafe(
-				`ALTER DEFAULT PRIVILEGES FOR ROLE ${quoteIdent(migrationRole)} IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO ${quoteIdent(appRole)}, ${quoteIdent(serviceRole)}`,
-			);
-		} finally {
-			await dbSql.end({ timeout: 2 });
-		}
-	} finally {
-		execFileSync(pgCtl, ["-D", plan.pgDir, "-m", "fast", "-w", "stop"], {
+
+		const pgLog = join(plan.dataDir, "postgres-init.log");
+		execFileSync(pgCtl, ["-D", plan.pgDir, "-l", pgLog, "-w", "start"], {
 			stdio: "inherit",
 		});
+
+		const { dbName, clusterSql, dbSql } = buildPostgresBootstrapQueries({
+			dbSlug: plan.dbSlug,
+			appDbPassword: secrets.appDbPassword,
+			serviceDbPassword: secrets.serviceDbPassword,
+			migrationDbPassword: secrets.migrationDbPassword,
+		});
+
+		try {
+			const adminSql = postgres(
+				`postgresql://postgres@127.0.0.1:${plan.pgPort}/postgres`,
+				{
+					max: 1,
+					prepare: false,
+					onnotice: () => {},
+				},
+			);
+			try {
+				for (const stmt of clusterSql) {
+					await adminSql.unsafe(stmt);
+				}
+			} finally {
+				await adminSql.end({ timeout: 2 });
+			}
+
+			const dbSqlConn = postgres(
+				`postgresql://postgres@127.0.0.1:${plan.pgPort}/${dbName}`,
+				{
+					max: 1,
+					prepare: false,
+					onnotice: () => {},
+				},
+			);
+			try {
+				for (const stmt of dbSql) {
+					await dbSqlConn.unsafe(stmt);
+				}
+			} finally {
+				await dbSqlConn.end({ timeout: 2 });
+			}
+		} finally {
+			execFileSync(pgCtl, ["-D", plan.pgDir, "-m", "fast", "-w", "stop"], {
+				stdio: "inherit",
+			});
+		}
 	}
 
 	writeFileSync(plan.envPath, buildLocalEnvContent(plan, secrets), {
@@ -446,6 +446,7 @@ export async function runInitCli(
 				ok: true,
 				slug: plan.slug,
 				nodeId: plan.nodeId,
+				backend: resolvedBackend,
 				envPath: plan.envPath,
 				dataDir: plan.dataDir,
 				pgPort: plan.pgPort,

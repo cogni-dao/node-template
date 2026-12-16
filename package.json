@@ -33,6 +33,8 @@
 		"check": "pnpm check:workflow && pnpm packages:build && pnpm db:check && pnpm typecheck && pnpm test:ci",
 		"validate:work-ladder": "node scripts/validate/work-ladder-walk.mjs",
 		"dev:stack": "cogni-local-dev stack",
+		"dev:down": "cogni-local-dev down",
+		"dev:status": "cogni-local-dev status",
 		"dev:app": "cogni-local-dev app",
 		"dev:preflight": "cogni-local-dev check",
 		"dev:verify": "cogni-local-dev verify",

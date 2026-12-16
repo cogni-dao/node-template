@@ -194,6 +194,23 @@ function cleanEnvRecord(
 	return result;
 }
 
+/** Read `.env.local` values without failing on missing optional fields (checks worktree, then primary checkout). */
+export function readOptionalLocalEnv(
+	root: string,
+	primary = resolvePrimaryCheckout(resolve(root)),
+): Record<string, string> {
+	const candidates = [resolve(root, ".env.local")];
+	if (resolve(primary) !== resolve(root)) {
+		candidates.push(resolve(primary, ".env.local"));
+	}
+	for (const candidate of candidates) {
+		if (existsSync(candidate)) {
+			return cleanEnvRecord(parseEnv(readFileSync(candidate, "utf8")));
+		}
+	}
+	return {};
+}
+
 /** Validate `.env.local` + `.cogni/repo-spec.yaml` and return normalized local stack configuration. */
 export function loadAndValidateLocalConfig(
 	root: string,
@@ -346,6 +363,10 @@ export function resolveGitHeadSha(root: string): string | undefined {
 	}
 }
 
+export const DEFAULT_APP_MAX_OLD_SPACE_MB = 2048;
+export const DEFAULT_GRAPH_MAX_OLD_SPACE_MB = 1024;
+export const DEFAULT_WORKER_MAX_OLD_SPACE_MB = 512;
+
 const NODE_FAMILY_TIMEOUT_FLAG =
 	"--network-family-autoselection-attempt-timeout=2000";
 
@@ -362,15 +383,53 @@ function withHappyEyeballsTimeout(existing: string | undefined): string {
 		: NODE_FAMILY_TIMEOUT_FLAG;
 }
 
+/** Append `--max-old-space-size=<mb>` to `NODE_OPTIONS` unless already configured. */
+export function withNodeMemoryLimit(
+	existing: string | undefined,
+	maxOldSpaceMb: number,
+): string {
+	const base = existing?.trim() ?? "";
+	if (base.includes("--max-old-space-size")) {
+		return base;
+	}
+	const flag = `--max-old-space-size=${maxOldSpaceMb}`;
+	return base ? `${base} ${flag}` : flag;
+}
+
+/** Return declared Studio graph keys from `packages/langgraph-graphs/langgraph.json`, or undefined when absent/invalid. */
+export function readDeclaredStudioGraphs(root: string): string[] | undefined {
+	const langgraphPath = resolve(
+		root,
+		"packages/langgraph-graphs/langgraph.json",
+	);
+	if (!existsSync(langgraphPath)) return undefined;
+	try {
+		const parsed = JSON.parse(readFileSync(langgraphPath, "utf8")) as {
+			graphs?: unknown;
+		};
+		return parsed.graphs &&
+			typeof parsed.graphs === "object" &&
+			!Array.isArray(parsed.graphs)
+			? Object.keys(parsed.graphs as Record<string, unknown>)
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 /** Build the sanitized environment passed to `next dev` and `langgraphjs dev`. */
 export function sanitizeAppChildEnv(
 	config: ValidatedLocalConfig,
 	headSha?: string,
+	options: { maxOldSpaceMb?: number; studioEnabled?: boolean } = {},
 ): Record<string, string> {
 	const childEnv: Record<string, string> = { ...config.baseEnv };
 	// Migration authority and upstream gateway credentials stay out of app/graph runtime processes.
 	delete childEnv.DATABASE_MIGRATION_URL;
 	delete childEnv.OPENROUTER_API_KEY;
+	if (options.studioEnabled === false) {
+		delete childEnv.LANGGRAPH_DEV_URL;
+	}
 
 	childEnv.TZ = "UTC";
 	childEnv.NODE_ENV = "development";
@@ -378,7 +437,10 @@ export function sanitizeAppChildEnv(
 	childEnv.MCP_CONFIG_PATH = resolve(config.root, "config/mcp.servers.json");
 	childEnv.NEXT_TELEMETRY_DISABLED = "1";
 	childEnv.COGNI_LOCAL_INPROC = "true";
-	childEnv.NODE_OPTIONS = withHappyEyeballsTimeout(childEnv.NODE_OPTIONS);
+	childEnv.NODE_OPTIONS = withNodeMemoryLimit(
+		withHappyEyeballsTimeout(childEnv.NODE_OPTIONS),
+		options.maxOldSpaceMb ?? DEFAULT_APP_MAX_OLD_SPACE_MB,
+	);
 
 	const sha = headSha ?? childEnv.APP_BUILD_SHA ?? childEnv.COGNI_REPO_SHA;
 	if (sha) {
@@ -396,7 +458,10 @@ export function sanitizeWorkerChildEnv(
 	return {
 		...(config.baseEnv.PATH ? { PATH: config.baseEnv.PATH } : {}),
 		...(config.baseEnv.HOME ? { HOME: config.baseEnv.HOME } : {}),
-		NODE_OPTIONS: withHappyEyeballsTimeout(config.baseEnv.NODE_OPTIONS),
+		NODE_OPTIONS: withNodeMemoryLimit(
+			withHappyEyeballsTimeout(config.baseEnv.NODE_OPTIONS),
+			DEFAULT_WORKER_MAX_OLD_SPACE_MB,
+		),
 		TZ: "UTC",
 		NODE_ENV: "development",
 		LOG_LEVEL: "info",
