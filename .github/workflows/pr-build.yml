@@ -180,6 +180,11 @@ jobs:
         with:
           # GitHub-hosted jobs discard the entire runner after this job.
           cleanup: false
+          driver-opts: |
+            image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - name: Login to GHCR
         if: needs.resolve.outputs.should_push == 'true'

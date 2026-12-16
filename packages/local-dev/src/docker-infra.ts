@@ -46,10 +46,10 @@ export interface DockerComposeArtifacts {
 
 export const LITELLM_IMAGE =
 	"ghcr.io/berriai/litellm@sha256:7e7816d58c265c182be5f3568ed8e5d999f11a5deda1d85e8e347a18bc578f64";
-export const POSTGRES_IMAGE = "postgres:15-alpine";
-export const REDIS_IMAGE = "redis:7-alpine";
-export const TEMPORAL_IMAGE = "temporalio/temporal:latest";
-export const DOLTGRES_IMAGE = "dolthub/doltgresql:0.57.3";
+export const POSTGRES_IMAGE = "mirror.gcr.io/library/postgres:15-alpine";
+export const REDIS_IMAGE = "mirror.gcr.io/library/redis:7-alpine";
+export const TEMPORAL_IMAGE = "mirror.gcr.io/temporalio/temporal:latest";
+export const DOLTGRES_IMAGE = "mirror.gcr.io/dolthub/doltgresql:0.57.3";
 
 const quoteIdent = (ident: string): string =>
 	`"${ident.replaceAll('"', '""')}"`;
