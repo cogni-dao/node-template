@@ -224,14 +224,18 @@ async function waitHttp(
 	url: URL,
 	headers: Record<string, string>,
 	isStopping: () => boolean,
+	options: { timeoutMs?: number; probeTimeoutMs?: number } = {},
 ): Promise<void> {
-	const deadline = Date.now() + 120_000;
+	const timeoutMs = options.timeoutMs ?? 120_000;
+	const probeTimeoutMs = options.probeTimeoutMs ?? 10_000;
+	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
 		if (isStopping()) throw new Error("Stack stopped during startup");
+		const remaining = Math.max(1000, deadline - Date.now());
 		try {
 			const response = await fetch(url, {
 				headers,
-				signal: AbortSignal.timeout(3000),
+				signal: AbortSignal.timeout(Math.min(probeTimeoutMs, remaining)),
 			});
 			if (response.ok) return;
 		} catch {
@@ -240,7 +244,7 @@ async function waitHttp(
 		await new Promise((r) => setTimeout(r, 500));
 	}
 	throw new Error(
-		`${name} did not become ready within 120 seconds; inspect .context/dev-logs`,
+		`${name} did not become ready within ${Math.round(timeoutMs / 1000)} seconds; inspect .context/dev-logs`,
 	);
 }
 
@@ -824,8 +828,12 @@ export async function runLocalStack(
 				config.appPort,
 			);
 			primaryWaitTarget = appChild;
-			await waitHttp("app", new URL("/livez", config.urls.app), {}, () =>
-				Boolean(stopping),
+			await waitHttp(
+				"app",
+				new URL("/livez", config.urls.app),
+				{},
+				() => Boolean(stopping),
+				{ timeoutMs: 240_000, probeTimeoutMs: 120_000 },
 			);
 		}
 		if (startStudio) {
