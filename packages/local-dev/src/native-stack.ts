@@ -38,6 +38,14 @@ import {
 	syncWorktreeEnvFiles,
 	type ValidatedLocalConfig,
 } from "./config";
+import {
+	buildDockerComposeArtifacts,
+	parseRequestedBackend,
+	type RequestedInfraBackend,
+	resolveInfraBackend,
+	startDockerInfra,
+	writeDockerComposeArtifacts,
+} from "./docker-infra";
 import { resolveLitellmConfigPath } from "./litellm-config";
 import { runLocalMigrations } from "./migrate";
 import {
@@ -60,6 +68,8 @@ export type StackMode = "stack" | "app" | "graph" | "check" | "migrate";
 export interface StackRunOptions {
 	/** Force running `pnpm packages:build` even when built package `dist` outputs already exist. */
 	build?: boolean;
+	/** Backing infra mode: `auto` (prefers Docker Compose when daemon is running), `docker`, or `native`. */
+	backend?: RequestedInfraBackend;
 }
 
 function collectDistTargets(value: unknown, out: Set<string>): void {
@@ -480,25 +490,48 @@ export async function runLocalStack(
 
 	try {
 		if (mode === "stack") {
-			if (
-				!config.localDataDir ||
-				!existsSync(join(config.localDataDir, "pg/PG_VERSION"))
-			) {
-				throw new Error(
-					"LOCAL_DATA_DIR must name an existing persistent native Postgres data directory (run `cogni-local-dev init` once to create it; never replace an existing database)",
-				);
-			}
-			pgDataDir = config.localDataDir;
-			pgCtl = config.baseEnv.LOCAL_PG_CTL ?? "pg_ctl";
-			const gatewayEnv = sanitizeGatewayChildEnv(config);
+			const backend = resolveInfraBackend(
+				parseRequestedBackend(options.backend, config.baseEnv),
+				{ localDataDir: config.localDataDir },
+			);
 			const workerSource = resolveSharedWorkerSource(
 				config.baseEnv.LOCAL_SHARED_WORKER_SOURCE,
 				primary,
 			);
+			const litellmConfigPath = resolveLitellmConfigPath(
+				resolvedRoot,
+				runtimeDir,
+			);
+			const dockerArtifacts =
+				backend === "docker"
+					? buildDockerComposeArtifacts(config, {
+							composeDir: join(resolvedRoot, ".context/tmp/docker-infra"),
+							litellmConfigPath,
+						})
+					: undefined;
+
+			if (backend === "native") {
+				if (
+					!config.localDataDir ||
+					!existsSync(join(config.localDataDir, "pg/PG_VERSION"))
+				) {
+					throw new Error(
+						"LOCAL_DATA_DIR must name an existing persistent native Postgres data directory (run `cogni-local-dev init --backend native` once, or start Docker Desktop)",
+					);
+				}
+				pgDataDir = config.localDataDir;
+				pgCtl = config.baseEnv.LOCAL_PG_CTL ?? "pg_ctl";
+				stateRecord.pgDataDir = pgDataDir;
+				stateRecord.pgCtl = pgCtl;
+			}
+
+			stateRecord.backend = backend;
+			if (dockerArtifacts) {
+				stateRecord.dockerProject = dockerArtifacts.project;
+				stateRecord.dockerComposeFile = dockerArtifacts.composePath;
+			}
 
 			await acquireStackLock(primary, resolvedRoot, lockToken);
-			stateRecord.pgDataDir = pgDataDir;
-			stateRecord.pgCtl = pgCtl;
 			writeStackState(statePaths, stateRecord);
 			watchdogChild = spawnStackWatchdog(statePaths[0]);
 			if (watchdogChild?.pid) {
@@ -506,143 +539,166 @@ export async function runLocalStack(
 				writeStackState(statePaths, stateRecord);
 			}
 
-			await Promise.all([
+			const pgPort = Number(config.urls.db.port || 5432);
+			const redisPort = Number(config.urls.redis.port || 6379);
+			const temporalPort = Number(config.urls.temporal.port || 7233);
+			const gatewayPort = Number(config.urls.gateway.port || 4001);
+			const workerPort = Number(config.urls.worker.port || 9001);
+
+			const portChecks = [
 				assertPortFree("app", config.appPort),
 				assertPortFree("graph", config.graphPort),
-				assertPortFree("redis", Number(config.urls.redis.port || 6379)),
-				assertPortFree("temporal", Number(config.urls.temporal.port || 7233)),
-				assertPortFree("gateway", Number(config.urls.gateway.port || 4001)),
-				assertPortFree("worker", Number(config.urls.worker.port || 9001)),
-			]);
+				assertPortFree("redis", redisPort),
+				assertPortFree("temporal", temporalPort),
+				assertPortFree("gateway", gatewayPort),
+				assertPortFree("worker", workerPort),
+			];
+			if (dockerArtifacts) {
+				portChecks.push(assertPortFree("postgres", pgPort));
+				if (config.urls.doltgres) {
+					portChecks.push(
+						assertPortFree(
+							"doltgres",
+							Number(config.urls.doltgres.port || 5435),
+						),
+					);
+				}
+			}
+			await Promise.all(portChecks);
 
 			ensureWorkspaceDependencies(resolvedRoot, appEnv);
 			ensureWorkspacePackagesBuilt(resolvedRoot, appEnv, options.build);
 
-			const dbPort = Number(config.urls.db.port || 5432);
-			if (!(await isPortListening(config.urls.db.hostname, dbPort))) {
-				execFileSync(
-					pgCtl,
-					[
-						"-D",
-						join(pgDataDir, "pg"),
-						"-l",
-						join(logDir, "postgres.log"),
-						"-w",
-						"start",
-					],
-					{ stdio: "inherit" },
+			if (dockerArtifacts) {
+				writeDockerComposeArtifacts(dockerArtifacts);
+				startDockerInfra(dockerArtifacts);
+				await waitHttp(
+					"gateway",
+					new URL("/model/info", config.urls.gateway),
+					{ Authorization: `Bearer ${config.baseEnv.LITELLM_MASTER_KEY}` },
+					() => Boolean(stopping),
 				);
-				pgStarted = true;
-				pgPid =
-					readFileSync(join(pgDataDir, "pg/postmaster.pid"), "utf8").split(
-						"\n",
-					)[0] ?? "";
-				stateRecord.startedPostgres = true;
-				stateRecord.pgPid = pgPid;
-				writeStackState(statePaths, stateRecord);
 			} else {
-				verifyExistingPostgres(pgDataDir, dbPort, pgCtl);
+				const gatewayEnv = sanitizeGatewayChildEnv(config);
+				if (!(await isPortListening(config.urls.db.hostname, pgPort))) {
+					execFileSync(
+						pgCtl,
+						[
+							"-D",
+							join(pgDataDir, "pg"),
+							"-l",
+							join(logDir, "postgres.log"),
+							"-w",
+							"start",
+						],
+						{ stdio: "inherit" },
+					);
+					pgStarted = true;
+					pgPid =
+						readFileSync(join(pgDataDir, "pg/postmaster.pid"), "utf8").split(
+							"\n",
+						)[0] ?? "";
+					stateRecord.startedPostgres = true;
+					stateRecord.pgPid = pgPid;
+					writeStackState(statePaths, stateRecord);
+				} else {
+					verifyExistingPostgres(pgDataDir, pgPort, pgCtl);
+				}
+
+				spawnTracked(
+					"redis",
+					"redis-server",
+					[
+						"--bind",
+						"127.0.0.1",
+						"--port",
+						String(redisPort),
+						"--maxmemory",
+						"64mb",
+						"--maxmemory-policy",
+						"noeviction",
+						"--dir",
+						pgDataDir,
+						"--dbfilename",
+						"dump.rdb",
+					],
+					resolvedRoot,
+					{
+						...(config.baseEnv.PATH ? { PATH: config.baseEnv.PATH } : {}),
+						...(config.baseEnv.HOME ? { HOME: config.baseEnv.HOME } : {}),
+					},
+					false,
+					redisPort,
+				);
+
+				spawnTracked(
+					"temporal",
+					"temporal",
+					[
+						"server",
+						"start-dev",
+						"--ip",
+						"127.0.0.1",
+						"--port",
+						String(temporalPort),
+						"--headless",
+						"--namespace",
+						config.baseEnv.TEMPORAL_NAMESPACE as string,
+						"--db-filename",
+						join(pgDataDir, "temporal.db"),
+					],
+					resolvedRoot,
+					{
+						...(config.baseEnv.PATH ? { PATH: config.baseEnv.PATH } : {}),
+						...(config.baseEnv.HOME ? { HOME: config.baseEnv.HOME } : {}),
+						GOMAXPROCS: "2",
+						GOMEMLIMIT: "192MiB",
+					},
+					false,
+					temporalPort,
+				);
+
+				spawnTracked(
+					"gateway",
+					"uvx",
+					[
+						"--python",
+						"3.12",
+						"--from",
+						`litellm[proxy]==${config.litellmVersion}`,
+						"litellm",
+						"--config",
+						litellmConfigPath,
+						"--host",
+						"127.0.0.1",
+						"--port",
+						String(gatewayPort),
+						"--num_workers",
+						"1",
+					],
+					resolvedRoot,
+					gatewayEnv,
+					false,
+					gatewayPort,
+				);
+
+				await waitHttp(
+					"gateway",
+					new URL("/model/info", config.urls.gateway),
+					{ Authorization: `Bearer ${config.baseEnv.LITELLM_MASTER_KEY}` },
+					() => Boolean(stopping),
+				);
+				await waitPort("Temporal", config.urls.temporal, () =>
+					Boolean(stopping),
+				);
+				await waitPort("Redis", config.urls.redis, () => Boolean(stopping));
 			}
-
-			const redisPort = Number(config.urls.redis.port || 6379);
-			spawnTracked(
-				"redis",
-				"redis-server",
-				[
-					"--bind",
-					"127.0.0.1",
-					"--port",
-					String(redisPort),
-					"--maxmemory",
-					"64mb",
-					"--maxmemory-policy",
-					"noeviction",
-					"--dir",
-					pgDataDir,
-					"--dbfilename",
-					"dump.rdb",
-				],
-				resolvedRoot,
-				{
-					...(config.baseEnv.PATH ? { PATH: config.baseEnv.PATH } : {}),
-					...(config.baseEnv.HOME ? { HOME: config.baseEnv.HOME } : {}),
-				},
-				false,
-				redisPort,
-			);
-
-			const temporalPort = Number(config.urls.temporal.port || 7233);
-			spawnTracked(
-				"temporal",
-				"temporal",
-				[
-					"server",
-					"start-dev",
-					"--ip",
-					"127.0.0.1",
-					"--port",
-					String(temporalPort),
-					"--headless",
-					"--namespace",
-					config.baseEnv.TEMPORAL_NAMESPACE as string,
-					"--db-filename",
-					join(pgDataDir, "temporal.db"),
-				],
-				resolvedRoot,
-				{
-					...(config.baseEnv.PATH ? { PATH: config.baseEnv.PATH } : {}),
-					...(config.baseEnv.HOME ? { HOME: config.baseEnv.HOME } : {}),
-					GOMAXPROCS: "2",
-					GOMEMLIMIT: "192MiB",
-				},
-				false,
-				temporalPort,
-			);
-
-			const litellmConfigPath = resolveLitellmConfigPath(
-				resolvedRoot,
-				runtimeDir,
-			);
-			const gatewayPort = Number(config.urls.gateway.port || 4001);
-			spawnTracked(
-				"gateway",
-				"uvx",
-				[
-					"--python",
-					"3.12",
-					"--from",
-					`litellm[proxy]==${config.litellmVersion}`,
-					"litellm",
-					"--config",
-					litellmConfigPath,
-					"--host",
-					"127.0.0.1",
-					"--port",
-					String(gatewayPort),
-					"--num_workers",
-					"1",
-				],
-				resolvedRoot,
-				gatewayEnv,
-				false,
-				gatewayPort,
-			);
-
-			await waitHttp(
-				"gateway",
-				new URL("/model/info", config.urls.gateway),
-				{ Authorization: `Bearer ${config.baseEnv.LITELLM_MASTER_KEY}` },
-				() => Boolean(stopping),
-			);
-			await waitPort("Temporal", config.urls.temporal, () => Boolean(stopping));
-			await waitPort("Redis", config.urls.redis, () => Boolean(stopping));
 
 			const prepared = await prepareSharedWorker(
 				workerSource,
 				join(runtimeDir, "worker"),
 				resolvedRoot,
 			);
-			const workerPort = Number(config.urls.worker.port || 9001);
 			spawnTracked(
 				"scheduler-worker",
 				process.execPath,

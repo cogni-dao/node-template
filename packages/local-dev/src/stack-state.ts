@@ -31,6 +31,11 @@ import {
 	readOptionalLocalEnv,
 	resolvePrimaryCheckout,
 } from "./config";
+import {
+	listDockerComposeServices,
+	stopAllLabeledDockerContainers,
+	stopDockerInfra,
+} from "./docker-infra";
 
 export interface StackChildRecord {
 	name: string;
@@ -44,6 +49,9 @@ export interface StackStateRecord {
 	version: 1;
 	slug: string;
 	mode: "stack" | "app" | "graph";
+	backend?: "docker" | "native";
+	dockerProject?: string;
+	dockerComposeFile?: string;
 	ownerPid: number;
 	ownerStartTime?: string;
 	lockToken: string;
@@ -64,6 +72,7 @@ export interface TeardownReport {
 	ownerStopped: boolean;
 	stoppedChildren: string[];
 	stoppedPostgres: boolean;
+	stoppedDocker: boolean;
 }
 
 export interface StackServiceStatus {
@@ -78,9 +87,12 @@ export interface StackStatusReport {
 	slug: string;
 	active: boolean;
 	mode?: "stack" | "app" | "graph";
+	backend?: "docker" | "native";
 	workspace?: string;
 	ownerPid?: number;
 	ownerAlive?: boolean;
+	dockerProject?: string;
+	containers?: Array<{ Service?: string; State?: string; Status?: string }>;
 	postgres: {
 		dataDir?: string;
 		pid?: number;
@@ -390,6 +402,7 @@ export async function teardownRecordedStack(
 		stopOwnerFirst?: boolean;
 		signalTimeoutMs?: number;
 		stopUnownedPostgres?: boolean;
+		removeVolumes?: boolean;
 	} = {},
 ): Promise<TeardownReport> {
 	const timeoutMs = options.signalTimeoutMs ?? 4000;
@@ -478,6 +491,17 @@ export async function teardownRecordedStack(
 		);
 	}
 
+	let stoppedDocker = false;
+	if (state.dockerProject && state.dockerComposeFile) {
+		stoppedDocker = stopDockerInfra(
+			state.dockerProject,
+			state.dockerComposeFile,
+			{
+				removeVolumes: options.removeVolumes,
+			},
+		);
+	}
+
 	const paths = resolveStateFilePaths({
 		mode: state.mode,
 		workspace: state.workspace,
@@ -489,7 +513,7 @@ export async function teardownRecordedStack(
 		removeLockDirIfOwned(state.primary, state.lockToken);
 	}
 
-	return { ownerStopped, stoppedChildren, stoppedPostgres };
+	return { ownerStopped, stoppedChildren, stoppedPostgres, stoppedDocker };
 }
 
 function resolveWatchdogInvocation(statePath: string): {
@@ -671,13 +695,15 @@ export function discoverStackStates(root: string): {
 	return { states: [...dedup.values()], context };
 }
 
-/** Stop active or stranded processes belonging to the current node (`cogni-local-dev down`). */
+/** Stop active or stranded processes and containers belonging to the current node (`cogni-local-dev down`). */
 export async function runStackDownCli(
 	argv: string[],
 	root = process.cwd(),
 ): Promise<number> {
 	const jsonOutput = argv.includes("--json");
 	const stopPg = argv.includes("--stop-pg");
+	const removeVolumes = argv.includes("--volumes");
+	const stopAll = argv.includes("--all");
 	const { states, context } = discoverStackStates(root);
 
 	let stoppedAny = false;
@@ -687,16 +713,37 @@ export async function runStackDownCli(
 		const report = await teardownRecordedStack(state, {
 			stopOwnerFirst: true,
 			stopUnownedPostgres: stopPg,
+			removeVolumes,
 		});
 		reports.push({ mode: state.mode, ...report });
 		if (
 			report.ownerStopped ||
 			report.stoppedChildren.length > 0 ||
-			report.stoppedPostgres
+			report.stoppedPostgres ||
+			report.stoppedDocker
 		) {
 			stoppedAny = true;
 		}
 	}
+
+	// Ensure standalone compose stack is torn down even if state.json was lost.
+	let fallbackDockerStopped = false;
+	for (const composeBase of [context.workspace, context.primary]) {
+		const composeFile = join(
+			composeBase,
+			".context/tmp/docker-infra/compose.yml",
+		);
+		if (
+			existsSync(composeFile) &&
+			stopDockerInfra(`cogni-${context.slug}`, composeFile, { removeVolumes })
+		) {
+			fallbackDockerStopped = true;
+			stoppedAny = true;
+		}
+	}
+
+	const sweptContainers = stopAll ? stopAllLabeledDockerContainers() : 0;
+	if (sweptContainers > 0) stoppedAny = true;
 
 	let orphanPgStopped = false;
 	if (stopPg && context.localDataDir) {
@@ -716,6 +763,8 @@ export async function runStackDownCli(
 					slug: context.slug,
 					stopped: stoppedAny,
 					reports,
+					fallbackDockerStopped,
+					sweptContainers,
 					orphanPgStopped,
 				},
 				null,
@@ -732,8 +781,17 @@ export async function runStackDownCli(
 
 	const names = reports.flatMap((r) => r.stoppedChildren);
 	const pgStopped = reports.some((r) => r.stoppedPostgres) || orphanPgStopped;
+	const dockerStopped =
+		reports.some((r) => r.stoppedDocker) || fallbackDockerStopped;
+	const extras = [
+		pgStopped ? "Postgres" : "",
+		dockerStopped ? "Docker infra" : "",
+		sweptContainers > 0 ? `${sweptContainers} labeled containers` : "",
+	]
+		.filter(Boolean)
+		.join(" + ");
 	console.log(
-		`Stopped ${context.slug} local stack (${names.length} services${pgStopped ? " + Postgres" : ""}).`,
+		`Stopped ${context.slug} local stack (${names.length} services${extras ? ` + ${extras}` : ""}).`,
 	);
 	return 0;
 }
@@ -764,6 +822,19 @@ export async function runStackStatusCli(
 		}),
 	);
 
+	const composeFile =
+		primaryState?.dockerComposeFile ??
+		[context.workspace, context.primary]
+			.map((b) => join(b, ".context/tmp/docker-infra/compose.yml"))
+			.find((p) => existsSync(p));
+	const dockerProject =
+		primaryState?.dockerProject ??
+		(composeFile ? `cogni-${context.slug}` : undefined);
+	const containers =
+		dockerProject && composeFile
+			? listDockerComposeServices(dockerProject, composeFile)
+			: undefined;
+
 	const ownerAlive = primaryState
 		? isOwnedProcessAlive(
 				primaryState.ownerPid,
@@ -771,15 +842,23 @@ export async function runStackStatusCli(
 				primaryState.ownerStartTime,
 			)
 		: false;
-	const active = Boolean(ownerAlive || services.some((s) => s.alive));
+	const anyContainerRunning = Boolean(
+		containers?.some((c) => c.State?.toLowerCase() === "running"),
+	);
+	const active = Boolean(
+		ownerAlive || services.some((s) => s.alive) || anyContainerRunning,
+	);
 
 	const status: StackStatusReport = {
 		slug: primaryState?.slug ?? context.slug,
 		active,
 		mode: primaryState?.mode,
+		backend: primaryState?.backend ?? (composeFile ? "docker" : undefined),
 		workspace: primaryState?.workspace,
 		ownerPid: primaryState?.ownerPid,
 		ownerAlive: primaryState ? ownerAlive : undefined,
+		dockerProject,
+		containers,
 		postgres: {
 			dataDir: pgDataDir,
 			pid: pgPid,
@@ -791,15 +870,23 @@ export async function runStackStatusCli(
 
 	if (jsonOutput) {
 		console.log(JSON.stringify(status, null, 2));
-	} else if (!primaryState && !pgAlive) {
+	} else if (!primaryState && !pgAlive && !anyContainerRunning) {
 		console.log(`Local stack for ${status.slug}: stopped`);
 	} else {
 		console.log(
-			`Local stack for ${status.slug}: ${active ? "running" : "stale/stopped"}${primaryState ? ` (mode=${primaryState.mode}, owner=${primaryState.ownerPid}${ownerAlive ? "" : " dead"})` : ""}`,
+			`Local stack for ${status.slug}: ${active ? "running" : "stale/stopped"}${primaryState ? ` (mode=${primaryState.mode}, backend=${status.backend ?? "native"}, owner=${primaryState.ownerPid}${ownerAlive ? "" : " dead"})` : ""}`,
 		);
-		console.log(
-			`  postgres: ${pgAlive ? `running (pid ${pgPid})` : "stopped"}${pgDataDir ? ` [${pgDataDir}]` : ""}`,
-		);
+		if (containers && containers.length > 0) {
+			for (const c of containers) {
+				console.log(
+					`  container/${c.Service ?? "unknown"}: ${c.State ?? "unknown"} (${c.Status ?? ""})`,
+				);
+			}
+		} else {
+			console.log(
+				`  postgres: ${pgAlive ? `running (pid ${pgPid})` : "stopped"}${pgDataDir ? ` [${pgDataDir}]` : ""}`,
+			);
+		}
 		for (const svc of services) {
 			console.log(
 				`  ${svc.name}: ${svc.alive ? `running (pid ${svc.pid})` : "stopped"}${svc.port ? ` :${svc.port}` : ""}`,

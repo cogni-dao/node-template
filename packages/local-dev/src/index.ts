@@ -4,8 +4,8 @@
 /**
  * Module: `@cogni-dao/local-dev`
  * Purpose: Pure and runnable library exports for the shared local-dev CLI and tests.
- * Scope: Exports config validation, child-env isolation, shared-worker resolution, LiteLLM default config,
- *   local stack runner, verifier, SIWE login, hub restore, auth capture, and opt-in init.
+ * Scope: Exports config validation, Docker Compose & native infra helpers, child-env isolation, shared-worker resolution,
+ *   LiteLLM default config, stack supervisor (`stack`/`down`/`status`), verifier, SIWE login, hub restore, auth capture, and init.
  * Invariants: Importing this index has zero side-effects.
  * Side-effects: none
  * Links: local-dev-package-design
@@ -26,6 +26,28 @@ export {
 	syncWorktreeEnvFiles,
 	type ValidatedLocalConfig,
 } from "./config";
+export {
+	buildDockerComposeArtifacts,
+	buildPostgresBootstrapQueries,
+	buildPostgresInitScript,
+	DOLTGRES_IMAGE,
+	type DockerComposeArtifacts,
+	isDockerComposeAvailable,
+	LITELLM_IMAGE,
+	listDockerComposeServices,
+	POSTGRES_IMAGE,
+	type PostgresRoleCredentials,
+	parseRequestedBackend,
+	REDIS_IMAGE,
+	type RequestedInfraBackend,
+	type ResolvedInfraBackend,
+	resolveInfraBackend,
+	startDockerInfra,
+	stopAllLabeledDockerContainers,
+	stopDockerInfra,
+	TEMPORAL_IMAGE,
+	writeDockerComposeArtifacts,
+} from "./docker-infra";
 export {
 	buildLocalEnvContent,
 	findFreeLoopbackPort,

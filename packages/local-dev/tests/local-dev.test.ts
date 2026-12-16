@@ -21,8 +21,11 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { parse as parseYaml } from "yaml";
 import {
+	buildDockerComposeArtifacts,
 	buildLocalEnvContent,
+	buildPostgresInitScript,
 	discoverStackStates,
 	findFreeLoopbackPort,
 	findMissingWorkspacePackageBuilds,
@@ -30,7 +33,9 @@ import {
 	isOwnedProcessAlive,
 	isPidAlive,
 	loadAndValidateLocalConfig,
+	parseRequestedBackend,
 	planNativeInit,
+	resolveInfraBackend,
 	resolveLitellmConfigPath,
 	resolveMigrationRunnerEntry,
 	resolveSharedWorkerSource,
@@ -42,6 +47,7 @@ import {
 	sanitizeWorkerChildEnv,
 	syncWorktreeEnvFiles,
 	verifyLocalStack,
+	writeDockerComposeArtifacts,
 } from "../src/index";
 import {
 	readPidStartTime,
@@ -945,4 +951,117 @@ setInterval(() => {}, 60000);
 		expect(isPidAlive(info.childPid)).toBe(false);
 		expect(existsSync(info.statePath)).toBe(false);
 	}, 15_000);
+
+	it("generates project-isolated Docker Compose infra with role/secret isolation and optional Doltgres", () => {
+		const dir = makeTempDir("docker-infra-");
+		writeRepoSpec(dir, "node-template", "b927a9dd-6132-4fc9-a51e-e3cee2568e3c");
+		writeValidEnv(dir, "node-template", {
+			OPENROUTER_API_KEY: "sk-or-test-key",
+			DOLTGRES_URL:
+				"postgresql://postgres:doltgres@127.0.0.1:5435/knowledge_node_template",
+			COGNI_NODE_ENDPOINTS: "node-template=http://127.0.0.1:3200",
+			BILLING_INGEST_TOKEN: "b".repeat(32),
+		});
+
+		const config = loadAndValidateLocalConfig(dir);
+		const litellmConfigPath = resolveLitellmConfigPath(
+			dir,
+			join(dir, ".context/tmp/native-runtime"),
+		);
+		const artifacts = buildDockerComposeArtifacts(config, {
+			composeDir: join(dir, ".context/tmp/docker-infra"),
+			litellmConfigPath,
+		});
+		writeDockerComposeArtifacts(artifacts);
+
+		expect(artifacts.project).toBe("cogni-node-template");
+		expect(artifacts.withDoltgres).toBe(true);
+		expect(existsSync(artifacts.composePath)).toBe(true);
+		expect(existsSync(artifacts.initSqlPath)).toBe(true);
+
+		const initSql = buildPostgresInitScript({
+			dbSlug: "node_template",
+			appDbPassword: "app_pw",
+			serviceDbPassword: "svc_pw",
+			migrationDbPassword: "mig_pw",
+		});
+		expect(initSql).toContain('CREATE ROLE "app_node_template"');
+		expect(initSql).toContain("NOBYPASSRLS");
+		expect(initSql).toContain('CREATE ROLE "service_node_template"');
+		expect(initSql).toContain("BYPASSRLS");
+		expect(initSql).toContain("\\connect cogni_node_template");
+
+		const parsed = parseYaml(readFileSync(artifacts.composePath, "utf8")) as {
+			name: string;
+			services: Record<string, Record<string, unknown>>;
+		};
+		expect(parsed.name).toBe("cogni-node-template");
+		expect(Object.keys(parsed.services)).toEqual([
+			"postgres",
+			"redis",
+			"temporal",
+			"litellm",
+			"doltgres",
+		]);
+		for (const svc of Object.values(parsed.services)) {
+			expect(svc.container_name).toBeUndefined();
+			const labels = svc.labels as Record<string, string>;
+			expect(labels["com.cogni.local-dev"]).toBe("true");
+			expect(labels["com.cogni.node"]).toBe("node-template");
+			const ports = svc.ports as string[];
+			expect(ports.every((p) => p.startsWith("127.0.0.1:"))).toBe(true);
+		}
+		expect(artifacts.env.OPENROUTER_API_KEY).toBe("sk-or-test-key");
+		expect(artifacts.env.COGNI_NODE_ENDPOINTS).toBe(
+			"node-template=http://host.docker.internal:3200",
+		);
+		expect(artifacts.composeYaml).not.toContain("sk-or-test-key");
+	});
+
+	it("resolves auto/docker/native infra backends explicitly without silent fallback ambiguity", () => {
+		const dirWithPg = makeTempDir("backend-pg-");
+		mkdirSync(join(dirWithPg, "pg"), { recursive: true });
+		writeFileSync(join(dirWithPg, "pg/PG_VERSION"), "15\n");
+
+		expect(parseRequestedBackend(undefined, {})).toBe("auto");
+		expect(parseRequestedBackend("docker", {})).toBe("docker");
+		expect(() => parseRequestedBackend("invalid", {})).toThrow(
+			/Invalid backend/,
+		);
+
+		expect(
+			resolveInfraBackend("auto", {
+				localDataDir: dirWithPg,
+				dockerAvailable: true,
+			}),
+		).toBe("docker");
+		expect(
+			resolveInfraBackend("auto", {
+				localDataDir: dirWithPg,
+				dockerAvailable: false,
+			}),
+		).toBe("native");
+		expect(() =>
+			resolveInfraBackend("docker", { dockerAvailable: false }),
+		).toThrow(/Docker daemon is not running/);
+		expect(() =>
+			resolveInfraBackend("auto", { dockerAvailable: false }),
+		).toThrow(/Neither Docker daemon|Docker daemon is not running/);
+
+		const dockerInitDir = makeTempDir("init-docker-existing-pg-");
+		writeRepoSpec(
+			dockerInitDir,
+			"beacon",
+			"f97f68f2-8406-4a3b-b5a9-d579b779f19d",
+		);
+		const plan = planNativeInit(
+			dockerInitDir,
+			{ dataDir: dirWithPg, backend: "docker" },
+			{},
+		);
+		expect(plan.backend).toBe("docker");
+		expect(buildLocalEnvContent(plan, generateLocalSecrets())).toContain(
+			"LOCAL_DEV_BACKEND=docker\n",
+		);
+	});
 });
