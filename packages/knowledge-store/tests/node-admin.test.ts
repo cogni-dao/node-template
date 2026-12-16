@@ -104,6 +104,13 @@ describe("touchesGoalLayer (raw diff ids)", () => {
         citations: [{ citingId: "bet-1", citedId: "goal-a", citationType: "extends" }],
       })
     ).toBe(false);
+    expect(
+      touchesGoalLayer({
+        knowledgeIds: ["plain-id"],
+        entryTypes: ["goal"],
+        citations: [],
+      })
+    ).toBe(true);
   });
 });
 

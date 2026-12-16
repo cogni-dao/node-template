@@ -30,6 +30,7 @@ import {
   revokeRole,
 } from "./roles";
 import type { SqlTag } from "./postgres";
+import type { ApprovalCaller } from "./approval";
 import type { AgentGrantsStore } from "./types";
 
 // biome-ignore lint/suspicious/noExplicitAny: structural match for vitest's `expect`
@@ -68,7 +69,8 @@ const tokenOf = (path: string | undefined): string => {
   return token;
 };
 const asker = async (store: AgentGrantsStore, id: string, scope = SCOPE) => tokenOf((await ask(store, id, scope)).approvalPath);
-const person = (userId: string, admin: object | null = null) => ({ userId, admin });
+const person = (userId: string, admin: ApprovalCaller["admin"] = null): ApprovalCaller => ({ userId, admin });
+const ROOT: ApprovalCaller["admin"] = { basis: "root" };
 
 export function runGrantConformance(h: GrantConformanceHarness): void {
   const { describe, it, expect } = h;
@@ -122,7 +124,7 @@ export function runGrantConformance(h: GrantConformanceHarness): void {
       const rowId = rows[0]?.rowId as string;
       // A foreign person, an admin who owns another account, and a node-admin session all see nothing to revoke.
       expect(await revokeAccountRow(store, { me: person(ids.bob as string), rowId })).toEqual({ revoked: false });
-      expect(await revokeAccountRow(store, { me: person(ids.bob as string, {}), rowId })).toEqual({ revoked: false });
+      expect(await revokeAccountRow(store, { me: person(ids.bob as string, ROOT), rowId })).toEqual({ revoked: false });
       expect(await store.hasLiveAccountGrant(ids.agent as string, SCOPE, accounts.alice as string)).toBe(true);
       expect(await revokeAccountRow(store, { me: person(ids.alice as string), rowId })).toEqual({ revoked: true });
       expect(await store.hasLiveAccountGrant(ids.agent as string, SCOPE, accounts.alice as string)).toBe(false);
@@ -140,7 +142,7 @@ export function runGrantConformance(h: GrantConformanceHarness): void {
       const { store, ids } = await h.setup({ ...spec, owners: ["alice"] });
       const token = await asker(store, ids.agent as string);
       // An admin who owns no account is refused. (Admin status is the presence of `admin`; it is no use for an account row.)
-      await expect(approveAccountAsk(store, { me: person(ids.other as string, {}), token })).rejects.toMatchObject({ code: "not_allowed" });
+      await expect(approveAccountAsk(store, { me: person(ids.other as string, ROOT), token })).rejects.toMatchObject({ code: "not_allowed" });
       expect(await store.findPendingByLink({ linkHash: await hashLinkToken(token), resource: "account" })).not.toBeNull();
       // The owner decides alone, with no admin session.
       expect(await approveAccountAsk(store, { me: person(ids.alice as string), token })).toEqual({ approved: true });
@@ -151,7 +153,7 @@ export function runGrantConformance(h: GrantConformanceHarness): void {
       await ask(store, ids.agent as string, NODE_SCOPE);
       await expect(grantRole(store, { principalUserId: ids.agent as string, scope: NODE_SCOPE, me: person(ids.alice as string), declaredScopes, scopeKinds })).rejects.toMatchObject({ code: "not_allowed" });
       expect(await store.hasLiveRole(ids.agent as string, NODE_SCOPE)).toBe(false);
-      await grantRole(store, { principalUserId: ids.agent as string, scope: NODE_SCOPE, me: person(ids.bob as string, {}), declaredScopes, scopeKinds });
+      await grantRole(store, { principalUserId: ids.agent as string, scope: NODE_SCOPE, me: person(ids.bob as string, ROOT), declaredScopes, scopeKinds });
       expect(await store.hasLiveRole(ids.agent as string, NODE_SCOPE)).toBe(true);
     });
 
@@ -241,7 +243,7 @@ export function runGrantConformance(h: GrantConformanceHarness): void {
 
     it("an outside agent with no ask cannot be turned On; it has to ask", async () => {
       const { store, ids } = await h.setup(spec);
-      await expect(grantRole(store, { principalUserId: ids.agent as string, scope: NODE_SCOPE, me: person(ids.alice as string, {}), declaredScopes, scopeKinds })).rejects.toMatchObject({ code: "not_pending" });
+      await expect(grantRole(store, { principalUserId: ids.agent as string, scope: NODE_SCOPE, me: person(ids.alice as string, ROOT), declaredScopes, scopeKinds })).rejects.toMatchObject({ code: "not_pending" });
     });
 
     it("one open row per AI, scope and account: a second account is its own row, and a repeat on the same account is a no-op", async () => {
@@ -270,7 +272,7 @@ export function runGrantConformance(h: GrantConformanceHarness): void {
       const { store, ids, accounts } = await h.setup(spec);
       await grantInternalOnAccount(store, { me: person(ids.alice as string), principalUserId: ids["node-ai"] as string, scope: SCOPE, declaredScopes, scopeKinds });
       await ask(store, ids.agent as string, NODE_SCOPE);
-      await grantRole(store, { principalUserId: ids.agent as string, scope: NODE_SCOPE, me: person(ids.bob as string, {}), declaredScopes, scopeKinds });
+      await grantRole(store, { principalUserId: ids.agent as string, scope: NODE_SCOPE, me: person(ids.bob as string, ROOT), declaredScopes, scopeKinds });
       expect((await store.listRoleRows(50)).rows.every((r) => r.resource === "node")).toBe(true);
       expect((await store.listAccountRoleRows(accounts.alice as string, 50)).rows.every((r) => r.resource === "account")).toBe(true);
       expect(await store.liveScopes(ids["node-ai"] as string, [SCOPE])).toEqual([]);
@@ -290,15 +292,15 @@ export function runGrantConformance(h: GrantConformanceHarness): void {
       ).rejects.toMatchObject({ code: "wrong_kind" });
       expect(await store.listAccountRoleRows((await store.accountOf(ids.alice as string)) as string, 10)).toEqual({ rows: [], more: 0 });
       expect(
-        await grantRole(store, { principalSlug: "node-ai", scope: NODE_SCOPE, me: person(ids.bob as string, {}), declaredScopes, scopeKinds })
+        await grantRole(store, { principalSlug: "node-ai", scope: NODE_SCOPE, me: person(ids.bob as string, ROOT), declaredScopes, scopeKinds })
       ).toEqual({ principalUserId: ids["node-ai"], created: true });
       expect(await store.hasLiveRole(ids["node-ai"] as string, NODE_SCOPE)).toBe(true);
-      expect(await revokeRole(store, { principalSlug: "node-ai", scope: NODE_SCOPE, me: person(ids.bob as string, {}), scopeKinds })).toMatchObject({ revoked: true });
+      expect(await revokeRole(store, { principalSlug: "node-ai", scope: NODE_SCOPE, me: person(ids.bob as string, ROOT), scopeKinds })).toMatchObject({ revoked: true });
     });
 
     it("an admin cannot grant, revoke or dismiss an ACCOUNT scope as a node row, and the owner can still turn it On afterwards", async () => {
       const { store, ids, accounts } = await h.setup(spec);
-      const admin = person(ids.bob as string, {});
+      const admin = person(ids.bob as string, ROOT);
       await expect(grantRole(store, { principalSlug: "node-ai", scope: SCOPE, me: admin, declaredScopes, scopeKinds })).rejects.toMatchObject({ code: "wrong_kind" });
       await expect(revokeRole(store, { principalSlug: "node-ai", scope: SCOPE, me: admin, scopeKinds })).rejects.toMatchObject({ code: "wrong_kind" });
       await expect(denyRequest(store, { principalSlug: "node-ai", scope: SCOPE, me: admin, scopeKinds })).rejects.toMatchObject({ code: "wrong_kind" });

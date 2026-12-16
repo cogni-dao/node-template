@@ -30,6 +30,10 @@ export function buildNodeAiView(input: {
   readonly scopesByPrincipal: Readonly<Record<string, readonly string[]>>;
   /** Internal AI: user id and slug. */
   readonly internal: ReadonlyArray<{ userId: string; slug: string }>;
+  /** Registered external agents (never evicting `rows`), used to render direct-On scoped admin toggles. */
+  readonly external?: ReadonlyArray<{ userId: string; name: string | null; hint: string | null }> | undefined;
+  /** Node scopes that a root admin may turn On directly for external agents without a pending ask. */
+  readonly directGrantableScopes?: readonly string[] | undefined;
   /** Every pending and live row, any principal. */
   readonly rows: readonly RoleRow[];
 }): NodeAiPermissionView[] {
@@ -90,7 +94,7 @@ export function buildNodeAiView(input: {
     out.push(...rows);
   }
 
-  // 3. Outside agents: live rows for anyone who is not one of this node's AI.
+  // 3. Outside agents: live rows for anyone who is not one of this node's AI, followed by direct-grantable Off toggles for registered external AIs.
   for (const row of input.rows.filter((r) => r.state === "granted" && !r.internal)) {
     const n = named(row.scope);
     if (!n) continue;
@@ -107,6 +111,30 @@ export function buildNodeAiView(input: {
       resource: "node",
       rowId: row.rowId,
     });
+  }
+  const directScopes = [...new Set(input.directGrantableScopes ?? [])];
+  if (directScopes.length > 0 && input.external?.length) {
+    for (const ext of input.external) {
+      for (const scope of directScopes) {
+        const key = `${ext.userId}\u0000${scope}`;
+        if (live.has(key) || pending.has(key)) continue;
+        const n = named(scope);
+        if (!n) continue;
+        out.push({
+          section: "outside",
+          principalUserId: ext.userId,
+          who: ext.name ?? NEUTRAL_WHO,
+          outside: true,
+          hint: ext.hint,
+          scope,
+          ...n,
+          on: false,
+          until: null,
+          resource: "node",
+          rowId: null,
+        });
+      }
+    }
   }
   return out;
 }

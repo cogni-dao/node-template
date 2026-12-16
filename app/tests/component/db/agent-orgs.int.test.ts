@@ -115,7 +115,7 @@ describe("orgs and service principals (real Postgres)", () => {
       const owners: OrgOwners = { owners: async () => [owner] };
       const row = { resource: "account" as const, principalUserId: agent, accountId: org.billingAccountId };
       expect(await canApprove(store, { userId: owner, admin: null }, row, owners)).toBe(true);
-      expect(await canApprove(store, { userId: stranger, admin: {} }, row, owners)).toBe(false);
+      expect(await canApprove(store, { userId: stranger, admin: { basis: "root" } }, row, owners)).toBe(false);
       expect(await canApprove(store, { userId: agent, admin: null }, row, { owners: async () => [agent] })).toBe(false);
       const input = { via: "session" as const, scope: "account:read", accountId: org.billingAccountId };
       expect(await authorizeAccount(store, { ...input, callerUserId: owner, owners })).toBe("owner");

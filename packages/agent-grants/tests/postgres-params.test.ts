@@ -85,6 +85,7 @@ describe("the Postgres store passes no JS Date as a parameter", () => {
     await store.hasLiveAccountGrant("u", "s", "a");
     await store.liveAccountScopes("u", ["s"], "a");
     await store.listRoleRows(5);
+    await store.listExternalPrincipals?.(5);
     await store.listAccountRoleRows("a", 5);
     await store.listOwnRoles("u");
     await store.approvePending({ principalUserId: "p", scope: "s", approvedBy: "a" });

@@ -68,12 +68,13 @@ beforeEach(() => {
 describe("requireAdminSession (the one mint)", () => {
   const mint = () => requireAdminSession(new Request(URL_), "ai_access.test");
 
-  it("mints for a session the node-admin check approves, and logs one admin.action with the action and admin id", async () => {
+  it("mints for a session the node-admin check approves, and logs one admin.action with the action, admin id and basis", async () => {
     const result = await mint();
     expect(result.ok && result.session.userId).toBe("admin-1");
+    expect(result.ok && result.session.basis).toBe("root");
     expect(fake.adminCheck).toHaveBeenCalledWith("admin-1");
     expect(fake.log.info).toHaveBeenCalledWith(
-      { event: "admin.action", action: "ai_access.test", adminUserId: "admin-1", via: "session" },
+      { event: "admin.action", action: "ai_access.test", adminUserId: "admin-1", via: "session", basis: "root" },
       "admin.action"
     );
   });
@@ -88,8 +89,9 @@ describe("requireAdminSession (the one mint)", () => {
     fake.adminCheck.mockResolvedValue("allow");
     const allowed = await mint();
     expect(allowed.ok && allowed.session.userId).toBe("agent-1");
+    expect(allowed.ok && allowed.session.basis).toBe("root");
     expect(fake.log.info).toHaveBeenCalledWith(
-      { event: "admin.action", action: "ai_access.test", adminUserId: "agent-1", via: "bearer" },
+      { event: "admin.action", action: "ai_access.test", adminUserId: "agent-1", via: "bearer", basis: "root" },
       "admin.action"
     );
   });

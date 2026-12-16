@@ -12,10 +12,12 @@
  */
 
 import {
-  checkNodeAdmin,
+  checkNodeAdminScoped,
   type NodeAdminActor,
   type NodeAdminAuthority,
   NodeAdminRequiredError,
+  type NodeAdminScopedAct,
+  touchesGoalLayer,
 } from "../domain/node-admin.js";
 import type {
   ContributionCitationDiffEntry,
@@ -33,15 +35,16 @@ import {
   runGateChain,
 } from "../domain/gates/index.js";
 import {
-  ContributionForbiddenError,
   ContributionConflictError,
+  ContributionForbiddenError,
   ContributionNotFoundError,
   ContributionQuotaError,
   ContributionStateError,
+  type ContributionTouchedIds,
   type CreateEdoDecisionInput,
   type CreateEdoHypothesisInput,
   type CreateEdoOutcomeInput,
-  type KnowledgeContributionPort
+  type KnowledgeContributionPort,
 } from "../port/contribution.port.js";
 
 export interface CreateBody {
@@ -113,6 +116,16 @@ export interface ContributionServiceDeps {
    * undefined guard in `checkNodeAdmin` stays for untyped JS callers.
    */
   nodeAdmin: NodeAdminAuthority;
+  /** Optional decision telemetry emitting `basis` (`root` | `role`) and `act` for scoped merge/close audits. */
+  onAdminDecision?: (event: {
+    readonly action: "knowledge.contributions.merge" | "knowledge.contributions.close";
+    readonly contributionId: string;
+    readonly userId: string;
+    readonly act: NodeAdminScopedAct;
+    readonly decision: "allow" | "deny" | "unavailable";
+    readonly basis?: "root" | "role";
+    readonly reason?: string;
+  }) => void;
 }
 
 export interface ContributionService {
@@ -243,12 +256,74 @@ export function createContributionService(
     }
   }
 
-  async function requireNodeAdmin(
+  async function requireNodeAdminScoped(
     actor: NodeAdminActor,
-    action: string
+    action: "knowledge.contributions.merge" | "knowledge.contributions.close",
+    act: NodeAdminScopedAct,
+    contributionId: string
+  ): Promise<"root" | "role"> {
+    const decision = await checkNodeAdminScoped(deps.nodeAdmin, { ...actor, act });
+    if (!decision.ok) {
+      deps.onAdminDecision?.({
+        action,
+        contributionId,
+        userId: actor.userId,
+        act,
+        decision: decision.errorCode === "authz_unavailable" ? "unavailable" : "deny",
+        reason: decision.errorCode === "authz_unavailable" ? decision.reason : "denied",
+      });
+      throw new NodeAdminRequiredError(decision, action);
+    }
+    return decision.basis;
+  }
+
+  function assertValidTouched(touched: ContributionTouchedIds | undefined): ContributionTouchedIds {
+    if (
+      !touched ||
+      typeof touched.headCommit !== "string" ||
+      !touched.headCommit.trim() ||
+      !Array.isArray(touched.knowledgeIds) ||
+      !Array.isArray(touched.citations) ||
+      (touched.entryTypes !== undefined &&
+        (!Array.isArray(touched.entryTypes) ||
+          touched.entryTypes.some((t) => typeof t !== "string" || !t.trim()))) ||
+      touched.knowledgeIds.some((id) => typeof id !== "string" || !id.trim()) ||
+      touched.citations.some(
+        (edge) =>
+          !edge ||
+          [edge.citingId, edge.citedId, edge.citationType].some(
+            (value) => typeof value !== "string" || !value.trim()
+          )
+      )
+    ) {
+      throw new ContributionConflictError("Contribution authorization diff is unproven");
+    }
+    return touched;
+  }
+
+  async function assertScopedNonSelfNonGoal(
+    action: "knowledge.contributions.merge" | "knowledge.contributions.close",
+    contributionId: string,
+    userId: string,
+    touched: ContributionTouchedIds,
+    recordPrincipalId?: string
   ): Promise<void> {
-    const decision = await checkNodeAdmin(deps.nodeAdmin, actor);
-    if (!decision.ok) throw new NodeAdminRequiredError(decision, action);
+    const deny = (reason: string): never => {
+      deps.onAdminDecision?.({
+        action,
+        contributionId,
+        userId,
+        act: "knowledge:merge",
+        decision: "deny",
+        basis: "role",
+        reason,
+      });
+      throw new NodeAdminRequiredError({ ok: false, errorCode: "authz_denied" }, action);
+    };
+    if (recordPrincipalId !== undefined && recordPrincipalId === userId) deny("self_inbox");
+    if (touchesGoalLayer(touched)) deny("goal_layer");
+    const commits = await deps.port.listCommits(contributionId);
+    if (commits.some((commit) => commit.principalId === userId)) deny("self_commit");
   }
 
   return {
@@ -378,37 +453,35 @@ export function createContributionService(
       }
       // MERGE_GATE_ON_RAW_DIFF + MERGE_EXPECTED_HEAD: gate on the raw ids at
       // the current head, then merge only if that head is still the branch head.
-      const touched = await deps.port.touchedIds(contributionId);
-      if (
-        !touched ||
-        typeof touched.headCommit !== "string" ||
-        !touched.headCommit.trim() ||
-        !Array.isArray(touched.knowledgeIds) ||
-        !Array.isArray(touched.citations) ||
-        touched.knowledgeIds.some(
-          (id) => typeof id !== "string" || !id.trim()
-        ) ||
-        touched.citations.some(
-          (edge) =>
-            !edge ||
-            [edge.citingId, edge.citedId, edge.citationType].some(
-              (value) => typeof value !== "string" || !value.trim()
-            )
-        )
-      ) {
-        throw new ContributionConflictError(
-          "Contribution authorization diff is unproven"
+      const touched = assertValidTouched(await deps.port.touchedIds(contributionId));
+      const resolvedActor = actor ?? { userId: principal.id };
+      // MERGE_IS_NODE_ADMIN (bug.0044) + SCOPED_ADMIN_ROLES (task.0244): root admins
+      // pass everything; `knowledge:merge` role holders may merge only non-self, non-goal
+      // inboxes containing no commit they authored. Runs after pinned raw-diff read and
+      // before expectedHeadCommit merge.
+      const basis = await requireNodeAdminScoped(
+        resolvedActor,
+        "knowledge.contributions.merge",
+        "knowledge:merge",
+        contributionId
+      );
+      if (basis === "role") {
+        await assertScopedNonSelfNonGoal(
+          "knowledge.contributions.merge",
+          contributionId,
+          resolvedActor.userId,
+          touched,
+          record?.principalId
         );
       }
-      // MERGE_IS_NODE_ADMIN (bug.0044): a signed-in human is not enough. Every
-      // first merge needs the node's admin authority, goal-layer or not; absent
-      // authority fails closed 503. Runs after the raw-diff read pins the head
-      // and before the merge, so a head that moves during the check is rejected
-      // by expectedHeadCommit. This subsumes the goal-layer check.
-      await requireNodeAdmin(
-        actor ?? { userId: principal.id },
-        "knowledge.contributions.merge"
-      );
+      deps.onAdminDecision?.({
+        action: "knowledge.contributions.merge",
+        contributionId,
+        userId: resolvedActor.userId,
+        act: "knowledge:merge",
+        decision: "allow",
+        basis,
+      });
       const result = await deps.port.merge({
         contributionId,
         principal,
@@ -428,18 +501,41 @@ export function createContributionService(
       if (!record) {
         throw new ContributionNotFoundError(contributionId);
       }
-      // The owner is the user id, whatever the credential: a session and a bearer on one user own the same inbox (SAME_DOOR).
+      // Terminal state first (closed idempotent reap, or state error on merged), matching merge().
+      if (record.state !== "open") {
+        return deps.port.close({ contributionId, principal, reason });
+      }
+      // The owner is the user id, whatever the credential: a session and a bearer on one user own the same inbox (SAME_DOOR + CONTRIBUTION_OWNER_CAN_CLOSE).
       const ownsContribution = record.principalId === principal.id;
       if (!ownsContribution) {
         if (!deps.canMergeKnowledge(principal)) {
           throw new ContributionForbiddenError("close requires node admin");
         }
-        // MERGE_IS_NODE_ADMIN (bug.0044): closing another principal's inbox
-        // is a reviewer act, so it needs the node-admin authority too.
-        await requireNodeAdmin(
-          actor ?? { userId: principal.id },
-          "knowledge.contributions.close"
+        const touched = assertValidTouched(await deps.port.touchedIds(contributionId));
+        const resolvedActor = actor ?? { userId: principal.id };
+        const basis = await requireNodeAdminScoped(
+          resolvedActor,
+          "knowledge.contributions.close",
+          "knowledge:merge",
+          contributionId
         );
+        if (basis === "role") {
+          await assertScopedNonSelfNonGoal(
+            "knowledge.contributions.close",
+            contributionId,
+            resolvedActor.userId,
+            touched,
+            record.principalId
+          );
+        }
+        deps.onAdminDecision?.({
+          action: "knowledge.contributions.close",
+          contributionId,
+          userId: resolvedActor.userId,
+          act: "knowledge:merge",
+          decision: "allow",
+          basis,
+        });
       }
       return deps.port.close({ contributionId, principal, reason });
     }

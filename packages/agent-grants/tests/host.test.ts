@@ -322,6 +322,37 @@ describe("createAgentToolAuthority", () => {
     expect(log.warn.mock.calls.at(-1)?.[1]).toBe(AGENT_HOST_EVENTS.toolAuthz);
   });
 
+  it("declares ADMIN_ACT_CAPABILITIES (`knowledge:merge`) in declaredScopes/directGrantableScopes only, excludes from askableScopes/permissions, and logs admin_implied on knowledge.read", async () => {
+    expect(authority.declaredScopes).toContain("knowledge:merge");
+    expect(authority.directGrantableScopes).toContain("knowledge:merge");
+    expect(authority.askableScopes).not.toContain("knowledge:merge");
+    expect(authority.permissions.some((p) => p.scope === "knowledge:merge")).toBe(false);
+
+    const impliedLog = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const impliedTag = (async (strings: TemplateStringsArray) => {
+      const text = strings.join("?");
+      if (text.includes("FROM user_bindings")) return [{ external_id: "0xAdmin" }];
+      return [];
+    }) as unknown as AgentAuthoritySql;
+    impliedTag.begin = async <T>(fn: (tx: AgentAuthoritySql) => Promise<T>) => fn(impliedTag);
+    const impliedAuth = createAgentToolAuthority({
+      sql: impliedTag,
+      nodeAdmin: { check: async ({ walletAddress }) => (walletAddress === "0xAdmin" ? { ok: true } : { ok: false, errorCode: "authz_denied" }) },
+      log: impliedLog,
+      tools: [],
+      graphs: [],
+      systemUserIds: [],
+    });
+    const decision = await impliedAuth.authorizeRoute({ toolId: "knowledge.read", routeId: "knowledge.get", userId: "ai-admin", via: "bearer" });
+    expect(decision).toEqual({ decision: "allow", code: "admin_implied", basis: "root" });
+    expect(impliedLog.info.mock.calls.at(-1)?.[0]).toMatchObject({
+      event: AGENT_HOST_EVENTS.toolAuthz,
+      code: "admin_implied",
+      reason: "root",
+      route: "knowledge.get",
+    });
+  });
+
   it("satisfies the in-process provider's authority shape structurally, so the provider needs no agent-grants import", () => {
     // The provider's own type (today's `ProviderAgentAuthority`), written out here without importing it.
     interface ProviderShape {

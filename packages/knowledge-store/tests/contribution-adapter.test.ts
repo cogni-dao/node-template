@@ -1462,13 +1462,16 @@ describe("DoltgresKnowledgeContributionAdapter", () => {
     expect(fake.conn.queries.some((q) => q.includes("SELECT dolt_merge("))).toBe(true);
   });
 
-  it("touchedIds reads raw knowledge + citation diffs at the head (MERGE_GATE_ON_RAW_DIFF)", async () => {
+  it("touchedIds reads raw knowledge ids, entryTypes + citation diffs at the head (MERGE_GATE_ON_RAW_DIFF)", async () => {
     const fake = new FakeSql();
     const original = fake.unsafe.bind(fake);
     fake.unsafe = async (query: string) => {
       if (query.includes("'knowledge')")) {
         fake.queries.push(query);
-        return [{ from_id: "goal-a", to_id: "goal-a" }, { from_id: null, to_id: "row-b" }];
+        return [
+          { from_id: "goal-a", to_id: "goal-a", from_entry_type: "goal", to_entry_type: "goal" },
+          { from_id: null, to_id: "row-b", from_entry_type: null, to_entry_type: "pattern" },
+        ];
       }
       if (query.includes("'citations')")) {
         fake.queries.push(query);
@@ -1482,6 +1485,7 @@ describe("DoltgresKnowledgeContributionAdapter", () => {
     expect(touched).toEqual({
       headCommit: HEAD,
       knowledgeIds: ["goal-a", "row-b"],
+      entryTypes: ["goal", "pattern"],
       citations: [
         { citingId: "x", citedId: "goal-a", citationType: "supersedes" }
       ]

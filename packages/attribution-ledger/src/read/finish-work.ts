@@ -108,15 +108,19 @@ export function selectFinishEpochWork(
 }
 
 /**
- * Authority is the one node-admin check (`isNodeAdmin`, decided on the server from the caller's bound wallets); the login wallet never grants it.
- * The wallet here is the SIGNER of the finalize signature: signing needs one, and finalize accepts only a signer in the epoch's pinned set.
+ * Authority is checked server-side on bound wallets (`isNodeAdmin` for root admin + publish;
+ * `canSignEpochs ?? isNodeAdmin` for `open_review` and `finalize` via `epoch_signers`).
+ * The finalize signature still requires a signer wallet matching the epoch's pinned set.
  */
 export function isEligibleForFinishEpochWork(params: {
   readonly selection: FinishEpochSelection;
   readonly walletAddress: string | null;
   readonly isNodeAdmin: boolean;
+  readonly canSignEpochs?: boolean | undefined;
 }): boolean {
-  if (!params.walletAddress || !params.isNodeAdmin) return false;
+  if (!params.walletAddress) return false;
+  if (params.selection.kind === "publish") return params.isNodeAdmin;
+  if (!(params.canSignEpochs ?? params.isNodeAdmin)) return false;
   if (params.selection.kind === "open_review") return true;
   const pinned = params.selection.epoch.approvers;
   if (!pinned || pinned.length === 0) return true;

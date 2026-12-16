@@ -166,7 +166,14 @@ export async function listOwnAccess(
  */
 export async function grantRole(
   store: AgentGrantsStore,
-  input: PrincipalRef & { scope: string; me: ApprovalCaller; declaredScopes: readonly string[]; scopeKinds: ScopeKinds }
+  input: PrincipalRef & {
+    scope: string;
+    me: ApprovalCaller;
+    declaredScopes: readonly string[];
+    scopeKinds: ScopeKinds;
+    /** Scopes a root admin may turn On directly for external principals without a pending ask (e.g. `knowledge:merge`). */
+    directGrantableScopes?: readonly string[] | undefined;
+  }
 ): Promise<{ principalUserId: string; created: boolean }> {
   if (!input.declaredScopes.includes(input.scope))
     throw new AgentRolesError("invalid_scope", "scope is not declared");
@@ -178,15 +185,20 @@ export async function grantRole(
     throw new AgentRolesError("not_allowed", "only a node admin decides a node permission");
   if (await store.approvePending({ principalUserId: userId, scope: input.scope, approvedBy: input.me.userId }))
     return { principalUserId: userId, created: true };
-  if (!internal) {
+  const allowExternal = input.directGrantableScopes?.includes(input.scope) ?? false;
+  if (!internal && !allowExternal) {
     // No pending ask: if it is already live this is a no-op, else the agent must ask first.
     if (await store.hasLiveRole(userId, input.scope)) return { principalUserId: userId, created: false };
     throw new AgentRolesError("not_pending", "no pending ask for this agent and scope");
+  }
+  if (!internal && (await store.hasLiveRole(userId, input.scope))) {
+    return { principalUserId: userId, created: false };
   }
   const created = await store.insertRole({
     principalUserId: userId,
     scope: input.scope,
     approvedBy: input.me.userId,
+    allowExternal,
   });
   return { principalUserId: userId, created };
 }

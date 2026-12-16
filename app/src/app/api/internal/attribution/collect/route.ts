@@ -34,7 +34,7 @@ import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import { reconcilePendingSettlements } from "@/bootstrap/settlement-runtime";
 import {
-  getLedgerApprovers,
+  getLedgerApproversAndSigners,
   getLedgerConfig,
   getNodeId,
   getScopeId,
@@ -124,7 +124,7 @@ export const POST = wrapRouteHandlerWithLogging(
       ...(ledgerConfig.baseIssuanceCredits !== undefined && {
         baseIssuanceCredits: ledgerConfig.baseIssuanceCredits,
       }),
-      approvers: getLedgerApprovers(),
+      approvers: getLedgerApproversAndSigners(),
     };
 
     const container = getContainer();

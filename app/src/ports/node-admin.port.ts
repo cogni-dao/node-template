@@ -18,10 +18,12 @@ import type { NodeAiPermissionView, PrincipalRef } from "@cogni/agent-grants";
 
 declare const adminSessionBrand: unique symbol;
 
-/** An admin decision: a caller (session or bearer) the one node-admin check approved. Made only by `requireAdminSession()`. */
+/** An admin decision: a caller (session or bearer) approved by the admin gate. Made only by `requireAdminSession()`. */
 export type AdminSession = {
   readonly [adminSessionBrand]: true;
   readonly userId: string;
+  /** Whether the session came from root DAO admin wallets (`root`) or a scoped role (`role`). `requireAdminSession()` always mints `root`. */
+  readonly basis: "root" | "role";
 };
 
 export interface AiPermissionTarget {

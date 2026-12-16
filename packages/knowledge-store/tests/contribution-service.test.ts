@@ -1276,6 +1276,116 @@ describe("node-admin gate on merge and close (bug.0044)", () => {
   });
 });
 
+describe("scoped knowledge:merge role via checkScoped (task.0244)", () => {
+  const reviewer: Principal = { id: "reviewer-ai", kind: "agent" };
+  const make = (over?: {
+    principalId?: string;
+    state?: "open" | "closed" | "merged";
+    commits?: string[];
+    touched?: FakeContributionPort["touched"];
+  }) => {
+    const events: unknown[] = [];
+    const port = new FakeContributionPort();
+    port.records = [
+      contribution({
+        principalId: over?.principalId ?? "author-ai",
+        state: over?.state ?? "open",
+      }),
+    ];
+    port.commits = (over?.commits ?? ["author-ai"]).map((pid, idx) => ({
+      contributionId: "contrib-agent-1-abc123",
+      seq: idx + 1,
+      commitHash: `c${idx + 1}`,
+      principalKind: "agent",
+      principalId: pid,
+      authSource: "bearer",
+      message: "edit",
+      editCount: 1,
+      sourceRef: `contribution:contrib-agent-1-abc123:${idx + 1}`,
+      createdAt: "2026-12-01T00:00:00.000Z",
+    }));
+    port.touched = over?.touched ?? {
+      headCommit: "h-note",
+      knowledgeIds: ["note-1"],
+      entryTypes: ["pattern"],
+      citations: [],
+    };
+    const nodeAdmin: NodeAdminAuthority = {
+      check: async () => ({ ok: false, errorCode: "authz_denied" }),
+      checkScoped: async (actor) =>
+        actor.act === "knowledge:merge" && actor.userId === "reviewer-ai"
+          ? { ok: true, basis: "role" }
+          : { ok: false, errorCode: "authz_denied" },
+    };
+    const service = createContributionService({
+      port,
+      canMergeKnowledge: () => true,
+      rateLimit: { maxOpenPerPrincipal: 5 },
+      nodeAdmin,
+      onAdminDecision: (e) => events.push(e),
+    });
+    return { port, service, events };
+  };
+  const id = "contrib-agent-1-abc123";
+
+  it("allows role holder to merge and close another principal's clean non-goal inbox and emits basis/act logs", async () => {
+    const m = make();
+    await m.service.merge({ principal: reviewer, contributionId: id, actor: { userId: "reviewer-ai" } });
+    expect(m.port.lastMerge?.expectedHeadCommit).toBe("h-note");
+    expect(m.events[0]).toMatchObject({ decision: "allow", basis: "role", act: "knowledge:merge" });
+
+    const c = make();
+    await c.service.close({ principal: reviewer, contributionId: id, reason: "stale", actor: { userId: "reviewer-ai" } });
+    expect(c.port.lastClose?.contributionId).toBe(id);
+    expect(c.events[0]).toMatchObject({ decision: "allow", basis: "role", act: "knowledge:merge" });
+  });
+
+  it("refuses 403 authz_denied when role holder merges own inbox, own commit in another's inbox, goal-* id, or entryType='goal'", async () => {
+    for (const cfg of [
+      { principalId: "reviewer-ai" },
+      { commits: ["author-ai", "reviewer-ai"] },
+      { touched: { headCommit: "h1", knowledgeIds: ["goal-1"], entryTypes: ["goal"], citations: [] } },
+      { touched: { headCommit: "h1", knowledgeIds: ["plain-id"], entryTypes: ["goal"], citations: [] } },
+    ]) {
+      const m = make(cfg);
+      const err = await m.service.merge({ principal: reviewer, contributionId: id }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NodeAdminRequiredError);
+      expect((err as NodeAdminRequiredError).status).toBe(403);
+      expect((err as NodeAdminRequiredError).errorCode).toBe("authz_denied");
+      expect(m.port.lastMerge).toBeNull();
+    }
+  });
+
+  it("refuses 403 authz_denied on non-owner close for own commit or goal touch, while preserving owner close and terminal close readback", async () => {
+    for (const cfg of [
+      { commits: ["author-ai", "reviewer-ai"] },
+      { touched: { headCommit: "h1", knowledgeIds: ["plain-id"], entryTypes: ["goal"], citations: [] } },
+    ]) {
+      const c = make(cfg);
+      const err = await c.service.close({ principal: reviewer, contributionId: id, reason: "no" }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NodeAdminRequiredError);
+      expect((err as NodeAdminRequiredError).errorCode).toBe("authz_denied");
+      expect(c.port.lastClose).toBeNull();
+    }
+
+    // Owner closing own goal inbox draft stays allowed per CONTRIBUTION_OWNER_CAN_CLOSE.
+    const own = make({
+      principalId: "reviewer-ai",
+      touched: { headCommit: "h1", knowledgeIds: ["goal-1"], entryTypes: ["goal"], citations: [] },
+    });
+    await own.service.close({ principal: reviewer, contributionId: id, reason: "withdrawn" });
+    expect(own.port.lastClose?.contributionId).toBe(id);
+
+    // Terminal closed inbox delegates straight to port without running touchedIds or admin checks.
+    const term = make({ state: "closed" });
+    term.port.touchedIds = async () => {
+      throw new Error("terminal state must not inspect diff");
+    };
+    await term.service.close({ principal: reviewer, contributionId: id, reason: "repeat" });
+    expect(term.port.lastClose?.contributionId).toBe(id);
+  });
+});
+
 describe("CITATION_TYPE_DEFINITIONS", () => {
   it("defines both reading directions for every citation type", () => {
     for (const type of CitationTypeSchema.options) {

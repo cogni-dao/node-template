@@ -86,7 +86,7 @@ import {
   type VerifiedServiceAssertion,
 } from "./service-auth";
 import { addOnly, type Contribution } from "./add-only";
-import { type AgentRoutes, authorizeCaller, composeAgentRoutes, type ComposedRoutes } from "./same-door";
+import { ADMIN_ACT_CAPABILITIES, type AgentRoutes, authorizeCaller, composeAgentRoutes, type ComposedRoutes } from "./same-door";
 import { buildAskView, buildNodeAiView } from "./node-ai";
 import { agentNameKey } from "./names";
 import { createPostgresAgentGrantsStore, type SqlTag } from "./postgres";
@@ -211,7 +211,8 @@ function catalogOf(requiresById: Readonly<Record<string, ToolRequires>>, compose
   const requires = addOnly<ToolRequires>(
     { what: "scope", code: "SCOPE_DECLARED_TWICE", same: sameDeclaration },
     ...Object.entries(requiresById).map(([id, r]) => bySource(id, r)),
-    ...Object.entries(composed.routeOnlyCapabilities).map(([id, cap]) => bySource(id, cap.requires))
+    ...Object.entries(composed.routeOnlyCapabilities).map(([id, cap]) => bySource(id, cap.requires)),
+    ...Object.entries(ADMIN_ACT_CAPABILITIES).map(([id, req]) => bySource(id, req))
   );
 
   const declarations: Record<string, PermissionDeclaration> = {};
@@ -317,6 +318,10 @@ export interface AgentToolAuthority extends AgentAuthorityPort {
   }): Promise<AuthzDecision>;
   /** The scopes an outside agent may ask for. */
   readonly askableScopes: readonly string[];
+  /** Node scopes a root admin may turn On directly for registered external AIs (excluded from `askableScopes`). */
+  readonly directGrantableScopes: readonly string[];
+  /** Live node-role check for scoped authority guards (e.g. `knowledge:merge`). Never cached. */
+  hasLiveRole(principalId: string, scope: string): Promise<boolean>;
 
   // ---- payer bindings (story.0038 phase 2) ----
   /** PAYER_IS_AUTHORIZED: a subject (any principal) asks to be billed to `billingAccountId`. Grants nothing. Throws AgentRolesError (`not_allowed` when a live binding must be turned Off first, `too_many_requests`). */
@@ -432,6 +437,7 @@ export function createAgentToolAuthority(deps: AgentToolAuthorityDeps): AgentToo
   const requiresById = buildRequiresById(deps.tools);
   const routes = composeAgentRoutes(deps.routes);
   const { declarations, scopeKinds, declaredScopes, askableScopes, permissions } = catalogOf(requiresById, routes);
+  const directGrantableScopes = [...new Set(Object.values(ADMIN_ACT_CAPABILITIES).map((r) => r.scope))];
   const graphs = [...deps.graphs];
   const scopesOf = (plane: "account" | "node") => scopesByPrincipalOf(graphs, requiresById, plane);
   const adminCheck = createAdminCheck(deps.sql, deps.nodeAdmin);
@@ -635,16 +641,28 @@ export function createAgentToolAuthority(deps: AgentToolAuthorityDeps): AgentToo
     declaredScopes,
     permissions,
     askableScopes,
+    directGrantableScopes,
     adminCheck,
+    hasLiveRole: (principalId, scope) => withStoreRead((store) => store.hasLiveRole(principalId, scope)),
     async listNodeAi() {
       const scopesByPrincipal = scopesOf("node");
-      const { internal, listed } = await withStore(async (store) => ({
+      const { internal, listed, external } = await withStore(async (store) => ({
         internal: await store.listInternalPrincipals(),
         listed: await store.listRoleRows(MAX_ADMIN_OUTSIDE_ROWS),
+        external: store.listExternalPrincipals
+          ? await store.listExternalPrincipals(MAX_ADMIN_OUTSIDE_ROWS)
+          : { principals: [], more: 0 },
       }));
       return {
-        permissions: buildNodeAiView({ declarations, scopesByPrincipal, internal, rows: listed.rows }),
-        more: listed.more,
+        permissions: buildNodeAiView({
+          declarations,
+          scopesByPrincipal,
+          internal,
+          external: external.principals,
+          directGrantableScopes,
+          rows: listed.rows,
+        }),
+        more: listed.more + external.more,
       };
     },
     async authorizeRoute({ toolId, routeId, userId, via, accountId }) {
@@ -660,7 +678,7 @@ export function createAgentToolAuthority(deps: AgentToolAuthorityDeps): AgentToo
         payer: null,
         tool: toolId,
         decision: decision.decision,
-        code: decision.decision === "allow" ? "allowed" : decision.code,
+        code: decision.decision === "allow" ? (decision.code ?? "allowed") : decision.code,
         reason: decision.decision === "allow" ? decision.basis : decision.reason,
         runId: null,
         route: routeId,
@@ -669,7 +687,9 @@ export function createAgentToolAuthority(deps: AgentToolAuthorityDeps): AgentToo
       return decision;
     },
     async grantRole(input) {
-      const result = await withStore((store) => grantRole(store, { ...input, declaredScopes, scopeKinds }));
+      const result = await withStore((store) =>
+        grantRole(store, { ...input, declaredScopes, scopeKinds, directGrantableScopes })
+      );
       if (result.created)
         deps.log.info(
           {

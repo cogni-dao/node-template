@@ -24,6 +24,7 @@ import {
 	extractGovernanceConfig,
 	extractLedgerApprovers,
 	extractLedgerConfig,
+	extractLedgerEpochSigners,
 	extractNodeBrandColor,
 	extractNodeBrandIcon,
 	extractNodeHook,
@@ -325,6 +326,7 @@ export function getEmissionsHolderAddress(): string | null {
 }
 
 let cachedLedgerApprovers: string[] | null = null;
+let cachedLedgerEpochSigners: string[] | null = null;
 
 /**
  * Ledger approver allowlist from repo-spec.
@@ -337,6 +339,32 @@ export function getLedgerApprovers(): string[] {
 	const spec = loadRepoSpec();
 	cachedLedgerApprovers = extractLedgerApprovers(spec);
 	return cachedLedgerApprovers;
+}
+
+/**
+ * Scoped ledger epoch-signer allowlist from repo-spec (`activity_ledger.epoch_signers`).
+ * Admitted ONLY on attribution epoch review/sign/finalize routes and pinned epoch sets;
+ * never root admin or `isDaoAdmin`.
+ */
+export function getLedgerEpochSigners(): string[] {
+	if (cachedLedgerEpochSigners) return cachedLedgerEpochSigners;
+
+	const spec = loadRepoSpec();
+	cachedLedgerEpochSigners = extractLedgerEpochSigners(spec);
+	return cachedLedgerEpochSigners;
+}
+
+/**
+ * Deduplicated lowercased union of root ledger `approvers` and scoped `epoch_signers`,
+ * pinned at epoch collect/review so finalize verifies EIP-712 signatures from either roster.
+ */
+export function getLedgerApproversAndSigners(): string[] {
+	return [
+		...new Set([
+			...getLedgerApprovers().map((a) => normalizeWalletAddress(a)),
+			...getLedgerEpochSigners().map((a) => normalizeWalletAddress(a)),
+		]),
+	];
 }
 
 /**

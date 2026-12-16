@@ -498,7 +498,7 @@ export type PoolConfigSpec = z.infer<typeof poolConfigSpecSchema>;
 export const activityLedgerSpecSchema = z.object({
   /** Epoch length in days (1–90) */
   epoch_length_days: z.number().int().min(1).max(90),
-  /** EVM addresses allowed to mutate ledger data (allocations, pool components) */
+  /** EVM addresses allowed to administer ledger AND act as root approvers */
   approvers: z
     .array(
       z
@@ -509,6 +509,17 @@ export const activityLedgerSpecSchema = z.object({
         )
     )
     .default([]),
+  /** Optional EVM addresses allowed ONLY to review and sign/finalize attribution epochs (never root admin or distribution-tx). */
+  epoch_signers: z
+    .array(
+      z
+        .string()
+        .regex(
+          /^0x[a-fA-F0-9]{40}$/,
+          "Each epoch signer must be a valid EVM address (0x + 40 hex chars)"
+        )
+    )
+    .optional(),
   /** Map of source name → source config */
   activity_sources: z.record(z.string(), activitySourceSpecSchema),
   /** Pool budget configuration (optional — defaults to 0 base issuance if missing) */

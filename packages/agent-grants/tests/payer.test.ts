@@ -66,7 +66,7 @@ describe("payer binding lifecycle", () => {
   it("a non-owner is refused on approve, deny and revoke; an admin session adds nothing", async () => {
     const { grants, payer, me } = fixture();
     const { id } = await requestPayerBinding(payer, { subjectUserId: "svc", billingAccountId: "acct-alice" });
-    const stranger = { userId: "dave", admin: {} };
+    const stranger = { userId: "dave", admin: { basis: "root" as const } };
     for (const approve of [true, false])
       await expect(decidePayerBinding(payer, grants, { me: stranger, id, approve, owners: owners(["bob"]) })).rejects.toMatchObject({ code: "not_allowed" });
     await expect(revokePayerBinding(payer, grants, { me: stranger, id, owners: owners(["bob"]) })).rejects.toMatchObject({ code: "not_allowed" });

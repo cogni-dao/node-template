@@ -149,7 +149,7 @@ export function guardTools<T extends GuardableRuntime>(
           payer: scope.payer ?? null,
           tool: id,
           decision: decision.decision,
-          code: decision.decision === "allow" ? "allowed" : decision.code,
+          code: decision.decision === "allow" ? (decision.code ?? "allowed") : decision.code,
           reason: decision.decision === "allow" ? decision.basis : decision.reason,
           runId: runIdOf(ctx),
           account: identity.accountId ?? null,

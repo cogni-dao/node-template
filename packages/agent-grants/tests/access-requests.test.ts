@@ -23,7 +23,7 @@ const declaredScopes = ["work_item:transition", "knowledge:contribute", "edo:wri
 const askableScopes = ["work_item:transition", "knowledge:contribute", "edo:write"];
 const requires: ToolRequires = { scope: "work_item:transition", kind: "node", subject: "member" };
 const store = () => memoryStore({ principals: { "node-ai": "internal-1" } });
-const ADMIN = { userId: "admin-1", admin: {} };
+const ADMIN = { userId: "admin-1", admin: { basis: "root" as const } };
 
 describe("pending vs live: a pending ask opens no lock", () => {
   it("hasLiveRole, liveScopes, authorize, authorizeCaller and the run-start filter all ignore a pending row", async () => {
@@ -124,8 +124,24 @@ describe("the admin's yes, no and take-back", () => {
   });
   it("NO_SELF_APPROVAL: an approver cannot approve a row for itself", async () => {
     const s = memoryStore({ roles: [{ principal: "agent", scope: "work_item:transition", pending: true }] });
-    await expect(grantRole(s, { principalUserId: "agent", scope: "work_item:transition", me: { userId: "agent", admin: {} }, declaredScopes, scopeKinds: {} })).rejects.toBeInstanceOf(AgentRolesError);
+    await expect(grantRole(s, { principalUserId: "agent", scope: "work_item:transition", me: { userId: "agent", admin: { basis: "root" } }, declaredScopes, scopeKinds: {} })).rejects.toBeInstanceOf(AgentRolesError);
     expect(await s.hasLiveRole("agent", "work_item:transition")).toBe(false);
+  });
+  it("directGrantableScopes allows direct On for registered external principals (e.g. knowledge:merge), rejects humans/non-direct scopes, and blocks requestAccess with no_external_door", async () => {
+    const extDeclared = [...declaredScopes, "knowledge:merge"];
+    const s = memoryStore({
+      principals: { "node-ai": "internal-1" },
+      externalPrincipals: [{ userId: "ext-ai", name: "Reviewer AI" }],
+      accounts: { "human-1": "acct-1" },
+    });
+    await expect(requestAccess(s, { principalUserId: "ext-ai", scope: "knowledge:merge", declaredScopes: extDeclared, askableScopes })).rejects.toMatchObject({ code: "no_external_door" });
+    await expect(grantRole(s, { principalUserId: "ext-ai", scope: "work_item:transition", me: ADMIN, declaredScopes: extDeclared, scopeKinds: {}, directGrantableScopes: ["knowledge:merge"] })).rejects.toMatchObject({ code: "not_pending" });
+    expect(await grantRole(s, { principalUserId: "ext-ai", scope: "knowledge:merge", me: ADMIN, declaredScopes: extDeclared, scopeKinds: {}, directGrantableScopes: ["knowledge:merge"] })).toEqual({ principalUserId: "ext-ai", created: true });
+    expect(await s.hasLiveRole("ext-ai", "knowledge:merge")).toBe(true);
+    expect(await grantRole(s, { principalUserId: "ext-ai", scope: "knowledge:merge", me: ADMIN, declaredScopes: extDeclared, scopeKinds: {}, directGrantableScopes: ["knowledge:merge"] })).toEqual({ principalUserId: "ext-ai", created: false });
+    await expect(grantRole(s, { principalUserId: "ext-ai", scope: "knowledge:merge", me: { userId: "scoped", admin: { basis: "role" } }, declaredScopes: extDeclared, scopeKinds: {}, directGrantableScopes: ["knowledge:merge"] })).rejects.toMatchObject({ code: "not_allowed" });
+    expect((await grantRole(s, { principalUserId: "human-1", scope: "knowledge:merge", me: ADMIN, declaredScopes: extDeclared, scopeKinds: {}, directGrantableScopes: ["knowledge:merge"] })).created).toBe(false);
+    expect(await s.hasLiveRole("human-1", "knowledge:merge")).toBe(false);
   });
   it("revoke touches a live row only; deny touches a pending row only", async () => {
     const s = memoryStore({ roles: [{ principal: "a", scope: "work_item:transition", pending: true }, { principal: "b", scope: "work_item:transition" }] });

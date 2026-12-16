@@ -25,7 +25,7 @@ import { signDataV2Operation } from "@cogni/node-contracts";
 import { CHAIN_ID } from "@cogni/node-shared";
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/app/_lib/auth/session";
-import { denyUnlessNodeAdmin } from "@/app/api/v1/attribution/_lib/admin-guard";
+import { denyUnlessEpochSigner } from "@/app/api/v1/attribution/_lib/admin-guard";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import { getNodeId, getScopeId } from "@/shared/config";
@@ -52,7 +52,7 @@ export const GET = wrapRouteHandlerWithLogging<{
     }
 
     // WRITE_ROUTES_APPROVER_GATED: the one admin check (caller's bound wallets), BEFORE any epoch read so a non-admin cannot probe which epochs exist.
-    const denied = await denyUnlessNodeAdmin(ctx, sessionUser);
+    const denied = await denyUnlessEpochSigner(ctx, sessionUser);
     if (denied) return denied;
 
     const store = getContainer().attributionStore;
