@@ -587,6 +587,7 @@ export function createContributionService(
           : Promise.resolve(undefined),
       ]);
 
+      const allTargetIdSet = new Set(allTargetIds);
       const extraTargets = new Set<string>();
       if (toCtx.entriesById) {
         for (const snap of toCtx.entriesById.values()) {
@@ -602,7 +603,7 @@ export function createContributionService(
             hubOrigin: deps.hubOrigin,
             selfId: snap.id,
           }).sameHub) {
-            if (!allTargetIds.includes(link.targetId)) {
+            if (!allTargetIdSet.has(link.targetId)) {
               extraTargets.add(link.targetId);
             }
           }

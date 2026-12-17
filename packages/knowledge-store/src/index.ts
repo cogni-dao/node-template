@@ -274,7 +274,8 @@ export {
   ResolutionStrategySchema,
   requiresEvaluateAt,
   type SourceType,
-  SourceTypeSchema,toKnowledgeRow 
+  SourceTypeSchema,
+  toKnowledgeRow,
 } from "./domain/schemas.js";
 export {
   applyContributionEditsOverlay,

@@ -1,21 +1,21 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
+import { UNAVAILABLE_KNOWLEDGE_LINKS } from "@cogni-dao/knowledge-store/contracts";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { CORE_TOOL_BUNDLE, withoutRemoteNodeArgument } from "../src/catalog";
-import { KnowledgeReadLocalInputSchema, createKnowledgeReadImplementation } from "../src/tools/knowledge-read";
-import { UNAVAILABLE_KNOWLEDGE_LINKS } from "@cogni-dao/knowledge-store/contracts";
-import { createKnowledgeSearchImplementation } from "../src/tools/knowledge-search";
 import {
-  createRemoteKnowledgeTransport,
   ACCESS_REQUESTED_MESSAGE,
+  createRemoteKnowledgeTransport,
   REMOTE_ASK_INTERVAL_MS,
   REMOTE_ENTRY_CONTENT_MAX_CHARS,
   REMOTE_MAX_BODY_BYTES,
   RemoteKnowledgeError,
   redactSecretShapes,
 } from "../src/remote-knowledge";
+import { createKnowledgeReadImplementation, KnowledgeReadLocalInputSchema } from "../src/tools/knowledge-read";
+import { createKnowledgeSearchImplementation } from "../src/tools/knowledge-search";
 
 const TARGET = { alias: "toks5", nodeId: "node-toks5", origin: "https://toks5.example.org" };
 const row = (over: Record<string, unknown> = {}) => ({
