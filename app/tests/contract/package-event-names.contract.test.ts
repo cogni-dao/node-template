@@ -11,8 +11,9 @@
  * @internal
  */
 
-import { SETTLEMENT_LIFECYCLE_READ_EVENT } from "@cogni/attribution-ledger/http";
 import { AGENT_HOST_EVENTS } from "@cogni/agent-grants/host";
+import { SETTLEMENT_LIFECYCLE_READ_EVENT } from "@cogni/attribution-ledger/http";
+import { KNOWLEDGE_READ_EVENTS } from "@cogni/knowledge-store";
 import { SANDBOX_PUSH_TOKEN_EVENT } from "@cogni/sandbox";
 import { describe, expect, it } from "vitest";
 
@@ -43,5 +44,13 @@ describe("package event names", () => {
 
   it("the registry name equals the sandbox push-token event", () => {
     expect(EVENT_NAMES.ADAPTER_SANDBOX_PUSH_TOKEN).toBe(SANDBOX_PUSH_TOKEN_EVENT);
+  });
+
+  it("the registry names equal the knowledge-store read events", () => {
+    expect({
+      getSuccess: EVENT_NAMES.KNOWLEDGE_GET_SUCCESS,
+      getRefused: EVENT_NAMES.KNOWLEDGE_GET_REFUSED,
+      linksDegraded: EVENT_NAMES.KNOWLEDGE_GET_LINKS_DEGRADED,
+    }).toEqual(KNOWLEDGE_READ_EVENTS);
   });
 });

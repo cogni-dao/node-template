@@ -73,6 +73,14 @@ export const EVENT_NAMES = {
 	// A citing patch whose (atom, item) pairs could not be recorded (story.0061): reason and pair count only.
 	KNOWLEDGE_CITE_PAIRS_RECORDED: "knowledge.cite_pairs_recorded",
 	KNOWLEDGE_CITE_PAIRS_WRITE_FAILED: "knowledge.cite_pairs_write_failed",
+	// Bounded depth-1 knowledge read (`GET /api/v1/knowledge/[id]`, task.0268): terminal events + link degradation.
+	KNOWLEDGE_GET_SUCCESS: "knowledge.get_success",
+	KNOWLEDGE_GET_REFUSED: "knowledge.get_refused",
+	KNOWLEDGE_GET_LINKS_DEGRADED: "knowledge.get_links_degraded",
+	// Contribution ToC-to-citation parity on diff read (task.0268).
+	KNOWLEDGE_CONTRIBUTIONS_DIFF_PARITY: "knowledge.contributions.diff_parity",
+	KNOWLEDGE_CONTRIBUTIONS_DIFF_PARITY_FAILED:
+		"knowledge.contributions.diff_parity_failed",
 	// AI Domain - Server
 	AI_COMPLETION: "ai.completion",
 	AI_LLM_CALL: "ai.llm_call",

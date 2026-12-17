@@ -85,7 +85,8 @@ export function createServiceLinks(deps: {
 
   const remoteKnowledge: RemoteKnowledgeCapability = {
     originOf: (alias) => transport.originOf(alias),
-    get: (alias, id) => logged(alias, "get", () => transport.get(alias, id)),
+    get: (alias, id, options) =>
+      logged(alias, "get", () => transport.get(alias, id, options)),
     list: (alias, params) => logged(alias, "list", () => transport.list(alias, params)),
     search: (alias, params) => logged(alias, "search", () => transport.search(alias, params)),
   };
