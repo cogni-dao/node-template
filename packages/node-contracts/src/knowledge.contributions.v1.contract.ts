@@ -16,6 +16,7 @@
  * @internal
  */
 
+import { TocCitationParityReportSchema } from "@cogni/knowledge-store/contracts";
 import {
   ContributionCitationDiffEntrySchema,
   ContributionCommitRecordSchema,
@@ -90,6 +91,8 @@ export const ContributionDiffResponseSchema = z.object({
   entries: z.array(ContributionDiffEntrySchema),
   /** Every citation edge the contribution adds, removes or re-contexts. */
   citations: z.array(ContributionCitationDiffEntrySchema),
+  /** Bounded same-hub Markdown ToC-to-citations parity report for the diff. */
+  parity: TocCitationParityReportSchema.optional(),
 });
 export type ContributionDiffResponse = z.infer<
   typeof ContributionDiffResponseSchema

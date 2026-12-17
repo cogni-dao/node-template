@@ -42,6 +42,7 @@ import {
 import {
   ContributionAppendCommitRequestSchema,
   ContributionCloseRequestSchema,
+  ContributionDiffResponseSchema,
   ContributionMergeRequestSchema,
   ContributionsCreateRequestSchema,
   ContributionsListQuerySchema,
@@ -50,6 +51,7 @@ import type { SessionUser } from "@cogni/node-shared";
 import { NextResponse } from "next/server";
 
 import { getContainer } from "@/bootstrap/container";
+import { EVENT_NAMES } from "@/shared/observability";
 
 function service() {
   const svc = getContainer().knowledgeContributionService;
@@ -345,9 +347,15 @@ export async function handleListCommits(
   return NextResponse.json({ contributionId, commits });
 }
 
+export interface DiffParityLogger {
+  info(obj: Record<string, unknown>, msg?: string): void;
+  warn(obj: Record<string, unknown>, msg?: string): void;
+}
+
 export async function handleDiff(
   contributionId: string,
-  sessionUser: SessionUser | null
+  sessionUser: SessionUser | null,
+  log?: DiffParityLogger
 ): Promise<NextResponse> {
   if (!sessionUser)
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
@@ -364,17 +372,54 @@ export async function handleDiff(
       { error: `contribution not found: ${contributionId}` },
       { status: 404 }
     );
+  const parityLog = log ?? getContainer().log;
   try {
     const [entries, citations] = await Promise.all([
       svc.diff(contributionId),
       svc.diffCitations(contributionId),
     ]);
-    return NextResponse.json({
-      contributionId,
-      branch: record.branch,
-      entries,
-      citations,
-    });
+    let parity: Awaited<ReturnType<typeof svc.diffParity>> | undefined;
+    if (typeof svc.diffParity === "function") {
+      try {
+        parity = await svc.diffParity(contributionId, { entries, citations });
+        parityLog?.info(
+          {
+            event: EVENT_NAMES.KNOWLEDGE_CONTRIBUTIONS_DIFF_PARITY,
+            routeId: "knowledge.contributions.diff",
+            contributionId,
+            ok: parity.ok,
+            checkedEntries: parity.checkedEntries,
+            sameHubLinks: parity.sameHubLinks,
+            missingCitations: parity.missingCitations,
+            missingTargets: parity.missingTargets,
+            unlinkedCitations: parity.unlinkedCitations,
+            truncated: Boolean(parity.truncated),
+          },
+          EVENT_NAMES.KNOWLEDGE_CONTRIBUTIONS_DIFF_PARITY
+        );
+      } catch (parityErr) {
+        const errorName =
+          parityErr instanceof Error ? parityErr.name : "UnknownError";
+        parityLog?.warn(
+          {
+            event: EVENT_NAMES.KNOWLEDGE_CONTRIBUTIONS_DIFF_PARITY_FAILED,
+            routeId: "knowledge.contributions.diff",
+            contributionId,
+            errorName,
+          },
+          EVENT_NAMES.KNOWLEDGE_CONTRIBUTIONS_DIFF_PARITY_FAILED
+        );
+      }
+    }
+    return NextResponse.json(
+      ContributionDiffResponseSchema.parse({
+        contributionId,
+        branch: record.branch,
+        entries,
+        citations,
+        ...(parity ? { parity } : {}),
+      })
+    );
   } catch (e) {
     return mapError(e);
   }

@@ -1071,6 +1071,9 @@ function createContainer(): Container {
 			nodeAdmin: createAdminCheckNodeAdminAuthority(
 				() => agentAuthority.adminCheck,
 			),
+			...(env.APP_BASE_URL
+				? { hubOrigin: new URL(env.APP_BASE_URL).origin }
+				: {}),
 			...(pushMainOnMerge ? { pushMainOnMerge } : {}),
 		});
 		log.info(
