@@ -21,11 +21,12 @@ const ACTION = ".github/actions/node-ci/action.yml";
 // node-template carries the action; a fleet node pins it by SHA and has no such file, so the cases that
 // mutate the action are template-only and every other case must still run unchanged in a fleet repo.
 const HAS_ACTION = existsSync(join(REPO_ROOT, ACTION));
+const REPO_SPEC_ACTION = ".github/actions/node-repo-spec-setup/action.yml";
 const PUBLISH = ".github/workflows/publish-packages.yml";
 const HAS_PUBLISH = existsSync(join(REPO_ROOT, PUBLISH));
 const FILES = [
   ".github/workflows/ci.yaml",
-  ...(HAS_ACTION ? [ACTION] : []),
+  ...(HAS_ACTION ? [ACTION, REPO_SPEC_ACTION] : []),
   ".github/workflows/pr-build.yml",
   ".github/workflows/pr-lint.yaml",
   ...(HAS_PUBLISH ? [PUBLISH] : []),
@@ -57,7 +58,7 @@ const edit = (file, from, to) => ({ read, write }) => {
 const actionEdit = (from, to) => Object.assign(edit(ACTION, from, to), { needsAction: true });
 
 const contractInstall =
-  "pnpm --filter @cogni-dao/repo-spec... install --frozen-lockfile --ignore-scripts --config.dedupe-peer-dependents=false";
+  "pnpm --filter '{./packages/repo-spec}...' --fail-if-no-match install --frozen-lockfile --ignore-scripts --config.dedupe-peer-dependents=false";
 const mainCacheExport =
   "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('type=gha,mode=max,scope=node-template-{0}', matrix.target.artifact) || '' }}";
 const editPrBuildJob = (job, from, to) => ({ read, write }) => {
@@ -69,33 +70,187 @@ const editPrBuildJob = (job, from, to) => ({ read, write }) => {
   write(path, before.slice(0, index) + before.slice(index).replace(from, to));
 };
 
+// Exercise a real fleet-shaped caller: remote action, no vendored node-ci action,
+// and no template-only workflow-action checkout.
+const fleetFixture = (change = () => {}) => (fixture) => {
+  const { read, write, remove } = fixture;
+  remove(ACTION);
+  write(".github/workflows/ci.yaml", read(".github/workflows/ci.yaml").replaceAll(
+    "uses: ./.github/actions/node-ci",
+    "uses: cogni-dao/node-template/.github/actions/node-ci@e75f53a164aebbd3ec1cbdb2bd2294711cf5455e"
+  ));
+  const path = ".github/workflows/pr-build.yml";
+  let workflow = read(path);
+  const extraCheckout = /      # The action comes from the workflow commit[^]*?(?=      - name: Prepare repo-spec)/g;
+  if ((workflow.match(extraCheckout) ?? []).length !== 2) throw new Error("fleet checkout fixtures missing");
+  workflow = workflow.replace(extraCheckout, "");
+  workflow = workflow.replaceAll(
+    "uses: ./.ci-actions/.github/actions/node-repo-spec-setup",
+    "uses: cogni-dao/node-template/.github/actions/node-repo-spec-setup@e75f53a164aebbd3ec1cbdb2bd2294711cf5455e"
+  );
+  write(path, workflow);
+  change(fixture);
+};
+
 const CASES = [
   {
     name: "baseline tree passes",
     mutate: () => {},
     expectExit: 0,
   },
-  ...["detect", "manifest"].map((job) => ({
-    name: `${job} must not restore the full workspace install`,
-    mutate: editPrBuildJob(job, contractInstall, "pnpm install --frozen-lockfile"),
-    expectExit: 1,
-    templateOnly: true,
-    expectMatch: /frozen contract install/,
+  ...["detect", "manifest"].flatMap((job) => [
+    {
+      name: `${job} must call repo-spec setup`,
+      mutate: editPrBuildJob(job, "uses: ./.ci-actions/.github/actions/node-repo-spec-setup", "uses: ./.ci-actions/.github/actions/wrong"),
+      expectExit: 1, templateOnly: true, expectMatch: /repo-spec action/,
+    },
+    {
+      name: `${job} setup must not be conditional`,
+      mutate: editPrBuildJob(job, "      - name: Prepare repo-spec\n", "      - name: Prepare repo-spec\n        if: false\n"),
+      expectExit: 1, templateOnly: true, expectMatch: /unconditional/,
+    },
+    {
+      name: `${job} must select Node`,
+      mutate: editPrBuildJob(job, "          node-version: 22", "          node-version: 24"),
+      expectExit: 1, templateOnly: true, expectMatch: /Node version/,
+    },
+  ]),
+  {
+    name: "repo-spec action must exist",
+    mutate: ({ remove }) => remove(REPO_SPEC_ACTION),
+    expectExit: 1, templateOnly: true, expectMatch: /repo-spec action must exist/,
+  },
+  ...[
+    ["full workspace install", contractInstall, "pnpm install --frozen-lockfile", /frozen contract install/],
+    ["frozen lock", contractInstall, contractInstall.replace(" --frozen-lockfile", ""), /frozen contract install/],
+    ["no match", contractInstall, contractInstall.replace(" --fail-if-no-match", ""), /frozen contract install/],
+    ["Node cache", "node-version: ${{ inputs.node-version }}", "node-version: ${{ inputs.node-version }}\n        cache: pnpm", /broad Node cache/],
+    ["Node pin", "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020", "actions/setup-node@v4", /Node pin/],
+    ["scoped build", "pnpm --filter '{./packages/repo-spec}' --fail-if-no-match build", "pnpm check", /contract dependency build/],
+  ].map(([name, from, to, expectMatch]) => ({
+    name: `repo-spec action rejects ${name}`,
+    mutate: edit(REPO_SPEC_ACTION, from, to), expectExit: 1, templateOnly: true, expectMatch,
   })),
   {
-    name: "contract installs must retain frozen lock enforcement",
-    mutate: editPrBuildJob("detect", contractInstall, contractInstall.replace(" --frozen-lockfile", "")),
-    expectExit: 1,
-    templateOnly: true,
-    expectMatch: /frozen contract install/,
+    name: "workflow action must use the workflow SHA",
+    mutate: editPrBuildJob("detect", "          ref: ${{ github.workflow_sha }}", "          ref: ${{ needs.resolve.outputs.checkout_ref }}"),
+    expectExit: 1, templateOnly: true, expectMatch: /workflow checkout ref/,
   },
   {
-    name: "contract jobs must not hydrate the broad workspace cache",
-    mutate: editPrBuildJob("manifest", "          node-version: 22", "          node-version: 22\n          cache: pnpm"),
-    expectExit: 1,
-    templateOnly: true,
-    expectMatch: /must not hydrate a broad Node cache/,
+    name: "workflow action checkout must not persist credentials",
+    mutate: editPrBuildJob("manifest", "          persist-credentials: false", "          persist-credentials: true"),
+    expectExit: 1, templateOnly: true, expectMatch: /persist-credentials/,
   },
+  {
+    name: "workflow action path must reject symlinks",
+    mutate: editPrBuildJob("detect", "test ! -e .ci-actions && test ! -L .ci-actions", "test ! -e .ci-actions"),
+    expectExit: 1, templateOnly: true, expectMatch: /action path guard/,
+  },
+  ...["detect", "manifest"].flatMap((job) => [
+    {
+      name: `${job} source checkout must use the resolved ref`,
+      mutate: editPrBuildJob(job, "          ref: ${{ needs.resolve.outputs.checkout_ref }}", "          ref: main"),
+      expectExit: 1, templateOnly: true, expectMatch: /source ref/,
+    },
+    {
+      name: `${job} must use workflow repository`,
+      mutate: editPrBuildJob(job, "          repository: ${{ github.repository }}", "          repository: attacker/fork"),
+      expectExit: 1, templateOnly: true, expectMatch: /workflow checkout repository/,
+    },
+    {
+      name: `${job} must not add aggregate checks`,
+      mutate: editPrBuildJob(job, "      - name: Prepare repo-spec\n", "      - name: Extra check\n        run: pnpm check\n\n      - name: Prepare repo-spec\n"),
+      expectExit: 1, templateOnly: true, expectMatch: /must not duplicate CI checks or tests/,
+    },
+  ]),
+  {
+    name: "workflow action must follow the resolved source checkout",
+    mutate: editPrBuildJob("detect", "      - name: Checkout\n", "      - name: Renamed source checkout\n"),
+    expectExit: 1, templateOnly: true, expectMatch: /Checkout|checkout and action order/,
+  },
+  {
+    name: "repo-spec build must not be conditional",
+    mutate: edit(REPO_SPEC_ACTION, "    - name: Build repo-spec\n", "    - name: Build repo-spec\n      if: false\n"),
+    expectExit: 1, templateOnly: true, expectMatch: /unconditional/,
+  },
+  {
+    name: "action install must skip lifecycle scripts",
+    mutate: edit(REPO_SPEC_ACTION, contractInstall, contractInstall.replace(" --ignore-scripts", "")),
+    expectExit: 1, templateOnly: true, expectMatch: /frozen contract install/,
+  },
+  ...["detect", "manifest"].flatMap((job) => [
+    {
+      name: `${job} rejects a non-root source checkout`,
+      mutate: editPrBuildJob(job, "          ref: ${{ needs.resolve.outputs.checkout_ref }}", "          ref: ${{ needs.resolve.outputs.checkout_ref }}\n          path: source"),
+      expectExit: 1, templateOnly: true, expectMatch: /source checkout path must use the workspace root/,
+    },
+    {
+      name: `${job} rejects a non-root run default`,
+      mutate: editPrBuildJob(job, "    runs-on: ubuntu-latest", "    defaults:\n      run:\n        working-directory: source\n    runs-on: ubuntu-latest"),
+      expectExit: 1, templateOnly: true, expectMatch: /run default must use the workspace root/,
+    },
+  ]),
+  {
+    name: "explicit root source checkout is valid",
+    mutate: editPrBuildJob("detect", "          ref: ${{ needs.resolve.outputs.checkout_ref }}", "          ref: ${{ needs.resolve.outputs.checkout_ref }}\n          path: ."),
+    expectExit: 0, templateOnly: true,
+  },
+  {
+    name: "manifest reader rejects a non-root working directory",
+    mutate: editPrBuildJob("manifest", "      - name: Write build manifest\n", "      - name: Write build manifest\n        working-directory: source\n"),
+    expectExit: 1, templateOnly: true, expectMatch: /working-directory must use the workspace root/,
+  },
+  {
+    name: "workflow rejects a non-root run default",
+    mutate: edit(".github/workflows/pr-build.yml", "jobs:\n", "defaults:\n  run:\n    working-directory: source\n\njobs:\n"),
+    expectExit: 1, templateOnly: true, expectMatch: /workflow run default must use the workspace root/,
+  },
+  ...["Install repo-spec closure", "Build repo-spec"].map((step) => ({
+    name: `${step} rejects a non-root working directory`,
+    mutate: edit(REPO_SPEC_ACTION, `    - name: ${step}\n`, `    - name: ${step}\n      working-directory: source\n`),
+    expectExit: 1, templateOnly: true, expectMatch: /working-directory must use the workspace root/,
+  })),
+  {
+    name: "fleet full-SHA action before readers is valid",
+    mutate: fleetFixture(), expectExit: 0, templateOnly: true,
+  },
+  ...["detect", "manifest"].flatMap((job) => [
+    {
+      name: `fleet ${job} rejects conditional checkout`,
+      mutate: fleetFixture(editPrBuildJob(job, "      - name: Checkout\n", "      - name: Checkout\n        if: false\n")),
+      expectExit: 1, templateOnly: true, expectMatch: /source checkout must be unconditional/,
+    },
+    {
+      name: `fleet ${job} rejects a non-root checkout`,
+      mutate: fleetFixture(editPrBuildJob(job, "          ref: ${{ needs.resolve.outputs.checkout_ref }}", "          ref: ${{ needs.resolve.outputs.checkout_ref }}\n          path: source")),
+      expectExit: 1, templateOnly: true, expectMatch: /source checkout path must use the workspace root/,
+    },
+    {
+      name: `fleet ${job} rejects setup after its reader`,
+      mutate: fleetFixture(({ read, write }) => {
+        const path = ".github/workflows/pr-build.yml";
+        let workflow = read(path);
+        const marker = `\n  ${job}:\n`;
+        const start = workflow.indexOf(marker);
+        const nextJob = /\n  [a-zA-Z_][\w-]*:\n/.exec(workflow.slice(start + marker.length));
+        const end = nextJob ? start + marker.length + nextJob.index : -1;
+        const block = end < 0 ? workflow.slice(start) : workflow.slice(start, end);
+        const action = /      - name: Prepare repo-spec\n        uses: [^\n]+\n        with:\n          node-version: 22\n/;
+        const match = block.match(action);
+        if (!match) throw new Error(`missing ${job} remote action`);
+        const reader = job === "detect" ? "      - name: Detect node image targets" : "      - name: Write build manifest";
+        const withoutAction = block.replace(action, "");
+        const readerIndex = withoutAction.indexOf(reader);
+        if (readerIndex < 0) throw new Error(`missing ${job} reader`);
+        const nextStep = withoutAction.indexOf("\n      - name:", readerIndex + reader.length);
+        const insertAt = nextStep < 0 ? withoutAction.length : nextStep + 1;
+        const changed = withoutAction.slice(0, insertAt) + "\n" + match[0] + withoutAction.slice(insertAt);
+        workflow = workflow.slice(0, start) + changed + (end < 0 ? "" : workflow.slice(end));
+        write(path, workflow);
+      }),
+      expectExit: 1, templateOnly: true, expectMatch: /precede the reader/,
+    },
+  ]),
   {
     name: "PRs must not export the trusted main image cache",
     mutate: edit(".github/workflows/pr-build.yml", mainCacheExport, "type=gha,mode=max,scope=node-template-${{ matrix.target.artifact }}"),
@@ -122,17 +277,6 @@ const CASES = [
     mutate: editPrBuildJob("build", "    runs-on: ubuntu-latest", "    runs-on: self-hosted"),
     expectExit: 1,
     expectMatch: /ephemeral image runner/,
-  },
-  {
-    name: "detection must build the contract its target reader imports",
-    mutate: edit(
-      ".github/workflows/pr-build.yml",
-      "      - name: Build repo-spec contract\n        run: pnpm --filter @cogni-dao/repo-spec build",
-      "      - name: Build repo-spec contract\n        run: pnpm check"
-    ),
-    expectExit: 1,
-    templateOnly: true,
-    expectMatch: /detect dependency build/,
   },
   {
     name: "a second detection step must not rerun the suite under another name",
