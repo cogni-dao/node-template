@@ -4,11 +4,13 @@ import { parse } from "yaml";
 const CI_WORKFLOW_PATH = ".github/workflows/ci.yaml";
 const CI_ACTION_PATH = ".github/actions/node-ci/action.yml";
 const PR_BUILD_WORKFLOW_PATH = ".github/workflows/pr-build.yml";
+const REPO_SPEC_ACTION_PATH = ".github/actions/node-repo-spec-setup/action.yml";
 const PR_LINT_WORKFLOW_PATH = ".github/workflows/pr-lint.yaml";
 const PUBLISH_WORKFLOW_PATH = ".github/workflows/publish-packages.yml";
 const REPO_POLICY_PATH = ".cogni/repo-policy.json";
 const CONTRACT_INSTALL_COMMAND =
-  "pnpm --filter @cogni-dao/repo-spec... install --frozen-lockfile --ignore-scripts --config.dedupe-peer-dependents=false";
+  "pnpm --filter '{./packages/repo-spec}...' --fail-if-no-match install --frozen-lockfile --ignore-scripts --config.dedupe-peer-dependents=false";
+const CONTRACT_BUILD_COMMAND = "pnpm --filter '{./packages/repo-spec}' --fail-if-no-match build";
 const MAIN_CACHE_EXPORT =
   "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('type=gha,mode=max,scope=node-template-{0}', matrix.target.artifact) || '' }}";
 
@@ -61,20 +63,67 @@ function expectStep(path, steps, name) {
 }
 
 // These jobs consume one contract; required CI owns the full app/test closure.
-function expectContractInstall(steps, jobName) {
-  const install = expectStep(PR_BUILD_WORKFLOW_PATH, steps, "Install");
-  expectEqual(
-    PR_BUILD_WORKFLOW_PATH,
-    install?.run,
-    CONTRACT_INSTALL_COMMAND,
-    `${jobName} frozen contract install`
-  );
-  const node = expectStep(PR_BUILD_WORKFLOW_PATH, steps, "Set up Node");
-  for (const key of ["cache", "cache-dependency-path"]) {
-    if (Object.hasOwn(node?.with ?? {}, key)) {
-      fail(PR_BUILD_WORKFLOW_PATH, `${jobName} must not hydrate a broad Node cache`);
+function expectContractSetup(steps, jobName) {
+  const source = expectStep(PR_BUILD_WORKFLOW_PATH, steps, "Checkout");
+  const reserve = expectStep(PR_BUILD_WORKFLOW_PATH, steps, "Reserve action checkout path");
+  const workflow = expectStep(PR_BUILD_WORKFLOW_PATH, steps, "Checkout workflow action");
+  const action = expectStep(PR_BUILD_WORKFLOW_PATH, steps, "Prepare repo-spec");
+  const reader = expectStep(PR_BUILD_WORKFLOW_PATH, steps, jobName === "detect" ? "Detect node image targets" : "Write build manifest");
+  for (const step of [source, reserve, workflow, action]) {
+    if (!step || Object.hasOwn(step, "if") || step["continue-on-error"]) {
+      fail(PR_BUILD_WORKFLOW_PATH, `${jobName} setup must be unconditional and fail closed`);
     }
   }
+  const order = [source, reserve, workflow, action, reader].map((step) => steps.indexOf(step));
+  if (order.some((i) => i < 0) || order.some((i, n) => n > 0 && i <= order[n - 1])) {
+    fail(PR_BUILD_WORKFLOW_PATH, `${jobName} checkout and action order`);
+  }
+  const checkout = "actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955";
+  expectEqual(PR_BUILD_WORKFLOW_PATH, source?.uses, checkout, `${jobName} source checkout`);
+  expectEqual(PR_BUILD_WORKFLOW_PATH, source?.with?.repository, "${{ needs.resolve.outputs.checkout_repo }}", `${jobName} source repository`);
+  expectEqual(PR_BUILD_WORKFLOW_PATH, source?.with?.ref, "${{ needs.resolve.outputs.checkout_ref }}", `${jobName} source ref`);
+  expectEqual(PR_BUILD_WORKFLOW_PATH, reserve?.run, "test ! -e .ci-actions && test ! -L .ci-actions", `${jobName} action path guard`);
+  expectEqual(PR_BUILD_WORKFLOW_PATH, workflow?.uses, checkout, `${jobName} workflow checkout`);
+  for (const [key, value] of Object.entries({repository: "${{ github.repository }}", ref: "${{ github.workflow_sha }}", path: ".ci-actions", "sparse-checkout": ".github/actions/node-repo-spec-setup", "persist-credentials": false})) {
+    expectEqual(PR_BUILD_WORKFLOW_PATH, workflow?.with?.[key], value, `${jobName} workflow checkout ${key}`);
+  }
+  expectEqual(PR_BUILD_WORKFLOW_PATH, action?.uses, "./.ci-actions/.github/actions/node-repo-spec-setup", `${jobName} repo-spec action`);
+  expectEqual(PR_BUILD_WORKFLOW_PATH, action?.with?.["node-version"], 22, `${jobName} Node version`);
+  for (const step of steps) {
+    if (/\bpnpm\s+(?:run\s+)?(?:check(?::[\w:-]+)?|test(?::[\w:-]+)?|typecheck|db:check)(?=\s|$|[;&|])/.test(String(step?.run ?? ""))) {
+      fail(PR_BUILD_WORKFLOW_PATH, `jobs.${jobName} must not duplicate CI checks or tests`);
+    }
+  }
+}
+
+function checkRepoSpecAction() {
+  if (!existsSync(REPO_SPEC_ACTION_PATH)) {
+    fail(REPO_SPEC_ACTION_PATH, "repo-spec action must exist");
+    return;
+  }
+  const action = readWorkflow(REPO_SPEC_ACTION_PATH);
+  expectEqual(REPO_SPEC_ACTION_PATH, action?.runs?.using, "composite", "action type");
+  expectEqual(REPO_SPEC_ACTION_PATH, action?.inputs?.["node-version"]?.required, true, "Node version input");
+  const steps = action?.runs?.steps ?? [];
+  const pnpm = expectStep(REPO_SPEC_ACTION_PATH, steps, "Set up pnpm");
+  const node = expectStep(REPO_SPEC_ACTION_PATH, steps, "Set up Node");
+  const install = expectStep(REPO_SPEC_ACTION_PATH, steps, "Install repo-spec closure");
+  const build = expectStep(REPO_SPEC_ACTION_PATH, steps, "Build repo-spec");
+  expectEqual(REPO_SPEC_ACTION_PATH, pnpm?.uses, "pnpm/action-setup@c5ba7f7862a0f64c1b1a05fbac13e0b8e86ba08c", "pnpm pin");
+  expectEqual(REPO_SPEC_ACTION_PATH, node?.uses, "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020", "Node pin");
+  expectEqual(REPO_SPEC_ACTION_PATH, node?.with?.["node-version"], "${{ inputs.node-version }}", "Node input");
+  for (const key of ["cache", "cache-dependency-path"]) {
+    if (Object.hasOwn(node?.with ?? {}, key)) fail(REPO_SPEC_ACTION_PATH, "must not hydrate a broad Node cache");
+  }
+  expectEqual(REPO_SPEC_ACTION_PATH, install?.run, CONTRACT_INSTALL_COMMAND, "frozen contract install");
+  expectEqual(REPO_SPEC_ACTION_PATH, build?.run, CONTRACT_BUILD_COMMAND, "contract dependency build");
+  for (const step of [pnpm, node, install, build]) {
+    if (!step || Object.hasOwn(step, "if") || step["continue-on-error"]) fail(REPO_SPEC_ACTION_PATH, "setup must be unconditional and fail closed");
+  }
+  for (const step of [install, build]) expectEqual(REPO_SPEC_ACTION_PATH, step?.shell, "bash", "contract shell");
+  const order = [pnpm, node, install, build].map((step) => steps.indexOf(step));
+  if (order.some((i) => i < 0) || order.some((i, n) => n > 0 && i <= order[n - 1])) fail(REPO_SPEC_ACTION_PATH, "setup steps must be ordered");
+  if (steps.length !== 4) fail(REPO_SPEC_ACTION_PATH, "setup must contain only the four contract steps");
 }
 
 function expectTrigger(path, workflow, trigger) {
@@ -582,32 +631,8 @@ if (!detectJob) fail(PR_BUILD_WORKFLOW_PATH, "jobs must include detect");
 expectEqual(PR_BUILD_WORKFLOW_PATH, detectJob?.needs, "resolve", "jobs.detect.needs");
 const detectSteps = Array.isArray(detectJob?.steps) ? detectJob.steps : [];
 if (IS_TEMPLATE) {
-  expectContractInstall(detectSteps, "detect");
-  const detectBuildStep = expectStep(
-    PR_BUILD_WORKFLOW_PATH,
-    detectSteps,
-    "Build repo-spec contract"
-  );
-  expectEqual(
-    PR_BUILD_WORKFLOW_PATH,
-    detectBuildStep?.run,
-    "pnpm --filter @cogni-dao/repo-spec build",
-    "detect dependency build"
-  );
-  // The image path consumes a build contract; ci.yaml owns verification. Catch
-  // reintroducing the duplicated full check/test gate under a different step name.
-  for (const step of detectSteps) {
-    if (
-      /\bpnpm\s+(?:run\s+)?(?:check(?::[\w:-]+)?|test(?::[\w:-]+)?|typecheck|db:check)(?=\s|$|[;&|])/.test(
-        String(step?.run ?? "")
-      )
-    ) {
-      fail(
-        PR_BUILD_WORKFLOW_PATH,
-        "jobs.detect must not duplicate CI checks or tests"
-      );
-    }
-  }
+  checkRepoSpecAction();
+  expectContractSetup(detectSteps, "detect");
 }
 expectStep(PR_BUILD_WORKFLOW_PATH, detectSteps, "Detect node image targets");
 
@@ -656,9 +681,31 @@ if (!Array.isArray(manifestJob?.needs) || manifestJob.needs.join(",") !== "resol
   fail(PR_BUILD_WORKFLOW_PATH, "jobs.manifest.needs must be [\"resolve\", \"detect\", \"build\"]");
 }
 const manifestSteps = Array.isArray(manifestJob?.steps) ? manifestJob.steps : [];
-if (IS_TEMPLATE) expectContractInstall(manifestSteps, "manifest");
+if (IS_TEMPLATE) expectContractSetup(manifestSteps, "manifest");
+// A fleet caller may adopt this action without vendoring its code. Validate its
+// immutable reference and source checkout locally; never fetch remote action code.
+if (!IS_TEMPLATE) {
+  const callers = [detectSteps, manifestSteps].map((steps) => steps.filter((step) => String(step?.uses ?? "").includes("/.github/actions/node-repo-spec-setup@")));
+  if (callers.some((matches) => matches.length > 0)) {
+    const refs = [];
+    for (const [index, steps] of [detectSteps, manifestSteps].entries()) {
+      const name = index === 0 ? "detect" : "manifest";
+      const matches = callers[index];
+      if (matches.length !== 1) { fail(PR_BUILD_WORKFLOW_PATH, `${name} must call one remote repo-spec action`); continue; }
+      const action = matches[0];
+      const source = expectStep(PR_BUILD_WORKFLOW_PATH, steps, "Checkout");
+      const ref = String(action.uses ?? "");
+      refs.push(ref);
+      if (!/^cogni-dao\/node-template\/\.github\/actions\/node-repo-spec-setup@[0-9a-f]{40}$/i.test(ref)) fail(PR_BUILD_WORKFLOW_PATH, `${name} repo-spec action must use a full SHA`);
+      if (Object.hasOwn(action, "if") || action["continue-on-error"] || steps.indexOf(source) < 0 || steps.indexOf(action) <= steps.indexOf(source)) fail(PR_BUILD_WORKFLOW_PATH, `${name} remote setup must follow source checkout and fail closed`);
+      if (!action.with?.["node-version"]) fail(PR_BUILD_WORKFLOW_PATH, `${name} must select Node version`);
+      expectEqual(PR_BUILD_WORKFLOW_PATH, source?.with?.repository, "${{ needs.resolve.outputs.checkout_repo }}", `${name} source repository`);
+      expectEqual(PR_BUILD_WORKFLOW_PATH, source?.with?.ref, "${{ needs.resolve.outputs.checkout_ref }}", `${name} source ref`);
+    }
+    if (refs.length === 2 && refs[0] !== refs[1]) fail(PR_BUILD_WORKFLOW_PATH, "repo-spec callers must pin the same SHA");
+  }
+}
 expectStep(PR_BUILD_WORKFLOW_PATH, manifestSteps, "Download build fragments");
-if (IS_TEMPLATE) expectStep(PR_BUILD_WORKFLOW_PATH, manifestSteps, "Build repo-spec contract");
 const setupOrasStep = expectStep(PR_BUILD_WORKFLOW_PATH, manifestSteps, "Set up ORAS");
 expectEqual(
   PR_BUILD_WORKFLOW_PATH,

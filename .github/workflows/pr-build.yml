@@ -134,21 +134,23 @@ jobs:
           repository: ${{ needs.resolve.outputs.checkout_repo }}
           ref: ${{ needs.resolve.outputs.checkout_ref }}
 
-      - name: Set up pnpm
-        uses: pnpm/action-setup@c5ba7f7862a0f64c1b1a05fbac13e0b8e86ba08c # v4
+      # The action comes from the workflow commit, not a possibly older fork head.
+      - name: Reserve action checkout path
+        run: test ! -e .ci-actions && test ! -L .ci-actions
 
-      - name: Set up Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - name: Checkout workflow action
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.workflow_sha }}
+          path: .ci-actions
+          sparse-checkout: .github/actions/node-repo-spec-setup
+          persist-credentials: false
+
+      - name: Prepare repo-spec
+        uses: ./.ci-actions/.github/actions/node-repo-spec-setup
         with:
           node-version: 22
-
-      - name: Install
-        run: pnpm --filter @cogni-dao/repo-spec... install --frozen-lockfile --ignore-scripts --config.dedupe-peer-dependents=false
-
-      # Detection imports repo-spec/dist, not the app or its test suites.
-      # Required static/unit/component checks run independently in ci.yaml.
-      - name: Build repo-spec contract
-        run: pnpm --filter @cogni-dao/repo-spec build
 
       - name: Detect node image targets
         id: detect
@@ -276,19 +278,23 @@ jobs:
           repository: ${{ needs.resolve.outputs.checkout_repo }}
           ref: ${{ needs.resolve.outputs.checkout_ref }}
 
-      - name: Set up pnpm
-        uses: pnpm/action-setup@c5ba7f7862a0f64c1b1a05fbac13e0b8e86ba08c # v4
+      # The action comes from the workflow commit, not a possibly older fork head.
+      - name: Reserve action checkout path
+        run: test ! -e .ci-actions && test ! -L .ci-actions
 
-      - name: Set up Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - name: Checkout workflow action
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.workflow_sha }}
+          path: .ci-actions
+          sparse-checkout: .github/actions/node-repo-spec-setup
+          persist-credentials: false
+
+      - name: Prepare repo-spec
+        uses: ./.ci-actions/.github/actions/node-repo-spec-setup
         with:
           node-version: 22
-
-      - name: Install
-        run: pnpm --filter @cogni-dao/repo-spec... install --frozen-lockfile --ignore-scripts --config.dedupe-peer-dependents=false
-
-      - name: Build repo-spec contract
-        run: pnpm --filter @cogni-dao/repo-spec build
 
       - name: Set up ORAS
         if: needs.resolve.outputs.should_push == 'true'
