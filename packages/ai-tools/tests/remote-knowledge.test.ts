@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
+import { UNAVAILABLE_KNOWLEDGE_LINKS } from "@cogni-dao/knowledge-store/contracts";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { CORE_TOOL_BUNDLE, withoutRemoteNodeArgument } from "../src/catalog";
-import { createKnowledgeReadImplementation } from "../src/tools/knowledge-read";
-import { createKnowledgeSearchImplementation } from "../src/tools/knowledge-search";
 import {
-  createRemoteKnowledgeTransport,
   ACCESS_REQUESTED_MESSAGE,
+  createRemoteKnowledgeTransport,
   REMOTE_ASK_INTERVAL_MS,
   REMOTE_ENTRY_CONTENT_MAX_CHARS,
   REMOTE_MAX_BODY_BYTES,
   RemoteKnowledgeError,
   redactSecretShapes,
 } from "../src/remote-knowledge";
+import { createKnowledgeReadImplementation, KnowledgeReadLocalInputSchema } from "../src/tools/knowledge-read";
+import { createKnowledgeSearchImplementation } from "../src/tools/knowledge-search";
 
 const TARGET = { alias: "toks5", nodeId: "node-toks5", origin: "https://toks5.example.org" };
 const row = (over: Record<string, unknown> = {}) => ({
@@ -337,5 +338,79 @@ describe("a 401 to the node AI's signed read sends ONE access ask", () => {
       await r.remote.get("toks5", "k1").catch(() => undefined);
       expect(r.asks).toHaveLength(0);
     }
+  });
+});
+
+describe("core__knowledge_read includeLinks and remote ?include=links (task.0268)", () => {
+  it("remote.get passes ?include=links when requested, preserves links past capContent, and leaves plain get without query", async () => {
+    const sampleLinks = {
+      items: [
+        {
+          id: "cit-1",
+          direction: "out" as const,
+          citationType: "supports",
+          source: { id: "k1", kind: "knowledge" as const, title: "K1", href: "/knowledge/k1" },
+          target: { id: "k2", kind: "knowledge" as const, title: "K2", href: "/knowledge/k2" },
+          context: null,
+          label: "supports",
+          tone: "positive" as const,
+        },
+      ],
+      nextCursor: null,
+    };
+    const longBody = "x".repeat(REMOTE_ENTRY_CONTENT_MAX_CHARS + 100);
+    const h = harness((url) =>
+      jsonResponse(
+        url.includes("include=links")
+          ? row({ content: longBody, links: sampleLinks })
+          : row()
+      )
+    );
+
+    const plain = await h.remote.get("toks5", "k1");
+    expect(h.calls[0]?.url).toBe("https://toks5.example.org/api/v1/knowledge/k1");
+    expect(plain).not.toHaveProperty("links");
+
+    const withLinks = await h.remote.get("toks5", "k1", { includeLinks: true });
+    expect(h.calls[1]?.url).toBe("https://toks5.example.org/api/v1/knowledge/k1?include=links");
+    expect(withLinks?.content).toHaveLength(REMOTE_ENTRY_CONTENT_MAX_CHARS + 1);
+    expect(withLinks?.links).toEqual(sampleLinks);
+  });
+
+  it("remote.get falls back to UNAVAILABLE_KNOWLEDGE_LINKS when an older target omits links or returns invalid links", async () => {
+    const hMissing = harness(() => jsonResponse(row()));
+    const omitted = await hMissing.remote.get("toks5", "k1", { includeLinks: true });
+    expect(omitted?.links).toEqual(UNAVAILABLE_KNOWLEDGE_LINKS);
+
+    const hMalformed = harness(() => jsonResponse(row({ links: null })));
+    const malformed = await hMalformed.remote.get("toks5", "k1", { includeLinks: true });
+    expect(malformed?.id).toBe("k1");
+    expect(malformed?.links).toEqual(UNAVAILABLE_KNOWLEDGE_LINKS);
+  });
+
+  it("normalizes parseSpecRef before remote.get and rejects includeLinks in list mode (NO_N_PLUS_ONE)", async () => {
+    const h = harness(() =>
+      jsonResponse(row({ id: "arch-overview", links: { items: [], nextCursor: null } }))
+    );
+    const read = createKnowledgeReadImplementation({
+      knowledgeCapability: {} as never,
+      nodePublicOrigin: "https://local.example.org",
+      remoteKnowledge: h.remote,
+    });
+
+    const out = await read.execute(
+      { id: "knowledge:arch-overview", node: "toks5", includeLinks: true },
+      undefined as never
+    );
+    expect(h.calls[0]?.url).toBe(
+      "https://toks5.example.org/api/v1/knowledge/arch-overview?include=links"
+    );
+    expect(out.entries[0]?.links).toEqual({ items: [], nextCursor: null });
+
+    expect(KnowledgeReadLocalInputSchema.safeParse({ domain: "meta", includeLinks: true }).success).toBe(false);
+    const readSchema = CORE_TOOL_BUNDLE.find(
+      (t) => t.contract.name === "core__knowledge_read"
+    )?.contract.inputSchema as z.ZodType | undefined;
+    expect(readSchema?.safeParse({ domain: "meta", includeLinks: true }).success).toBe(false);
   });
 });

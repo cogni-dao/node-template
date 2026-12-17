@@ -45,15 +45,15 @@
 
 import { randomBytes } from "node:crypto";
 import {
-  captureDoltPersistedCleanEdit,
   captureDoltFreshCleanEdit,
-  type DoltFreshCleanEditReceipt,
+  captureDoltPersistedCleanEdit,
   type DoltBranchMutationResult,
-  runDoltBranchMutation,
-  DoltPersistedCleanEditConflictError,
   DoltBranchMutationUncertainError,
-  reconcileAbandonedDoltOperation,
+  type DoltFreshCleanEditReceipt,
+  DoltPersistedCleanEditConflictError,
   type DoltPersistedCleanEditReceipt,
+  reconcileAbandonedDoltOperation,
+  runDoltBranchMutation,
 } from "@cogni-dao/doltgres-admission";
 import type { Sql } from "postgres";
 import {
@@ -62,8 +62,8 @@ import {
   recomputeConfidence as recomputeConfidenceByPolicy,
 } from "../../domain/confidence-policy.js";
 import type {
-  ContributionCommitRecord,
   ContributionCitationDiffEntry,
+  ContributionCommitRecord,
   ContributionDiffEntry,
   ContributionRecord,
   ContributionState,
@@ -84,6 +84,15 @@ import {
   requiresEvaluateAt,
 } from "../../domain/schemas.js";
 import {
+  type ParityCitationEdge,
+  TOC_PARITY_QUERY_CHUNK_SIZE,
+} from "../../domain/toc-citation-parity.js";
+import type {
+  ParityContext,
+  ParityEntrySnapshot,
+  ReadParityContextInput,
+} from "../../port/contribution.port.js";
+import {
   ContributionConflictError,
   ContributionNotFoundError,
   ContributionStateError,
@@ -96,9 +105,9 @@ import {
 } from "../../port/contribution.port.js";
 import {
   CitationTargetNotFoundError,
-  KnowledgeWriteOutcomeUnknownError,
   CitationTypeMismatchError,
   HypothesisMissingEvaluateAtError,
+  KnowledgeWriteOutcomeUnknownError,
 } from "../../port/knowledge-store.port.js";
 import type { DoltWriteConnection as ReservedSql } from "./session-admission.js";
 import {
@@ -1859,6 +1868,109 @@ export class DoltgresKnowledgeContributionAdapter
       throw new ContributionStateError(
         `${rec.state} inbox ${rec.contributionId}: its commits were collected; diff unavailable`
       );
+    }
+  }
+
+  async readParityContext(
+    input: ReadParityContextInput
+  ): Promise<ParityContext> {
+    const refExpr = escapeRef(input.ref);
+    const dedupe = (ids: readonly string[] | undefined): string[] => [
+      ...new Set((ids ?? []).filter((id) => id.trim().length > 0)),
+    ];
+    const chunk = (ids: readonly string[]): string[][] => {
+      const out: string[][] = [];
+      for (let i = 0; i < ids.length; i += TOC_PARITY_QUERY_CHUNK_SIZE) {
+        out.push(ids.slice(i, i + TOC_PARITY_QUERY_CHUNK_SIZE));
+      }
+      return out;
+    };
+
+    const contentIds = dedupe(input.includeContentsForIds);
+    const contentSet = new Set(contentIds);
+    const existenceOnlyIds = dedupe(input.targetIds).filter(
+      (id) => !contentSet.has(id)
+    );
+    const edgeIds = dedupe(input.entryIds);
+
+    const readAll = async (): Promise<ParityContext> => {
+      const knownEntryIds = new Set<string>();
+      const entriesById = new Map<string, ParityEntrySnapshot>();
+
+      for (const batch of chunk(contentIds)) {
+        const inSql = batch.map((id) => escapeValue(id)).join(", ");
+        const rows = await this.sql.unsafe(
+          `SELECT id, entry_type, content FROM knowledge AS OF ${refExpr} WHERE id IN (${inSql})`
+        );
+        for (const r of rows) {
+          const row = r as Record<string, unknown>;
+          const id = String(row.id);
+          knownEntryIds.add(id);
+          entriesById.set(id, {
+            id,
+            entryType: String(row.entry_type ?? "finding"),
+            content: String(row.content ?? ""),
+          });
+        }
+      }
+
+      for (const batch of chunk(existenceOnlyIds)) {
+        const inSql = batch.map((id) => escapeValue(id)).join(", ");
+        const rows = await this.sql.unsafe(
+          `SELECT id FROM knowledge AS OF ${refExpr} WHERE id IN (${inSql})`
+        );
+        for (const r of rows) {
+          knownEntryIds.add(String((r as Record<string, unknown>).id));
+        }
+      }
+
+      const edgeMap = new Map<string, ParityCitationEdge>();
+      for (const batch of chunk(edgeIds)) {
+        const inSql = batch.map((id) => escapeValue(id)).join(", ");
+        const rows = await this.sql.unsafe(
+          `SELECT citing_id, cited_id, citation_type FROM citations AS OF ${refExpr} WHERE citing_id IN (${inSql}) OR cited_id IN (${inSql})`
+        );
+        for (const r of rows) {
+          const row = r as Record<string, unknown>;
+          const edge: ParityCitationEdge = {
+            citingId: String(row.citing_id),
+            citedId: String(row.cited_id),
+            citationType: String(row.citation_type),
+          };
+          edgeMap.set(
+            `${edge.citingId}\u0000${edge.citedId}\u0000${edge.citationType}`,
+            edge
+          );
+        }
+      }
+
+      return {
+        knownEntryIds,
+        citations: Array.from(edgeMap.values()),
+        entriesById,
+      };
+    };
+
+    try {
+      return await readAll();
+    } catch (error) {
+      if (input.ref !== "main") {
+        let missing = false;
+        try {
+          const rows = await this.sql.unsafe(
+            `SELECT commit_hash FROM dolt.commits WHERE commit_hash = ${escapeValue(input.ref)} LIMIT 1`
+          );
+          if (rows.length === 0) missing = true;
+        } catch {
+          throw error;
+        }
+        if (missing) {
+          throw new ContributionStateError(
+            `commit ${input.ref} was collected; parity context unavailable`
+          );
+        }
+      }
+      throw error;
     }
   }
 

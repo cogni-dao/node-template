@@ -11,11 +11,59 @@
  * @public
  */
 
+export {
+  attributedCommitMessage,
+  CommitTextInvalidError,
+  WRITE_RUN_KINDS,
+  WriteAttributionInvalidError,
+} from "./attribution.js";
 // Capability factories (shared across all nodes)
 export {
   type CapabilityActiveGoal,
   createKnowledgeCapability,
 } from "./capability.js";
+export * from "./contracts.js";
+export {
+  KnowledgeBrowseCursorError,
+  KnowledgeBrowseQueryError,
+} from "./domain/browse-errors.js";
+export {
+  type FormatCitationLinksOptions,
+  formatCitationLinksPage,
+  type HandleKnowledgeGetDeps,
+  handleKnowledgeGet,
+  KNOWLEDGE_GET_INCLUDES,
+  KNOWLEDGE_LINKS_DEADLINE_MS,
+  KNOWLEDGE_READ_EVENTS,
+  type KnowledgeGetEvent,
+  type KnowledgeGetInclude,
+  type KnowledgeGetInput,
+  KnowledgeGetInputSchema,
+  type KnowledgeGetResult,
+  type KnowledgeLinksDegradedEvent,
+  type ReadKnowledgeLinksOptions,
+  readKnowledgeLinksBounded,
+} from "./domain/citation-links-read.js";
+// Session cognition (bug.0018): hub inputs per store revision within time budgets, plus the bundle's ETag/304 and Server-Timing rules
+export {
+  COGNITION_CACHE_CONTROL,
+  COGNITION_COLD_DEADLINE_MS,
+  COGNITION_FRESH_READ_DEADLINE_MS,
+  COGNITION_HEAD_ABANDON_MS,
+  COGNITION_MAX_STALE_MS,
+  COGNITION_MAX_UNSETTLED,
+  COGNITION_REVISION_DEADLINE_MS,
+  type CognitionReadOptions,
+  type CognitionReadPort,
+  type CognitionReadResult,
+  type CognitionSnapshot,
+  type CognitionStaleReason,
+  CognitionUnavailableError,
+  cognitionEtag,
+  cognitionEtagMatches,
+  cognitionServerTiming,
+  readCognitionSnapshot,
+} from "./domain/cognition-read.js";
 // Domain types & schemas
 export {
   assertWritableConfidence,
@@ -75,17 +123,6 @@ export {
   resolveGoals,
   selectActiveGoals,
 } from "./domain/dao-goals.js";
-// Node-admin seam (GOAL_CHANGE_IS_NODE_ADMIN · P0P1_IS_NODE_ADMIN) — one injected authority per node
-export {
-  checkNodeAdmin,
-  isPrivilegedPriority,
-  type NodeAdminActor,
-  type NodeAdminAuthority,
-  type NodeAdminDecision,
-  NodeAdminRequiredError,
-  type TouchedCitation,
-  touchesGoalLayer,
-} from "./domain/node-admin.js";
 // Write-pipeline gates (proj.knowledge-syntropy — W0 Gates tier)
 export {
   type GateContext,
@@ -136,15 +173,16 @@ export {
   type MetricResolutionStrategy,
   MetricResolutionStrategySchema,
 } from "./domain/goal-loop.js";
-// Knowledge-graph view model (shared assembly, no N+1)
+// Canonical governing discovery shared by all adapters.
 export {
-  buildKnowledgeGraph,
-  type KnowledgeGraphCitation,
-  type KnowledgeGraphEdge,
-  type KnowledgeGraphModel,
-  type KnowledgeGraphNode,
-  type KnowledgeGraphSnapshot,
-} from "./domain/knowledge-graph.js";
+  GOVERNING_ENTRY_TYPES,
+  type GoverningCandidateEdge,
+  type GoverningCandidateRow,
+  type GoverningEntryType,
+  type GoverningIndexRow,
+  isGoverningEntryType,
+  selectGoverningIndex,
+} from "./domain/governing.js";
 // Whole-graph route handler (task.0059): ETag/304, one pinned read per revision, budget log
 export {
   KNOWLEDGE_GRAPH_CACHE_CONTROL,
@@ -155,26 +193,23 @@ export {
   knowledgeGraphBudgetBytes,
   readKnowledgeGraph,
 } from "./domain/graph-read.js";
-// Session cognition (bug.0018): hub inputs per store revision within time budgets, plus the bundle's ETag/304 and Server-Timing rules
+export type { KnowledgeHistoryEntry } from "./domain/history.js";
+export { shapeKnowledgeHistory } from "./domain/history.js";
+export type {
+  KnowledgeHistoryPort,
+  KnowledgeHistoryReadLog,
+  KnowledgeHistoryResult,
+} from "./domain/history-read.js";
+export { readKnowledgeHistory } from "./domain/history-read.js";
+// Knowledge-graph view model (shared assembly, no N+1)
 export {
-  COGNITION_CACHE_CONTROL,
-  COGNITION_COLD_DEADLINE_MS,
-  COGNITION_FRESH_READ_DEADLINE_MS,
-  COGNITION_HEAD_ABANDON_MS,
-  COGNITION_MAX_STALE_MS,
-  COGNITION_MAX_UNSETTLED,
-  COGNITION_REVISION_DEADLINE_MS,
-  type CognitionReadOptions,
-  type CognitionReadPort,
-  type CognitionReadResult,
-  type CognitionSnapshot,
-  type CognitionStaleReason,
-  CognitionUnavailableError,
-  cognitionEtag,
-  cognitionEtagMatches,
-  cognitionServerTiming,
-  readCognitionSnapshot,
-} from "./domain/cognition-read.js";
+  buildKnowledgeGraph,
+  type KnowledgeGraphCitation,
+  type KnowledgeGraphEdge,
+  type KnowledgeGraphModel,
+  type KnowledgeGraphNode,
+  type KnowledgeGraphSnapshot,
+} from "./domain/knowledge-graph.js";
 export {
   createConfidenceSmokeReader,
   createExternalCountReader,
@@ -191,6 +226,17 @@ export {
   type JudgeScoreFn,
   type OwnConfidenceSource,
 } from "./domain/kpi-reader.js";
+// Node-admin seam (GOAL_CHANGE_IS_NODE_ADMIN · P0P1_IS_NODE_ADMIN) — one injected authority per node
+export {
+  checkNodeAdmin,
+  isPrivilegedPriority,
+  type NodeAdminActor,
+  type NodeAdminAuthority,
+  type NodeAdminDecision,
+  NodeAdminRequiredError,
+  type TouchedCitation,
+  touchesGoalLayer,
+} from "./domain/node-admin.js";
 // Resolver dispatch (pure namespace router: metric: → goal-loop, agent → agent)
 export {
   AGENT_STRATEGY,
@@ -199,19 +245,19 @@ export {
 } from "./domain/resolver-dispatch.js";
 // Domain types & schemas
 export {
+  CITATION_TYPE_DEFINITIONS,
   type Citation,
   CitationSchema,
-  CITATION_TYPE_DEFINITIONS,
   type CitationTone,
   type CitationType,
   type CitationTypeDefinition,
   CitationTypeSchema,
-  describeCitation,
   citedEntryTypesFor,
   type DoltCommit,
   DoltCommitSchema,
   type DoltDiffEntry,
   DoltDiffEntrySchema,
+  describeCitation,
   type EntryType,
   EntryTypeSchema,
   EVALUATE_AT_REQUIRED_ENTRY_TYPES,
@@ -229,29 +275,27 @@ export {
   requiresEvaluateAt,
   type SourceType,
   SourceTypeSchema,
+  toKnowledgeRow,
 } from "./domain/schemas.js";
-export { KnowledgeWriteConflictError } from "./domain/write-replay.js";
 export {
-  KnowledgeBrowseCursorError,
-  KnowledgeBrowseQueryError,
-} from "./domain/browse-errors.js";
-export type { KnowledgeHistoryEntry } from "./domain/history.js";
-export { shapeKnowledgeHistory } from "./domain/history.js";
-export type {
-  KnowledgeHistoryPort,
-  KnowledgeHistoryReadLog,
-  KnowledgeHistoryResult,
-} from "./domain/history-read.js";
-export { readKnowledgeHistory } from "./domain/history-read.js";
+  applyContributionEditsOverlay,
+  type CheckTocCitationParityInput,
+  checkContributionBatchTocParity,
+  checkTocCitationParity,
+  type ExtractMarkdownLinksResult,
+  extractMarkdownKnowledgeLinks,
+  type MarkdownKnowledgeLink,
+  type ParityCheckEntryInput,
+  type ParityCitationEdge,
+  RESERVED_KNOWLEDGE_SUBROUTES,
+  SATISFYING_PARITY_CITATION_TYPES,
+  TOC_PARITY_QUERY_CHUNK_SIZE,
+  toTocParityGateErrors,
+  type UncommittedParityOverlayInput,
+  type UncommittedParityOverlayResult,
+} from "./domain/toc-citation-parity.js";
+export { KnowledgeWriteConflictError } from "./domain/write-replay.js";
 export { bindEdoToolCapability, createEdoCapability } from "./edo-capability.js";
-// Entry resolver (task.0086): the shape of the work-items `EntryResolver` port; implemented by the Doltgres adapter entry
-export type {
-  EntryCiteRef,
-  EntryResolver,
-  EntryResolverRule,
-  ResolvedEntry,
-} from "./port/entry-resolver.port.js";
-export { EntryUnresolvedError } from "./port/entry-resolver.port.js";
 export {
   ContributionConflictError,
   ContributionForbiddenError,
@@ -264,6 +308,9 @@ export {
   type CreateEdoOutcomeInput,
   EmptyKnowledgePatchError,
   type KnowledgeContributionPort,
+  type ParityContext,
+  type ParityEntrySnapshot,
+  type ReadParityContextInput,
 } from "./port/contribution.port.js";
 // EDO resolver port (hypothesis loop)
 export type {
@@ -276,6 +323,14 @@ export type {
   ResolutionResult,
   WalkChainOptions,
 } from "./port/edo-resolver.port.js";
+// Entry resolver (task.0086): the shape of the work-items `EntryResolver` port; implemented by the Doltgres adapter entry
+export type {
+  EntryCiteRef,
+  EntryResolver,
+  EntryResolverRule,
+  ResolvedEntry,
+} from "./port/entry-resolver.port.js";
+export { EntryUnresolvedError } from "./port/entry-resolver.port.js";
 // Port interfaces + domain-registry types/errors
 export {
   type CitationLinkPage,
@@ -288,8 +343,8 @@ export {
   DomainNotRegisteredError,
   type DomainPatch,
   EdoEntryTypeRequiresAtomicToolError,
-  HypothesisMissingEvaluateAtError,
   GoalRequiresContributionError,
+  HypothesisMissingEvaluateAtError,
   KnowledgeBusyError,
   type KnowledgeStorePort,
   KnowledgeWriteOutcomeUnknownError,
@@ -322,24 +377,3 @@ export {
   type SessionUserLike,
   sessionUserToPrincipal,
 } from "./util/session-to-principal.js";
-
-// Canonical governing discovery shared by all adapters.
-export {
-  GOVERNING_ENTRY_TYPES,
-  type GoverningEntryType,
-  type GoverningIndexRow,
-  type GoverningCandidateRow,
-  type GoverningCandidateEdge,
-  isGoverningEntryType,
-  selectGoverningIndex,
-} from "./domain/governing.js";
-
-export { toKnowledgeRow } from "./domain/schemas.js";
-
-export * from "./contracts.js";
-export {
-  attributedCommitMessage,
-  CommitTextInvalidError,
-  WRITE_RUN_KINDS,
-  WriteAttributionInvalidError,
-} from "./attribution.js";

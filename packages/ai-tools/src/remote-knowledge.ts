@@ -22,7 +22,13 @@
  * @public
  */
 
-import { type KnowledgeEntry, KnowledgeRowSchema } from "@cogni-dao/knowledge-store/contracts";
+import {
+  type KnowledgeEntry,
+  type KnowledgeLinks,
+  KnowledgeLinksSchema,
+  KnowledgeRowSchema,
+  UNAVAILABLE_KNOWLEDGE_LINKS,
+} from "@cogni-dao/knowledge-store/contracts";
 
 /** One configured remote node: the alias a tool names, the node id the assertion's `aud` carries, and the target's canonical https origin. */
 export interface RemoteKnowledgeTarget {
@@ -85,7 +91,11 @@ export class RemoteKnowledgeError extends Error {
 export interface RemoteKnowledgeCapability {
   /** The configured origin of an alias (for source provenance), or undefined when the alias is not configured. */
   originOf(alias: string): string | undefined;
-  get(alias: string, id: string): Promise<KnowledgeEntry | null>;
+  get(
+    alias: string,
+    id: string,
+    options?: { readonly includeLinks?: boolean }
+  ): Promise<(KnowledgeEntry & { links?: KnowledgeLinks }) | null>;
   list(alias: string, params: { domain: string; limit: number }): Promise<KnowledgeEntry[]>;
   search(alias: string, params: { domain: string; query: string; limit: number }): Promise<KnowledgeEntry[]>;
 }
@@ -242,7 +252,7 @@ export function createRemoteKnowledgeTransport(deps: {
     }
   }
 
-  const capContent = (row: KnowledgeEntry): KnowledgeEntry =>
+  const capContent = <T extends KnowledgeEntry>(row: T): T =>
     row.content.length > REMOTE_ENTRY_CONTENT_MAX_CHARS ? { ...row, content: `${row.content.slice(0, REMOTE_ENTRY_CONTENT_MAX_CHARS)}…` } : row;
 
   const rows = (body: unknown): KnowledgeEntry[] => {
@@ -256,14 +266,29 @@ export function createRemoteKnowledgeTransport(deps: {
 
   return {
     originOf: (alias) => targets.get(alias)?.origin,
-    async get(alias, id) {
+    async get(alias, id, options) {
       if (!targets.has(alias)) throw new RemoteKnowledgeError("unknown_alias", null);
       // Checked before any URL is built or any assertion is signed: the id is model-chosen text.
       if (!REMOTE_KNOWLEDGE_ID_PATTERN.test(id) || id === "." || id === "..") throw new RemoteKnowledgeError("invalid_id", alias);
-      const body = await getJson(alias, `/api/v1/knowledge/${encodeURIComponent(id)}`);
+      const includeLinks = options?.includeLinks === true;
+      const body = await getJson(
+        alias,
+        `/api/v1/knowledge/${encodeURIComponent(id)}`,
+        includeLinks ? new URLSearchParams({ include: "links" }) : undefined
+      );
       if (body === null) return null;
-      const parsed = KnowledgeRowSchema.safeParse(body);
-      return parsed.success ? capContent(parsed.data) : null;
+      const rowParsed = KnowledgeRowSchema.safeParse(body);
+      if (!rowParsed.success) return null;
+      const capped = capContent(rowParsed.data);
+      if (!includeLinks) return capped;
+      const rawLinks = (body as { readonly links?: unknown }).links;
+      const linksParsed =
+        rawLinks === undefined ? undefined : KnowledgeLinksSchema.safeParse(rawLinks);
+      // Pre-train 0.32.0 or incompatible/malformed `links` degrades without dropping a valid entry.
+      return {
+        ...capped,
+        links: linksParsed?.success ? linksParsed.data : UNAVAILABLE_KNOWLEDGE_LINKS,
+      };
     },
     async list(alias, { domain, limit }) {
       const body = await getJson(alias, "/api/v1/knowledge", new URLSearchParams({ domain, limit: String(limit) }));

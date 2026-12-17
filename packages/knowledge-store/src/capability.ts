@@ -16,18 +16,19 @@
 import type {
   KnowledgeCapability,
   KnowledgeEntry,
+  KnowledgeLinks,
   KnowledgeListParams,
   KnowledgeSearchParams,
   KnowledgeWriteParams,
 } from "./contracts.js";
-
+import { readKnowledgeLinksBounded } from "./domain/citation-links-read.js";
+import { isGoalRowId } from "./domain/dao-goals.js";
 import {
   type KnowledgeGate,
   KnowledgeGateError,
   runGateChain,
   V0_DETERMINISTIC_GATES,
 } from "./domain/gates/index.js";
-import { isGoalRowId } from "./domain/dao-goals.js";
 import { RAW_WRITE_REJECTS_TYPES } from "./domain/schemas.js";
 import {
   EdoEntryTypeRequiresAtomicToolError,
@@ -107,6 +108,12 @@ export function createKnowledgeCapability(
     async get(id: string): Promise<KnowledgeEntry | null> {
       const result = await port.getKnowledge(id);
       return result ? toEntry(result) : null;
+    },
+
+    async getLinks(id: string, signal?: AbortSignal): Promise<KnowledgeLinks> {
+      return readKnowledgeLinksBounded(id, (entryId) => port.listCitationLinks(entryId), {
+        signal,
+      });
     },
 
     async write(params: KnowledgeWriteParams): Promise<KnowledgeEntry> {

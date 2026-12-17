@@ -38,6 +38,91 @@ export const KnowledgeRowSchema = z.object({
 });
 export type KnowledgeRow = z.infer<typeof KnowledgeRowSchema>;
 
+/** Depth-1 citation links per page; mirrors `CITATION_LINKS_PAGE_MAX`. */
+export const KNOWLEDGE_LINKS_PAGE_MAX = 5;
+
+/** One depth-1 citation endpoint, mirroring `GET /api/v1/citations/{id}`. */
+export const KnowledgeCitationEndpointSchema = z.object({
+  id: z.string(),
+  kind: z.enum(["knowledge", "work"]),
+  title: z.string().nullable(),
+  href: z.string(),
+});
+export type KnowledgeCitationEndpoint = z.infer<
+  typeof KnowledgeCitationEndpointSchema
+>;
+
+/** One depth-1 citation link with resolved direction, label, and tone. */
+export const KnowledgeCitationLinkSchema = z.object({
+  id: z.string(),
+  direction: z.enum(["out", "in"]),
+  citationType: z.string(),
+  source: KnowledgeCitationEndpointSchema,
+  target: KnowledgeCitationEndpointSchema,
+  context: z.string().nullable(),
+  label: z.string(),
+  tone: z.enum(["positive", "negative", "warning", "neutral", "muted"]),
+});
+export type KnowledgeCitationLink = z.infer<
+  typeof KnowledgeCitationLinkSchema
+>;
+
+/** Bounded first page of depth-1 links (`?include=links`); `unavailable` never masquerades as empty. */
+export const KnowledgeLinksSchema = z.object({
+  items: z.array(KnowledgeCitationLinkSchema).max(KNOWLEDGE_LINKS_PAGE_MAX),
+  nextCursor: z.string().nullable(),
+  unavailable: z.literal(true).optional(),
+});
+export type KnowledgeLinks = z.infer<typeof KnowledgeLinksSchema>;
+
+/** Fixed fallback when depth-1 citation links cannot be read in time or fail. */
+export const UNAVAILABLE_KNOWLEDGE_LINKS: KnowledgeLinks = {
+  items: [],
+  nextCursor: null,
+  unavailable: true,
+};
+
+/** Knowledge row optionally carrying bounded depth-1 links (`?include=links`). */
+export const KnowledgeRowWithLinksSchema = KnowledgeRowSchema.extend({
+  links: KnowledgeLinksSchema.optional(),
+});
+export type KnowledgeRowWithLinks = z.infer<typeof KnowledgeRowWithLinksSchema>;
+
+/** Maximum issues returned in one ToC-to-citations parity report. */
+export const TOC_PARITY_MAX_ISSUES = 200;
+
+export const TocParityIssueCodeSchema = z.enum([
+  "missing_target",
+  "missing_citation",
+  "unlinked_citation",
+]);
+export type TocParityIssueCode = z.infer<typeof TocParityIssueCodeSchema>;
+
+export const TocParityIssueSchema = z.object({
+  entryId: z.string(),
+  targetId: z.string(),
+  code: TocParityIssueCodeSchema,
+  severity: z.enum(["error", "warning"]),
+  inTable: z.boolean(),
+  introducedByDiff: z.boolean().optional(),
+  message: z.string(),
+});
+export type TocParityIssue = z.infer<typeof TocParityIssueSchema>;
+
+export const TocCitationParityReportSchema = z.object({
+  ok: z.boolean(),
+  checkedEntries: z.number().int().min(0),
+  sameHubLinks: z.number().int().min(0),
+  missingCitations: z.number().int().min(0),
+  missingTargets: z.number().int().min(0),
+  unlinkedCitations: z.number().int().min(0),
+  truncated: z.boolean().optional(),
+  issues: z.array(TocParityIssueSchema).max(TOC_PARITY_MAX_ISSUES),
+});
+export type TocCitationParityReport = z.infer<
+  typeof TocCitationParityReportSchema
+>;
+
 /**
  * Confidence score defaults for knowledge entries.
  *
@@ -88,6 +173,8 @@ export interface KnowledgeCapability {
   list(params: KnowledgeListParams): Promise<KnowledgeEntry[]>;
   /** Get a single knowledge entry by ID */
   get(id: string): Promise<KnowledgeEntry | null>;
+  /** Optional bounded first page of depth-1 citation links for `id`. */
+  getLinks?(id: string, signal?: AbortSignal): Promise<KnowledgeLinks>;
   /** Write a knowledge entry + auto-commit. Returns the entry with defaults applied. */
   write(params: KnowledgeWriteParams): Promise<KnowledgeEntry>;
   /**

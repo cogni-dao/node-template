@@ -11,12 +11,7 @@
  * @public
  */
 
-import {
-  checkNodeAdmin,
-  type NodeAdminActor,
-  type NodeAdminAuthority,
-  NodeAdminRequiredError,
-} from "../domain/node-admin.js";
+import type { TocCitationParityReport } from "../contracts.js";
 import type {
   ContributionCitationDiffEntry,
   ContributionCommitRecord,
@@ -33,8 +28,22 @@ import {
   runGateChain,
 } from "../domain/gates/index.js";
 import {
-  ContributionForbiddenError,
+  checkNodeAdmin,
+  type NodeAdminActor,
+  type NodeAdminAuthority,
+  NodeAdminRequiredError,
+} from "../domain/node-admin.js";
+import { isWorkItemEndpointId } from "../domain/schemas.js";
+import {
+  checkContributionBatchTocParity,
+  checkTocCitationParity,
+  extractMarkdownKnowledgeLinks,
+  type ParityCheckEntryInput,
+  toTocParityGateErrors,
+} from "../domain/toc-citation-parity.js";
+import {
   ContributionConflictError,
+  ContributionForbiddenError,
   ContributionNotFoundError,
   ContributionQuotaError,
   ContributionStateError,
@@ -113,6 +122,14 @@ export interface ContributionServiceDeps {
    * undefined guard in `checkNodeAdmin` stays for untyped JS callers.
    */
   nodeAdmin: NodeAdminAuthority;
+  /** Canonical public origin of this hub (used to distinguish same-hub vs cross-hub Markdown links). */
+  readonly hubOrigin?: string;
+  /**
+   * When true, `create` and `appendCommit` preflight uncommitted `edits[]` for newly introduced
+   * same-hub ToC-to-citations parity errors and reject with `KnowledgeGateError` (`toc_parity`).
+   * Default `false` (reporting-only via `diffParity` / `/diff`).
+   */
+  readonly enforceTocParity?: boolean;
 }
 
 export interface ContributionService {
@@ -155,6 +172,14 @@ export interface ContributionService {
   diffCitations(
     contributionId: string
   ): Promise<ContributionCitationDiffEntry[]>;
+  /** Compute bounded same-hub ToC-to-citation parity for a contribution's branch diff. */
+  diffParity(
+    contributionId: string,
+    preloaded?: {
+      readonly entries?: readonly ContributionDiffEntry[];
+      readonly citations?: readonly ContributionCitationDiffEntry[];
+    }
+  ): Promise<TocCitationParityReport>;
   merge(args: {
     principal: Principal;
     contributionId: string;
@@ -251,12 +276,105 @@ export function createContributionService(
     if (!decision.ok) throw new NodeAdminRequiredError(decision, action);
   }
 
+  async function preflightBatchTocParity(
+    ref: string,
+    edits: readonly KnowledgeContributionEdit[] | undefined
+  ): Promise<void> {
+    if (!deps.enforceTocParity || !deps.port.readParityContext || !edits?.length) {
+      return;
+    }
+    const entryIds = new Set<string>();
+    const targetIds = new Set<string>();
+    const contentIds = new Set<string>();
+
+    for (const edit of edits) {
+      if (edit.op === "insert") {
+        entryIds.add(edit.entry.id);
+        for (const link of extractMarkdownKnowledgeLinks(edit.entry.content, {
+          hubOrigin: deps.hubOrigin,
+          selfId: edit.entry.id,
+        }).sameHub) {
+          targetIds.add(link.targetId);
+        }
+      } else if (edit.op === "update") {
+        entryIds.add(edit.entry.id);
+        entryIds.add(edit.targetRowId);
+        contentIds.add(edit.targetRowId);
+        targetIds.add(edit.targetRowId);
+        for (const link of extractMarkdownKnowledgeLinks(edit.entry.content, {
+          hubOrigin: deps.hubOrigin,
+          selfId: edit.entry.id,
+        }).sameHub) {
+          targetIds.add(link.targetId);
+        }
+      } else if (edit.op === "patch") {
+        entryIds.add(edit.targetRowId);
+        contentIds.add(edit.targetRowId);
+        targetIds.add(edit.targetRowId);
+      } else if (edit.op === "delete") {
+        targetIds.add(edit.targetRowId);
+      } else if (edit.op === "uncite") {
+        entryIds.add(edit.citingId);
+        entryIds.add(edit.citedId);
+        targetIds.add(edit.citingId);
+        targetIds.add(edit.citedId);
+        contentIds.add(edit.citingId);
+        contentIds.add(edit.citedId);
+      }
+    }
+
+    const baseCtx = await deps.port.readParityContext({
+      ref,
+      entryIds: Array.from(entryIds),
+      targetIds: Array.from(targetIds),
+      includeContentsForIds: Array.from(contentIds),
+    });
+
+    // If an untouched entry surfaced via `uncite` links additional targets, load their existence cleanly.
+    const extraTargets = new Set<string>();
+    if (baseCtx.entriesById) {
+      for (const snap of baseCtx.entriesById.values()) {
+        for (const link of extractMarkdownKnowledgeLinks(snap.content, {
+          hubOrigin: deps.hubOrigin,
+          selfId: snap.id,
+        }).sameHub) {
+          if (!targetIds.has(link.targetId)) extraTargets.add(link.targetId);
+        }
+      }
+    }
+    let knownEntryIds = baseCtx.knownEntryIds;
+    if (extraTargets.size > 0) {
+      const extraCtx = await deps.port.readParityContext({
+        ref,
+        entryIds: [],
+        targetIds: Array.from(extraTargets),
+      });
+      knownEntryIds = new Set([
+        ...baseCtx.knownEntryIds,
+        ...extraCtx.knownEntryIds,
+      ]);
+    }
+
+    const report = checkContributionBatchTocParity({
+      edits,
+      baseKnownEntryIds: knownEntryIds,
+      baseCitations: baseCtx.citations,
+      baseEntriesById: baseCtx.entriesById,
+      hubOrigin: deps.hubOrigin,
+    });
+    const gateErrors = toTocParityGateErrors(report);
+    if (gateErrors.length > 0) {
+      throw new KnowledgeGateError(gateErrors);
+    }
+  }
+
   return {
     async create({ principal, body }) {
       const replayed = await idempotencyReplay(principal, body.idempotencyKey);
       if (replayed) return replayed;
       await enforceOpenQuota(principal);
       const gated = await gateEdits(body.edits);
+      await preflightBatchTocParity("main", gated);
       return deps.port.create({
         principal,
         message: body.message,
@@ -332,6 +450,7 @@ export function createContributionService(
       // attribution on the record; a re-registered agent is a new principal for
       // the same actor and must not lose its open inboxes.
       const gated = await gateEdits(body.edits);
+      await preflightBatchTocParity(record.headCommit ?? record.baseCommit, gated);
       // gateEdits returns undefined only when input was undefined/empty; for
       // appendCommit the schema requires at least 1 edit, so non-null assert.
       return deps.port.appendCommit({
@@ -364,6 +483,166 @@ export function createContributionService(
 
     async diffCitations(contributionId) {
       return deps.port.diffCitations(contributionId);
+    },
+
+    async diffParity(contributionId, preloaded) {
+      const record = await deps.port.getById(contributionId);
+      if (!record) {
+        throw new ContributionNotFoundError(contributionId);
+      }
+      const [entries, citationDiff] = await Promise.all([
+        preloaded?.entries
+          ? Promise.resolve(preloaded.entries)
+          : deps.port.diff(contributionId),
+        preloaded?.citations
+          ? Promise.resolve(preloaded.citations)
+          : deps.port.diffCitations(contributionId),
+      ]);
+
+      const entryMap = new Map<string, ParityCheckEntryInput>();
+      const targetIds = new Set<string>();
+
+      for (const e of entries) {
+        if (e.changeType === "removed") continue;
+        const content = e.after?.content;
+        if (typeof content !== "string") continue;
+        const beforeContent =
+          e.before &&
+          typeof e.before.content === "string" &&
+          e.before.entryType !== "html"
+            ? e.before.content
+            : null;
+        entryMap.set(e.rowId, {
+          id: e.rowId,
+          entryType:
+            typeof e.after?.entryType === "string" ? e.after.entryType : null,
+          content,
+          beforeContent,
+          isAdded: e.changeType === "added",
+        });
+        for (const link of extractMarkdownKnowledgeLinks(content, {
+          hubOrigin: deps.hubOrigin,
+          selfId: e.rowId,
+        }).sameHub) {
+          targetIds.add(link.targetId);
+        }
+        if (beforeContent !== null) {
+          for (const link of extractMarkdownKnowledgeLinks(beforeContent, {
+            hubOrigin: deps.hubOrigin,
+            selfId: e.rowId,
+          }).sameHub) {
+            targetIds.add(link.targetId);
+          }
+        }
+      }
+
+      const removedEdgeEndpoints = new Set<string>();
+      for (const c of citationDiff) {
+        if (c.changeType !== "removed" || c.citationType === "tracks") continue;
+        if (!entryMap.has(c.citingId) && !isWorkItemEndpointId(c.citingId)) {
+          removedEdgeEndpoints.add(c.citingId);
+        }
+        if (!entryMap.has(c.citedId) && !isWorkItemEndpointId(c.citedId)) {
+          removedEdgeEndpoints.add(c.citedId);
+        }
+      }
+
+      if (!deps.port.readParityContext) {
+        const diffActiveCitations = citationDiff
+          .filter((c) => c.changeType !== "removed")
+          .map((c) => ({
+            citingId: c.citingId,
+            citedId: c.citedId,
+            citationType: c.citationType,
+          }));
+        return checkTocCitationParity({
+          entries: Array.from(entryMap.values()),
+          citations: diffActiveCitations,
+          hubOrigin: deps.hubOrigin,
+        });
+      }
+
+      const toRef = record.headCommit ?? record.baseCommit;
+      const allEntryIds = Array.from(
+        new Set([...entryMap.keys(), ...removedEdgeEndpoints])
+      );
+      const allTargetIds = Array.from(
+        new Set([...targetIds, ...removedEdgeEndpoints])
+      );
+      const uncitedIds = Array.from(removedEdgeEndpoints);
+
+      const [toCtx, baseCtx] = await Promise.all([
+        deps.port.readParityContext({
+          ref: toRef,
+          entryIds: allEntryIds,
+          targetIds: allTargetIds,
+          includeContentsForIds: uncitedIds,
+        }),
+        toRef !== record.baseCommit
+          ? deps.port.readParityContext({
+              ref: record.baseCommit,
+              entryIds: allEntryIds,
+              targetIds: allTargetIds,
+            })
+          : Promise.resolve(undefined),
+      ]);
+
+      const allTargetIdSet = new Set(allTargetIds);
+      const extraTargets = new Set<string>();
+      if (toCtx.entriesById) {
+        for (const snap of toCtx.entriesById.values()) {
+          if (entryMap.has(snap.id)) continue;
+          entryMap.set(snap.id, {
+            id: snap.id,
+            entryType: snap.entryType,
+            content: snap.content,
+            beforeContent: snap.content,
+            isAdded: false,
+          });
+          for (const link of extractMarkdownKnowledgeLinks(snap.content, {
+            hubOrigin: deps.hubOrigin,
+            selfId: snap.id,
+          }).sameHub) {
+            if (!allTargetIdSet.has(link.targetId)) {
+              extraTargets.add(link.targetId);
+            }
+          }
+        }
+      }
+
+      let knownAfter = toCtx.knownEntryIds;
+      let knownBefore = baseCtx?.knownEntryIds ?? toCtx.knownEntryIds;
+      if (extraTargets.size > 0) {
+        const extraIdList = Array.from(extraTargets);
+        const [extraTo, extraBase] = await Promise.all([
+          deps.port.readParityContext({
+            ref: toRef,
+            entryIds: [],
+            targetIds: extraIdList,
+          }),
+          toRef !== record.baseCommit
+            ? deps.port.readParityContext({
+                ref: record.baseCommit,
+                entryIds: [],
+                targetIds: extraIdList,
+              })
+            : Promise.resolve(undefined),
+        ]);
+        knownAfter = new Set([...knownAfter, ...extraTo.knownEntryIds]);
+        knownBefore = new Set([
+          ...knownBefore,
+          ...(extraBase?.knownEntryIds ?? extraTo.knownEntryIds),
+        ]);
+      }
+
+      return checkTocCitationParity({
+        entries: Array.from(entryMap.values()),
+        citations: toCtx.citations,
+        baseCitations: baseCtx?.citations,
+        knownEntryIds: knownAfter,
+        baseKnownEntryIds: knownBefore,
+        hubOrigin: deps.hubOrigin,
+      });
     },
 
     async merge({ principal, contributionId, confidencePct, actor }) {

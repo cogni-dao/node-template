@@ -24,6 +24,7 @@ import type {
   KnowledgeContributionEdit,
   Principal,
 } from "../domain/contribution-schemas.js";
+import type { ParityCitationEdge } from "../domain/toc-citation-parity.js";
 
 /**
  * Inputs for a hypothesis atomic batch (hypothesis row + N evidence_for
@@ -188,6 +189,12 @@ export interface KnowledgeContributionPort {
    */
   touchedIds(contributionId: string): Promise<ContributionTouchedIds>;
 
+  /**
+   * Complete chunked `AS OF <ref>` snapshot of knowledge existence, optional entry contents,
+   * and all incident citations for checked entries (no `LIMIT` truncation).
+   */
+  readParityContext?(input: ReadParityContextInput): Promise<ParityContext>;
+
   merge(input: {
     contributionId: string;
     principal: Principal;
@@ -216,6 +223,25 @@ export interface ContributionTouchedIds {
     readonly citedId: string;
     readonly citationType: string;
   }[];
+}
+
+export interface ParityEntrySnapshot {
+  readonly id: string;
+  readonly entryType: string;
+  readonly content: string;
+}
+
+export interface ReadParityContextInput {
+  readonly ref: string;
+  readonly entryIds: readonly string[];
+  readonly targetIds: readonly string[];
+  readonly includeContentsForIds?: readonly string[] | undefined;
+}
+
+export interface ParityContext {
+  readonly knownEntryIds: ReadonlySet<string>;
+  readonly citations: readonly ParityCitationEdge[];
+  readonly entriesById?: ReadonlyMap<string, ParityEntrySnapshot> | undefined;
 }
 
 export class ContributionConflictError extends Error {
