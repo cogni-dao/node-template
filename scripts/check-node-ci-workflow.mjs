@@ -62,9 +62,30 @@ function expectStep(path, steps, name) {
   return step;
 }
 
+// A relative repo-spec selector is valid only in the checked-out workspace root.
+function expectWorkspaceRoot(path, value, label) {
+  if (value !== undefined && value !== ".") fail(path, `${label} must use the workspace root`);
+}
+
+function expectSourceRoot(steps, jobName) {
+  const source = expectStep(PR_BUILD_WORKFLOW_PATH, steps, "Checkout");
+  if (!source || Object.hasOwn(source, "if") || source["continue-on-error"]) {
+    fail(PR_BUILD_WORKFLOW_PATH, `${jobName} source checkout must be unconditional and fail closed`);
+  }
+  if (!/^actions\/checkout@[0-9a-f]{40}$/i.test(String(source?.uses ?? ""))) {
+    fail(PR_BUILD_WORKFLOW_PATH, `${jobName} source checkout must be pinned`);
+  }
+  expectEqual(PR_BUILD_WORKFLOW_PATH, source?.with?.repository, "${{ needs.resolve.outputs.checkout_repo }}", `${jobName} source repository`);
+  expectEqual(PR_BUILD_WORKFLOW_PATH, source?.with?.ref, "${{ needs.resolve.outputs.checkout_ref }}", `${jobName} source ref`);
+  expectWorkspaceRoot(PR_BUILD_WORKFLOW_PATH, source?.with?.path, `${jobName} source checkout path`);
+  expectWorkspaceRoot(PR_BUILD_WORKFLOW_PATH, prBuildWorkflow?.defaults?.run?.["working-directory"], "workflow run default");
+  expectWorkspaceRoot(PR_BUILD_WORKFLOW_PATH, prBuildWorkflow?.jobs?.[jobName]?.defaults?.run?.["working-directory"], `${jobName} run default`);
+  return source;
+}
+
 // These jobs consume one contract; required CI owns the full app/test closure.
 function expectContractSetup(steps, jobName) {
-  const source = expectStep(PR_BUILD_WORKFLOW_PATH, steps, "Checkout");
+  const source = expectSourceRoot(steps, jobName);
   const reserve = expectStep(PR_BUILD_WORKFLOW_PATH, steps, "Reserve action checkout path");
   const workflow = expectStep(PR_BUILD_WORKFLOW_PATH, steps, "Checkout workflow action");
   const action = expectStep(PR_BUILD_WORKFLOW_PATH, steps, "Prepare repo-spec");
@@ -80,8 +101,7 @@ function expectContractSetup(steps, jobName) {
   }
   const checkout = "actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955";
   expectEqual(PR_BUILD_WORKFLOW_PATH, source?.uses, checkout, `${jobName} source checkout`);
-  expectEqual(PR_BUILD_WORKFLOW_PATH, source?.with?.repository, "${{ needs.resolve.outputs.checkout_repo }}", `${jobName} source repository`);
-  expectEqual(PR_BUILD_WORKFLOW_PATH, source?.with?.ref, "${{ needs.resolve.outputs.checkout_ref }}", `${jobName} source ref`);
+  for (const step of [reserve, reader]) expectWorkspaceRoot(PR_BUILD_WORKFLOW_PATH, step?.["working-directory"], `${jobName} ${step?.name} working-directory`);
   expectEqual(PR_BUILD_WORKFLOW_PATH, reserve?.run, "test ! -e .ci-actions && test ! -L .ci-actions", `${jobName} action path guard`);
   expectEqual(PR_BUILD_WORKFLOW_PATH, workflow?.uses, checkout, `${jobName} workflow checkout`);
   for (const [key, value] of Object.entries({repository: "${{ github.repository }}", ref: "${{ github.workflow_sha }}", path: ".ci-actions", "sparse-checkout": ".github/actions/node-repo-spec-setup", "persist-credentials": false})) {
@@ -120,7 +140,10 @@ function checkRepoSpecAction() {
   for (const step of [pnpm, node, install, build]) {
     if (!step || Object.hasOwn(step, "if") || step["continue-on-error"]) fail(REPO_SPEC_ACTION_PATH, "setup must be unconditional and fail closed");
   }
-  for (const step of [install, build]) expectEqual(REPO_SPEC_ACTION_PATH, step?.shell, "bash", "contract shell");
+  for (const step of [install, build]) {
+    expectEqual(REPO_SPEC_ACTION_PATH, step?.shell, "bash", "contract shell");
+    expectWorkspaceRoot(REPO_SPEC_ACTION_PATH, step?.["working-directory"], `${step?.name} working-directory`);
+  }
   const order = [pnpm, node, install, build].map((step) => steps.indexOf(step));
   if (order.some((i) => i < 0) || order.some((i, n) => n > 0 && i <= order[n - 1])) fail(REPO_SPEC_ACTION_PATH, "setup steps must be ordered");
   if (steps.length !== 4) fail(REPO_SPEC_ACTION_PATH, "setup must contain only the four contract steps");
@@ -693,14 +716,14 @@ if (!IS_TEMPLATE) {
       const matches = callers[index];
       if (matches.length !== 1) { fail(PR_BUILD_WORKFLOW_PATH, `${name} must call one remote repo-spec action`); continue; }
       const action = matches[0];
-      const source = expectStep(PR_BUILD_WORKFLOW_PATH, steps, "Checkout");
+      const source = expectSourceRoot(steps, name);
+      const reader = expectStep(PR_BUILD_WORKFLOW_PATH, steps, name === "detect" ? "Detect node image targets" : "Write build manifest");
+      expectWorkspaceRoot(PR_BUILD_WORKFLOW_PATH, reader?.["working-directory"], `${name} reader working-directory`);
       const ref = String(action.uses ?? "");
       refs.push(ref);
       if (!/^cogni-dao\/node-template\/\.github\/actions\/node-repo-spec-setup@[0-9a-f]{40}$/i.test(ref)) fail(PR_BUILD_WORKFLOW_PATH, `${name} repo-spec action must use a full SHA`);
-      if (Object.hasOwn(action, "if") || action["continue-on-error"] || steps.indexOf(source) < 0 || steps.indexOf(action) <= steps.indexOf(source)) fail(PR_BUILD_WORKFLOW_PATH, `${name} remote setup must follow source checkout and fail closed`);
+      if (Object.hasOwn(action, "if") || action["continue-on-error"] || steps.indexOf(source) < 0 || steps.indexOf(action) <= steps.indexOf(source) || steps.indexOf(reader) <= steps.indexOf(action)) fail(PR_BUILD_WORKFLOW_PATH, `${name} remote setup must follow source checkout and precede the reader, and fail closed`);
       if (!action.with?.["node-version"]) fail(PR_BUILD_WORKFLOW_PATH, `${name} must select Node version`);
-      expectEqual(PR_BUILD_WORKFLOW_PATH, source?.with?.repository, "${{ needs.resolve.outputs.checkout_repo }}", `${name} source repository`);
-      expectEqual(PR_BUILD_WORKFLOW_PATH, source?.with?.ref, "${{ needs.resolve.outputs.checkout_ref }}", `${name} source ref`);
     }
     if (refs.length === 2 && refs[0] !== refs[1]) fail(PR_BUILD_WORKFLOW_PATH, "repo-spec callers must pin the same SHA");
   }
