@@ -25,8 +25,8 @@
 import {
   type KnowledgeEntry,
   type KnowledgeLinks,
+  KnowledgeLinksSchema,
   KnowledgeRowSchema,
-  KnowledgeRowWithLinksSchema,
   UNAVAILABLE_KNOWLEDGE_LINKS,
 } from "@cogni-dao/knowledge-store/contracts";
 
@@ -277,15 +277,18 @@ export function createRemoteKnowledgeTransport(deps: {
         includeLinks ? new URLSearchParams({ include: "links" }) : undefined
       );
       if (body === null) return null;
-      if (!includeLinks) {
-        const parsed = KnowledgeRowSchema.safeParse(body);
-        return parsed.success ? capContent(parsed.data) : null;
-      }
-      const parsed = KnowledgeRowWithLinksSchema.safeParse(body);
-      if (!parsed.success) return null;
-      const capped = capContent(parsed.data);
-      // Pre-train 0.32.0 targets ignore ?include=links and omit `links`; mark unavailable rather than empty.
-      return capped.links !== undefined ? capped : { ...capped, links: UNAVAILABLE_KNOWLEDGE_LINKS };
+      const rowParsed = KnowledgeRowSchema.safeParse(body);
+      if (!rowParsed.success) return null;
+      const capped = capContent(rowParsed.data);
+      if (!includeLinks) return capped;
+      const rawLinks = (body as { readonly links?: unknown }).links;
+      const linksParsed =
+        rawLinks === undefined ? undefined : KnowledgeLinksSchema.safeParse(rawLinks);
+      // Pre-train 0.32.0 or incompatible/malformed `links` degrades without dropping a valid entry.
+      return {
+        ...capped,
+        links: linksParsed?.success ? linksParsed.data : UNAVAILABLE_KNOWLEDGE_LINKS,
+      };
     },
     async list(alias, { domain, limit }) {
       const body = await getJson(alias, "/api/v1/knowledge", new URLSearchParams({ domain, limit: String(limit) }));

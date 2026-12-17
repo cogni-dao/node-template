@@ -15,7 +15,6 @@
  * @public
  */
 
-import { z } from "zod";
 import {
   type KnowledgeLinks,
   KnowledgeLinksSchema,
@@ -23,9 +22,10 @@ import {
   UNAVAILABLE_KNOWLEDGE_LINKS,
 } from "@cogni-dao/knowledge-store/contracts";
 import { parseSpecRef } from "@cogni-dao/work-items";
+import { z } from "zod";
 
 import type { KnowledgeCapability, KnowledgeEntry } from "../capabilities/knowledge";
-import { ACCESS_REQUESTED_MESSAGE, REMOTE_ALIAS_PATTERN, RemoteKnowledgeError, type RemoteKnowledgeCapability } from "../remote-knowledge";
+import { ACCESS_REQUESTED_MESSAGE, REMOTE_ALIAS_PATTERN, type RemoteKnowledgeCapability, RemoteKnowledgeError } from "../remote-knowledge";
 import { readSourceProvenance, withoutSourceProvenance } from "../source-url";
 import type { BoundTool, ToolContract, ToolImplementation } from "../types";
 
@@ -173,10 +173,16 @@ export function createKnowledgeReadImplementation(
         const wantLinks = input.includeLinks === true;
         const linkController = wantLinks ? new AbortController() : undefined;
         const [entry, links] = await Promise.all([
-          deps.knowledgeCapability.get(resolvedId).then((row) => {
-            if (row === null) linkController?.abort();
-            return row;
-          }),
+          deps.knowledgeCapability.get(resolvedId).then(
+            (row) => {
+              if (row === null) linkController?.abort();
+              return row;
+            },
+            (err) => {
+              linkController?.abort();
+              throw err;
+            }
+          ),
           wantLinks ? readLocalLinks(deps.knowledgeCapability, resolvedId, linkController?.signal) : Promise.resolve(undefined),
         ]);
         return {

@@ -187,12 +187,29 @@ function stripMarkdownCodeLines(
     }
     const text = stripInlineCode(raw);
     const trimmed = text.trim();
-    const inTable =
-      trimmed.startsWith("|") || /^\s*\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{0,}:?\s*$/.test(trimmed);
+    const inTable = isMarkdownTableLine(trimmed);
     if (inTable) hasTable = true;
     cleaned.push({ text, inTable });
   }
   return { lines: cleaned, hasTable };
+}
+
+function isMarkdownTableLine(trimmed: string): boolean {
+  if (trimmed.startsWith("|")) return true;
+  if (!trimmed.includes("|") || !trimmed.includes("---")) return false;
+  const cells = trimmed.split("|");
+  if (cells.length < 2) return false;
+  let delimiterCells = 0;
+  for (let idx = 0; idx < cells.length; idx += 1) {
+    const c = (cells[idx] ?? "").trim();
+    if (!c) {
+      if (idx !== 0 && idx !== cells.length - 1) return false;
+      continue;
+    }
+    if (!/^:?-{3,}:?$/.test(c)) return false;
+    delimiterCells += 1;
+  }
+  return delimiterCells >= 1;
 }
 
 function parseLinkTarget(rawDestination: string): string {
@@ -211,7 +228,11 @@ function parseLinkTarget(rawDestination: string): string {
   if (hashIdx !== -1) target = target.slice(0, hashIdx);
   const queryIdx = target.indexOf("?");
   if (queryIdx !== -1) target = target.slice(0, queryIdx);
-  return target.replace(/\/+$/, "");
+  let end = target.length;
+  while (end > 0 && target[end - 1] === "/") {
+    end -= 1;
+  }
+  return end === target.length ? target : target.slice(0, end);
 }
 
 function classifyKnowledgeUrl(
@@ -256,51 +277,60 @@ function classifyKnowledgeUrl(
 
 function scanLineLinks(lineText: string): string[] {
   const destinations: string[] = [];
-  let i = 0;
-  while (i < lineText.length) {
-    const openBracket = lineText.indexOf("[", i);
-    if (openBracket === -1) break;
-    // Skip Markdown image syntax ![alt](src).
-    if (openBracket > 0 && lineText[openBracket - 1] === "!") {
-      i = openBracket + 1;
+  const closeParenFor = new Map<number, number>();
+  const parenStack: number[] = [];
+
+  // Single linear pass pairs every `(` with its matching `)` so unclosed parens never cause backtracking.
+  for (let p = 0; p < lineText.length; p += 1) {
+    const ch = lineText[p];
+    if (ch === "\\") {
+      p += 1;
       continue;
     }
-    // Find matching closing `]` ignoring escaped brackets.
-    let closeBracket = -1;
-    let j = openBracket + 1;
-    while (j < lineText.length) {
-      if (lineText[j] === "\\") {
-        j += 2;
-        continue;
-      }
-      if (lineText[j] === "]") {
-        closeBracket = j;
-        break;
-      }
-      j += 1;
-    }
-    if (closeBracket === -1 || lineText[closeBracket + 1] !== "(") {
-      i = openBracket + 1;
-      continue;
-    }
-    let depth = 1;
-    let k = closeBracket + 2;
-    while (k < lineText.length && depth > 0) {
-      if (lineText[k] === "\\") {
-        k += 2;
-        continue;
-      }
-      if (lineText[k] === "(") depth += 1;
-      else if (lineText[k] === ")") depth -= 1;
-      k += 1;
-    }
-    if (depth === 0) {
-      destinations.push(lineText.slice(closeBracket + 2, k - 1));
-      i = k;
-    } else {
-      i = closeBracket + 2;
+    if (ch === "(") {
+      parenStack.push(p);
+    } else if (ch === ")" && parenStack.length > 0) {
+      const openIdx = parenStack.pop();
+      if (openIdx !== undefined) closeParenFor.set(openIdx, p);
     }
   }
+
+  const openBrackets: { readonly isImage: boolean }[] = [];
+  let i = 0;
+
+  while (i < lineText.length) {
+    const ch = lineText[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "[") {
+      const isImage = i > 0 && lineText[i - 1] === "!" && (i < 2 || lineText[i - 2] !== "\\");
+      openBrackets.push({ isImage });
+      i += 1;
+      continue;
+    }
+    if (ch === "]" && openBrackets.length > 0) {
+      const open = openBrackets.pop();
+      if (!open) {
+        i += 1;
+        continue;
+      }
+      const closeParen =
+        lineText[i + 1] === "(" ? closeParenFor.get(i + 1) : undefined;
+      if (closeParen !== undefined) {
+        if (!open.isImage) {
+          destinations.push(lineText.slice(i + 2, closeParen));
+        }
+        i = closeParen + 1;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    i += 1;
+  }
+
   return destinations;
 }
 
@@ -388,6 +418,19 @@ export function checkTocCitationParity(
   const sortedEntries = [...input.entries].sort((a, b) =>
     a.id.localeCompare(b.id),
   );
+  const outgoingByCitingId = new Map<string, ParityCitationEdge[]>();
+  if (input.reportUnlinkedCitations) {
+    const sortedEdges = [...input.citations].sort((a, b) =>
+      a.citedId.localeCompare(b.citedId),
+    );
+    for (const edge of sortedEdges) {
+      if (UNLINKED_CITATION_EXCLUDED_TYPES.has(edge.citationType)) continue;
+      if (WORK_ITEM_ID_RE.test(edge.citedId)) continue;
+      const bucket = outgoingByCitingId.get(edge.citingId);
+      if (bucket) bucket.push(edge);
+      else outgoingByCitingId.set(edge.citingId, [edge]);
+    }
+  }
 
   let checkedEntries = 0;
   let sameHubLinks = 0;
@@ -477,13 +520,7 @@ export function checkTocCitationParity(
 
     if (input.reportUnlinkedCitations && extracted.hasTable) {
       const seenOutgoing = new Set<string>();
-      const sortedEdges = [...input.citations].sort((a, b) =>
-        a.citedId.localeCompare(b.citedId),
-      );
-      for (const edge of sortedEdges) {
-        if (edge.citingId !== entry.id) continue;
-        if (UNLINKED_CITATION_EXCLUDED_TYPES.has(edge.citationType)) continue;
-        if (WORK_ITEM_ID_RE.test(edge.citedId)) continue;
+      for (const edge of outgoingByCitingId.get(entry.id) ?? []) {
         if (linkedTargets.has(edge.citedId) || seenOutgoing.has(edge.citedId)) {
           continue;
         }
@@ -573,7 +610,11 @@ export function applyContributionEditsOverlay(
           id,
           entryType: edit.entry.entryType ?? base?.entryType ?? "finding",
           content: edit.entry.content,
-          beforeContent: existing ? existing.beforeContent : (base?.content ?? null),
+          beforeContent: existing
+            ? existing.beforeContent
+            : base && base.entryType !== "html"
+              ? base.content
+              : null,
           isAdded: existing ? existing.isAdded : !base,
         });
         break;

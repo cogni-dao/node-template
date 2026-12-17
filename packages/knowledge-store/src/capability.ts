@@ -22,14 +22,13 @@ import type {
   KnowledgeWriteParams,
 } from "./contracts.js";
 import { readKnowledgeLinksBounded } from "./domain/citation-links-read.js";
-
+import { isGoalRowId } from "./domain/dao-goals.js";
 import {
   type KnowledgeGate,
   KnowledgeGateError,
   runGateChain,
   V0_DETERMINISTIC_GATES,
 } from "./domain/gates/index.js";
-import { isGoalRowId } from "./domain/dao-goals.js";
 import { RAW_WRITE_REJECTS_TYPES } from "./domain/schemas.js";
 import {
   EdoEntryTypeRequiresAtomicToolError,

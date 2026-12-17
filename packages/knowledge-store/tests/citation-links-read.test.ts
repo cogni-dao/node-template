@@ -19,10 +19,10 @@ import {
   UNAVAILABLE_KNOWLEDGE_LINKS,
 } from "../src/contracts.js";
 import {
-  KNOWLEDGE_READ_EVENTS,
-  type KnowledgeLinksDegradedEvent,
   formatCitationLinksPage,
   handleKnowledgeGet,
+  KNOWLEDGE_READ_EVENTS,
+  type KnowledgeLinksDegradedEvent,
   readKnowledgeLinksBounded,
 } from "../src/domain/citation-links-read.js";
 import type { CitationLink } from "../src/port/knowledge-store.port.js";
@@ -183,6 +183,8 @@ describe("readKnowledgeLinksBounded & handleKnowledgeGet", () => {
   it("degrades to UNAVAILABLE_KNOWLEDGE_LINKS on link timeout/error and logs once", async () => {
     const events: KnowledgeLinksDegradedEvent[] = [];
 
+    // Mock readPage synchronously rejects with generic AbortError when aborted so this
+    // proves TimeoutError still wins Promise.race on deadline expiration.
     const timedOut = await handleKnowledgeGet("atom-slow", {
       searchParams: new URLSearchParams("include=links"),
       deadlineMs: 15,
@@ -190,8 +192,8 @@ describe("readKnowledgeLinksBounded & handleKnowledgeGet", () => {
       readLinksPage: (_id, signal) =>
         new Promise((_resolve, reject) => {
           signal.addEventListener("abort", () => {
-            const err = new Error("timed out");
-            err.name = "TimeoutError";
+            const err = new Error("aborted");
+            err.name = "AbortError";
             reject(err);
           });
         }),
@@ -207,16 +209,55 @@ describe("readKnowledgeLinksBounded & handleKnowledgeGet", () => {
       { part: "links", entryId: "atom-slow", reason: "TimeoutError" },
     ]);
 
+    // External TimeoutError signal must preserve TimeoutError instead of rewriting to AbortError.
+    const extController = new AbortController();
+    const extTimeout = new Error("upstream timeout");
+    extTimeout.name = "TimeoutError";
+    setTimeout(() => extController.abort(extTimeout), 10);
+    const extDegraded = await readKnowledgeLinksBounded(
+      "atom-ext-timeout",
+      (_id, signal) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(new Error("aborted")));
+        }),
+      { signal: extController.signal, log: (e) => events.push(e) },
+    );
+    expect(extDegraded).toEqual(UNAVAILABLE_KNOWLEDGE_LINKS);
+    expect(events[1]).toEqual({
+      part: "links",
+      entryId: "atom-ext-timeout",
+      reason: "TimeoutError",
+    });
+
+    // Pre-aborted signal returns unavailable without invoking readPage.
+    const preAborted = new AbortController();
+    const preErr = new Error("pre-timeout");
+    preErr.name = "TimeoutError";
+    preAborted.abort(preErr);
+    const neverCalled = vi.fn();
+    const preRes = await readKnowledgeLinksBounded("atom-pre", neverCalled, {
+      signal: preAborted.signal,
+      deadlineMs: Number.NaN,
+      log: (e) => events.push(e),
+    });
+    expect(preRes).toEqual(UNAVAILABLE_KNOWLEDGE_LINKS);
+    expect(neverCalled).not.toHaveBeenCalled();
+    expect(events[2]).toEqual({
+      part: "links",
+      entryId: "atom-pre",
+      reason: "TimeoutError",
+    });
+
     const directDegraded = await readKnowledgeLinksBounded(
       "atom-err",
       async () => {
         throw new TypeError("db down");
       },
-      { log: (e) => events.push(e) },
+      { deadlineMs: Number.POSITIVE_INFINITY, log: (e) => events.push(e) },
     );
     expect(directDegraded).toEqual(UNAVAILABLE_KNOWLEDGE_LINKS);
-    expect(events).toHaveLength(2);
-    expect(events[1]).toEqual({
+    expect(events).toHaveLength(4);
+    expect(events[3]).toEqual({
       part: "links",
       entryId: "atom-err",
       reason: "TypeError",
@@ -273,6 +314,34 @@ describe("readKnowledgeLinksBounded & handleKnowledgeGet", () => {
     });
     expect(aborted).toBe(true);
     // Allow microtask queue flush from cancelled promise
+    await Promise.resolve();
+    expect(events).toEqual([]);
+  });
+
+  it("cancels concurrent link read immediately when readEntry rejects without emitting degraded logs", async () => {
+    const events: KnowledgeLinksDegradedEvent[] = [];
+    let aborted = false;
+
+    await expect(
+      handleKnowledgeGet("boom-atom", {
+        searchParams: new URLSearchParams("include=links"),
+        deadlineMs: 5_000,
+        readEntry: async () => {
+          throw new Error("storage offline");
+        },
+        readLinksPage: (_id, signal) =>
+          new Promise((_resolve, reject) => {
+            signal.addEventListener("abort", () => {
+              aborted = true;
+              reject(new Error("aborted"));
+            });
+          }),
+        formatEntry: (entry, links) => ({ ...entry, links }),
+        onLinksDegraded: (e) => events.push(e),
+      }),
+    ).rejects.toThrow("storage offline");
+
+    expect(aborted).toBe(true);
     await Promise.resolve();
     expect(events).toEqual([]);
   });

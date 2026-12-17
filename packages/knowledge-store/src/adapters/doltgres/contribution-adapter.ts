@@ -45,15 +45,15 @@
 
 import { randomBytes } from "node:crypto";
 import {
-  captureDoltPersistedCleanEdit,
   captureDoltFreshCleanEdit,
-  type DoltFreshCleanEditReceipt,
+  captureDoltPersistedCleanEdit,
   type DoltBranchMutationResult,
-  runDoltBranchMutation,
-  DoltPersistedCleanEditConflictError,
   DoltBranchMutationUncertainError,
-  reconcileAbandonedDoltOperation,
+  type DoltFreshCleanEditReceipt,
+  DoltPersistedCleanEditConflictError,
   type DoltPersistedCleanEditReceipt,
+  reconcileAbandonedDoltOperation,
+  runDoltBranchMutation,
 } from "@cogni-dao/doltgres-admission";
 import type { Sql } from "postgres";
 import {
@@ -62,8 +62,8 @@ import {
   recomputeConfidence as recomputeConfidenceByPolicy,
 } from "../../domain/confidence-policy.js";
 import type {
-  ContributionCommitRecord,
   ContributionCitationDiffEntry,
+  ContributionCommitRecord,
   ContributionDiffEntry,
   ContributionRecord,
   ContributionState,
@@ -84,6 +84,15 @@ import {
   requiresEvaluateAt,
 } from "../../domain/schemas.js";
 import {
+  type ParityCitationEdge,
+  TOC_PARITY_QUERY_CHUNK_SIZE,
+} from "../../domain/toc-citation-parity.js";
+import type {
+  ParityContext,
+  ParityEntrySnapshot,
+  ReadParityContextInput,
+} from "../../port/contribution.port.js";
+import {
   ContributionConflictError,
   ContributionNotFoundError,
   ContributionStateError,
@@ -96,9 +105,9 @@ import {
 } from "../../port/contribution.port.js";
 import {
   CitationTargetNotFoundError,
-  KnowledgeWriteOutcomeUnknownError,
   CitationTypeMismatchError,
   HypothesisMissingEvaluateAtError,
+  KnowledgeWriteOutcomeUnknownError,
 } from "../../port/knowledge-store.port.js";
 import type { DoltWriteConnection as ReservedSql } from "./session-admission.js";
 import {
@@ -113,15 +122,6 @@ import {
   type SqlColumnValue,
   updateSetSql,
 } from "./util.js";
-import {
-  TOC_PARITY_QUERY_CHUNK_SIZE,
-  type ParityCitationEdge,
-} from "../../domain/toc-citation-parity.js";
-import type {
-  ParityContext,
-  ParityEntrySnapshot,
-  ReadParityContextInput,
-} from "../../port/contribution.port.js";
 
 function principalSlug(p: Principal): string {
   return (p.name ?? p.id)

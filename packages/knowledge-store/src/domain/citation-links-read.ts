@@ -126,6 +126,24 @@ function errorReason(error: unknown): string {
     : "error";
 }
 
+function toAbortError(reason: unknown): Error {
+  if (reason instanceof Error) return reason;
+  if (
+    typeof reason === "object" &&
+    reason !== null &&
+    typeof (reason as { name?: unknown }).name === "string"
+  ) {
+    const err = new Error(
+      String((reason as { message?: unknown }).message ?? "aborted"),
+    );
+    err.name = (reason as { name: string }).name;
+    return err;
+  }
+  const err = new Error("aborted");
+  err.name = "AbortError";
+  return err;
+}
+
 export interface ReadKnowledgeLinksOptions {
   readonly signal?: AbortSignal | undefined;
   readonly deadlineMs?: number | undefined;
@@ -142,10 +160,11 @@ export async function readKnowledgeLinksBounded(
   readPage: (id: string, signal: AbortSignal) => Promise<CitationLinkPage>,
   options: ReadKnowledgeLinksOptions = {},
 ): Promise<KnowledgeLinks> {
-  const budgetMs = Math.max(
-    1,
-    options.deadlineMs ?? KNOWLEDGE_LINKS_DEADLINE_MS,
-  );
+  const rawDeadline = options.deadlineMs;
+  const budgetMs =
+    typeof rawDeadline === "number" && Number.isFinite(rawDeadline)
+      ? Math.max(1, rawDeadline)
+      : KNOWLEDGE_LINKS_DEADLINE_MS;
   const controller = new AbortController();
   const onExternalAbort = () => controller.abort(options.signal?.reason);
   if (options.signal) {
@@ -166,29 +185,6 @@ export async function readKnowledgeLinksBounded(
     }
   }
 
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<never>((_resolve, reject) => {
-    if (controller.signal.aborted) {
-      const err = new Error("aborted");
-      err.name = "AbortError";
-      reject(err);
-      return;
-    }
-    const onAbort = () => {
-      const err = new Error("aborted");
-      err.name = "AbortError";
-      reject(err);
-    };
-    controller.signal.addEventListener("abort", onAbort, { once: true });
-    timer = setTimeout(() => {
-      controller.signal.removeEventListener("abort", onAbort);
-      const err = new Error("timeout");
-      err.name = "TimeoutError";
-      controller.abort(err);
-      reject(err);
-    }, budgetMs);
-  });
-
   const safeEmit = (event: KnowledgeLinksDegradedEvent) => {
     if (options.suppressLogSignal?.aborted) return;
     try {
@@ -197,6 +193,33 @@ export async function readKnowledgeLinksBounded(
       // A logger never breaks a read.
     }
   };
+
+  if (controller.signal.aborted) {
+    options.signal?.removeEventListener("abort", onExternalAbort);
+    options.suppressLogSignal?.removeEventListener("abort", onSuppressAbort);
+    safeEmit({
+      part: "links",
+      entryId: id,
+      reason: errorReason(toAbortError(controller.signal.reason)),
+    });
+    return UNAVAILABLE_KNOWLEDGE_LINKS;
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    const onAbort = () => {
+      reject(toAbortError(controller.signal.reason));
+    };
+    controller.signal.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(() => {
+      controller.signal.removeEventListener("abort", onAbort);
+      const err = new Error("timeout");
+      err.name = "TimeoutError";
+      // Reject before aborting so TimeoutError wins Promise.race even if readPage throws synchronously in an abort listener.
+      reject(err);
+      controller.abort(err);
+    }, budgetMs);
+  });
 
   try {
     const rawPromise = readPage(id, controller.signal);

@@ -136,6 +136,38 @@ describe("core__knowledge_read local includeLinks (task.0268)", () => {
     expect(missing.totalFound).toBe(0);
     expect(abortedOnMissing).toBe(true);
 
+    let abortedOnReject = false;
+    const toolReject = createKnowledgeReadImplementation({
+      knowledgeCapability: {
+        search: async () => [],
+        list: async () => [],
+        get: async () => {
+          throw new Error("db error");
+        },
+        getLinks: async (_id, signal) =>
+          await new Promise((_res, rej) => {
+            signal?.addEventListener("abort", () => {
+              abortedOnReject = true;
+              rej(new Error("aborted"));
+            });
+          }),
+        write: async () => baseRow,
+        update: async () => baseRow,
+        listDomains: async () => [],
+        registerDomain: async () => {
+          throw new Error("unused");
+        },
+        cite: async () => {
+          throw new Error("unused");
+        },
+        listActiveGoals: async () => [],
+      },
+    });
+    await expect(
+      toolReject.execute({ id: "entry-1", includeLinks: true }, undefined as never)
+    ).rejects.toThrow("db error");
+    expect(abortedOnReject).toBe(true);
+
     const toolNoGetLinks = createKnowledgeReadImplementation({
       knowledgeCapability: {
         search: async () => [],

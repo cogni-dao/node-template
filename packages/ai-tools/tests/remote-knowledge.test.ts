@@ -377,10 +377,15 @@ describe("core__knowledge_read includeLinks and remote ?include=links (task.0268
     expect(withLinks?.links).toEqual(sampleLinks);
   });
 
-  it("remote.get falls back to UNAVAILABLE_KNOWLEDGE_LINKS when an older target omits links", async () => {
-    const h = harness(() => jsonResponse(row()));
-    const withLinks = await h.remote.get("toks5", "k1", { includeLinks: true });
-    expect(withLinks?.links).toEqual(UNAVAILABLE_KNOWLEDGE_LINKS);
+  it("remote.get falls back to UNAVAILABLE_KNOWLEDGE_LINKS when an older target omits links or returns invalid links", async () => {
+    const hMissing = harness(() => jsonResponse(row()));
+    const omitted = await hMissing.remote.get("toks5", "k1", { includeLinks: true });
+    expect(omitted?.links).toEqual(UNAVAILABLE_KNOWLEDGE_LINKS);
+
+    const hMalformed = harness(() => jsonResponse(row({ links: null })));
+    const malformed = await hMalformed.remote.get("toks5", "k1", { includeLinks: true });
+    expect(malformed?.id).toBe("k1");
+    expect(malformed?.links).toEqual(UNAVAILABLE_KNOWLEDGE_LINKS);
   });
 
   it("normalizes parseSpecRef before remote.get and rejects includeLinks in list mode (NO_N_PLUS_ONE)", async () => {

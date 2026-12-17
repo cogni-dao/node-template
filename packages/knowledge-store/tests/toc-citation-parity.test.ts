@@ -26,11 +26,11 @@ import type {
 } from "../src/domain/contribution-schemas.js";
 import { KnowledgeGateError } from "../src/domain/gates/index.js";
 import {
-  TOC_PARITY_QUERY_CHUNK_SIZE,
   applyContributionEditsOverlay,
   checkContributionBatchTocParity,
   checkTocCitationParity,
   extractMarkdownKnowledgeLinks,
+  TOC_PARITY_QUERY_CHUNK_SIZE,
   toTocParityGateErrors,
 } from "../src/domain/toc-citation-parity.js";
 import {
@@ -118,6 +118,35 @@ describe("extractMarkdownKnowledgeLinks", () => {
         origin: "https://other.example.org",
       },
     ]);
+  });
+
+  it("handles nested/unbalanced brackets, adversarial whitespace/slashes, and bracket floods linearly", () => {
+    const start = performance.now();
+    const nested = extractMarkdownKnowledgeLinks(
+      "[unclosed [Real](/knowledge/real-one) and [outer [inner]](/knowledge/outer-ok) and ![nested [inner]](/knowledge/skip-img)",
+    );
+    expect(nested.sameHub).toEqual([
+      { targetId: "outer-ok", kind: "same_hub", inTable: false },
+      { targetId: "real-one", kind: "same_hub", inTable: false },
+    ]);
+
+    const t1 = extractMarkdownKnowledgeLinks(`--- |${" ".repeat(40_000)}x`);
+    expect(t1.hasTable).toBe(false);
+    const t2 = extractMarkdownKnowledgeLinks(`[U](a${"/".repeat(40_000)}b)`);
+    expect(t2.sameHub).toEqual([]);
+    const t3 = extractMarkdownKnowledgeLinks(`${"[".repeat(40_000)}] ](/knowledge/ok)`);
+    expect(t3.sameHub).toEqual([
+      { targetId: "ok", kind: "same_hub", inTable: false },
+    ]);
+    const nestedParen = extractMarkdownKnowledgeLinks("[a](( [b](/knowledge/nested-ok)");
+    expect(nestedParen.sameHub).toEqual([
+      { targetId: "nested-ok", kind: "same_hub", inTable: false },
+    ]);
+    const t4 = extractMarkdownKnowledgeLinks(`${"[".repeat(40_000)}](https://not-knowledge.example/x)`);
+    expect(t4.sameHub).toEqual([]);
+    const t5 = extractMarkdownKnowledgeLinks(`${"[a](".repeat(20_000)})`);
+    expect(t5.sameHub).toEqual([]);
+    expect(performance.now() - start).toBeLessThan(200);
   });
 });
 
@@ -337,6 +366,29 @@ describe("applyContributionEditsOverlay & toTocParityGateErrors", () => {
     const gateErrs = toTocParityGateErrors(overlayReport);
     expect(gateErrs).toHaveLength(2);
     expect(gateErrs.every((e) => e.gate === "toc_parity")).toBe(true);
+
+    // `op: "update"` converting `html` -> `finding` must also expose `introducedByDiff: true`.
+    const updateHtmlReport = checkContributionBatchTocParity({
+      edits: [
+        {
+          op: "update",
+          targetRowId: "visual-entry",
+          entry: {
+            id: "visual-entry",
+            domain: "meta",
+            title: "Converted finding",
+            entryType: "finding",
+            content: "[Exposed via update](/knowledge/target-atom)",
+          },
+        },
+      ],
+      baseKnownEntryIds: new Set(["visual-entry", "target-atom"]),
+      baseCitations: [],
+      baseEntriesById,
+    });
+    expect(updateHtmlReport.ok).toBe(false);
+    expect(updateHtmlReport.issues[0]?.introducedByDiff).toBe(true);
+    expect(toTocParityGateErrors(updateHtmlReport)).toHaveLength(1);
 
     const directOverlay = applyContributionEditsOverlay({
       edits: [{ op: "delete", targetRowId: "target-atom" }],

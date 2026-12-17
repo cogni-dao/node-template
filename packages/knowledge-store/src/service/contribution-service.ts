@@ -11,12 +11,6 @@
  * @public
  */
 
-import {
-  checkNodeAdmin,
-  type NodeAdminActor,
-  type NodeAdminAuthority,
-  NodeAdminRequiredError,
-} from "../domain/node-admin.js";
 import type { TocCitationParityReport } from "../contracts.js";
 import type {
   ContributionCitationDiffEntry,
@@ -33,17 +27,23 @@ import {
   KnowledgeGateError,
   runGateChain,
 } from "../domain/gates/index.js";
+import {
+  checkNodeAdmin,
+  type NodeAdminActor,
+  type NodeAdminAuthority,
+  NodeAdminRequiredError,
+} from "../domain/node-admin.js";
 import { isWorkItemEndpointId } from "../domain/schemas.js";
 import {
-  type ParityCheckEntryInput,
   checkContributionBatchTocParity,
   checkTocCitationParity,
   extractMarkdownKnowledgeLinks,
+  type ParityCheckEntryInput,
   toTocParityGateErrors,
 } from "../domain/toc-citation-parity.js";
 import {
-  ContributionForbiddenError,
   ContributionConflictError,
+  ContributionForbiddenError,
   ContributionNotFoundError,
   ContributionQuotaError,
   ContributionStateError,
