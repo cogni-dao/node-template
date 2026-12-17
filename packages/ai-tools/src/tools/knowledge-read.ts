@@ -16,7 +16,12 @@
  */
 
 import { z } from "zod";
-import { KnowledgeRowSchema } from "@cogni-dao/knowledge-store/contracts";
+import {
+  type KnowledgeLinks,
+  KnowledgeLinksSchema,
+  KnowledgeRowSchema,
+  UNAVAILABLE_KNOWLEDGE_LINKS,
+} from "@cogni-dao/knowledge-store/contracts";
 import { parseSpecRef } from "@cogni-dao/work-items";
 
 import type { KnowledgeCapability, KnowledgeEntry } from "../capabilities/knowledge";
@@ -48,8 +53,29 @@ const knowledgeReadFields = {
       .max(50)
       .optional()
       .describe("Max results for list mode (1-50, default 20)"),
+    includeLinks: z
+      .boolean()
+      .optional()
+      .describe(
+        "Set includeLinks with 'id' to also get `links`: the first page of outgoing/incoming citation links with nextCursor (`links.unavailable` means they could not be read, not that there are none)"
+      ),
 };
-const idOrDomain = { message: "Either 'id' or 'domain' is required" };
+
+function validateKnowledgeReadInput(
+  d: { readonly id?: string; readonly domain?: string; readonly includeLinks?: boolean },
+  ctx: z.RefinementCtx
+): void {
+  if (!d.id && !d.domain) {
+    ctx.addIssue({ code: "custom", message: "Either 'id' or 'domain' is required" });
+  }
+  if (d.includeLinks && !d.id) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["includeLinks"],
+      message: "includeLinks requires 'id' (single-entry read); list mode does not fan out citation reads (NO_N_PLUS_ONE)",
+    });
+  }
+}
 
 /**
  * The input without `node`: what the model sees on a node that has no link targets. STRICT: a call that carries `node` (or any unknown key) is a validation error, never a silent read
@@ -57,7 +83,7 @@ const idOrDomain = { message: "Either 'id' or 'domain' is required" };
  */
 export const KnowledgeReadLocalInputSchema = z
   .strictObject(knowledgeReadFields)
-  .refine((d) => d.id || d.domain, idOrDomain);
+  .superRefine(validateKnowledgeReadInput);
 
 export const KnowledgeReadInputSchema = z
   .object({
@@ -70,12 +96,13 @@ export const KnowledgeReadInputSchema = z
         "Alias of another node whose knowledge to read instead of this node's own. Only aliases the server lists work."
       ),
   })
-  .refine((d) => d.id || d.domain, idOrDomain);
+  .superRefine(validateKnowledgeReadInput);
 export type KnowledgeReadInput = z.infer<typeof KnowledgeReadInputSchema>;
 
 export const KnowledgeReadEntrySchema = KnowledgeRowSchema.extend({
   sourceUrl: z.string().url().optional(),
   sourceUrlUnavailable: z.literal(true).optional(),
+  links: KnowledgeLinksSchema.optional(),
 });
 
 export const KnowledgeReadOutputSchema = z.object({
@@ -96,7 +123,7 @@ export const KNOWLEDGE_READ_NAME = "core__knowledge_read" as const;
 
 const KNOWLEDGE_READ_DESCRIPTION =
   "Read knowledge entries from the node's knowledge store. " +
-  "Use with 'id' to get a specific entry, or 'domain' to list entries (optionally filtered by tags). " +
+  "Use with 'id' to get a specific entry (set includeLinks to also get `links`: the first page of outgoing/incoming citation links with nextCursor; `links.unavailable` means they could not be read, not that there are none), or 'domain' to list entries (optionally filtered by tags). " +
   "Each entry includes a confidence score (0-100): 30=draft, 80=verified, 95+=hardened. ";
 
 export const knowledgeReadContract: ToolContract<
@@ -123,20 +150,41 @@ export interface KnowledgeReadDeps {
   readonly remoteKnowledge?: RemoteKnowledgeCapability | undefined;
 }
 
+async function readLocalLinks(cap: KnowledgeCapability, id: string, signal?: AbortSignal): Promise<KnowledgeLinks> {
+  if (!cap.getLinks) return UNAVAILABLE_KNOWLEDGE_LINKS;
+  try {
+    return await cap.getLinks(id, signal);
+  } catch {
+    return UNAVAILABLE_KNOWLEDGE_LINKS;
+  }
+}
+
 export function createKnowledgeReadImplementation(
   deps: KnowledgeReadDeps
 ): ToolImplementation<KnowledgeReadInput, KnowledgeReadOutput> {
   return {
     execute: async (input) => {
-      if (input.node !== undefined) return executeRemote(deps, input.node, input);
-      if (input.id) {
-        // A work item's typed design ref (story.0069) reads as the atom it names.
-        const entry = await deps.knowledgeCapability.get(parseSpecRef(input.id) ?? input.id);
+      // A work item's typed design ref (story.0069) reads as the atom it names for both local and remote reads.
+      const resolvedId = input.id ? (parseSpecRef(input.id) ?? input.id) : undefined;
+      if (input.node !== undefined) {
+        return executeRemote(deps, input.node, resolvedId ? { ...input, id: resolvedId } : input);
+      }
+      if (resolvedId) {
+        const wantLinks = input.includeLinks === true;
+        const linkController = wantLinks ? new AbortController() : undefined;
+        const [entry, links] = await Promise.all([
+          deps.knowledgeCapability.get(resolvedId).then((row) => {
+            if (row === null) linkController?.abort();
+            return row;
+          }),
+          wantLinks ? readLocalLinks(deps.knowledgeCapability, resolvedId, linkController?.signal) : Promise.resolve(undefined),
+        ]);
         return {
           mode: "get" as const,
           entries: entry ? [{
             ...withoutSourceProvenance(entry),
             ...readSourceProvenance(deps.nodePublicOrigin, "knowledge", entry.id),
+            ...(links !== undefined ? { links } : {}),
           }] : [],
           totalFound: entry ? 1 : 0,
         };
@@ -185,12 +233,13 @@ async function readRemote(
   alias: string,
   input: KnowledgeReadInput
 ): Promise<KnowledgeReadOutput> {
-  const withProvenance = (e: KnowledgeEntry) => ({
+  const withProvenance = (e: KnowledgeEntry & { links?: KnowledgeLinks }) => ({
     ...withoutSourceProvenance(e),
     ...readSourceProvenance(origin, "knowledge", e.id),
   });
   if (input.id) {
-    const entry = await remote.get(alias, input.id);
+    const wantLinks = input.includeLinks === true;
+    const entry = await remote.get(alias, input.id, wantLinks ? { includeLinks: true } : undefined);
     return { mode: "get" as const, entries: entry ? [withProvenance(entry)] : [], totalFound: entry ? 1 : 0 };
   }
   const limit = input.limit ?? 20;

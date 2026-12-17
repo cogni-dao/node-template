@@ -16,10 +16,12 @@
 import type {
   KnowledgeCapability,
   KnowledgeEntry,
+  KnowledgeLinks,
   KnowledgeListParams,
   KnowledgeSearchParams,
   KnowledgeWriteParams,
 } from "./contracts.js";
+import { readKnowledgeLinksBounded } from "./domain/citation-links-read.js";
 
 import {
   type KnowledgeGate,
@@ -107,6 +109,12 @@ export function createKnowledgeCapability(
     async get(id: string): Promise<KnowledgeEntry | null> {
       const result = await port.getKnowledge(id);
       return result ? toEntry(result) : null;
+    },
+
+    async getLinks(id: string, signal?: AbortSignal): Promise<KnowledgeLinks> {
+      return readKnowledgeLinksBounded(id, (entryId) => port.listCitationLinks(entryId), {
+        signal,
+      });
     },
 
     async write(params: KnowledgeWriteParams): Promise<KnowledgeEntry> {

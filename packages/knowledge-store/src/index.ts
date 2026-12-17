@@ -264,6 +264,9 @@ export {
   type CreateEdoOutcomeInput,
   EmptyKnowledgePatchError,
   type KnowledgeContributionPort,
+  type ParityContext,
+  type ParityEntrySnapshot,
+  type ReadParityContextInput,
 } from "./port/contribution.port.js";
 // EDO resolver port (hypothesis loop)
 export type {
@@ -337,6 +340,40 @@ export {
 export { toKnowledgeRow } from "./domain/schemas.js";
 
 export * from "./contracts.js";
+export {
+  type FormatCitationLinksOptions,
+  formatCitationLinksPage,
+  handleKnowledgeGet,
+  KNOWLEDGE_GET_INCLUDES,
+  KNOWLEDGE_LINKS_DEADLINE_MS,
+  KNOWLEDGE_READ_EVENTS,
+  type HandleKnowledgeGetDeps,
+  type KnowledgeGetEvent,
+  type KnowledgeGetInclude,
+  KnowledgeGetInputSchema,
+  type KnowledgeGetInput,
+  type KnowledgeGetResult,
+  type KnowledgeLinksDegradedEvent,
+  readKnowledgeLinksBounded,
+  type ReadKnowledgeLinksOptions,
+} from "./domain/citation-links-read.js";
+export {
+  applyContributionEditsOverlay,
+  checkContributionBatchTocParity,
+  type CheckTocCitationParityInput,
+  checkTocCitationParity,
+  extractMarkdownKnowledgeLinks,
+  type ExtractMarkdownLinksResult,
+  type MarkdownKnowledgeLink,
+  type ParityCheckEntryInput,
+  type ParityCitationEdge,
+  RESERVED_KNOWLEDGE_SUBROUTES,
+  SATISFYING_PARITY_CITATION_TYPES,
+  TOC_PARITY_QUERY_CHUNK_SIZE,
+  toTocParityGateErrors,
+  type UncommittedParityOverlayInput,
+  type UncommittedParityOverlayResult,
+} from "./domain/toc-citation-parity.js";
 export {
   attributedCommitMessage,
   CommitTextInvalidError,
