@@ -1,6 +1,6 @@
 ---
 name: local-dev
-description: Bootstrap, start, and verify native local development (`pnpm dev:init`, `pnpm dev:preflight`, `pnpm dev:stack`, `pnpm dev:verify`). Use when setting up, launching, or validating a node locally across worktrees.
+description: Bootstrap, start, verify, and stop local development (`pnpm dev:init`, `pnpm dev:preflight`, `pnpm dev:stack`, `pnpm dev:verify`, `pnpm dev:status`, `pnpm dev:down`; Docker Compose backing infra by default, `--backend native` fallback). Use when setting up, launching, or validating a node locally across worktrees.
 ---
 
 # local-dev
