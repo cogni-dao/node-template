@@ -10,7 +10,11 @@
  */
 import { z } from "zod";
 
-const digest = z.string().regex(/^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$/);
+// Operator regex, verbatim: cogni-dao/cogni packages/repo-spec/src/schema.ts workloadImageSchema (3b1a89be), which allows an uppercase tag.
+const digest = z
+  .string()
+  .max(512)
+  .regex(/^[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$/);
 export const qualificationReadiness = z
   .object({
     port: z.number().int().min(1).max(65535),

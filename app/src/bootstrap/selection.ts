@@ -99,24 +99,24 @@ function logSelectionEvent(
     case "refused":
       log.debug(
         {
-          event: "selection_refused",
+          event: EVENT_NAMES.SELECTION_REFUSED,
           ...base,
           seq: event.seq,
           heldSeq: event.heldSeq,
         },
-        "selection_refused",
+        EVENT_NAMES.SELECTION_REFUSED,
       );
       return;
     case "flag_mismatch":
       log.warn(
         {
-          event: "selection_flag_mismatch",
+          event: EVENT_NAMES.SELECTION_FLAG_MISMATCH,
           ...base,
           seq: event.seq,
           operatorSelected: event.operatorSelected,
           derivedSelected: event.derivedSelected,
         },
-        "selection_flag_mismatch",
+        EVENT_NAMES.SELECTION_FLAG_MISMATCH,
       );
       return;
   }

@@ -37,6 +37,8 @@ export const EVENT_NAMES = {
   SELECTION_APPLIED: "selection_applied",
   SELECTION_READ_FAILED: "selection_read_failed",
   SELECTION_READ_RECOVERED: "selection_read_recovered",
+  SELECTION_REFUSED: "selection_refused",
+  SELECTION_FLAG_MISMATCH: "selection_flag_mismatch",
   DEPLOY_QUALIFICATION_OBSERVED: "deploy.qualification.observed",
   DEPLOY_QUALIFICATION_FAILED: "deploy.qualification.failed",
   META_AGENT_JSON_COMPLETE: "meta.agent_json.complete",

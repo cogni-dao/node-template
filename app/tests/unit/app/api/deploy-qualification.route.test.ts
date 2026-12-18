@@ -60,6 +60,21 @@ describe("accepts", () => {
   });
 });
 
+describe("digest shape follows the operator", () => {
+  it("accepts an uppercase tag before @sha256", async () => {
+    const digest = `ghcr.io/cogni-dao/node-template:Sha-ABC_1.2@sha256:${"b".repeat(64)}`;
+    const { token } = await mint({ claims: { bundleDigest: digest, services: { app: digest } } });
+    const res = await req(token, json("qualify"));
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { services: Record<string, string> }).services.app).toBe(digest);
+  });
+  it("refuses a digest over 512 characters", async () => {
+    const digest = `ghcr.io/${"a".repeat(500)}@sha256:${"b".repeat(64)}`;
+    const { token } = await mint({ claims: { bundleDigest: digest, services: { app: digest } } });
+    await expectCode(await req(token, json("qualify")), 401, "qualification_auth_invalid");
+  });
+});
+
 describe("refuses with a bounded snake_case code", () => {
   it("no authorization header", async () => {
     await expectCode(await req(null, json("qualify")), 401, "qualification_auth_invalid");
