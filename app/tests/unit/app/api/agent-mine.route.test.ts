@@ -34,6 +34,7 @@ vi.mock("@/bootstrap/http", () => ({
     },
 }));
 vi.mock("@/app/_lib/auth/session", () => ({ getSessionUser: vi.fn(async () => fake.user) }));
+vi.mock("@/shared/env/server-env", () => ({ serverEnv: () => ({ APP_BASE_URL: "http://node.test" }) }));
 vi.mock("@/bootstrap/container", () => ({ getContainer: () => ({ log: fake.log, agentAuthority: fake.authority }) }));
 
 import { hashLinkToken, newLinkToken } from "@cogni/agent-grants";
@@ -46,7 +47,8 @@ const call = (handler: typeof GET, init: { method?: string; headers?: Record<str
   handler(
     new NextRequest(init.url ?? URL_, {
       method: init.method ?? "GET",
-      headers: { "content-type": "application/json", ...init.headers },
+      // The profile page's own fetch carries the canonical Origin; a test that drops or changes it says so.
+      headers: { "content-type": "application/json", origin: "http://node.test", ...init.headers },
       ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
     }),
     undefined as never
@@ -152,6 +154,20 @@ describe("same door (bug.0112): a session and a bearer reach the same gate; no c
     fake.user = person("alice", "bearer");
     expect(await (await post({ principalUserId: "ai-1", scope: "account:read" })).json()).toEqual(bySession);
     expect((await post({ principalUserId: "ai-1", scope: "work_item:transition" })).status).toBe(400); // a node scope is refused for either credential
+  });
+
+  it("a session write needs the canonical Origin and is refused before anything is read or written; a bearer needs none (SESSION_POST_ORIGIN)", async () => {
+    for (const origin of ["https://evil.example", "null", ""]) {
+      const res = await post({ principalUserId: "ai-1", scope: "account:read" }, { origin });
+      expect(res.status).toBe(403);
+      expect(await res.json()).toEqual({ error: "invalid_origin" });
+    }
+    expect((await del({ rowId: "11111111-1111-4111-8111-111111111111" }, { origin: "https://evil.example" })).status).toBe(403);
+    expect((await preview({ token: "x".repeat(43) }, { origin: "https://evil.example" })).status).toBe(403);
+    expect(await store.hasLiveAccountGrant("ai-1", "account:read", "acct-alice")).toBe(false);
+    expect((await call(GET, { headers: { origin: "https://evil.example" } })).status).toBe(200); // a read is not a write
+    fake.user = person("agent-a", "bearer");
+    expect(await (await post({ principalUserId: "ai-1", scope: "account:read" }, { origin: "" })).json()).toEqual({ changed: true });
   });
 
   it("every answer is no-store", async () => {

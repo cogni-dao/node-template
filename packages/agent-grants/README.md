@@ -15,4 +15,4 @@ const guarded = guardTools(runtimes, requiresById, { principalId, subjectUserId,
 
 The node keeps its routes, migration, seeds and declared scopes. This package holds no private `@cogni/*` import and no ExecutionScope.
 
-As of 0.11.1, the access-request HTTP cores accept an authenticated session or bearer and always use the caller's own principal. A consuming node must check a session POST's Origin against its configured canonical origin before calling the core; bearer requests do not use this browser check.
+As of 0.11.1, the access-request HTTP cores accept an authenticated session or bearer and always use the caller's own principal. A consuming node must check a session POST's Origin against its configured canonical origin before calling the core; bearer requests do not use this browser check. As of 0.15.1, `mineHttp` (the account owner's own table) does too: an agent that registered owns its account and decides on it with its own key through the same one gate, and the node applies the same Origin rule to a session POST or DELETE (bug.0112).
