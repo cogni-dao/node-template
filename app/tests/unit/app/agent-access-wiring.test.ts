@@ -65,17 +65,18 @@ describe("S1 wiring", () => {
     expect(existsSync(resolve(SRC, "app/(app)/gov/ai-access"))).toBe(false);
   });
 
-  it("the profile endpoints point at existing session-only routes: mine (GET, POST, DELETE) and its preview (POST), each refusing an Authorization header first", () => {
+  it("the profile endpoints point at the owner's routes: mine (GET, POST, DELETE) and its preview (POST), each taking a session or a bearer (SAME_DOOR, bug.0112)", () => {
     expect(AGENT_ACCESS_MINE_PATH).toBe("/api/v1/agent-access/mine");
     expect(AGENT_ACCESS_MINE_ENDPOINTS).toEqual({ roles: AGENT_ACCESS_MINE_PATH, preview: AGENT_ACCESS_MINE_PREVIEW_PATH });
     const mine = readFileSync(resolve(SRC, `app${AGENT_ACCESS_MINE_PATH}/route.ts`), "utf8");
     for (const verb of ["GET", "POST", "DELETE"]) expect(mine).toMatch(new RegExp(`export const ${verb} =`));
-    expect(mine.match(/= mineRoute\(/g)?.length).toBe(3);
+    expect(mine.match(/mineHandler\(/g)?.length).toBe(3);
+    expect(mine.match(/auth: \{ mode: "required", getSessionUser \}/g)?.length).toBe(3); // the one resolver: a bearer or a same-origin session
     const builder = read("app/_lib/agent-access/routes.ts");
-    expect(builder).toContain("refuseNonSession"); // any Authorization header is refused before a read
+    expect(`${mine}${builder}`).not.toContain("refuseNonSession"); // no route takes one credential only
     expect(`${mine}${builder}`).not.toMatch(/requireAdminSession|nodeAdminPort|adminCheck/); // an account decision never takes an admin session
     const preview = readFileSync(resolve(SRC, `app${AGENT_ACCESS_MINE_PREVIEW_PATH}/route.ts`), "utf8");
-    expect(preview).toMatch(/export const POST = mineRoute\(/);
+    expect(preview).toContain('mineHandler("preview", true)');
     const adminPreview = readFileSync(resolve(SRC, "app/api/v1/admin/ai-access/preview/route.ts"), "utf8");
     expect(adminPreview).toMatch(/export const POST = adminRoute\(/);
     expect(AGENT_ACCESS_ENDPOINTS.preview).toBe("/api/v1/admin/ai-access/preview");

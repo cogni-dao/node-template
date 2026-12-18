@@ -29,10 +29,10 @@ import {
 
 import { httpDeps, readJsonBody, send } from "@/app/_lib/agent-access/respond";
 import { getSessionUser } from "@/app/_lib/auth/session";
+import { sessionWriteOriginRefusal } from "@/app/_lib/auth/session-origin";
 import { publicOrigin } from "@/app/_lib/public-origin";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
-import { serverEnv } from "@/shared/env/server-env";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -40,18 +40,8 @@ export const runtime = "nodejs";
 export const POST = wrapRouteHandlerWithLogging(
   { routeId: "agent.access.requests.create", auth: { mode: "required", getSessionUser } },
   async (ctx, request, sessionUser) => {
-    if (sessionUser.via !== "bearer") {
-      const configured = serverEnv().APP_BASE_URL;
-      let canonical: string | undefined;
-      try {
-        canonical = configured ? new URL(configured).origin : undefined;
-      } catch {
-        // A missing or malformed configured origin fails closed.
-      }
-      if (!canonical || request.headers.get("origin") !== canonical) {
-        return send({ status: 403, body: { error: "invalid_origin" }, headers: { "cache-control": "no-store" } });
-      }
-    }
+    const refused = sessionWriteOriginRefusal(request, sessionUser);
+    if (refused) return refused;
     return send(
       await accessRequestCreateHttp(httpDeps(ctx.log), {
         via: sessionUser.via === "bearer" ? "bearer" : "session",
