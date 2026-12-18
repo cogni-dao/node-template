@@ -68,6 +68,16 @@ export const serverSchema = z.object({
   // The image sets it empty when CI passes no build arg: "" is unset (never a boot failure), garbage is refused.
   APP_BUILD_COMMIT_TIME: z.preprocess(emptyToUndefined, z.string().regex(/^[0-9]{9,11}$/).optional()),
 
+  // Workload selection (task.0278). The operator injects these three keys only into a workload that declares
+  // `cogni.dev/selection: "true"`; absent means no client. The URL is used verbatim.
+  COGNI_WORKLOAD_TOKEN: z.string().optional(),
+  COGNI_ATTEMPT_ID: z.string().optional(),
+  COGNI_SELECTION_URL: z.string().optional(),
+  // Selection probe and break hooks: exactly "1" enables, anything else is off. Only canary.yaml sets these.
+  SELECTION_PROBE_ENABLED: z.string().optional(),
+  SELECTION_PROBE_BREAK_PUBLIC: z.string().optional(),
+  SELECTION_PROBE_BLOCK_READS: z.string().optional(),
+
   // Service identity for observability (multi-service deployments)
   SERVICE_NAME: z.string().default("app"),
 

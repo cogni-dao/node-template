@@ -196,6 +196,24 @@ describe("proxy — API route protection", () => {
 		expect(mockGetToken).not.toHaveBeenCalled();
 	});
 
+	it("allows the exact qualification path without a session (the operator's JWT is verified in the route)", async () => {
+		// task.0278. The operator calls this with a service JWT, not a user session; the route verifies it.
+		mockGetToken.mockResolvedValue(null);
+
+		const res = await proxy(makeRequest("/api/v1/deploy/qualification"));
+
+		expect(res.status).toBe(200);
+		expect(mockGetToken).not.toHaveBeenCalled();
+	});
+
+	it("does not open siblings of the qualification path", async () => {
+		mockGetToken.mockResolvedValue(null);
+
+		const res = await proxy(makeRequest("/api/v1/deploy/qualification/other"));
+
+		expect(res.status).toBe(401);
+	});
+
 	it("still rejects the sibling import leg unauthenticated", async () => {
 		// Only the START leg is public. Redeeming a token must keep its session gate.
 		mockGetToken.mockResolvedValue(null);

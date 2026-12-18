@@ -321,6 +321,8 @@ export const NON_SUBSTRATE_ALLOWLIST: readonly string[] = [
   "PROMETHEUS_QUERY_URL",
   // The operator that mints sandbox push tokens. Not a readiness dependency: an outage only stops git push.
   "COGNI_OPERATOR_URL",
+  // The operator's selection read, injected only into an opted-in workload. A failed read keeps the last state.
+  "COGNI_SELECTION_URL",
 ];
 
 /** Drift guard: every substrate-looking schema key owned by no map entry and not allowlisted. */
