@@ -13,24 +13,11 @@
  * @public
  */
 
-import { metaVersionOperation } from "@cogni/node-contracts";
 import { NextResponse } from "next/server";
-import { serverEnv } from "@/shared/env";
+import { buildVersionPayload } from "./build-info";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(): Promise<NextResponse> {
-  const env = serverEnv();
-
-  const payload = {
-    version:
-      // biome-ignore lint/style/noProcessEnv: build-time constant from npm_package_version
-      process.env.npm_package_version || "unknown",
-    buildSha: env.APP_BUILD_SHA || undefined,
-    // biome-ignore lint/style/noProcessEnv: build-time constant
-    buildTime: process.env.BUILD_TIME || undefined,
-  };
-
-  const parsed = metaVersionOperation.output.parse(payload);
-  return NextResponse.json(parsed);
+  return NextResponse.json(buildVersionPayload());
 }

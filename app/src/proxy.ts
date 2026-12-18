@@ -71,7 +71,10 @@ function isPublicApiRoute(pathname: string): boolean {
 	return (
 		pathname.startsWith("/api/v1/public/") ||
 		pathname === "/api/v1/agent/register" ||
-		pathname === "/api/v1/identity/bindings/import/start"
+		pathname === "/api/v1/identity/bindings/import/start" ||
+		// Release qualification (task.0278): the operator's service JWT is verified in the route, over a bearer that can
+		// exceed the perimeter's service-assertion shape on a canary with many services.
+		pathname === "/api/v1/deploy/qualification"
 	);
 }
 

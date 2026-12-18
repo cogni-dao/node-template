@@ -11,9 +11,20 @@ metadata:
   annotations:
     cogni.dev/exclusive: "false"
     cogni.dev/ephemeral-storage: 4Gi
+    # Workload selection (task.0278, operator task.5539): the operator injects COGNI_* keys, qualifies each release
+    # through the path below, and reads the version path for readiness, cutover and health. The probe route answers
+    # 404 unless SELECTION_PROBE_ENABLED is "1", which only this file sets.
+    cogni.dev/selection: "true"
+    cogni.dev/qualification-path: /api/v1/deploy/qualification
+    cogni.dev/qualification-timeout-ms: "15000"
+    cogni.dev/version-path: /selection-probe
 containers:
   app:
     image: .
+    variables:
+      SELECTION_PROBE_ENABLED: "1"
+      SELECTION_PROBE_BREAK_PUBLIC: "0"
+      SELECTION_PROBE_BLOCK_READS: "0"
     resources:
       requests:
         cpu: "2"

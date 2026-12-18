@@ -179,6 +179,14 @@ export async function register(): Promise<void> {
 
   // The qualification owner logs and exits on rejection; do not exit twice.
   await qualification;
+  // Workload selection (task.0278): start polling before the first request when this workload opted in.
+  // Inert without the three COGNI_* keys; never blocks or fails boot.
+  try {
+    const { startSelectionOnBoot } = await import("./bootstrap/selection");
+    startSelectionOnBoot();
+  } catch {
+    // The probe route starts the client lazily.
+  }
   try {
     logAppStarted();
   } catch (error) {

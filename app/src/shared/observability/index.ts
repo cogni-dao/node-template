@@ -33,6 +33,14 @@ export const EVENT_NAMES = {
   // /admin/payments money-plane snapshot: one terminal event per page read
   // (outcome success|error, durationMs, worst grade, per-plane grade enums).
   MONEY_PLANE_SNAPSHOT: "money_plane.snapshot",
+  // Workload selection client (task.0278). selection_applied fires once per applied answer and is the proof event.
+  SELECTION_APPLIED: "selection_applied",
+  SELECTION_READ_FAILED: "selection_read_failed",
+  SELECTION_READ_RECOVERED: "selection_read_recovered",
+  SELECTION_REFUSED: "selection_refused",
+  SELECTION_FLAG_MISMATCH: "selection_flag_mismatch",
+  DEPLOY_QUALIFICATION_OBSERVED: "deploy.qualification.observed",
+  DEPLOY_QUALIFICATION_FAILED: "deploy.qualification.failed",
   META_AGENT_JSON_COMPLETE: "meta.agent_json.complete",
   AGENT_ME_COMPLETE: "agent.me.complete"
 } as const;
