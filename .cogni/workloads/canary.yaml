@@ -24,7 +24,7 @@ containers:
     variables:
       SELECTION_PROBE_ENABLED: "1"
       SELECTION_PROBE_BREAK_PUBLIC: "0"
-      SELECTION_PROBE_BLOCK_READS: "1"
+      SELECTION_PROBE_BLOCK_READS: "0"
     resources:
       requests:
         cpu: "2"
