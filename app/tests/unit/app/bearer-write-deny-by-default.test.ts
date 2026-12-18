@@ -39,9 +39,6 @@ const MODE_NONE_SELF_AUTHENTICATED: Readonly<Record<string, string>> = {
   "admin.ai-access.preview": "requireAdminSession(): the one admin check, for a session or a bearer",
   "admin.ai-access.on": "requireAdminSession(): the one admin check, for a session or a bearer",
   "admin.ai-access.off": "requireAdminSession(): the one admin check, for a session or a bearer",
-  "agent.mine.preview": "human plane: refuseNonSession() then the signed-in person",
-  "agent.mine.on": "human plane: refuseNonSession() then the signed-in person",
-  "agent.mine.off": "human plane: refuseNonSession() then the signed-in person",
   "orgs.spend.grant": "human plane: refuseNonSession() then the signed-in person, who must be an admin of the org by its signed statement",
   "orgs.spend.remove": "human plane: refuseNonSession() then the signed-in person, who must be an admin of the org by its signed statement",
   "admin.orgs.set": "requireAdminSession(): the one admin check, for a session or a bearer",
@@ -163,6 +160,11 @@ describe("DENY_BY_DEFAULT: every bearer-capable write route declares a door, an 
     }
     expect(capable.filter((e) => e.bearerWrite).map((e) => e.routeId).sort()).toEqual([
       "agent.credentials.upgrade",
+      // The account owner (a person by session, an agent that registered by its own key) decides rows on its own account only; the one gate is canApprove (bug.0112).
+      "agent.mine.off",
+      "agent.mine.on",
+      // Reads the waiting ask its link token names; decides and writes nothing.
+      "agent.mine.preview",
       "ai.chat",
       "ai.threads.delete",
       "chat.completions",

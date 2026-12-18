@@ -139,14 +139,17 @@ export async function accessRequestListHttp(
   }
 }
 
-/** The person's own table. `me` is the signed-in person (the node refused any non-session caller before this). */
+/** The account owner's own table. `me` is the authenticated caller: a person by session, or an agent that owns its account by its own key (SAME_DOOR, bug.0112). */
 export type MineCall = "list" | "on" | "off" | "preview";
 
 export async function mineHttp(
   deps: AgentHttpDeps,
   call: MineCall,
-  /** `via` is the literal `"session"`: the human plane takes a signed-in person only, and the node has refused every other credential before this call. */
-  input: { me: ApprovalCaller; via: "session"; body?: unknown; authority: AgentAccessAuthority }
+  /**
+   * `via` is the caller's credential kind. Both reach the same one gate: `canApprove` decides only on an account the caller owns, and `turnMineOn` never
+   * turns on the caller's own ask, so a key opens no authority a session lacks (AUTHORITY_IS_NOT_KIND). A node enforces its own session CSRF rule.
+   */
+  input: { me: ApprovalCaller; via: "bearer" | "session"; body?: unknown; authority: AgentAccessAuthority }
 ): Promise<AgentHttpResponse> {
   const routeId = `agent.mine.${call}`;
   const { authority, me } = input;

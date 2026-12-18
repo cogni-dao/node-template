@@ -220,6 +220,15 @@ describe("success paths", () => {
     expect(turnMineOn).toHaveBeenCalledWith(me, { principalUserId: "ai", scope: "account:read" });
     expect(res).toMatchObject({ status: 200, body: { changed: true } });
   });
+  it("mine on by an agent's key (an AI-owned account) reaches the same call and answer as a session (SAME_DOOR, bug.0112)", async () => {
+    const turnMineOn = vi.fn().mockResolvedValue({ changed: true });
+    const authority = { scopeKinds: { "account:read": "account" }, turnMineOn } as unknown as AgentAccessAuthority;
+    const body = { principalUserId: "ai", scope: "account:read" };
+    const bySession = await mineHttp(deps, "on", { me, via: "session", body, authority });
+    const byBearer = await mineHttp(deps, "on", { me, via: "bearer", body, authority });
+    expect(byBearer).toEqual(bySession);
+    expect(turnMineOn).toHaveBeenNthCalledWith(2, me, body);
+  });
   it("admin preview returns the waiting row", async () => {
     const permission = { section: "pending", principalUserId: "u", who: "agent", outside: true, hint: null, scope: "s", label: "L", description: "D", on: false, until: null, resource: "node", rowId: null };
     const res = await adminAiAccessHttp(deps, "preview", { body: { token: "A".repeat(43) }, calls: { preview: async () => permission } as unknown as AdminAiAccessCalls });

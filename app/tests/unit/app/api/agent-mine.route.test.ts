@@ -3,11 +3,11 @@
 
 /**
  * Module: `@tests/unit/app/api/agent-mine.route`
- * Purpose: The profile's human routes (task.5465): `/api/v1/agent-access/mine` (GET, POST On, DELETE Off or deny) and `/mine/preview`. Session only: any
- *   Authorization header is 403 `human_session_required` (R9), signed out is 401, a resolved bearer identity is 401, never a person. The approver is the
- *   session, the account is the one that person owns, and a node-admin session adds nothing. The decision is the package's real one gate over a memory store.
+ * Purpose: The account owner's routes (task.5465, bug.0112): `/api/v1/agent-access/mine` (GET, POST On, DELETE Off or deny) and `/mine/preview`. A session
+ *   and a bearer reach the same core (SAME_DOOR): an agent that registered owns its account and decides on it with its own key. No caller is 401. The
+ *   approver is the caller, the account is the one the caller owns, and a node-admin adds nothing. The decision is the package's real one gate over a memory store.
  * Scope: The real route handlers and the real package services over the package's memory store; fake session and container; no database, no network.
- * Invariants: HUMAN_ROUTES_SESSION_ONLY, ONE_GATE, APPROVER_FOLLOWS_RESOURCE, NON_DISCLOSING, HUMAN_SURFACE_TOKENLESS (no token in any response).
+ * Invariants: SAME_DOOR, ONE_GATE, APPROVER_FOLLOWS_RESOURCE, NO_SELF_APPROVAL, NON_DISCLOSING, HUMAN_SURFACE_TOKENLESS (no token in any response).
  * Side-effects: none
  */
 
@@ -22,11 +22,16 @@ const fake = vi.hoisted(() => ({
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
+// The real wrapper's `auth: required` contract: it resolves the caller (a bearer or a session) and answers 401 when there is none; the handler gets the caller.
 vi.mock("@/bootstrap/http", () => ({
   wrapRouteHandlerWithLogging:
-    (_o: unknown, handler: (ctx: unknown, request: Request) => Promise<NextResponse>) =>
-    (request: Request) =>
-      handler({ log: fake.log }, request),
+    (o: { auth?: { mode: string; getSessionUser: () => Promise<unknown> } }, handler: (ctx: unknown, request: Request, user: unknown) => Promise<NextResponse>) =>
+    async (request: Request) => {
+      if (o.auth?.mode !== "required") throw new Error("mine routes must require a caller");
+      const user = await o.auth.getSessionUser();
+      if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+      return handler({ log: fake.log }, request, user);
+    },
 }));
 vi.mock("@/app/_lib/auth/session", () => ({ getSessionUser: vi.fn(async () => fake.user) }));
 vi.mock("@/bootstrap/container", () => ({ getContainer: () => ({ log: fake.log, agentAuthority: fake.authority }) }));
@@ -59,7 +64,7 @@ beforeEach(() => {
   store = memoryStore({
     principals: { "node-ai": "ai-1" },
     names: { "ext-1": "Reader bot" },
-    accounts: { alice: "acct-alice", bob: "acct-bob" },
+    accounts: { alice: "acct-alice", bob: "acct-bob", "agent-a": "acct-agent-a", "agent-b": "acct-agent-b" },
   });
   fake.user = person("alice");
 });
@@ -88,31 +93,65 @@ const ask = async (principal: string) => {
   return token;
 };
 
-describe("session only (R9): a bearer, a header, or no session never decides", () => {
+describe("same door (bug.0112): a session and a bearer reach the same gate; no caller is 401", () => {
   beforeEach(wire);
-  it("any Authorization header is 403 human_session_required on every verb and the preview, even a valid-looking key", async () => {
-    const headers = { authorization: "Bearer cogni_ag_sk_v1_x" };
+
+  it("signed out is 401 on every verb and the preview, and nothing is decided", async () => {
+    fake.user = null;
     const token = await ask("ext-1");
-    for (const res of [
-      await call(GET, { headers }),
-      await post({ token }, headers),
-      await del({ rowId: "11111111-1111-4111-8111-111111111111" }, headers),
-      await preview({ token }, headers),
-    ]) {
-      expect(res.status).toBe(403);
-      expect(await res.json()).toMatchObject({ code: "human_session_required" });
-    }
-    expect(await store.hasLiveAccountGrant("ext-1", "account:read", "acct-alice")).toBe(false); // nothing was decided
+    expect((await call(GET)).status).toBe(401);
+    expect((await post({ token })).status).toBe(401);
+    expect((await post({ principalUserId: "ai-1", scope: "account:read" })).status).toBe(401);
+    expect((await del({ rowId: "11111111-1111-4111-8111-111111111111" })).status).toBe(401);
+    expect((await preview({ token })).status).toBe(401);
+    expect(await store.hasLiveAccountGrant("ext-1", "account:read", "acct-alice")).toBe(false);
   });
 
-  it("signed out is 401, and a resolved bearer identity is 401 too, never a person", async () => {
-    fake.user = null;
-    expect((await call(GET)).status).toBe(401);
-    expect((await post({ principalUserId: "ai-1", scope: "account:read" })).status).toBe(401);
-    expect((await preview({ token: "x".repeat(43) })).status).toBe(401);
+  it("an agent that owns its account turns this node's AI On for that account with its own key, lists it On, and turns it Off", async () => {
+    fake.user = person("agent-a", "bearer");
+    const listed = await (await call(GET)).json();
+    const nodeAi = listed.permissions.find((p: { who: string }) => p.who === "node-ai");
+    expect(nodeAi).toMatchObject({ principalUserId: "ai-1", scope: "account:read", on: false, resource: "account" });
+    expect(await (await post({ principalUserId: nodeAi.principalUserId, scope: nodeAi.scope })).json()).toEqual({ changed: true });
+    expect(await store.hasLiveAccountGrant("ai-1", "account:read", "acct-agent-a")).toBe(true);
+    expect(await store.hasLiveAccountGrant("ai-1", "account:read", "acct-alice")).toBe(false); // only the caller's own account
+    const row = store.roles.find((r) => r.principal === "ai-1" && r.accountId === "acct-agent-a");
+    expect(row?.approvedBy).toBe("agent-a");
+    const after = await (await call(GET)).json();
+    expect(after.permissions).toEqual(expect.arrayContaining([expect.objectContaining({ who: "node-ai", on: true, rowId: row?.id })]));
+    expect(await (await del({ rowId: row?.id })).json()).toEqual({ changed: true });
+    expect(await store.hasLiveAccountGrant("ai-1", "account:read", "acct-agent-a")).toBe(false);
+  });
+
+  it("another agent's key cannot turn that row Off, and its own On lands on its own account only", async () => {
+    fake.user = person("agent-a", "bearer");
+    await post({ principalUserId: "ai-1", scope: "account:read" });
+    const rowId = store.roles.find((r) => r.principal === "ai-1" && r.accountId === "acct-agent-a")?.id as string;
+    fake.user = person("agent-b", "bearer");
+    expect(await (await del({ rowId })).json()).toEqual({ changed: false });
+    expect(await store.hasLiveAccountGrant("ai-1", "account:read", "acct-agent-a")).toBe(true);
+    expect(await (await post({ principalUserId: "ai-1", scope: "account:read" })).json()).toEqual({ changed: true });
+    expect(await store.hasLiveAccountGrant("ai-1", "account:read", "acct-agent-b")).toBe(true);
+    expect(await store.hasLiveAccountGrant("ai-1", "account:read", "acct-agent-a")).toBe(true); // untouched by agent-b
+  });
+
+  it("an agent's key approves an outside AI's ask on its own account by token, and never its own ask (NO_SELF_APPROVAL)", async () => {
+    fake.user = person("agent-a", "bearer");
+    expect((await preview({ token: await ask("ext-1") })).status).toBe(200);
+    expect(await (await post({ token: await ask("ext-1") })).json()).toEqual({ changed: true });
+    expect(await store.hasLiveAccountGrant("ext-1", "account:read", "acct-agent-a")).toBe(true);
+    expect(await store.hasLiveAccountGrant("ext-1", "account:read", "acct-alice")).toBe(false);
+    const own = await ask("agent-a");
+    expect(await (await post({ token: own })).json()).toEqual({ changed: false });
+    expect(store.roles.some((r) => r.principal === "agent-a" && !!r.approvedBy)).toBe(false);
+  });
+
+  it("a session and a bearer get the same answer for the same owner", async () => {
+    const bySession = await (await post({ principalUserId: "ai-1", scope: "account:read" })).json();
+    await del({ rowId: store.roles.find((r) => r.principal === "ai-1")?.id });
     fake.user = person("alice", "bearer");
-    expect((await call(GET)).status).toBe(401);
-    expect((await post({ principalUserId: "ai-1", scope: "account:read" })).status).toBe(401);
+    expect(await (await post({ principalUserId: "ai-1", scope: "account:read" })).json()).toEqual(bySession);
+    expect((await post({ principalUserId: "ai-1", scope: "work_item:transition" })).status).toBe(400); // a node scope is refused for either credential
   });
 
   it("every answer is no-store", async () => {
@@ -190,25 +229,5 @@ describe("the person's own table and decisions", () => {
     // A declared NODE scope is an admin's: the profile route refuses it, and nothing is written (SCOPE_KIND_PICKS_THE_PLANE).
     expect((await post({ principalUserId: "ai-1", scope: "work_item:transition" })).status).toBe(400);
     expect(store.roles.some((r) => r.scope === "work_item:transition")).toBe(false);
-  });
-});
-
-describe("mineRoute refuses before it reads (task.0175)", () => {
-  it("an Authorization header is 403 human_session_required and the body is never read, for every verb", async () => {
-    // Any authority access would throw, so a 403 also proves nothing was read or written.
-    fake.authority = new Proxy({}, { get: () => { throw new Error("authority reached before the plane check"); } });
-    for (const [handler, method] of [
-      [GET, "GET"],
-      [POST, "POST"],
-      [DELETE, "DELETE"],
-      [PREVIEW, "POST"],
-    ] as const) {
-      const request = new NextRequest(URL_, { method, headers: { authorization: "Bearer cogni_ag_sk_v1_x", "content-type": "application/json" } });
-      const readBody = vi.spyOn(request, "json");
-      const res = await handler(request, undefined as never);
-      expect(res.status).toBe(403);
-      expect(await res.json()).toMatchObject({ error: "human_session_required" });
-      expect(readBody).not.toHaveBeenCalled();
-    }
   });
 });
