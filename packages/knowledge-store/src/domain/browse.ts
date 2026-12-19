@@ -22,8 +22,13 @@ const cursorSchema = z
     query: z.string(),
     id: z.string().min(1).max(1000),
     value: z.union([z.string(), z.number().int().min(-1).max(100)]),
+    /** Hour clock the first page served confidence at (stability@1); later pages reuse it. */
+    asOf: z.iso.datetime({ offset: true }).optional(),
   })
   .strict();
+
+/** A cursor's confidence clock older than this is refused: restart from page 1. */
+export const BROWSE_CURSOR_CLOCK_MAX_AGE_MS = 24 * 3_600_000;
 export function browseQuery(
   input: KnowledgeBrowseQuery,
   operation: "browse" | "overview" = "browse"
@@ -43,6 +48,11 @@ export function browseQuery(
     }
     if (position.query !== signature)
       throw new KnowledgeBrowseCursorError("Browse cursor does not match query");
+    if (
+      position.asOf !== undefined &&
+      Date.now() - Date.parse(position.asOf) > BROWSE_CURSOR_CLOCK_MAX_AGE_MS
+    )
+      throw new KnowledgeBrowseCursorError("Browse cursor expired");
     if (
       (query.sort === "confidencePct") !==
       (typeof position.value === "number")
@@ -78,13 +88,15 @@ export function nextBrowseCursor(
   signature: string,
   row: KnowledgeSummary,
   sort: ReturnType<typeof browseQuery>["query"]["sort"],
-  value: string | number = sortValue(row, sort)
+  value: string | number = sortValue(row, sort),
+  asOf?: Date
 ): string {
   return encodeURIComponent(
     JSON.stringify({
       query: signature,
       id: row.id,
       value,
+      ...(asOf ? { asOf: asOf.toISOString() } : {}),
     })
   );
 }

@@ -156,7 +156,7 @@ it("projects metadata in one global native query without fetching bodies", async
   expect((await store.browseKnowledge({})).items).toEqual([]);
   expect(queries).toHaveLength(1);
   expect(queries[0]).toMatch(
-    /^SELECT id, domain, entity_id, title, entry_type, confidence_pct, source_type, use_when, created_at, CAST\(date_trunc\('microseconds', created_at\) AS TEXT\) AS browse_created_at FROM knowledge /
+    /^SELECT id, domain, entity_id, title, entry_type, confidence_pct, source_type, use_when, created_at, updated_at, CAST\(date_trunc\('microseconds', created_at\) AS TEXT\) AS browse_created_at FROM knowledge /
   );
   expect(queries[0]).not.toMatch(/\bcontent\b|SELECT \*/);
   expect(queries[0]).toMatch(/LIMIT 21$/);
@@ -329,8 +329,9 @@ it("native lookahead is not consumed and search reads bounded body batches", asy
     direction: "asc",
   });
   expect(queries[2]).toContain("domain IN ('test', 'x'' OR 1=1 --')");
-  expect(queries[2]).toContain(
-    "ORDER BY COALESCE(confidence_pct, -1) ASC, id ASC LIMIT 200"
+  // stability@1: confidence sorts by the served value, not the stored column.
+  expect(queries[2]).toMatch(
+    /ORDER BY COALESCE\(\(CASE WHEN entry_type IN \('goal', 'hypothesis'\) THEN confidence_pct .* ELSE 20 END\), -1\) ASC, id ASC LIMIT 200/
   );
   expect(queries[2]).toMatch(/browse_created_at, content FROM knowledge/);
   expect(queries[2]).not.toMatch(/LOWER|ILIKE/);
