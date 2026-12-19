@@ -43,6 +43,10 @@
  * @public
  */
 
+import {
+  confidenceClock,
+  stabilityConfidence,
+} from "../../domain/stability-confidence.js";
 import { randomBytes } from "node:crypto";
 import {
   captureDoltFreshCleanEdit,
@@ -1983,6 +1987,17 @@ export class DoltgresKnowledgeContributionAdapter
         `SELECT * FROM dolt_diff(${escapeRef(rec.baseCommit)}, ${escapeRef(toRef)}, 'knowledge')`
       )
     );
+    const now = confidenceClock();
+    const served = (row: Record<string, unknown>, side: "from" | "to") =>
+      stabilityConfidence(
+        {
+          entryType: row[`${side}_entry_type`] as string | null,
+          storedPct: row[`${side}_confidence_pct`] as number | null,
+          updatedAt: row[`${side}_updated_at`] as Date | string | null,
+          createdAt: row[`${side}_created_at`] as Date | string | null,
+        },
+        now
+      );
     return rows.map((r) => {
       const row = r as Record<string, unknown>;
       const diffType = String(row.diff_type ?? "modified");
@@ -1996,7 +2011,7 @@ export class DoltgresKnowledgeContributionAdapter
             kpiBindings: row.from_kpi_bindings ?? null,
             entryType: row.from_entry_type ?? null,
             domain: row.from_domain ?? null,
-            confidencePct: row.from_confidence_pct ?? null,
+            confidencePct: served(row, "from"),
           }
         : null;
       const after: Record<string, unknown> | null = row.to_id
@@ -2009,7 +2024,7 @@ export class DoltgresKnowledgeContributionAdapter
             kpiBindings: row.to_kpi_bindings ?? null,
             entryType: row.to_entry_type ?? null,
             domain: row.to_domain ?? null,
-            confidencePct: row.to_confidence_pct ?? null,
+            confidencePct: served(row, "to"),
           }
         : null;
       const rowId = String(row.to_id ?? row.from_id ?? "");
