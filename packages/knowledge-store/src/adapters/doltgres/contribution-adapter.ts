@@ -43,10 +43,6 @@
  * @public
  */
 
-import {
-  confidenceClock,
-  stabilityConfidence,
-} from "../../domain/stability-confidence.js";
 import { randomBytes } from "node:crypto";
 import {
   captureDoltFreshCleanEdit,
@@ -87,6 +83,10 @@ import {
   isWorkItemEndpointId,
   requiresEvaluateAt,
 } from "../../domain/schemas.js";
+import {
+  confidenceClock,
+  stabilityConfidence,
+} from "../../domain/stability-confidence.js";
 import {
   type ParityCitationEdge,
   TOC_PARITY_QUERY_CHUNK_SIZE,
