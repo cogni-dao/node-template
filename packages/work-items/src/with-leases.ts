@@ -73,6 +73,9 @@ export function withWorkItemLeases(
     ...(content.writerHealth
       ? { writerHealth: () => content.writerHealth!() }
       : {}),
+    ...(content.readerHealth
+      ? { readerHealth: () => content.readerHealth!() }
+      : {}),
     ...(content.artifacts ? { artifacts: content.artifacts } : {}),
     async claim(input) {
       if (!(await content.get(input.id)))

@@ -22,7 +22,10 @@ import {
   WorkItemsCapacityError,
   WorkItemWriteOutcomeUnknownError,
 } from "../../errors.js";
-import type { WorkItemWriterHealth } from "../../content.js";
+import type {
+  WorkItemReaderHealth,
+  WorkItemWriterHealth,
+} from "../../content.js";
 import type {
   ActorKind,
   ExternalRef,
@@ -205,6 +208,25 @@ const SETTLE_MAX_MS = 30_000;
  * and release the writer on their own; a half-open socket never does.
  */
 const SETTLE_GRACE_MS = 15_000;
+/**
+ * How long a retired reader generation may wait for its in-flight query before
+ * the adapter ends it (bug.0115). A read has no native effects, so nothing
+ * needs proof, and the reader pool is one connection wide, so no sibling query
+ * gains from a grace: end it at once. A hung query on a half-open socket would
+ * otherwise keep its reader slot until a restart.
+ */
+const READ_RECLAIM_MS = 0;
+/**
+ * Most reader generations the adapter may end in one READ_RECLAIM_WINDOW_MS
+ * (bug.0115). An ended socket's server session can outlive it on a dead path
+ * until the server's TCP keepalive drops it, so repeated reclaims must not open
+ * fresh sessions without bound. Past the cap, reads answer a retryable 503 until
+ * the oldest reclaim leaves the window.
+ */
+const READ_RECLAIM_LIMIT = 4;
+const READ_RECLAIM_WINDOW_MS = 60_000;
+/** A reader lane held this long fails deep readiness; shorter holds are ordinary slow reads (bug.0115). */
+const READER_HELD_UNREADY_MS = 30_000;
 /** How long settlement waits for the retired generation's execution to unwind after its pool ends. */
 const SETTLE_WAIT_MS = 5_000;
 /** A multi-hour hold must not log every refused request: one `writer_refused` line per window, with a count. */
@@ -252,6 +274,8 @@ export interface DoltgresWorkItemAdapterOptions {
   readonly recreateReadClient?: () => Sql;
   /** Maximum reader connections across the live and draining generations. Caller budgets two pool widths. */
   readonly readConnectionBudget?: number;
+  /** Window before a retired reader generation that has not drained is ended; see READ_RECLAIM_MS. */
+  readonly readReclaimMs?: number;
   /**
    * Dedicated pool for the QUERY port. Reads run on it instead of the write
    * lane — see `readOnCleanMain`.
@@ -1534,6 +1558,16 @@ export class DoltgresWorkItemAdapter
   private readonly readPending = new Map<Sql, number>();
   private readonly readWaiters = new Map<Sql, ReadWaiter[]>();
   private readonly unknownReadPools = new WeakSet<object>();
+  /** bug.0115: generations whose sockets the adapter ended; their late results change nothing. */
+  private readonly reclaimedReadPools = new WeakSet<object>();
+  private readonly readRetiredAt = new WeakMap<object, number>();
+  private readonly readReclaimTimers = new WeakMap<
+    object,
+    ReturnType<typeof setTimeout>
+  >();
+  private readonly readReclaimMs: number;
+  /** End times of recent reclaims, oldest first; bounds fresh server sessions (READ_RECLAIM_LIMIT). */
+  private readonly readReclaims: number[] = [];
 
   constructor(
     private sql: Sql,
@@ -1561,6 +1595,7 @@ export class DoltgresWorkItemAdapter
     this.recreateClient = options.recreateClient;
     this.readClient = options.readClient;
     this.readConnectionBudget = options.readConnectionBudget;
+    this.readReclaimMs = options.readReclaimMs ?? READ_RECLAIM_MS;
     if (
       this.readConnectionBudget !== undefined &&
       (!Number.isInteger(this.readConnectionBudget) ||
@@ -1811,6 +1846,51 @@ export class DoltgresWorkItemAdapter
       settleAttempts: hold.attempts,
       settling: hold.running === true,
     };
+  }
+
+  /**
+   * The reader lane's health for deep readiness (bug.0115). `held` means the
+   * next read is refused: every reader slot holds a retired generation that
+   * has not drained or been reclaimed yet. Reads memory only.
+   */
+  readerHealth(): WorkItemReaderHealth {
+    const now = Date.now();
+    const pools = [...this.readPools];
+    const full = !this.readClient && pools.length >= 2;
+    const backoff = this.readReclaimBackoffUntil(now) > now;
+    if (!full && !backoff) return { state: "available" };
+    const since = Math.min(
+      ...(full
+        ? pools.map((pool) => this.readRetiredAt.get(pool as object) ?? now)
+        : []),
+      ...(backoff ? [this.readReclaims[0] ?? now] : [])
+    );
+    return {
+      state: "held",
+      nativeState: pools.some((pool) => this.unknownReadPools.has(pool as object))
+        ? "unknown"
+        : "pending",
+      since: new Date(since).toISOString(),
+      heldMs: now - since,
+      generations: pools.length,
+      reclaiming: pools.filter((pool) =>
+        this.reclaimedReadPools.has(pool as object)
+      ).length,
+      backoff,
+      unready: now - since >= READER_HELD_UNREADY_MS,
+    };
+  }
+
+  /** When the reclaim cap next admits a fresh reader generation; 0 when it admits one now. */
+  private readReclaimBackoffUntil(now: number): number {
+    while (
+      this.readReclaims.length &&
+      now - this.readReclaims[0]! >= READ_RECLAIM_WINDOW_MS
+    )
+      this.readReclaims.shift();
+    return this.readReclaims.length >= READ_RECLAIM_LIMIT
+      ? this.readReclaims[0]! + READ_RECLAIM_WINDOW_MS
+      : 0;
   }
 
   private logWriter(
@@ -3369,6 +3449,8 @@ export class DoltgresWorkItemAdapter
   ): void {
     if (this.readClient === pool) this.readClient = undefined;
     this.retiredReadPools.add(pool as object);
+    if (!this.readRetiredAt.has(pool as object))
+      this.readRetiredAt.set(pool as object, Date.now());
     const waiters = this.readWaiters.get(pool) ?? [];
     this.readWaiters.delete(pool);
     for (const waiter of waiters)
@@ -3377,12 +3459,27 @@ export class DoltgresWorkItemAdapter
           this.unknownReadPools.has(pool as object) ? "unknown" : "pending"
         )
       );
-    if (
-      this.drainingReadPools.has(pool as object) ||
-      (this.readPending.get(pool) ?? 0) > 0 ||
-      this.unknownReadPools.has(pool as object)
-    )
+    if (this.drainingReadPools.has(pool as object)) return;
+    // bug.0115: a transport-unknown generation is ended at once; a generation
+    // whose query is still in flight is ended after the reclaim window. Reads
+    // have no native effects, so neither needs proof before its slot is reused.
+    if (this.unknownReadPools.has(pool as object)) {
+      this.reclaimReadPool(pool, context, stage);
       return;
+    }
+    if ((this.readPending.get(pool) ?? 0) > 0) {
+      if (!this.readReclaimTimers.has(pool as object)) {
+        const timer = setTimeout(
+          () => this.reclaimReadPool(pool, context, stage),
+          this.readReclaimMs
+        );
+        // A pending reclaim must never keep a CLI or test process alive.
+        (timer as { unref?: () => void }).unref?.();
+        this.readReclaimTimers.set(pool as object, timer);
+      }
+      return;
+    }
+    this.clearReadReclaimTimer(pool);
     const draining = Promise.resolve()
       // All native results arrived. Closing idle sockets cannot abandon SQL.
       .then(() => pool.end({ timeout: 0 }))
@@ -3401,6 +3498,66 @@ export class DoltgresWorkItemAdapter
         });
       });
     this.drainingReadPools.set(pool as object, draining);
+  }
+
+  private clearReadReclaimTimer(pool: Sql): void {
+    const timer = this.readReclaimTimers.get(pool as object);
+    if (timer) clearTimeout(timer);
+    this.readReclaimTimers.delete(pool as object);
+  }
+
+  /**
+   * End a retired reader generation whose query never returned, or whose
+   * transport failed (bug.0115). `end({ timeout: 0 })` terminates its sockets
+   * and rejects the hung query; Doltgres ends an ended session (the writer
+   * fencing premise). The slot is freed only once `end` settles, so live
+   * generations never exceed the reader budget.
+   */
+  private reclaimReadPool(
+    pool: Sql,
+    context: OperationContext,
+    stage: string
+  ): void {
+    if (
+      this.reclaimedReadPools.has(pool as object) ||
+      this.drainingReadPools.has(pool as object)
+    )
+      return;
+    this.clearReadReclaimTimer(pool);
+    this.reclaimedReadPools.add(pool as object);
+    this.readReclaims.push(Date.now());
+    const retiredAt = this.readRetiredAt.get(pool as object) ?? Date.now();
+    const nativeState = this.unknownReadPools.has(pool as object)
+      ? "unknown"
+      : "pending";
+    const reclaiming = Promise.resolve()
+      .then(() => pool.end({ timeout: 0 }))
+      .then(() => {
+        this.readPools.delete(pool);
+        this.readPending.delete(pool);
+        this.readWaiters.delete(pool);
+        this.logger.warn(
+          {
+            event: "adapter.work_items.read_pool_reclaimed",
+            component: "doltgres-work-items",
+            operationId: context.operationId,
+            operation: context.operation,
+            failedStage: stage,
+            nativeState,
+            heldMs: Date.now() - retiredAt,
+          },
+          "work_items ended a held reader generation"
+        );
+      })
+      .catch((error) => {
+        // An end that fails keeps its slot: the budget is never exceeded.
+        this.logStage("error", context, "read_pool.reclaim", "error", {
+          ...errorFields(error),
+          failedStage: stage,
+          nativeState,
+        });
+      });
+    this.drainingReadPools.set(pool as object, reclaiming);
   }
 
   private readWidth(pool: Sql): number {
@@ -3456,6 +3613,8 @@ export class DoltgresWorkItemAdapter
     context: OperationContext,
     stage: string
   ): void {
+    // A reclaimed generation already left the budget; its late release changes nothing.
+    if (this.reclaimedReadPools.has(pool as object)) return;
     this.readPending.set(
       pool,
       Math.max(0, (this.readPending.get(pool) ?? 1) - 1)
@@ -3512,7 +3671,12 @@ export class DoltgresWorkItemAdapter
       .then(
         (rows) => rows,
         (error: unknown) => {
-          if (nativeStarted && !isServerSqlError(error))
+          // A reclaimed generation's own CONNECTION_DESTROYED is expected, not unknown.
+          if (
+            nativeStarted &&
+            !isServerSqlError(error) &&
+            !this.reclaimedReadPools.has(pool as object)
+          )
             this.unknownReadPools.add(pool as object);
           throw error;
         }
@@ -3574,6 +3738,11 @@ export class DoltgresWorkItemAdapter
         "read_connection_lost"
       );
     }
+    if (this.readReclaimBackoffUntil(Date.now()) > Date.now())
+      throw new WorkItemsBusyError(
+        "Work-item read lane is backing off after repeated reclaims; retry shortly",
+        "read_connection_lost"
+      );
     try {
       this.readClient = this.recreateReadClient();
       this.validateReadPool(this.readClient);

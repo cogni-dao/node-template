@@ -839,7 +839,7 @@ describe("native execution owns capacity beyond the caller deadline", () => {
     expect(ended).toBe(0);
   });
 
-  it("retains reader generations until actual native outcomes and never creates a third while held", async () => {
+  it("within its reclaim window, drains a reader generation on its native outcome and never creates a third while held", async () => {
     const first = deferred<Rows>();
     const second = deferred<Rows>();
     const outcomes = [first.promise, second.promise, Promise.resolve([])];
@@ -860,6 +860,7 @@ describe("native execution owns capacity beyond the caller deadline", () => {
       recreateReadClient: reader,
       readConnectionBudget: 2,
       queryTimeoutMs: 5,
+      readReclaimMs: 60_000,
     });
     await expect(adapter.get(toWorkItemId("task.9998"))).rejects.toBeInstanceOf(
       WorkItemsBusyError
@@ -883,10 +884,9 @@ describe("native execution owns capacity beyond the caller deadline", () => {
     expect(ended).toEqual([0, 1]);
   });
 
-  it("transport rejection quarantines a reader slot instead of replenishing native capacity", async () => {
+  it("transport rejection ends its reader generation at once and the next read builds a fresh one (bug.0115)", async () => {
     let created = 0;
-    let ended = 0;
-    const held = deferred<Rows>();
+    const ended: number[] = [];
     const reader = () => {
       const index = created++;
       return {
@@ -898,9 +898,9 @@ describe("native execution owns capacity beyond the caller deadline", () => {
                   code: "CONNECTION_CLOSED",
                 })
               )
-            : held.promise,
+            : Promise.resolve([]),
         end: async () => {
-          ended++;
+          ended.push(index);
         },
       } as unknown as Sql;
     };
@@ -908,7 +908,50 @@ describe("native execution owns capacity beyond the caller deadline", () => {
       readClient: reader(),
       recreateReadClient: reader,
       readConnectionBudget: 2,
+      queryTimeoutMs: 50,
+    });
+    await expect(adapter.get(toWorkItemId("task.9998"))).rejects.toBeInstanceOf(
+      WorkItemsBusyError
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(ended).toEqual([0]);
+    expect(adapter.readerHealth()).toEqual({ state: "available" });
+    await expect(adapter.get(toWorkItemId("task.9998"))).resolves.toBeNull();
+    expect(created).toBe(2);
+  });
+
+  it("ends hung reader generations after the reclaim window instead of holding reads until restart (bug.0115)", async () => {
+    // poly production 2026-12-19: two reads hung past their deadline and every later read
+    // returned "native capacity is pending" for 8+ hours while readiness stayed green.
+    const hung = [deferred<Rows>(), deferred<Rows>()];
+    const ended: number[] = [];
+    const events: string[] = [];
+    let created = 0;
+    const reader = () => {
+      const index = created++;
+      return {
+        options: { max: 1 },
+        unsafe: () => (index < 2 ? hung[index]!.promise : Promise.resolve([])),
+        // postgres.js end({ timeout: 0 }) terminates the sockets and rejects the in-flight query.
+        end: async () => {
+          ended.push(index);
+          hung[index]?.reject(
+            Object.assign(new Error("write CONNECTION_DESTROYED"), {
+              code: "CONNECTION_DESTROYED",
+            })
+          );
+        },
+      } as unknown as Sql;
+    };
+    const record = (fields: Record<string, unknown>) =>
+      events.push(String(fields.event));
+    const adapter = new DoltgresWorkItemAdapter({} as Sql, {
+      readClient: reader(),
+      recreateReadClient: reader,
+      readConnectionBudget: 2,
       queryTimeoutMs: 5,
+      readReclaimMs: 30,
+      logger: { debug: record, info: record, warn: record, error: record },
     });
     await expect(adapter.get(toWorkItemId("task.9998"))).rejects.toBeInstanceOf(
       WorkItemsBusyError
@@ -916,12 +959,55 @@ describe("native execution owns capacity beyond the caller deadline", () => {
     await expect(adapter.get(toWorkItemId("task.9998"))).rejects.toBeInstanceOf(
       WorkItemsBusyError
     );
-    await expect(adapter.get(toWorkItemId("task.9998"))).rejects.toBeInstanceOf(
-      WorkItemsBusyError
+    // Both slots hold a retired generation: the lane refuses reads and says so.
+    await expect(adapter.get(toWorkItemId("task.9998"))).rejects.toThrow(
+      /native capacity is pending/
     );
     expect(created).toBe(2);
-    expect(ended).toBe(0);
-    held.resolve([]);
+    expect(adapter.readerHealth()).toMatchObject({
+      state: "held",
+      nativeState: "pending",
+      generations: 2,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(ended.sort()).toEqual([0, 1]);
+    expect(events.filter((e) => e === "adapter.work_items.read_pool_reclaimed")).toHaveLength(2);
+    expect(adapter.readerHealth()).toEqual({ state: "available" });
+    await expect(adapter.get(toWorkItemId("task.9998"))).resolves.toBeNull();
+    expect(created).toBe(3);
+  });
+  it("caps reclaims per window so a dead path cannot open fresh sessions without bound (bug.0115)", async () => {
+    let created = 0;
+    const reader = () => {
+      created++;
+      return {
+        options: { max: 1 },
+        unsafe: () =>
+          Promise.reject(
+            Object.assign(new Error("lost transport"), { code: "CONNECTION_CLOSED" })
+          ),
+        end: async () => {},
+      } as unknown as Sql;
+    };
+    const adapter = new DoltgresWorkItemAdapter({} as Sql, {
+      readClient: reader(),
+      recreateReadClient: reader,
+      readConnectionBudget: 2,
+      queryTimeoutMs: 50,
+    });
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await expect(adapter.get(toWorkItemId("task.9998"))).rejects.toBeInstanceOf(
+        WorkItemsBusyError
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    expect(created).toBe(4);
+    await expect(adapter.get(toWorkItemId("task.9998"))).rejects.toThrow(
+      /backing off after repeated reclaims/
+    );
+    expect(created).toBe(4);
+    expect(adapter.readerHealth()).toMatchObject({ state: "held", backoff: true });
   });
 });
 
