@@ -71,7 +71,7 @@ describe("reads leave the write lane when a read pool is supplied", () => {
     expect(started.length).toBeGreaterThanOrEqual(3);
   });
 
-  it("quarantines a transport-unknown reader without destruction or writer replay", async () => {
+  it("ends a transport-unknown reader (bug.0115) and never replays the read on the writer", async () => {
     let writeQueries = 0;
     let firstEnded = 0;
     let rebuilds = 0;
@@ -106,12 +106,14 @@ describe("reads leave the write lane when a read pool is supplied", () => {
     });
 
     await expect(adapter.list()).rejects.toBeInstanceOf(WorkItemsBusyError);
-    expect(firstEnded).toBe(0);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // A read has no native effects: the dead generation is ended and frees its slot.
+    expect(firstEnded).toBe(1);
     expect(writeQueries).toBe(0);
 
     await expect(adapter.list()).resolves.toMatchObject({ items: [] });
     expect(rebuilds).toBe(1);
-    expect(firstEnded).toBe(0);
+    expect(firstEnded).toBe(1);
     expect(writeQueries).toBe(0);
   });
 });
