@@ -14,6 +14,7 @@
 export type {
   WorkItemsContentPort,
   WorkItemsPort,
+  WorkItemReaderHealth,
   WorkItemWriterHealth,
 } from "./content.js";
 export type {

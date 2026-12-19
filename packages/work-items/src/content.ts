@@ -73,6 +73,26 @@ export type WorkItemWriterHealth =
       readonly settling: boolean;
     };
 
+/**
+ * Whether the store's reader lane admits new reads (bug.0115). `held`: every
+ * reader generation is retired and not yet reclaimed, so reads return 503
+ * until the reclaim window ends them. Deep readiness reports it.
+ */
+export type WorkItemReaderHealth =
+  | { readonly state: "available" }
+  | {
+      readonly state: "held";
+      readonly nativeState: "pending" | "unknown";
+      readonly since: string;
+      readonly heldMs: number;
+      readonly generations: number;
+      readonly reclaiming: number;
+      /** Reads are refused because READ_RECLAIM_LIMIT generations were ended within the window. */
+      readonly backoff: boolean;
+      /** Held long enough that deep readiness fails; shorter holds are ordinary slow reads. */
+      readonly unready: boolean;
+    };
+
 export interface WorkItemsPort {
   get(id: WorkItemId): Promise<WorkItem | null>;
   list(query?: WorkQuery): Promise<{
@@ -112,6 +132,8 @@ export interface WorkItemsPort {
   ): Promise<HistoryPage>;
   /** In-memory writer state for deep readiness; makes no database call. */
   writerHealth?(): WorkItemWriterHealth;
+  /** In-memory reader-lane state for deep readiness; makes no database call (bug.0115). */
+  readerHealth?(): WorkItemReaderHealth;
   /** Insert-only review and validation artifacts (task.0028). Absent on a store that does not serve them. */
   readonly artifacts?: WorkItemArtifactStore;
   claim: WorkItemLeasePort["claim"];
