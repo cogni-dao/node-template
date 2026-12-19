@@ -3693,7 +3693,7 @@ export class DoltgresWorkItemAdapter
         }
       )
       .finally(() => {
-        if (expired)
+        if (expired && !this.reclaimedReadPools.has(pool as object))
           this.readExpired.set(
             pool,
             Math.max(0, (this.readExpired.get(pool) ?? 1) - 1)
@@ -3709,7 +3709,8 @@ export class DoltgresWorkItemAdapter
           timer = setTimeout(
             () => {
               expired = true;
-              this.readExpired.set(pool, (this.readExpired.get(pool) ?? 0) + 1);
+              if (!this.reclaimedReadPools.has(pool as object))
+                this.readExpired.set(pool, (this.readExpired.get(pool) ?? 0) + 1);
               this.retireReadPool(pool, context, stage);
               reject(
                 new WorkItemsBusyError(
