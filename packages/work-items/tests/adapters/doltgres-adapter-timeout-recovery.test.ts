@@ -977,6 +977,57 @@ describe("native execution owns capacity beyond the caller deadline", () => {
     await expect(adapter.get(toWorkItemId("task.9998"))).resolves.toBeNull();
     expect(created).toBe(3);
   });
+  it("spares a healthy sibling read on a wider reader pool, then ends the generation once only expired reads remain (bug.0115)", async () => {
+    const hung = deferred<Rows>();
+    const healthy = deferred<Rows>();
+    const lateHung = deferred<Rows>();
+    const ended: number[] = [];
+    let created = 0;
+    const reader = () => {
+      const index = created++;
+      let calls = 0;
+      return {
+        options: { max: 2 },
+        unsafe: () => {
+          const call = calls++;
+          if (index > 0) return Promise.resolve([]);
+          return [hung.promise, healthy.promise, lateHung.promise][call];
+        },
+        end: async () => {
+          ended.push(index);
+          const destroyed = Object.assign(new Error("write CONNECTION_DESTROYED"), {
+            code: "CONNECTION_DESTROYED",
+          });
+          // postgres.js rejects every query still in flight on an ended pool.
+          hung.reject(destroyed);
+          healthy.reject(destroyed);
+          lateHung.reject(destroyed);
+        },
+      } as unknown as Sql;
+    };
+    const adapter = new DoltgresWorkItemAdapter({} as Sql, {
+      readClient: reader(),
+      recreateReadClient: reader,
+      readConnectionBudget: 2,
+      queryTimeoutMs: 40,
+    });
+    const first = adapter.get(toWorkItemId("task.9998")).catch((error) => error);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const sibling = adapter.get(toWorkItemId("task.9998"));
+    expect(await first).toBeInstanceOf(WorkItemsBusyError);
+    // Let any reclaim timer fire: the sibling is still running on the retired
+    // generation, so the generation must not be ended under it.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(ended).toEqual([]);
+    healthy.resolve([]);
+    await expect(sibling).resolves.toBeNull();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // Only the expired read remains, so the generation is ended now.
+    expect(ended).toEqual([0]);
+    await expect(adapter.get(toWorkItemId("task.9998"))).resolves.toBeNull();
+    expect(created).toBe(2);
+  });
+
   it("caps reclaims per window so a dead path cannot open fresh sessions without bound (bug.0115)", async () => {
     let created = 0;
     const reader = () => {

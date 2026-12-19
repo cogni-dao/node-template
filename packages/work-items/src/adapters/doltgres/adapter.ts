@@ -1556,6 +1556,8 @@ export class DoltgresWorkItemAdapter
   private readonly drainingReadPools = new WeakMap<object, Promise<void>>();
   private readonly readConnectionBudget: number | undefined;
   private readonly readPending = new Map<Sql, number>();
+  /** In-flight reads on a pool whose own deadline already fired (bug.0115). */
+  private readonly readExpired = new Map<Sql, number>();
   private readonly readWaiters = new Map<Sql, ReadWaiter[]>();
   private readonly unknownReadPools = new WeakSet<object>();
   /** bug.0115: generations whose sockets the adapter ended; their late results change nothing. */
@@ -3461,13 +3463,19 @@ export class DoltgresWorkItemAdapter
       );
     if (this.drainingReadPools.has(pool as object)) return;
     // bug.0115: a transport-unknown generation is ended at once; a generation
-    // whose query is still in flight is ended after the reclaim window. Reads
-    // have no native effects, so neither needs proof before its slot is reused.
+    // whose in-flight reads have all timed out is ended after the reclaim window,
+    // while a healthy sibling read keeps it alive until that read settles or
+    // expires. Reads have no native effects, so none needs proof before reuse.
     if (this.unknownReadPools.has(pool as object)) {
       this.reclaimReadPool(pool, context, stage);
       return;
     }
-    if ((this.readPending.get(pool) ?? 0) > 0) {
+    const pending = this.readPending.get(pool) ?? 0;
+    if (pending > 0) {
+      // A healthy sibling read keeps its generation until it settles or its own
+      // deadline fires; either path re-enters here. Only a generation whose every
+      // in-flight read has timed out is ended.
+      if (pending > (this.readExpired.get(pool) ?? 0)) return;
       if (!this.readReclaimTimers.has(pool as object)) {
         const timer = setTimeout(
           () => this.reclaimReadPool(pool, context, stage),
@@ -3486,6 +3494,7 @@ export class DoltgresWorkItemAdapter
       .then(() => {
         this.readPools.delete(pool);
         this.readPending.delete(pool);
+        this.readExpired.delete(pool);
         this.logStage("info", context, "read_pool.drain", "complete", {
           failedStage: stage,
         });
@@ -3535,6 +3544,7 @@ export class DoltgresWorkItemAdapter
       .then(() => {
         this.readPools.delete(pool);
         this.readPending.delete(pool);
+        this.readExpired.delete(pool);
         this.readWaiters.delete(pool);
         this.logger.warn(
           {
@@ -3661,6 +3671,7 @@ export class DoltgresWorkItemAdapter
     let timer: ReturnType<typeof setTimeout> | undefined;
     await this.enterReaderQueue(pool, deadline);
     let nativeStarted = false;
+    let expired = false;
     const native = Promise.resolve().then(() => {
       if (Date.now() >= deadline || this.retiredReadPools.has(pool as object))
         throw new WorkItemsCapacityError("pending");
@@ -3682,6 +3693,11 @@ export class DoltgresWorkItemAdapter
         }
       )
       .finally(() => {
+        if (expired)
+          this.readExpired.set(
+            pool,
+            Math.max(0, (this.readExpired.get(pool) ?? 1) - 1)
+          );
         this.releaseReaderPermit(pool, context, stage);
       });
     try {
@@ -3692,6 +3708,8 @@ export class DoltgresWorkItemAdapter
         new Promise<never>((_, reject) => {
           timer = setTimeout(
             () => {
+              expired = true;
+              this.readExpired.set(pool, (this.readExpired.get(pool) ?? 0) + 1);
               this.retireReadPool(pool, context, stage);
               reject(
                 new WorkItemsBusyError(
