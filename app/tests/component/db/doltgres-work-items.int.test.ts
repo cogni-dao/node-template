@@ -1884,11 +1884,12 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 			]);
 		}
 	}, 5_000);
-	it("keeps reader generation slots until native settlement and bounds repeated timeouts", async () => {
+	it("ends hung reader generations at once and serves reads before their native queries settle (bug.0115)", async () => {
+		// Design rule 8: a generation whose only in-flight read passed its deadline is ended at
+		// once, so hung native reads never hold the reader lane until restart (poly, 2026-12-19).
 		const clients: Sql[] = [];
 		const native: Promise<unknown>[] = [];
 		let ended = 0;
-		const observer = postgres(dbUrl, { max: 1, fetch_types: false });
 		const writer = postgres(dbUrl, { max: 1, fetch_types: false });
 		const reader = () => {
 			const client = postgres(dbUrl, { max: 1, fetch_types: false });
@@ -1910,30 +1911,20 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 			return client;
 		};
 		try {
-			const observerPid = Number(
-				(await observer.unsafe("SELECT pg_backend_pid() AS pid"))[0]?.pid,
-			);
 			const adapter = new DoltgresWorkItemAdapter(writer, {
 				readClient: reader(),
 				recreateReadClient: reader,
 				readConnectionBudget: 2,
 				queryTimeoutMs: 500,
 			});
-			for (let attempt = 0; attempt < 2; attempt++)
+			for (let attempt = 0; attempt < 3; attempt++)
 				await expect(
 					adapter.get(toWorkItemId("task.9613")),
 				).rejects.toBeInstanceOf(WorkItemsBusyError);
-			await expect(
-				adapter.get(toWorkItemId("task.9613")),
-			).rejects.toBeInstanceOf(WorkItemsBusyError);
-			expect(clients).toHaveLength(2);
-			expect(ended).toBe(0);
-			const rows = await observer.unsafe(
-				`SELECT DISTINCT pid FROM pg_catalog.pg_stat_activity WHERE pid <> ${observerPid} AND state = 'active' AND query LIKE '%reader_generation_probe%'`,
-			);
-			expect(rows).toHaveLength(2);
-			await Promise.all(native);
-			await expect.poll(() => ended).toBe(2);
+			// Each timed-out generation is ended, not held until its pg_sleep returns.
+			await expect.poll(() => ended, { timeout: 2_000 }).toBe(3);
+			expect(adapter.readerHealth()).toEqual({ state: "available" });
+			// The lane serves reads while the abandoned native sleeps could still be running.
 			await expect(
 				Promise.all(
 					Array.from({ length: 8 }, () =>
@@ -1941,13 +1932,11 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 					),
 				),
 			).resolves.toEqual(Array.from({ length: 8 }, () => null));
-			expect(clients).toHaveLength(3);
+			expect(clients).toHaveLength(4);
 		} finally {
 			await Promise.allSettled(native);
 			await Promise.allSettled(
-				[...clients, writer, observer].map((client) =>
-					client.end({ timeout: 0 }),
-				),
+				[...clients, writer].map((client) => client.end({ timeout: 0 })),
 			);
 		}
 	}, 6_000);

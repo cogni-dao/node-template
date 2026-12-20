@@ -32,6 +32,7 @@ const mocks = vi.hoisted(() => ({
   streamLength: vi.fn(),
   getKnowledge: vi.fn(),
   writerHealth: vi.fn(() => ({ state: "available" })),
+  readerHealth: vi.fn(() => ({ state: "available" })),
   fetch: vi.fn(),
 }));
 
@@ -49,6 +50,7 @@ vi.mock("@/bootstrap/container", () => ({
     },
     doltgresWorkItems: {
       writerHealth: () => mocks.writerHealth(),
+      readerHealth: () => mocks.readerHealth(),
     },
   }),
 }));
@@ -535,6 +537,64 @@ describe("GET /readyz async substrate contract", () => {
       /Work-item writer held 42000ms .*outcome_unknown at lock\.try \(operation op-1/,
     );
     expect(mocks.getKnowledge).not.toHaveBeenCalled();
+  });
+
+  it("fails the Doltgres probe while the work-item reader lane is held (bug.0115)", async () => {
+    mocks.serverEnv.mockReturnValue({
+      APP_BUILD_SHA: "readyz-contract-sha",
+      APP_ENV: "production",
+      LITELLM_BASE_URL: "http://litellm:4000",
+      LITELLM_MASTER_KEY: "sk-readyz-test",
+      REDIS_URL: "redis://localhost:6379",
+      DOLTGRES_URL: "postgresql://doltgres:5432/knowledge",
+    });
+    mocks.readerHealth.mockReturnValueOnce({
+      state: "held",
+      nativeState: "pending",
+      since: "2026-12-19T12:07:01.672Z",
+      heldMs: 45_000,
+      generations: 2,
+      reclaiming: 0,
+      backoff: false,
+      unready: true,
+    });
+
+    const response = await GET(request("/readyz?deep=1"));
+
+    expect(response.status).toBe(503);
+    const body = await response.json();
+    expect(body).toMatchObject({ unreachable: ["doltgres"] });
+    expect(body.message).toMatch(
+      /Work-item reader lane held 45000ms .*2 retired generations, 0 reclaiming, backoff false \(native pending\)/,
+    );
+    expect(mocks.getKnowledge).not.toHaveBeenCalled();
+  });
+
+  it("keeps the Doltgres probe green for a short reader hold (bug.0115)", async () => {
+    mocks.serverEnv.mockReturnValue({
+      APP_BUILD_SHA: "readyz-contract-sha",
+      APP_ENV: "production",
+      LITELLM_BASE_URL: "http://litellm:4000",
+      LITELLM_MASTER_KEY: "sk-readyz-test",
+      REDIS_URL: "redis://localhost:6379",
+      DOLTGRES_URL: "postgresql://doltgres:5432/knowledge",
+    });
+    mocks.getKnowledge.mockResolvedValueOnce(null);
+    mocks.readerHealth.mockReturnValueOnce({
+      state: "held",
+      nativeState: "pending",
+      since: "2026-12-19T12:07:01.672Z",
+      heldMs: 2_000,
+      generations: 2,
+      reclaiming: 2,
+      backoff: false,
+      unready: false,
+    });
+
+    const response = await GET(request("/readyz?deep=1"));
+
+    expect(response.status).toBe(200);
+    expect(mocks.getKnowledge).toHaveBeenCalled();
   });
 
   it("skips the Doltgres probe when DOLTGRES_URL is unset", async () => {
