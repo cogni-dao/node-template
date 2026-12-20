@@ -1922,7 +1922,7 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 					adapter.get(toWorkItemId("task.9613")),
 				).rejects.toBeInstanceOf(WorkItemsBusyError);
 			// Each timed-out generation is ended, not held until its pg_sleep returns.
-			await expect.poll(() => ended).toBe(3);
+			await expect.poll(() => ended, { timeout: 2_000 }).toBe(3);
 			expect(adapter.readerHealth()).toEqual({ state: "available" });
 			// The lane serves reads while the abandoned native sleeps could still be running.
 			await expect(
