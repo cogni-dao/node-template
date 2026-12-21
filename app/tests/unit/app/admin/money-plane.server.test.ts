@@ -28,7 +28,6 @@ const mocks = vi.hoisted(() => ({
 	treasury: vi.fn(),
 	operator: vi.fn(),
 	steward: vi.fn(),
-	walletReader: vi.fn(),
 	snapshot: vi.fn(),
 	fx: vi.fn(),
 	query: vi.fn(),
@@ -75,12 +74,11 @@ vi.mock("@/bootstrap/capabilities/finance", () => ({ creditPurchasesQuery: mocks
 vi.mock("@cogni/money-plane", async (importOriginal) => ({
 	...(await importOriginal<typeof import("@cogni/money-plane")>()),
 	BASE_PUBLIC_RPC_URL: "https://rpc.example",
-	baseWalletReader: mocks.walletReader,
 	takeSnapshot: mocks.snapshot,
 	fetchEcbRate: mocks.fx,
 }));
 
-import { StewardWithdrawalRejected, summarize } from "@cogni/money-plane";
+import { assertMoneyPlaneConformance, StewardWithdrawalRejected, summarize } from "@cogni/money-plane";
 
 import {
 	FinanceReportClient,
@@ -130,6 +128,11 @@ function stubReader(plane: string, row: Partial<MoneyPlaneRow> = {}): PlaneReade
 	};
 }
 
+/** The wallet readers the composition handed to the snapshot runner. */
+function walletReaders(): PlaneReader[] {
+	return (mocks.snapshot.mock.calls[0]?.[0] as PlaneReader[]).filter((reader) => reader.plane.startsWith("base:"));
+}
+
 function admit() {
 	vi.resetAllMocks();
 	mocks.session.mockResolvedValue({ id: "admin", walletAddress: "approved-wallet" });
@@ -138,9 +141,8 @@ function admit() {
 	mocks.treasury.mockReturnValue(null);
 	mocks.operator.mockReturnValue(null);
 	mocks.steward.mockReturnValue(null);
-	mocks.walletReader.mockImplementation(({ name, payAction }: { name: string; payAction?: unknown }) =>
-		stubReader(`base:${name}`, payAction ? { payAction: payAction as MoneyPlaneRow["payAction"] } : {}),
-	);
+	// Real wallet readers run in rowsOf(); a dead RPC keeps them offline and UNKNOWN.
+	vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
 	mocks.snapshot.mockResolvedValue(report);
 	mocks.fx.mockResolvedValue(null);
 	mocks.query.mockReturnValue(async () => ({ totalUsdCents: 0, count: 0 }));
@@ -172,7 +174,6 @@ describe("finance authorization at the read boundary", () => {
 			mocks.treasury,
 			mocks.operator,
 			mocks.steward,
-			mocks.walletReader,
 			mocks.snapshot,
 			mocks.query,
 			mocks.fx,
@@ -204,7 +205,7 @@ describe("finance authorization at the read boundary", () => {
 		expect(mocks.approver).toHaveBeenCalledWith("admin");
 		expect(mocks.redirect).not.toHaveBeenCalled();
 		expect(mocks.env).toHaveBeenCalledTimes(1);
-		expect(mocks.walletReader).toHaveBeenCalledTimes(3);
+		expect(walletReaders()).toHaveLength(3);
 		expect(mocks.snapshot).toHaveBeenCalledTimes(1);
 		expect(mocks.fx).not.toHaveBeenCalled();
 		expect(mocks.info).toHaveBeenCalledWith(
@@ -239,11 +240,18 @@ describe("node composition", () => {
 			"hosting:operator-covered",
 			"ai:operator-covered",
 		]);
-		expect(mocks.walletReader.mock.calls.map((call) => call[0].label)).toEqual([
+		expect(walletReaders().map((reader) => reader.label)).toEqual([
 			"DAO treasury",
 			"Operator wallet",
 			"Steward wallet",
 		]);
+	});
+
+	it("the composed list with an empty node declaration passes package conformance", async () => {
+		mocks.treasury.mockReturnValue(address);
+		mocks.operator.mockReturnValue({ address: other("1234") });
+		await getMoneyPlaneSnapshot();
+		await expect(assertMoneyPlaneConformance(mocks.snapshot.mock.calls[0]?.[0] as PlaneReader[])).resolves.toBeUndefined();
 	});
 
 	it("attaches a rail to every row and the money chain to the operator wallet", async () => {
@@ -294,7 +302,7 @@ describe("node composition", () => {
 	it("preserves configured wallet rails, identity and actions when RPC reads time out", async () => {
 		const actual = await vi.importActual<typeof import("@cogni/money-plane")>("@cogni/money-plane");
 		const hungFetch = vi.fn(() => new Promise<Response>(() => {}));
-		mocks.walletReader.mockImplementation((options) => actual.baseWalletReader({ ...options, fetch: hungFetch }));
+		vi.stubGlobal("fetch", hungFetch);
 		mocks.snapshot.mockImplementation((readers) => actual.takeSnapshot(readers, { timeoutMs: 1 }));
 		mocks.treasury.mockReturnValue(address);
 		mocks.operator.mockReturnValue({ address: other("1234") });
@@ -335,15 +343,15 @@ describe("node composition", () => {
 		mocks.operator.mockReturnValue({ address: other("1234") });
 		mocks.steward.mockReturnValue({ address: other("5678") });
 		await getMoneyPlaneSnapshot();
-		const byName = Object.fromEntries(mocks.walletReader.mock.calls.map((call) => [call[0].name, call[0]]));
-		expect(byName["operator-wallet"].payAction).toEqual(FUND_STEWARD);
-		expect(byName["steward-wallet"]).not.toHaveProperty("payAction");
-		expect(byName["dao-treasury"]).not.toHaveProperty("payAction");
+		const byName = Object.fromEntries(walletReaders().map((reader) => [reader.plane, reader]));
+		expect(byName["base:operator-wallet"]?.payAction).toEqual(FUND_STEWARD);
+		expect(byName["base:steward-wallet"]).not.toHaveProperty("payAction");
+		expect(byName["base:dao-treasury"]).not.toHaveProperty("payAction");
 
 		admit();
 		mocks.operator.mockReturnValue({ address: other("1234") });
 		await getMoneyPlaneSnapshot();
-		const operatorOnly = mocks.walletReader.mock.calls.find((call) => call[0].name === "operator-wallet")?.[0];
+		const operatorOnly = walletReaders().find((reader) => reader.plane === "base:operator-wallet");
 		expect(operatorOnly).not.toHaveProperty("payAction");
 		const operatorRow = (await rowsOf()).find((row) => row.plane === "base:operator-wallet");
 		expect(operatorRow?.rail).toEqual({ kind: "steward-manual", status: "unsupported" });
@@ -355,10 +363,11 @@ describe("node composition", () => {
 		mocks.steward.mockReturnValue({ address });
 		const result = await getMoneyPlaneSnapshot();
 		expect(result.treasuryPlane).toBe("base:dao-treasury");
-		expect(mocks.walletReader).toHaveBeenCalledTimes(1);
-		expect(mocks.walletReader).toHaveBeenCalledWith(
-			expect.objectContaining({ label: "DAO treasury / Operator wallet / Steward wallet", payAction: FUND_STEWARD }),
-		);
+		expect(walletReaders()).toHaveLength(1);
+		expect(walletReaders()[0]).toMatchObject({
+			label: "DAO treasury · Operator wallet · Steward wallet",
+			payAction: FUND_STEWARD,
+		});
 		const merged = (await rowsOf()).find((row) => row.plane === "base:dao-treasury");
 		expect(merged).toMatchObject({
 			rail: { kind: "steward-manual", status: "supported" },
@@ -371,7 +380,7 @@ describe("node composition", () => {
 		mocks.operator.mockReturnValue({ address: "invalid" });
 		const result = await getMoneyPlaneSnapshot();
 		expect(result.treasuryPlane).toBe("base:dao-treasury");
-		expect(mocks.walletReader).toHaveBeenCalledTimes(3);
+		expect(walletReaders()).toHaveLength(3);
 	});
 
 	it("never calls OpenRouter /credits with the inference key; the row stays UNKNOWN with Top up reachable", async () => {

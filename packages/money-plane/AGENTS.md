@@ -40,6 +40,7 @@ No runtime dependencies, no env reads, no viem. `fetch` is injected (`FetchLike`
 - Grading: `gradeRunway`, `gradeSpend`, `gradeExpiry`, `worstGrade`, `applyGradingFloor`
 - Runner: `takeSnapshot(readers, { timeoutMs, now? })`
 - Readers: `openRouterReader`, `baseWalletReader`, `creditPurchaseIncomeReader({ query: (since, signal) => { totalUsdCents, count }, windowDays?, basis?: "credited" | "intent" })`; helpers `unknownRow`, `safeDetail`
+- Extension point (`@beta`, 0.3.0): `baselinePlanes(host)` → `{ readers, treasuryPlane, stewardWalletUrl }`; `composeMoneyPlanes(baseline, [{ source, extension }], host)`; `MoneyPlaneExtension { add?(host), omit? }`; `MoneyPlaneHost`; `OMITTABLE_PLANE_IDS`, `WALLET_PLANE_IDS`; `assertMoneyPlaneConformance(readers)`. Add-only: a duplicate or baseline id throws naming both sources; wallets are not omittable; money-plane never imports the extension kit.
 - Steward: `StewardWithdrawalRejected` (core, no React) + `isStewardWithdrawalRejected` — an explicit server refusal; any other failure after a POST is an unknown outcome
 - FX + summary: `fetchEcbRate(fetch, pair)`, `toUsd(row, rates)`, `usdBalance`, `usdBurn`, `summarize(snapshot, { treasuryPlane, windowDays? })` → `{ treasuryUsd, incomePerDay, burnPerDay, runwayDays (treasury ÷ known costs), runwayReason, costCoverageGaps, nextDeadline, windowDays, ratesUsed, unconverted }`
 - Row model additions (v6): `kind: "income"`, `usd`, `rail`, `children` (one level), `parts`, `note`
