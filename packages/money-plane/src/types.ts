@@ -140,6 +140,8 @@ export interface MoneyPlaneRow {
   children?: MoneyPlaneRow[];
   /** Exact named parts of the balance for the dialog. */
   parts?: NativePart[];
+  /** Short table-column facts (window, scope, unit), each ≤30 chars, no URL; the Notes column joins them. */
+  notes?: string[];
   /** One short dialog line of context (≤80 chars, no URL), e.g. how money moves through a wallet. */
   note?: string;
 }

@@ -84,6 +84,7 @@ export function creditPurchaseIncomeReader(
           sourceObservedAt: observedAt,
           freshness: "current",
           detail: `${count} purchases · ${totalUsd.toFixed(2)} USD in ${windowDays}d`,
+          notes: [`${windowDays}d`],
           rail,
         };
       } catch {

@@ -44,10 +44,14 @@ vi.mock("next/navigation", () => ({
 }));
 vi.mock("@/components", async () => {
 	const dialog = await import("@cogni/node-ui-kit/shadcn/dialog");
+	const tooltip = await import("@cogni/node-ui-kit/shadcn/tooltip");
 	const { createElement } = await import("react");
 	type Props = { children?: ReactNode; asChild?: boolean } & Record<string, unknown>;
 	return {
 		...dialog,
+		Tooltip: tooltip.Tooltip,
+		TooltipTrigger: tooltip.TooltipTrigger,
+		TooltipContent: tooltip.TooltipContent,
 		Button: ({ children, asChild, variant: _v, size: _s, ...props }: Props) =>
 			asChild ? children : createElement("button", { type: "button", ...props }, children),
 		Input: (props: Record<string, unknown>) => createElement("input", props),
@@ -273,7 +277,7 @@ describe("node composition", () => {
 			currency: "USD",
 			grade: "INFO",
 			payer: "Operator",
-			detail: "this node's AI use · 7d · paid by Operator",
+			notes: ["7d"],
 		});
 		expect(by["cost:ai"]?.burnPerDay).toBeCloseTo(0.1, 9);
 		expect(by["base:dao-treasury"]?.rail).toEqual({ kind: "dao-vote", status: "planned", guide: "governance" });
@@ -444,7 +448,7 @@ describe("node composition", () => {
 		}));
 		const result = await getMoneyPlaneSnapshot();
 		const ai = result.rows.find((row) => row.plane === "cost:ai");
-		expect(ai).toMatchObject({ reasonCode: "burn_unmeasured", burnPerDay: null, detail: "2 calls unpriced · 7d" });
+		expect(ai).toMatchObject({ reasonCode: "burn_unmeasured", burnPerDay: null, notes: ["2 calls unpriced", "7d"] });
 		expect(result.summary).toMatchObject({ cashUsd: 100, runwayDays: null, runwayReason: "costs_incomplete" });
 		expect(result.summary.costCoverageGaps).toContain("AI");
 		expect(mocks.info.mock.calls.at(-1)?.[0].planes).toContainEqual(
@@ -592,9 +596,11 @@ describe("the Financials page and its package binding", () => {
 		expect(document.querySelector("[data-finance-stat='Cash received']")?.textContent).toBe("$0.00/day");
 		expect(document.querySelector("[data-finance-stat='Burn']")?.textContent).toBe("$0.42/day");
 		expect(document.querySelector("[data-finance-stat='Runway']")?.textContent).toBe("—");
-		expect(screen.getByText("credit purchases · 30d")).toBeTruthy();
-		expect(screen.getByText("known subtotal · gap: Hosting, paid by the operator, not shared yet")).toBeTruthy();
-		expect(screen.getByText("Costs incomplete")).toBeTruthy();
+		// No inline annotations: the cards carry only label + value; the gap lives in the Runway tooltip trigger.
+		expect(screen.queryByText("credit purchases · 30d")).toBeNull();
+		expect(screen.queryByText(/known subtotal/)).toBeNull();
+		expect(screen.queryByText("Costs incomplete")).toBeNull();
+		expect(document.querySelector("[data-finance-gaps]")).toBeTruthy();
 		const table = screen.getByRole("table");
 		expect(Array.from(table.querySelectorAll("tr[data-finance-group]")).map((tr) => tr.getAttribute("data-finance-group"))).toEqual([
 			"Income",
@@ -605,7 +611,9 @@ describe("the Financials page and its package binding", () => {
 		expect(operator && within(operator).getByRole("button", { name: "Fund steward" })).toBeTruthy();
 		expect(table.querySelector("tr[data-finance-row='openrouter:account']")).toBeNull();
 		const ai = table.querySelector<HTMLElement>("tr[data-finance-row='cost:ai']");
-		expect(ai && within(ai).getByText("this node's AI use · 7d · paid by Operator")).toBeTruthy();
+		expect(ai && within(ai).queryByText("this node's AI use · 7d · paid by Operator")).toBeNull();
+		expect(ai?.querySelector("[data-finance-notes]")?.textContent).toBe("Paid by Operator · 7d");
+		expect(table.querySelector("tr[data-finance-row='base:operator-wallet'] [data-finance-notes]")?.textContent).toBe("USDC on Base");
 		expect(ai && within(ai).queryByRole("link")).toBeNull();
 	});
 
@@ -737,7 +745,7 @@ describe("the Financials page and its package binding", () => {
 		vi.unstubAllGlobals();
 	});
 
-	it("renders the Next deadline line from the earliest graded row, apart from DAO runway", () => {
+	it("surfaces the Next deadline in the Runway tooltip from the earliest graded row, apart from DAO runway", async () => {
 		const graded: MoneyPlaneRow = {
 			plane: "vendor:demo",
 			label: "Demo credit",
@@ -759,13 +767,16 @@ describe("the Financials page and its package binding", () => {
 			summary: summarize({ rows }, { treasuryPlane: "base:dao-treasury", windowDays: 30, gaps: [{ id: "hosting", label: "Hosting, paid by the operator, not shared yet", workItem: "task.0282" }] }),
 		} as NodeFinanceSnapshot;
 		render(createElement(FinanceReportClient, { report }));
-		const deadline = document.querySelector("[data-finance-deadline]");
-		expect(deadline?.textContent).toBe("Next deadline 3d · Demo credit");
-		expect(deadline?.className).toContain("text-destructive");
+		// The card is label + value only; the deadline and unmeasured costs live in the Runway tooltip.
+		expect(document.querySelector("[data-finance-deadline]")).toBeNull();
+		vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+		screen.getByRole("button", { name: "Runway details" }).focus();
+		expect((await screen.findAllByText("Next deadline 3d · Demo credit")).length).toBeGreaterThan(0);
+		expect((await screen.findAllByText("Not measured: Hosting, paid by the operator, not shared yet")).length).toBeGreaterThan(0);
 		// Known hosting/AI gaps prevent a whole-DAO estimate, while the measured deadline stays visible.
 		expect(document.querySelector("[data-finance-stat='Runway']")?.textContent).toBe("—");
-		expect(screen.getByText("Costs incomplete")).toBeTruthy();
-		expect(screen.getByText(/known subtotal · gap: Hosting/)).toBeTruthy();
+		expect(screen.queryByText("Costs incomplete")).toBeNull();
+		expect(document.querySelector("[data-finance-gaps]")).toBeTruthy();
 		expect(document.querySelector("[data-finance-summary]")?.textContent).not.toContain("∞");
 	});
 
@@ -961,7 +972,7 @@ it("labels partial Cash received coverage without counting stale income", () => 
   render(createElement(FinanceReportClient, { report: { ...liveShapedPreview, rows, summary: summarize({ rows }) } as NodeFinanceSnapshot }));
   const value = document.querySelector("[data-finance-stat='Cash received']");
   expect(value?.textContent).toBe("$1.00/day");
-  expect(value?.parentElement?.textContent).toContain("partial receipts · 1 gap · 30d");
+  expect(value?.parentElement?.textContent).toBe("Cash received$1.00/day");
 });
 
 

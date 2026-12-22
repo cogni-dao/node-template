@@ -137,7 +137,7 @@ describe("AI row: null is unpriced, 0 is $0", () => {
   it("priced spend is $/day over the 7d window and names the window and payer", async () => {
     const row = await aiRow({ pricedUsd: 7, unpricedCount: 0 });
     expect(row).toMatchObject({ kind: "usage", currency: "USD", burnPerDay: 1, grade: "INFO", payer: "OpenRouter" });
-    expect(row?.detail).toBe("this node's AI use · 7d · paid by OpenRouter");
+    expect(row?.notes).toEqual(["7d"]);
   });
 
   it("a free-model $0 receipt is a measured $0/day", async () => {
@@ -147,7 +147,7 @@ describe("AI row: null is unpriced, 0 is $0", () => {
   it("an unpriced receipt is burn_unmeasured, not $0", async () => {
     const row = await aiRow({ pricedUsd: 7, unpricedCount: 3 });
     expect(row).toMatchObject({ reasonCode: "burn_unmeasured", burnPerDay: null, grade: "UNKNOWN" });
-    expect(row?.detail).toBe("3 calls unpriced · 7d");
+    expect(row?.notes).toEqual(["3 calls unpriced", "7d"]);
   });
 
   it("a failing query is unreadable, never a throw", async () => {

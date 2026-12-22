@@ -174,8 +174,8 @@ function aiCostReader(
               kind: "usage",
               reasonCode: "burn_unmeasured",
               observedAt,
-              detail: `${unpricedCount} calls unpriced · ${windowDays}d`,
             }),
+            notes: [`${unpricedCount} calls unpriced`, `${windowDays}d`],
             payer: paidFrom,
             beneficiary: "This node",
           };
@@ -195,7 +195,7 @@ function aiCostReader(
           payer: paidFrom,
           beneficiary: "This node",
           coverage: "direct",
-          detail: `this node's AI use · ${windowDays}d · paid by ${paidFrom}`,
+          notes: [`${windowDays}d`],
         };
       } catch {
         return {

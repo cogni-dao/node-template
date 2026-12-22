@@ -67,6 +67,7 @@ function wallet(
 		sourceObservedAt: observedAt,
 		freshness: "current",
 		detail: eth,
+		notes: ["USDC on Base"],
 		rail,
 		...extra,
 	};
@@ -92,6 +93,7 @@ function unreadableWallet(
 		sourceObservedAt: null,
 		reasonCode: "unreadable",
 		detail: "eth_call HTTP 503",
+		notes: ["USDC on Base"],
 		rail,
 		...extra,
 	};
@@ -111,6 +113,7 @@ function income(perDay: number, purchases: number, totalUsd: number): MoneyPlane
 		sourceObservedAt: observedAt,
 		freshness: "current",
 		detail: `${purchases} purchases · ${totalUsd.toFixed(2)} USD in 30d`,
+		notes: ["30d"],
 		rail: SPLIT,
 	};
 }
@@ -132,7 +135,7 @@ function aiCost(perDay: number): MoneyPlaneRow {
 		payer: "Operator",
 		beneficiary: "This node",
 		coverage: "direct",
-		detail: "this node's AI use · 7d · paid by Operator",
+		notes: ["7d"],
 	};
 }
 /** The baseline gap every operator-hosted node declares until the operator shares hosting cost. */

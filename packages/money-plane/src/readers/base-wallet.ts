@@ -84,6 +84,7 @@ export function baseWalletReader(
       detail,
       ...withAction,
     }),
+    notes: ["USDC on Base"],
     ...withWallet,
   });
 
@@ -148,6 +149,7 @@ export function baseWalletReader(
           sourceObservedAt: observedAt,
           freshness: "current",
           detail: formatEth(toUnits(wei, 18)),
+          notes: ["USDC on Base"],
           parts: [
             { label: "USDC · exact", amount: exactUnits(usdcRaw, 6), currency: "USDC" },
             { label: "Gas · exact", amount: exactUnits(wei, 18), currency: "ETH" },

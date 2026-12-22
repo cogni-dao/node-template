@@ -118,7 +118,7 @@ describe("fixture scenarios", () => {
 			burnPerDay: 0.42,
 			grade: "INFO",
 			payer: "Operator",
-			detail: "this node's AI use · 7d · paid by Operator",
+			notes: ["7d"],
 		});
 		expect(by["base:dao-treasury"]).toMatchObject({
 			balance: 74.52,
