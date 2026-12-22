@@ -3,9 +3,8 @@
 
 /**
  * Module: `@app/(admin)/admin/payments/money-plane.server`
- * Purpose: This node's money-plane composition — income (credited purchases; node services planned), the repo-spec wallets,
- *   the OpenRouter line (balance unknown until a management-scoped read exists, Top up still reachable), and the operator-funded
- *   Hosting and AI lines — as one snapshot projected
+ * Purpose: This node's money-plane composition — the package baseline (credited purchases, this node's AI use from LiteLLM receipts,
+ *   the repo-spec wallets that are set) plus whatever the node declares, with the costs it cannot read named as gaps — as one snapshot projected
  *   to USD (ECB rate, fetched only when a non-dollar row exists) with the one summary the package UI renders.
  * Scope: Server-only. Reads repo-spec + server env and hands them to the package readers. Does not move funds,
  *   decide alerts, or render.
@@ -24,6 +23,7 @@ import {
 	composeMoneyPlanes,
 	fetchEcbRate,
 	type FetchLike,
+	type MoneyPlaneGap,
 	type MoneyPlaneHost,
 	type MoneyPlaneSnapshot,
 	OPENROUTER_CHECKOUT_URL as PACKAGE_OPENROUTER_CHECKOUT_URL,
@@ -36,7 +36,7 @@ import {
 } from "@cogni/money-plane";
 import { redirect } from "next/navigation";
 
-import { creditPurchasesQuery } from "@/bootstrap/capabilities/finance";
+import { aiSpendQuery, creditPurchasesQuery } from "@/bootstrap/capabilities/finance";
 import { getContainer } from "@/bootstrap/container";
 import { getServerSessionUser } from "@/lib/auth/server";
 import { nodeExtensions } from "@/node-extensions";
@@ -70,7 +70,12 @@ export interface NodeFinanceSnapshot extends MoneyPlaneSnapshot {
 }
 
 /** The composed rows: the package baseline, then this node's declared planes (none in node-template). */
-function composition(): { readers: PlaneReader[]; treasuryPlane: string | null; stewardWalletUrl: string | null } {
+function composition(): {
+	readers: PlaneReader[];
+	gaps: MoneyPlaneGap[];
+	treasuryPlane: string | null;
+	stewardWalletUrl: string | null;
+} {
 	const env = serverEnv();
 	const host: MoneyPlaneHost = {
 		fetch: noStoreFetch,
@@ -82,19 +87,24 @@ function composition(): { readers: PlaneReader[]; treasuryPlane: string | null; 
 			steward: getStewardWalletConfig()?.address,
 		},
 		creditPurchases: creditPurchasesQuery(),
+		aiSpend: aiSpendQuery(),
+		ai: { paidFrom: { label: "Operator" } },
 		incomeWindowDays: INCOME_WINDOW_DAYS,
 		moneyChain: MONEY_CHAIN,
 	};
 	const baseline = baselinePlanes(host);
+	const composed = composeMoneyPlanes(
+		baseline,
+		nodeExtensions.moneyPlanes
+			? [{ source: "node-extensions", extension: nodeExtensions.moneyPlanes }]
+			: [],
+		host,
+	);
 	return {
-		...baseline,
-		readers: composeMoneyPlanes(
-			baseline.readers,
-			nodeExtensions.moneyPlanes
-				? [{ source: "node-extensions", extension: nodeExtensions.moneyPlanes }]
-				: [],
-			host,
-		),
+		readers: composed.readers,
+		gaps: composed.gaps,
+		treasuryPlane: baseline.treasuryPlane,
+		stewardWalletUrl: baseline.stewardWalletUrl,
 	};
 }
 
@@ -130,7 +140,7 @@ export async function getMoneyPlaneSnapshot(): Promise<NodeFinanceSnapshot> {
 		const rows = snapshot.rows.map((row) => toUsd(row, rates));
 		const summary = summarize(
 			{ rows },
-			{ treasuryPlane: composed.treasuryPlane, windowDays: INCOME_WINDOW_DAYS },
+			{ treasuryPlane: composed.treasuryPlane, windowDays: INCOME_WINDOW_DAYS, gaps: composed.gaps },
 		);
 		log.info(
 			{
@@ -142,7 +152,10 @@ export async function getMoneyPlaneSnapshot(): Promise<NodeFinanceSnapshot> {
 					plane: r.plane,
 					grade: r.grade,
 					reasonCode: r.reasonCode ?? null,
+					hasBurn: r.burnPerDay !== null,
+					hasBalance: r.balance !== null,
 				})),
+				gaps: composed.gaps.map((g) => g.id),
 			},
 			EVENT_NAMES.MONEY_PLANE_SNAPSHOT,
 		);
@@ -164,6 +177,7 @@ export async function getMoneyPlaneSnapshot(): Promise<NodeFinanceSnapshot> {
 				durationMs: Date.now() - started,
 				worst: "UNKNOWN",
 				planes: [],
+				gaps: [],
 			},
 			EVENT_NAMES.MONEY_PLANE_SNAPSHOT,
 		);

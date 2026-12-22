@@ -12,16 +12,18 @@
  */
 
 export {
+  AI_COST_PLANE,
+  type AiSpendTotals,
   assertMoneyPlaneConformance,
   type BaselinePlanes,
   baselinePlanes,
+  CREDIT_PURCHASES_PLANE,
   composeMoneyPlanes,
   type MoneyPlaneExtension,
+  type MoneyPlaneGap,
   type MoneyPlaneHost,
   type MoneyPlaneSource,
-  OMITTABLE_PLANE_IDS,
   OPENROUTER_CHECKOUT_URL,
-  type OmittablePlaneId,
   WALLET_PLANE_IDS,
 } from "./compose";
 export {

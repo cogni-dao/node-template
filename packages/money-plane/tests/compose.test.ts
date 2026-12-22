@@ -3,9 +3,9 @@
 
 /**
  * Module: `@cogni-dao/money-plane/tests/compose`
- * Purpose: Prove the money-plane extension point: baseline rows are stable, a node adds and omits only what the contract allows, and conformance catches bad readers.
+ * Purpose: Prove the money-plane extension point: baseline rows exist only when their inputs do (else a gap), a node adds rows and declares gaps only as the contract allows, null is unpriced and 0 is $0, cash and runway follow, and conformance catches bad readers.
  * Scope: Composition over a fake host; no network.
- * Invariants: ONE_WALLET_ROW_PER_ADDRESS, WALLETS_NOT_OMITTABLE, OMIT_ONLY_NAMED_BASELINE, NODE_ADDS_ONLY, ORDER_FREE
+ * Invariants: ONE_WALLET_ROW_PER_ADDRESS, NO_READER_NO_ROW, NODE_ADDS_ONLY, ORDER_FREE, ONE_FLOW_ONE_ROW
  * Side-effects: none
  * Links: src/compose.ts
  * @internal
@@ -14,15 +14,18 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  type AiSpendTotals,
   assertMoneyPlaneConformance,
   baselinePlanes,
   composeMoneyPlanes,
   type FetchLike,
   type MoneyPlaneExtension,
+  type MoneyPlaneGap,
   type MoneyPlaneHost,
   type MoneyPlaneSource,
-  OMITTABLE_PLANE_IDS,
   type PlaneReader,
+  summarize,
+  toUsd,
   unknownRow,
 } from "../src/index";
 
@@ -30,17 +33,30 @@ const NOW = new Date("2026-10-24T00:00:00.000Z");
 const A = "0x1111111111111111111111111111111111111111";
 const B = "0x2222222222222222222222222222222222222222";
 const C = "0x3333333333333333333333333333333333333333";
-const fetch: FetchLike = async () => {
+const USDC_7 = "0x" + (7_070_000).toString(16).padStart(64, "0");
+
+/** A fetch whose eth_call answers `balance` USDC (6 decimals) for every wallet. */
+const rpc =
+  (hex: string): FetchLike =>
+  async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ jsonrpc: "2.0", id: 1, result: hex }),
+    text: async () => "",
+  });
+const offline: FetchLike = async () => {
   throw new Error("offline");
 };
 
-function host(wallets: MoneyPlaneHost["wallets"] = { daoTreasury: A, operator: B, steward: C }): MoneyPlaneHost {
+function host(over: Partial<MoneyPlaneHost> = {}): MoneyPlaneHost {
   return {
-    fetch,
+    fetch: offline,
     rpcUrl: "https://rpc.example",
-    wallets,
+    wallets: { daoTreasury: A, operator: B, steward: C },
     creditPurchases: async () => ({ totalUsdCents: 0, count: 0 }),
+    aiSpend: async () => ({ pricedUsd: 0.7, unpricedCount: 0 }),
     now: () => NOW,
+    ...over,
   };
 }
 
@@ -52,105 +68,225 @@ function reader(plane: string, read?: PlaneReader["read"]): PlaneReader {
     read:
       read ??
       (async () =>
-        unknownRow({ plane, label: plane, kind: "usage", reasonCode: "unconfigured", observedAt: NOW.toISOString() })),
+        unknownRow({ plane, label: plane, kind: "usage", reasonCode: "unreadable", observedAt: NOW.toISOString() })),
   };
 }
 
 const ids = (readers: readonly PlaneReader[]) => readers.map((r) => r.plane);
+const gapIds = (gaps: readonly MoneyPlaneGap[]) => gaps.map((g) => g.id);
 const adding = (source: string, ...planes: string[]): MoneyPlaneSource => ({
   source,
   extension: { add: () => planes.map((p) => reader(p)) },
+});
+const gap = (id: string): MoneyPlaneGap => ({ id, label: `Gap ${id}`, workItem: "task.1" });
+const read = (r: PlaneReader | undefined) => r?.read(new AbortController().signal);
+
+describe("baselinePlanes", () => {
+  it("ships credit purchases, AI and one row per set wallet; hosting is a baseline gap", () => {
+    const b = baselinePlanes(host());
+    expect(ids(b.readers)).toEqual([
+      "income:credit-purchases",
+      "cost:ai",
+      "base:dao-treasury",
+      "base:operator-wallet",
+      "base:steward-wallet",
+    ]);
+    expect(gapIds(b.gaps)).toEqual(["hosting"]);
+    expect(b.gaps[0]?.label).toBe("Hosting, paid by the operator, not shared yet");
+  });
+
+  it("removed rows are gone: no node-services, openrouter, operator-covered", () => {
+    const planes = ids(baselinePlanes(host()).readers);
+    for (const gone of ["income:node-services", "openrouter:account", "hosting:operator-covered", "ai:operator-covered"])
+      expect(planes).not.toContain(gone);
+  });
+
+  it("no reader, no row: null queries and unset wallets make gaps and no rows", () => {
+    const b = baselinePlanes(host({ creditPurchases: null, aiSpend: null, wallets: {}, hostingCost: "node-reads" }));
+    expect(b.readers).toEqual([]);
+    expect(gapIds(b.gaps)).toEqual(["income-ledger", "ai"]);
+    expect(b.treasuryPlane).toBeNull();
+  });
+
+  it("hostingCost node-reads removes the hosting gap", () => {
+    expect(gapIds(baselinePlanes(host({ hostingCost: "node-reads" })).gaps)).toEqual([]);
+  });
+
+  it("an invalid address is not a wallet: no row", () => {
+    expect(ids(baselinePlanes(host({ wallets: { daoTreasury: "nope", steward: C } })).readers).filter((i) => i.startsWith("base:"))).toEqual([
+      "base:steward-wallet",
+    ]);
+  });
+
+  it("one address for treasury and operator is one row, base:dao-treasury, labels joined", () => {
+    const b = baselinePlanes(host({ wallets: { daoTreasury: A, operator: A, steward: C } }));
+    expect(ids(b.readers).filter((id) => id.startsWith("base:"))).toEqual(["base:dao-treasury", "base:steward-wallet"]);
+    expect(b.readers.find((r) => r.plane === "base:dao-treasury")?.label).toBe("DAO treasury · Operator wallet");
+    expect(b.treasuryPlane).toBe("base:dao-treasury");
+    expect(b.stewardWalletUrl).toBe(`https://basescan.org/address/${C}`);
+  });
+
+  it("names the treasury row when it is its own address", () => {
+    expect(baselinePlanes(host()).treasuryPlane).toBe("base:dao-treasury");
+  });
+});
+
+describe("AI row: null is unpriced, 0 is $0", () => {
+  const aiRow = (totals: AiSpendTotals) => read(baselinePlanes(host({ aiSpend: async () => totals, ai: { paidFrom: { label: "OpenRouter" } } })).readers.find((r) => r.plane === "cost:ai"));
+
+  it("priced spend is $/day over the 7d window and names the window and payer", async () => {
+    const row = await aiRow({ pricedUsd: 7, unpricedCount: 0 });
+    expect(row).toMatchObject({ kind: "usage", currency: "USD", burnPerDay: 1, grade: "INFO", payer: "OpenRouter" });
+    expect(row?.detail).toBe("this node's AI use · 7d · paid by OpenRouter");
+  });
+
+  it("a free-model $0 receipt is a measured $0/day", async () => {
+    expect(await aiRow({ pricedUsd: 0, unpricedCount: 0 })).toMatchObject({ burnPerDay: 0, grade: "INFO" });
+  });
+
+  it("an unpriced receipt is burn_unmeasured, not $0", async () => {
+    const row = await aiRow({ pricedUsd: 7, unpricedCount: 3 });
+    expect(row).toMatchObject({ reasonCode: "burn_unmeasured", burnPerDay: null, grade: "UNKNOWN" });
+    expect(row?.detail).toBe("3 calls unpriced · 7d");
+  });
+
+  it("a failing query is unreadable, never a throw", async () => {
+    const bad = baselinePlanes(host({ aiSpend: async () => { throw new Error("db down"); } })).readers.find((r) => r.plane === "cost:ai");
+    expect(await read(bad)).toMatchObject({ reasonCode: "unreadable", burnPerDay: null });
+  });
 });
 
 describe("composeMoneyPlanes", () => {
   const h = host();
   const baseline = baselinePlanes(h);
 
-  it("an empty extension leaves the baseline rows unchanged, ids and order", () => {
-    expect(ids(composeMoneyPlanes(baseline.readers, [{ source: "n", extension: {} }], h))).toEqual(ids(baseline.readers));
-    expect(ids(composeMoneyPlanes(baseline.readers, [], h))).toEqual([
-      "income:credit-purchases",
-      "income:node-services",
-      "base:dao-treasury",
-      "base:operator-wallet",
-      "base:steward-wallet",
-      "openrouter:account",
-      "hosting:operator-covered",
-      "ai:operator-covered",
-    ]);
+  it("an empty extension leaves the baseline rows and gaps unchanged", () => {
+    const out = composeMoneyPlanes(baseline, [{ source: "n", extension: {} }], h);
+    expect(ids(out.readers)).toEqual(ids(baseline.readers));
+    expect(gapIds(out.gaps)).toEqual(gapIds(baseline.gaps));
+    expect(composeMoneyPlanes(baseline, [], h)).toEqual({ readers: baseline.readers, gaps: baseline.gaps });
   });
 
-  it("appends an added plane and removes an omitted baseline plane", () => {
+  it("appends added planes and declared gaps", () => {
     const out = composeMoneyPlanes(
-      baseline.readers,
-      [{ source: "n", extension: { add: () => [reader("acme.fees")], omit: ["hosting:operator-covered"] } }],
+      baseline,
+      [{ source: "n", extension: { add: () => [reader("acme.fees")], gaps: [gap("acme-saas")] } }],
       h,
     );
-    expect(ids(out)).toContain("acme.fees");
-    expect(ids(out)).not.toContain("hosting:operator-covered");
-    expect(out).toHaveLength(baseline.readers.length);
+    expect(ids(out.readers)).toEqual([...ids(baseline.readers), "acme.fees"]);
+    expect(gapIds(out.gaps)).toEqual(["hosting", "acme-saas"]);
   });
 
   it("hands the host to add", () => {
     let seen: MoneyPlaneHost | undefined;
-    composeMoneyPlanes(baseline.readers, [{ source: "n", extension: { add: (x) => ((seen = x), []) } }], h);
+    composeMoneyPlanes(baseline, [{ source: "n", extension: { add: (x) => ((seen = x), []) } }], h);
     expect(seen).toBe(h);
   });
 
   it("throws naming both sources when two add one plane id", () => {
-    expect(() => composeMoneyPlanes(baseline.readers, [adding("node-a", "x.y"), adding("node-b", "x.y")], h)).toThrow(
+    expect(() => composeMoneyPlanes(baseline, [adding("node-a", "x.y"), adding("node-b", "x.y")], h)).toThrow(
       /"x\.y" is added by both node-a and node-b/,
     );
   });
 
   it.each([
     "income:credit-purchases",
+    "cost:ai",
     "base:dao-treasury",
     "base:operator-wallet",
     "base:steward-wallet",
-    "openrouter:account",
   ])("throws when a node adds the baseline or wallet id %s", (id) => {
-    expect(() => composeMoneyPlanes(baseline.readers, [adding("node-a", id)], h)).toThrow(/node-a adds .* baseline plane/);
+    expect(() => composeMoneyPlanes(baseline, [adding("node-a", id)], h)).toThrow(/node-a adds .* baseline plane/);
   });
 
-  it.each(["base:dao-treasury", "base:steward-wallet", "nope:unknown"])("throws when a node omits %s", (id) => {
-    const extension = { omit: [id] } as unknown as MoneyPlaneExtension;
-    expect(() => composeMoneyPlanes(baseline.readers, [{ source: "node-a", extension }], h)).toThrow(
-      /node-a omits ".*not an omittable/,
+  it("a baseline id stays reserved even when its row is absent (no wallet address)", () => {
+    const empty = host({ wallets: {} });
+    expect(() => composeMoneyPlanes(baselinePlanes(empty), [adding("node-a", "base:steward-wallet")], empty)).toThrow(
+      /node-a adds "base:steward-wallet"/,
     );
   });
 
-  it("accepts every omittable id", () => {
-    const out = composeMoneyPlanes(baseline.readers, [{ source: "n", extension: { omit: [...OMITTABLE_PLANE_IDS] } }], h);
-    expect(ids(out)).toEqual(["base:dao-treasury", "base:operator-wallet", "base:steward-wallet"]);
+  it("throws naming both sources when a gap id is declared twice, including against the baseline", () => {
+    const withGap = (source: string, id: string): MoneyPlaneSource => ({ source, extension: { gaps: [gap(id)] } });
+    expect(() => composeMoneyPlanes(baseline, [withGap("node-a", "z"), withGap("node-b", "z")], h)).toThrow(
+      /gap "z" is declared by both node-a and node-b/,
+    );
+    expect(() => composeMoneyPlanes(baseline, [withGap("node-a", "hosting")], h)).toThrow(
+      /gap "hosting" is declared by both baseline and node-a/,
+    );
+  });
+
+  it("has no omit: an extension cannot remove a baseline row", () => {
+    const extension = { omit: ["cost:ai"] } as unknown as MoneyPlaneExtension;
+    expect(ids(composeMoneyPlanes(baseline, [{ source: "n", extension }], h).readers)).toContain("cost:ai");
   });
 
   it("does not depend on source order", () => {
     const a = adding("a", "p.one");
     const b = adding("b", "p.two");
-    expect(ids(composeMoneyPlanes(baseline.readers, [a, b], h))).toEqual(ids(composeMoneyPlanes(baseline.readers, [b, a], h)));
+    expect(ids(composeMoneyPlanes(baseline, [a, b], h).readers)).toEqual(ids(composeMoneyPlanes(baseline, [b, a], h).readers));
   });
 });
 
-describe("baselinePlanes wallets", () => {
-  it("one address for treasury and operator is one row, base:dao-treasury, labels joined", () => {
-    const h = host({ daoTreasury: A, operator: A, steward: C });
-    const b = baselinePlanes(h);
-    const wallets = ids(b.readers).filter((id) => id.startsWith("base:"));
-    expect(wallets).toEqual(["base:dao-treasury", "base:steward-wallet"]);
-    expect(b.readers.find((r) => r.plane === "base:dao-treasury")?.label).toBe("DAO treasury · Operator wallet");
-    expect(b.treasuryPlane).toBe("base:dao-treasury");
-    expect(b.stewardWalletUrl).toBe(`https://basescan.org/address/${C}`);
+describe("cash and runway over the composed rows", () => {
+  async function summaryOf(over: Partial<MoneyPlaneHost>, sources: MoneyPlaneSource[] = []) {
+    const h = host({ fetch: rpc(USDC_7), ...over });
+    const composed = composeMoneyPlanes(baselinePlanes(h), sources, h);
+    const rows = (await Promise.all(composed.readers.map((r) => r.read(new AbortController().signal)))).map((r) => toUsd(r, []));
+    return { rows, summary: summarize({ rows }, { gaps: composed.gaps, windowDays: 30 }) };
+  }
+
+  it("cashUsd is the sum of the wallet rows by plane id, one per address", async () => {
+    const { summary } = await summaryOf({});
+    expect(summary.cashUsd).toBeCloseTo(3 * 7.07, 6);
+    const aliased = await summaryOf({ wallets: { daoTreasury: A, operator: A, steward: C } });
+    expect(aliased.summary.cashUsd).toBeCloseTo(2 * 7.07, 6);
   });
 
-  it("names the treasury row when it is its own address, and null when no treasury is configured", () => {
-    expect(baselinePlanes(host()).treasuryPlane).toBe("base:dao-treasury");
-    expect(baselinePlanes(host({})).treasuryPlane).toBeNull();
+  it("cashUsd is null with no wallet row, and null when one wallet row is unreadable", async () => {
+    expect((await summaryOf({ wallets: {} })).summary.cashUsd).toBeNull();
+    const h = host({ fetch: rpc(USDC_7) });
+    const readers = baselinePlanes(h).readers;
+    const rows = (await Promise.all(readers.map((r) => r.read(new AbortController().signal)))).map((r) => toUsd(r, []));
+    const broken = rows.map((r) => (r.plane === "base:operator-wallet" ? unknownRow({ plane: r.plane, label: r.label, kind: "wallet", reasonCode: "unreadable", observedAt: NOW.toISOString() }) : r));
+    expect(summarize({ rows: broken }).cashUsd).toBeNull();
+  });
+
+  it("the baseline hosting gap makes Runway null (costs_incomplete) while Burn is the known subtotal", async () => {
+    const { summary } = await summaryOf({});
+    expect(summary.burnPerDay).toBeCloseTo(0.1, 9);
+    expect(summary.runwayDays).toBeNull();
+    expect(summary.runwayReason).toBe("costs_incomplete");
+    expect(summary.costCoverageGaps).toEqual(["Hosting, paid by the operator, not shared yet"]);
+  });
+
+  it("with no gap, Runway = cashUsd ÷ burnPerDay; receipts never offset costs", async () => {
+    const { summary } = await summaryOf({ hostingCost: "node-reads" });
+    expect(summary.incomePerDay).toBe(0);
+    expect(summary.runwayReason).toBeNull();
+    expect(summary.runwayDays).toBeCloseTo((3 * 7.07) / 0.1, 4);
+    const rich = await summaryOf({ hostingCost: "node-reads", creditPurchases: async () => ({ totalUsdCents: 300_000, count: 9 }) });
+    expect(rich.summary.runwayDays).toBeCloseTo((3 * 7.07) / 0.1, 4);
+  });
+
+  it("a declared extension gap forces Runway null even with every row read", async () => {
+    const { summary } = await summaryOf({ hostingCost: "node-reads" }, [{ source: "n", extension: { gaps: [gap("saas")] } }]);
+    expect(summary.runwayDays).toBeNull();
+    expect(summary.runwayReason).toBe("costs_incomplete");
+    expect(summary.costCoverageGaps).toEqual(["Gap saas"]);
+    expect(summary.burnPerDay).toBeCloseTo(0.1, 9);
+  });
+
+  it("one unpriced AI receipt makes Runway null", async () => {
+    const { summary } = await summaryOf({ hostingCost: "node-reads", aiSpend: async () => ({ pricedUsd: 7, unpricedCount: 1 }) });
+    expect(summary.runwayDays).toBeNull();
+    expect(summary.runwayReason).toBe("costs_incomplete");
+    expect(summary.costCoverageGaps).toEqual(["AI"]);
   });
 });
 
 describe("assertMoneyPlaneConformance", () => {
-  it("passes on the baseline", async () => {
+  it("passes on the baseline with stub inputs", async () => {
     await expect(assertMoneyPlaneConformance(baselinePlanes(host()).readers)).resolves.toBeUndefined();
   });
 
@@ -167,8 +303,15 @@ describe("assertMoneyPlaneConformance", () => {
 
   it("fails on a reader that returns another plane's row", async () => {
     const lying = reader("a.one", async () =>
-      unknownRow({ plane: "a.two", label: "x", kind: "usage", reasonCode: "unconfigured", observedAt: NOW.toISOString() }),
+      unknownRow({ plane: "a.two", label: "x", kind: "usage", reasonCode: "unreadable", observedAt: NOW.toISOString() }),
     );
     await expect(assertMoneyPlaneConformance([lying])).rejects.toThrow(/returned a row for "a\.two"/);
+  });
+
+  it("fails a live read that returns unconfigured", async () => {
+    const unconfigured = reader("a.key", async () =>
+      unknownRow({ plane: "a.key", label: "x", kind: "usage", reasonCode: "unconfigured", observedAt: NOW.toISOString() }),
+    );
+    await expect(assertMoneyPlaneConformance([unconfigured])).rejects.toThrow(/"a\.key" returned unconfigured on a live read/);
   });
 });

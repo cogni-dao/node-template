@@ -11,6 +11,7 @@
  * @internal
  */
 import {
+	type MoneyPlaneGap,
 	type MoneyPlaneRow,
 	type PayAction,
 	type Rail,
@@ -27,15 +28,9 @@ const takenAt = "2026-10-26T19:42:00.000Z";
 const observedAt = "2026-10-26T19:41:58.000Z";
 /** The same actions and rails the server composition attaches (ONE_ROW_MODEL). */
 const FUND_STEWARD: PayAction = { kind: "fund-steward" };
-const OPENROUTER_CHECKOUT: PayAction = {
-	kind: "steward-checkout",
-	vendor: "openrouter",
-	checkoutUrl: "https://openrouter.ai/settings/credits",
-};
 const STEWARD_RAIL: Rail = { kind: "steward-manual", status: "supported" };
 const NO_RAIL: Rail = { kind: "none", status: "unsupported" };
 const DAO_VOTE: Rail = { kind: "dao-vote", status: "planned", guide: "governance" };
-const OPERATOR_FUNDED: Rail = { kind: "none", status: "planned", guide: "Operator-funded" };
 const SPLIT: Rail = { kind: "split-inflow", status: "supported" };
 const MONEY_CHAIN = "User payments → operator wallet → steward wallet → OpenRouter";
 
@@ -101,28 +96,6 @@ function unreadableWallet(
 		...extra,
 	};
 }
-function operatorCovered(plane: string, label: string, detail: string): MoneyPlaneRow {
-	return {
-		plane,
-		label,
-		kind: "usage",
-		balance: null,
-		currency: null,
-		burnPerDay: null,
-		runwayDays: null,
-		grade: "UNKNOWN",
-		observedAt,
-		source: "Operator sponsorship",
-		sourceObservedAt: null,
-		freshness: "unknown",
-		payer: "Operator",
-		beneficiary: "This node",
-		coverage: "operator-covered",
-		reasonCode: "unconfigured",
-		detail,
-		rail: OPERATOR_FUNDED,
-	};
-}
 function income(perDay: number, purchases: number, totalUsd: number): MoneyPlaneRow {
 	return {
 		plane: "income:credit-purchases",
@@ -141,42 +114,33 @@ function income(perDay: number, purchases: number, totalUsd: number): MoneyPlane
 		rail: SPLIT,
 	};
 }
-const nodeServices: MoneyPlaneRow = {
-	plane: "income:node-services",
-	label: "Node services",
-	kind: "income",
-	balance: null,
-	currency: null,
-	burnPerDay: null,
-	runwayDays: null,
-	grade: "UNKNOWN",
-	observedAt,
-	sourceObservedAt: null,
-	freshness: "unknown",
-	reasonCode: "unconfigured",
-	detail: "no USDC service income yet",
-	rail: { kind: "x402-auto", status: "planned", guide: "node-service-usdc-northstar" },
+/** This node's own LiteLLM use, operator-paid: a measured $/day from receipts (7d). */
+function aiCost(perDay: number): MoneyPlaneRow {
+	return {
+		plane: "cost:ai",
+		label: "AI",
+		kind: "usage",
+		balance: null,
+		currency: "USD",
+		burnPerDay: perDay,
+		runwayDays: null,
+		grade: "INFO",
+		observedAt,
+		source: "charge_receipts · litellm llm_usage · trailing 7 days",
+		sourceObservedAt: observedAt,
+		freshness: "current",
+		payer: "Operator",
+		beneficiary: "This node",
+		coverage: "direct",
+		detail: "this node's AI use · 7d · paid by Operator",
+	};
+}
+/** The baseline gap every operator-hosted node declares until the operator shares hosting cost. */
+const HOSTING_GAP: MoneyPlaneGap = {
+	id: "hosting",
+	label: "Hosting, paid by the operator, not shared yet",
+	workItem: "task.0282",
 };
-/** OpenRouter /credits needs a management key; the inference key never reads it (task.5361). */
-const openRouterUnknown: MoneyPlaneRow = {
-	plane: "openrouter:account",
-	label: "OpenRouter credit",
-	kind: "prepaid",
-	balance: null,
-	currency: null,
-	burnPerDay: null,
-	runwayDays: null,
-	grade: "UNKNOWN",
-	observedAt,
-	freshness: "unknown",
-	sourceObservedAt: null,
-	reasonCode: "unconfigured",
-	detail: "needs a management key · task.5361",
-	payAction: OPENROUTER_CHECKOUT,
-	rail: STEWARD_RAIL,
-};
-const hosting = operatorCovered("hosting:operator-covered", "Hosting", "Funded by operator · cost not yet shared");
-const ai = operatorCovered("ai:operator-covered", "AI", "Funded by operator · usage not yet shared");
 
 function model(rows: MoneyPlaneRow[], worst: MoneyPlaneRow["grade"]): NodeFinanceSnapshot {
 	const projected = rows.map((row) => toUsd(row, []));
@@ -185,16 +149,16 @@ function model(rows: MoneyPlaneRow[], worst: MoneyPlaneRow["grade"]): NodeFinanc
 		worst,
 		treasuryPlane: "base:dao-treasury",
 		rows: projected,
-		summary: summarize({ rows: projected }, { treasuryPlane: "base:dao-treasury", windowDays: 30 }),
+		summary: summarize({ rows: projected }, { treasuryPlane: "base:dao-treasury", windowDays: 30, gaps: [HOSTING_GAP] }),
 		stewardWalletUrl: "https://basescan.org/address/0x3333333333333333333333333333333333333333",
 	};
 }
 
-/** Every reader answered: no purchases yet, three wallets, OpenRouter unknown (management key), operator-funded lines. */
+/** Every reader answered: no purchases yet, this node's AI use, three wallets; hosting is a declared gap. */
 export const liveShapedPreview: NodeFinanceSnapshot = model(
 	[
 		income(0, 0, 0),
-		nodeServices,
+		aiCost(0.42),
 		wallet("base:dao-treasury", "DAO treasury", 74.52, "0.0021 ETH", DAO_VOTE),
 		wallet("base:operator-wallet", "Operator wallet", 10.77, "0.0008 ETH", STEWARD_RAIL, {
 			payAction: FUND_STEWARD,
@@ -203,14 +167,11 @@ export const liveShapedPreview: NodeFinanceSnapshot = model(
 		wallet("base:steward-wallet", "Steward wallet", 7.07, "0.0003 ETH", NO_RAIL, {
 			note: "Human-custodied; pays OpenRouter in USDC",
 		}),
-		openRouterUnknown,
-		hosting,
-		ai,
 	],
 	"UNKNOWN",
 );
 
-/** Wallets configured but the RPC is down, no OpenRouter key, and no ledger in this environment. */
+/** Wallets configured but the RPC is down, the AI receipts unreadable, and no ledger in this environment. */
 export const sparsePreview: NodeFinanceSnapshot = model(
 	[
 		{
@@ -224,32 +185,23 @@ export const sparsePreview: NodeFinanceSnapshot = model(
 			sourceObservedAt: null,
 			freshness: "unknown",
 		},
-		nodeServices,
+		{
+			...aiCost(0),
+			balance: null,
+			currency: null,
+			burnPerDay: null,
+			grade: "UNKNOWN",
+			reasonCode: "unreadable",
+			detail: "AI receipts read failed",
+			sourceObservedAt: null,
+			freshness: "unknown",
+		},
 		unreadableWallet("base:dao-treasury", "DAO treasury", DAO_VOTE),
 		unreadableWallet("base:operator-wallet", "Operator wallet", STEWARD_RAIL, {
 			payAction: FUND_STEWARD,
 			note: MONEY_CHAIN,
 		}),
 		unreadableWallet("base:steward-wallet", "Steward wallet", NO_RAIL),
-		{
-			plane: "openrouter:account",
-			label: "OpenRouter credit",
-			kind: "prepaid",
-			balance: null,
-			currency: null,
-			burnPerDay: null,
-			runwayDays: null,
-			grade: "UNKNOWN",
-			observedAt,
-			freshness: "unknown",
-			sourceObservedAt: null,
-			reasonCode: "unconfigured",
-			detail: "needs a management key · task.5361",
-			payAction: OPENROUTER_CHECKOUT,
-			rail: STEWARD_RAIL,
-		},
-		hosting,
-		ai,
 	],
 	"UNKNOWN",
 );

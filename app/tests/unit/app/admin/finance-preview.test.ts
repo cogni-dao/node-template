@@ -42,13 +42,10 @@ import FinancePreviewPage from "@/app/dev/finance-preview/page";
 
 const PLANES = [
 	"income:credit-purchases",
-	"income:node-services",
+	"cost:ai",
 	"base:dao-treasury",
 	"base:operator-wallet",
 	"base:steward-wallet",
-	"openrouter:account",
-	"hosting:operator-covered",
-	"ai:operator-covered",
 ];
 
 describe("fixture shell treasury isolation", () => {
@@ -116,10 +113,12 @@ describe("fixture scenarios", () => {
 			grade: "INFO",
 			rail: { kind: "split-inflow", status: "supported" },
 		});
-		expect(by["income:node-services"]).toMatchObject({
-			kind: "income",
-			grade: "UNKNOWN",
-			rail: { kind: "x402-auto", status: "planned" },
+		expect(by["cost:ai"]).toMatchObject({
+			kind: "usage",
+			burnPerDay: 0.42,
+			grade: "INFO",
+			payer: "Operator",
+			detail: "this node's AI use · 7d · paid by Operator",
 		});
 		expect(by["base:dao-treasury"]).toMatchObject({
 			balance: 74.52,
@@ -137,31 +136,16 @@ describe("fixture scenarios", () => {
 		});
 		expect(by["base:steward-wallet"]).toMatchObject({ label: "Steward wallet", balance: 7.07, rail: { kind: "none" } });
 		expect(by["base:steward-wallet"]).not.toHaveProperty("payAction");
-		expect(by["openrouter:account"]).toMatchObject({
-			balance: null,
-			grade: "UNKNOWN",
-			reasonCode: "unconfigured",
-			detail: "needs a management key · task.5361",
-			rail: { kind: "steward-manual", status: "supported" },
-			payAction: {
-				kind: "steward-checkout",
-				vendor: "openrouter",
-				checkoutUrl: "https://openrouter.ai/settings/credits",
-			},
-		});
-		for (const plane of ["hosting:operator-covered", "ai:operator-covered"])
-			expect(by[plane]).toMatchObject({
-				balance: null,
-				burnPerDay: null,
-				coverage: "operator-covered",
-				payer: "Operator",
-				rail: { kind: "none", status: "planned", guide: "Operator-funded" },
-			});
+		for (const removed of ["openrouter:account", "income:node-services", "hosting:operator-covered", "ai:operator-covered"])
+			expect(liveShapedPreview.rows.map((r) => r.plane)).not.toContain(removed);
 		expect(liveShapedPreview.summary).toMatchObject({
 			treasuryUsd: 74.52,
+			cashUsd: 74.52 + 10.77 + 7.07,
 			incomePerDay: 0,
-			burnPerDay: null,
+			burnPerDay: 0.42,
 			runwayDays: null,
+			runwayReason: "costs_incomplete",
+			costCoverageGaps: ["Hosting, paid by the operator, not shared yet"],
 			nextDeadline: null,
 			windowDays: 30,
 			ratesUsed: [],
@@ -169,21 +153,18 @@ describe("fixture scenarios", () => {
 		expect(liveShapedPreview.stewardWalletUrl).toContain("basescan.org/address/");
 	});
 
-	it("sparse keeps every plane but reads nothing: RPC unavailable, no OpenRouter read, no ledger", () => {
+	it("sparse keeps every plane but reads nothing: RPC unavailable, no AI receipts, no ledger", () => {
 		expect(sparsePreview.rows.map((r) => r.plane)).toEqual(PLANES);
 		expect(sparsePreview.rows.every((r) => r.balance === null)).toBe(true);
 		expect(
 			sparsePreview.rows.filter((r) => r.kind === "wallet").every((r) => r.reasonCode === "unreadable"),
 		).toBe(true);
-		expect(sparsePreview.rows.find((r) => r.plane === "openrouter:account")).toMatchObject({
-			reasonCode: "unconfigured",
-			payAction: { kind: "steward-checkout" },
-		});
+		expect(sparsePreview.rows.find((r) => r.plane === "cost:ai")).toMatchObject({ reasonCode: "unreadable" });
 		// Actions stay reachable while a plane is unreadable.
 		expect(sparsePreview.rows.find((r) => r.plane === "base:operator-wallet")).toMatchObject({
 			payAction: { kind: "fund-steward" },
 		});
-		expect(sparsePreview.summary).toMatchObject({ treasuryUsd: null, incomePerDay: null, burnPerDay: null });
+		expect(sparsePreview.summary).toMatchObject({ treasuryUsd: null, cashUsd: null, incomePerDay: null, burnPerDay: null });
 	});
 
 	it("selects sparse by query and defaults to live-shaped", () => {

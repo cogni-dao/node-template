@@ -244,6 +244,11 @@ function LineDialog({
           {payer && (
             <span className="block text-muted-foreground text-xs">{payer}</span>
           )}
+          {row.kind === "usage" && row.detail && !child && (
+            <span className="block text-muted-foreground text-xs" data-finance-detail>
+              {row.detail}
+            </span>
+          )}
         </kit.Button>
       </kit.DialogTrigger>
       <kit.DialogContent className="max-h-dvh w-11/12 min-w-0 max-w-lg overflow-y-auto break-words">
@@ -621,8 +626,8 @@ function StatCards({
     extra?: { text: string; className?: string };
   }[] = [
     {
-      label: "Treasury",
-      value: summary.treasuryUsd === null ? DASH : usd(summary.treasuryUsd),
+      label: "Cash",
+      value: summary.cashUsd === null ? DASH : usd(summary.cashUsd),
       sub: "USDC on Base",
     },
     {
@@ -637,14 +642,14 @@ function StatCards({
       label: "Burn",
       value: dailyUsd(summary.burnPerDay),
       sub: summary.costCoverageGaps.length
-        ? `known subtotal · ${summary.costCoverageGaps.length} gaps`
+        ? `known subtotal · gap: ${summary.costCoverageGaps.join(", ")}`
         : "all known lines",
     },
     {
       label: "Runway",
       value: runwayValue,
       sub: summary.runwayReason === "costs_incomplete" ? "Costs incomplete"
-        : summary.runwayReason === "treasury_unreadable" ? "Treasury unreadable"
+        : summary.runwayReason === "treasury_unreadable" ? "Cash unreadable"
         : summary.runwayReason === "no_measured_burn" ? "No measured burn"
         : summary.runwayReason === "estimate_unavailable" ? "Estimate unavailable"
         : "known-cost estimate",

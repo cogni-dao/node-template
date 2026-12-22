@@ -5,7 +5,7 @@
 /**
  * Module: `@tests/unit/app/admin/money-plane.server`
  * Purpose: Prove finance authorization runs before credentials or reader construction, the node composition
- *   (income → wallets → OpenRouter → operator-funded lines, each with its rail and payAction), the USD projection and
+ *   (income → AI → set wallets, each with its rail and payAction; costs it cannot read are gaps), the USD projection and
  *   summary, and that the page binds the package FinanceReport (ONE_UI) with this node's kit and the fund-steward POST.
  * Scope: Real report helper, real package summary/projection, mocked session/config/provider/ledger seams; no network or database.
  * Invariants: Non-approvers never reach financial data, independently of layout rendering.
@@ -31,6 +31,7 @@ const mocks = vi.hoisted(() => ({
 	snapshot: vi.fn(),
 	fx: vi.fn(),
 	query: vi.fn(),
+	ai: vi.fn(),
 	redirect: vi.fn(),
 	refresh: vi.fn(),
 	info: vi.fn(),
@@ -70,7 +71,7 @@ vi.mock("@/shared/observability", () => ({
 	makeLogger: () => ({ info: mocks.info, error: mocks.error }),
 }));
 vi.mock("@/shared/web3", () => ({ USDC_TOKEN_ADDRESS: "test-usdc" }));
-vi.mock("@/bootstrap/capabilities/finance", () => ({ creditPurchasesQuery: mocks.query }));
+vi.mock("@/bootstrap/capabilities/finance", () => ({ creditPurchasesQuery: mocks.query, aiSpendQuery: mocks.ai }));
 vi.mock("@cogni/money-plane", async (importOriginal) => ({
 	...(await importOriginal<typeof import("@cogni/money-plane")>()),
 	BASE_PUBLIC_RPC_URL: "https://rpc.example",
@@ -146,6 +147,7 @@ function admit() {
 	mocks.snapshot.mockResolvedValue(report);
 	mocks.fx.mockResolvedValue(null);
 	mocks.query.mockReturnValue(async () => ({ totalUsdCents: 0, count: 0 }));
+	mocks.ai.mockReturnValue(async () => ({ pricedUsd: 0.7, unpricedCount: 0 }));
 }
 
 describe("finance authorization at the read boundary", () => {
@@ -176,6 +178,7 @@ describe("finance authorization at the read boundary", () => {
 			mocks.steward,
 			mocks.snapshot,
 			mocks.query,
+			mocks.ai,
 			mocks.fx,
 		]) {
 			expect(read).not.toHaveBeenCalled();
@@ -190,12 +193,13 @@ describe("finance authorization at the read boundary", () => {
 			stewardWalletUrl: null,
 			summary: {
 				treasuryUsd: null,
+				cashUsd: null,
 				incomePerDay: null,
 				incomeCoverageGaps: [],
 				burnPerDay: null,
 				runwayDays: null,
 				runwayReason: "treasury_unreadable",
-				costCoverageGaps: [],
+				costCoverageGaps: ["Hosting, paid by the operator, not shared yet"],
 				nextDeadline: null,
 				windowDays: 30,
 				ratesUsed: [],
@@ -205,7 +209,8 @@ describe("finance authorization at the read boundary", () => {
 		expect(mocks.approver).toHaveBeenCalledWith("admin");
 		expect(mocks.redirect).not.toHaveBeenCalled();
 		expect(mocks.env).toHaveBeenCalledTimes(1);
-		expect(walletReaders()).toHaveLength(3);
+		// No repo-spec address, no wallet row.
+		expect(walletReaders()).toHaveLength(0);
 		expect(mocks.snapshot).toHaveBeenCalledTimes(1);
 		expect(mocks.fx).not.toHaveBeenCalled();
 		expect(mocks.info).toHaveBeenCalledWith(
@@ -223,7 +228,7 @@ describe("node composition", () => {
 		return Promise.all(readers.map((reader) => reader.read(new AbortController().signal)));
 	}
 
-	it("runs income, treasury, operator, steward, OpenRouter, Hosting and AI in that order with short labels", async () => {
+	it("runs income, AI, then one row per set wallet in that order with short labels", async () => {
 		mocks.treasury.mockReturnValue(address);
 		mocks.operator.mockReturnValue({ address: other("1234") });
 		mocks.steward.mockReturnValue({ address: other("5678") });
@@ -232,13 +237,10 @@ describe("node composition", () => {
 		const readers = mocks.snapshot.mock.calls[0]?.[0] as PlaneReader[];
 		expect(readers.map((reader) => reader.plane)).toEqual([
 			"income:credit-purchases",
-			"income:node-services",
+			"cost:ai",
 			"base:dao-treasury",
 			"base:operator-wallet",
 			"base:steward-wallet",
-			"openrouter:account",
-			"hosting:operator-covered",
-			"ai:operator-covered",
 		]);
 		expect(walletReaders().map((reader) => reader.label)).toEqual([
 			"DAO treasury",
@@ -266,11 +268,14 @@ describe("node composition", () => {
 			grade: "INFO",
 			rail: { kind: "split-inflow", status: "supported" },
 		});
-		expect(by["income:node-services"]).toMatchObject({
-			kind: "income",
-			grade: "UNKNOWN",
-			rail: { kind: "x402-auto", status: "planned", guide: "node-service-usdc-northstar" },
+		expect(by["cost:ai"]).toMatchObject({
+			kind: "usage",
+			currency: "USD",
+			grade: "INFO",
+			payer: "Operator",
+			detail: "this node's AI use · 7d · paid by Operator",
 		});
+		expect(by["cost:ai"]?.burnPerDay).toBeCloseTo(0.1, 9);
 		expect(by["base:dao-treasury"]?.rail).toEqual({ kind: "dao-vote", status: "planned", guide: "governance" });
 		expect(by["base:operator-wallet"]).toMatchObject({
 			payAction: FUND_STEWARD,
@@ -278,25 +283,13 @@ describe("node composition", () => {
 			note: "User payments → operator wallet → steward wallet → OpenRouter",
 		});
 		expect(by["base:steward-wallet"]?.rail).toEqual({ kind: "none", status: "unsupported" });
-		expect(by["openrouter:account"]).toMatchObject({
-			grade: "UNKNOWN",
-			reasonCode: "unconfigured",
-			detail: "needs a management key · task.5361",
-			rail: { kind: "steward-manual", status: "supported" },
-			payAction: OPENROUTER_CHECKOUT,
-		});
-		for (const plane of ["hosting:operator-covered", "ai:operator-covered"])
-			expect(by[plane]).toMatchObject({
-				kind: "usage",
-				balance: null,
-				burnPerDay: null,
-				payer: "Operator",
-				beneficiary: "This node",
-				coverage: "operator-covered",
-				source: "Operator sponsorship",
-				rail: { kind: "none", status: "planned", guide: "Operator-funded" },
-			});
-		expect(by["hosting:operator-covered"]?.detail).toBe("Funded by operator · cost not yet shared");
+		expect(Object.keys(by).sort()).toEqual([
+			"base:dao-treasury",
+			"base:operator-wallet",
+			"base:steward-wallet",
+			"cost:ai",
+			"income:credit-purchases",
+		]);
 	});
 
 	it("preserves configured wallet rails, identity and actions when RPC reads time out", async () => {
@@ -340,6 +333,7 @@ describe("node composition", () => {
 	});
 
 	it("puts fund-steward on the operator wallet only when a steward wallet exists, else marks the rail unsupported", async () => {
+		mocks.treasury.mockReturnValue(address);
 		mocks.operator.mockReturnValue({ address: other("1234") });
 		mocks.steward.mockReturnValue({ address: other("5678") });
 		await getMoneyPlaneSnapshot();
@@ -375,21 +369,27 @@ describe("node composition", () => {
 		});
 	});
 
-	it("does not deduplicate unconfigured or invalid role addresses", async () => {
+	it("composes no wallet row for an unset or invalid address", async () => {
 		mocks.treasury.mockReturnValue("invalid");
 		mocks.operator.mockReturnValue({ address: "invalid" });
 		const result = await getMoneyPlaneSnapshot();
-		expect(result.treasuryPlane).toBe("base:dao-treasury");
-		expect(walletReaders()).toHaveLength(3);
+		expect(result.treasuryPlane).toBeNull();
+		expect(walletReaders()).toHaveLength(0);
 	});
 
-	it("never calls OpenRouter /credits with the inference key; the row stays UNKNOWN with Top up reachable", async () => {
-		mocks.env.mockReturnValue({ OPENROUTER_API_KEY: "sk-or-test" });
+	it("builds one wallet row per set address and only those (steward-only node)", async () => {
+		mocks.steward.mockReturnValue({ address: other("5678") });
+		await getMoneyPlaneSnapshot();
+		expect(walletReaders().map((reader) => reader.plane)).toEqual(["base:steward-wallet"]);
+	});
+
+	it("has no OpenRouter row and never calls OpenRouter: the vendor account is the AI row's paid-from label", async () => {
 		const fetchSpy = vi.fn();
 		vi.stubGlobal("fetch", fetchSpy);
 		await getMoneyPlaneSnapshot();
-		const row = (await rowsOf()).find((r) => r.plane === "openrouter:account");
-		expect(row).toMatchObject({ balance: null, grade: "UNKNOWN", detail: "needs a management key · task.5361" });
+		const rows = await rowsOf();
+		expect(rows.map((r) => r.plane)).not.toContain("openrouter:account");
+		expect(rows.find((r) => r.plane === "cost:ai")?.payer).toBe("Operator");
 		expect(fetchSpy.mock.calls.some((call) => String(call[0]).includes("openrouter.ai"))).toBe(false);
 		vi.unstubAllGlobals();
 	});
@@ -400,20 +400,83 @@ describe("node composition", () => {
 		expect(result.stewardWalletUrl).toBe(`https://basescan.org/address/${other("5678")}`);
 	});
 
-	it("reads income from the ledger seam, and reports it UNKNOWN when no ledger is reachable", async () => {
+	it("reads income from the ledger seam, and declares a gap (no row) when no ledger is reachable", async () => {
 		mocks.query.mockReturnValue(async () => ({ totalUsdCents: 4500, count: 3 }));
 		await getMoneyPlaneSnapshot();
 		const income = (await rowsOf()).find((row) => row.plane === "income:credit-purchases");
 		expect(income?.burnPerDay).toBeCloseTo(1.5, 9);
 		admit();
 		mocks.query.mockReturnValue(null);
+		const result = await getMoneyPlaneSnapshot();
+		expect((await rowsOf()).map((row) => row.plane)).not.toContain("income:credit-purchases");
+		expect(result.summary.costCoverageGaps).toContain("Credit purchases ledger");
+		expect(mocks.info.mock.calls.at(-1)?.[0]).toMatchObject({ gaps: expect.arrayContaining(["income-ledger", "hosting"]) });
+	});
+
+	it("AI row: a free-model $0 receipt is a real $0; an unpriced receipt is burn_unmeasured and makes Runway null", async () => {
+		mocks.ai.mockReturnValue(async () => ({ pricedUsd: 0, unpricedCount: 0 }));
 		await getMoneyPlaneSnapshot();
-		expect((await rowsOf()).find((row) => row.plane === "income:credit-purchases")).toMatchObject({
-			grade: "UNKNOWN",
-			reasonCode: "unreadable",
-			detail: "ledger unavailable",
-			rail: { kind: "split-inflow" },
+		expect((await rowsOf()).find((row) => row.plane === "cost:ai")).toMatchObject({ burnPerDay: 0, grade: "INFO" });
+
+		admit();
+		mocks.ai.mockReturnValue(async () => ({ pricedUsd: 7, unpricedCount: 2 }));
+		mocks.treasury.mockReturnValue(address);
+		mocks.snapshot.mockImplementation(async (readers: PlaneReader[]) => ({
+			...report,
+			rows: [
+				...(await Promise.all(readers.map((reader) => reader.read(new AbortController().signal)))).filter(
+					(row) => row.plane === "cost:ai",
+				),
+				{
+					plane: "base:dao-treasury",
+					label: "DAO treasury",
+					kind: "wallet",
+					balance: 100,
+					currency: "USDC",
+					burnPerDay: null,
+					runwayDays: null,
+					grade: "INFO",
+					observedAt: takenAt,
+					sourceObservedAt: takenAt,
+					freshness: "current",
+				},
+			],
+		}));
+		const result = await getMoneyPlaneSnapshot();
+		const ai = result.rows.find((row) => row.plane === "cost:ai");
+		expect(ai).toMatchObject({ reasonCode: "burn_unmeasured", burnPerDay: null, detail: "2 calls unpriced · 7d" });
+		expect(result.summary).toMatchObject({ cashUsd: 100, runwayDays: null, runwayReason: "costs_incomplete" });
+		expect(result.summary.costCoverageGaps).toContain("AI");
+		expect(mocks.info.mock.calls.at(-1)?.[0].planes).toContainEqual(
+			expect.objectContaining({ plane: "cost:ai", reasonCode: "burn_unmeasured", hasBurn: false, hasBalance: false }),
+		);
+	});
+
+	it("cashUsd is the sum of the three wallet plane ids and null when one is unreadable", async () => {
+		const wallet = (plane: string, balance: number | null): MoneyPlaneRow => ({
+			plane,
+			label: plane,
+			kind: "wallet",
+			balance,
+			currency: balance === null ? null : "USDC",
+			burnPerDay: null,
+			runwayDays: null,
+			grade: balance === null ? "UNKNOWN" : "INFO",
+			observedAt: takenAt,
+			sourceObservedAt: balance === null ? null : takenAt,
+			freshness: balance === null ? "unknown" : "current",
+			...(balance === null ? { reasonCode: "unreadable" as const } : {}),
 		});
+		mocks.snapshot.mockResolvedValue({
+			...report,
+			rows: [wallet("base:dao-treasury", 1.5), wallet("base:operator-wallet", 2), wallet("base:steward-wallet", 7.07)],
+		});
+		expect((await getMoneyPlaneSnapshot()).summary.cashUsd).toBeCloseTo(10.57, 9);
+		mocks.snapshot.mockResolvedValue({
+			...report,
+			rows: [wallet("base:dao-treasury", 1.5), wallet("base:operator-wallet", null), wallet("base:steward-wallet", 7.07)],
+		});
+		expect((await getMoneyPlaneSnapshot()).summary.cashUsd).toBeNull();
 	});
 
 	it("bounds the FX read within the remaining page budget so a hanging rate service never hangs the report", async () => {
@@ -501,11 +564,13 @@ describe("node composition", () => {
 		});
 		expect(result.summary).toMatchObject({
 			treasuryUsd: 74.52,
+			cashUsd: 74.52,
 			burnPerDay: 1.1188,
 			nextDeadline: { days: 10, label: "EUR credit" },
 			ratesUsed: [{ pair: "EURUSD" }],
 		});
-		expect(result.summary.runwayDays).toBeCloseTo(74.52 / 1.1188, 9);
+		expect(result.summary.runwayDays).toBeNull();
+		expect(result.summary.runwayReason).toBe("costs_incomplete");
 	});
 });
 
@@ -523,11 +588,12 @@ describe("the Financials page and its package binding", () => {
 	it("binds this node's kit: groups, rails, Top up link and the inline fund-steward control", () => {
 		render(createElement(FinanceReportClient, { report: liveShapedPreview as NodeFinanceSnapshot }));
 		expect(screen.getByRole("heading", { level: 1, name: "Financials" })).toBeTruthy();
-		expect(document.querySelector("[data-finance-stat='Treasury']")?.textContent).toBe("$74.52");
+		expect(document.querySelector("[data-finance-stat='Cash']")?.textContent).toBe("$92.36");
 		expect(document.querySelector("[data-finance-stat='Cash received']")?.textContent).toBe("$0.00/day");
-		expect(document.querySelector("[data-finance-stat='Burn']")?.textContent).toBe("—");
+		expect(document.querySelector("[data-finance-stat='Burn']")?.textContent).toBe("$0.42/day");
 		expect(document.querySelector("[data-finance-stat='Runway']")?.textContent).toBe("—");
-		expect(screen.getByText("partial receipts · 1 gap · 30d")).toBeTruthy();
+		expect(screen.getByText("credit purchases · 30d")).toBeTruthy();
+		expect(screen.getByText("known subtotal · gap: Hosting, paid by the operator, not shared yet")).toBeTruthy();
 		expect(screen.getByText("Costs incomplete")).toBeTruthy();
 		const table = screen.getByRole("table");
 		expect(Array.from(table.querySelectorAll("tr[data-finance-group]")).map((tr) => tr.getAttribute("data-finance-group"))).toEqual([
@@ -537,14 +603,10 @@ describe("the Financials page and its package binding", () => {
 		]);
 		const operator = table.querySelector<HTMLElement>("tr[data-finance-row='base:operator-wallet']");
 		expect(operator && within(operator).getByRole("button", { name: "Fund steward" })).toBeTruthy();
-		const openrouter = table.querySelector<HTMLElement>("tr[data-finance-row='openrouter:account']");
-		expect(openrouter && within(openrouter).getByRole("link", { name: /Top up/ }).getAttribute("href")).toBe(
-			OPENROUTER_CHECKOUT_URL,
-		);
-		expect(openrouter?.textContent).toContain("—");
-		const hosting = table.querySelector<HTMLElement>("tr[data-finance-row='hosting:operator-covered']");
-		expect(hosting && within(hosting).getByText("No rail")).toBeTruthy();
-		expect(hosting && within(hosting).queryByRole("link")).toBeNull();
+		expect(table.querySelector("tr[data-finance-row='openrouter:account']")).toBeNull();
+		const ai = table.querySelector<HTMLElement>("tr[data-finance-row='cost:ai']");
+		expect(ai && within(ai).getByText("this node's AI use · 7d · paid by Operator")).toBeTruthy();
+		expect(ai && within(ai).queryByRole("link")).toBeNull();
 	});
 
 	it("fundSteward POSTs the amount-only withdrawal and surfaces the server's text on failure", async () => {
@@ -694,7 +756,7 @@ describe("the Financials page and its package binding", () => {
 		const report = {
 			...liveShapedPreview,
 			rows,
-			summary: summarize({ rows }, { treasuryPlane: "base:dao-treasury", windowDays: 30 }),
+			summary: summarize({ rows }, { treasuryPlane: "base:dao-treasury", windowDays: 30, gaps: [{ id: "hosting", label: "Hosting, paid by the operator, not shared yet", workItem: "task.0282" }] }),
 		} as NodeFinanceSnapshot;
 		render(createElement(FinanceReportClient, { report }));
 		const deadline = document.querySelector("[data-finance-deadline]");
@@ -703,7 +765,7 @@ describe("the Financials page and its package binding", () => {
 		// Known hosting/AI gaps prevent a whole-DAO estimate, while the measured deadline stays visible.
 		expect(document.querySelector("[data-finance-stat='Runway']")?.textContent).toBe("—");
 		expect(screen.getByText("Costs incomplete")).toBeTruthy();
-		expect(screen.getByText(/known subtotal · \d+ gaps/)).toBeTruthy();
+		expect(screen.getByText(/known subtotal · gap: Hosting/)).toBeTruthy();
 		expect(document.querySelector("[data-finance-summary]")?.textContent).not.toContain("∞");
 	});
 

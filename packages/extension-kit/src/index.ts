@@ -27,7 +27,7 @@ export interface NodeExtensions<Host> {
   readonly tools?: (host: Host) => readonly CatalogBoundTool[];
   /** Route twins for those tools, and route-only scopes. */
   readonly routes?: AgentRoutes;
-  /** Money planes this node adds and baseline rows it omits. The host composes them with `composeMoneyPlanes`. */
+  /** Money planes this node adds and the costs it cannot read (gaps). The host composes them with `composeMoneyPlanes`; there is no omit. */
   readonly moneyPlanes?: MoneyPlaneExtension;
 }
 

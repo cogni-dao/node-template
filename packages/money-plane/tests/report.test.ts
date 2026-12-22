@@ -125,6 +125,7 @@ describe("summarize", () => {
     expect(summary.runwayDays).toBeNull();
     expect(summarize({ rows: [] })).toEqual({
       treasuryUsd: null,
+      cashUsd: null,
       incomePerDay: null,
       incomeCoverageGaps: [],
       burnPerDay: null,
@@ -371,4 +372,48 @@ it("keeps income rollups single-counted while exposing unavailable child coverag
   const parent = row({ plane: "rollup", kind: "income", burnPerDay: 1, children: [good, missing] });
   expect(summarize({ rows: [parent] })).toMatchObject({ incomePerDay: 1, incomeCoverageGaps: ["missing"] });
   expect(summarize({ rows: [{ ...parent, burnPerDay: null, children: [good] }] })).toMatchObject({ incomePerDay: 1, incomeCoverageGaps: [] });
+});
+
+describe("cash and declared gaps", () => {
+  const wallet = (plane: string, balance: number, over: Partial<MoneyPlaneRow> = {}) =>
+    toUsd(row({ plane, kind: "wallet", currency: "USDC", balance, ...over }), []);
+  const AI = row({ plane: "cost:ai", burnPerDay: 2 });
+
+  it("sums the wallet rows by plane id; a non-wallet plane id is not cash", () => {
+    const summary = summarize({
+      rows: [
+        wallet("base:dao-treasury", 10),
+        wallet("base:steward-wallet", 5),
+        wallet("vendor:escrow", 99),
+        toUsd(AI, []),
+      ],
+    });
+    expect(summary.cashUsd).toBe(15);
+    expect(summary.runwayDays).toBeCloseTo(7.5);
+  });
+
+  it("is null with no wallet row, or when any wallet is unreadable or stale", () => {
+    expect(summarize({ rows: [toUsd(AI, [])] }).cashUsd).toBeNull();
+    const unreadable = row({ plane: "base:operator-wallet", kind: "wallet", currency: null, balance: null, grade: "UNKNOWN", freshness: "unknown", sourceObservedAt: null, reasonCode: "unreadable" });
+    expect(summarize({ rows: [wallet("base:dao-treasury", 10), unreadable] }).cashUsd).toBeNull();
+    expect(summarize({ rows: [wallet("base:dao-treasury", 10), wallet("base:steward-wallet", 5, { freshness: "stale" })] }).cashUsd).toBeNull();
+  });
+
+  it("a declared gap makes Runway null (costs_incomplete) while Burn is the known subtotal", () => {
+    const summary = summarize(
+      { rows: [wallet("base:dao-treasury", 10), toUsd(AI, [])] },
+      { gaps: [{ id: "hosting", label: "Hosting", workItem: "task.1" }] },
+    );
+    expect(summary.burnPerDay).toBe(2);
+    expect(summary.runwayDays).toBeNull();
+    expect(summary.runwayReason).toBe("costs_incomplete");
+    expect(summary.costCoverageGaps).toEqual(["Hosting"]);
+  });
+
+  it("income above burn does not change Runway: cashUsd ÷ burnPerDay", () => {
+    const summary = summarize({
+      rows: [wallet("base:dao-treasury", 10), toUsd(AI, []), toUsd(row({ plane: "income", kind: "income", burnPerDay: 50 }), [])],
+    });
+    expect(summary.runwayDays).toBeCloseTo(5);
+  });
 });

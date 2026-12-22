@@ -4,12 +4,12 @@
 /**
  * Module: `@cogni-dao/money-plane/compose`
  * Purpose: The money-plane extension point. The package owns the baseline rows every node ships; a node adds its own
- *   planes and omits named baseline rows through one `MoneyPlaneExtension`, never by copying the composition.
+ *   planes and declares the costs it cannot read through one `MoneyPlaneExtension`, never by copying the composition.
  * Scope: Pure composition over injected services (`MoneyPlaneHost`). No env, no node import, no IO until a reader runs.
  * Invariants:
  *   - ONE_WALLET_ROW_PER_ADDRESS: two roles on one address are one balance; the first role's id names the row and labels join with " · ".
- *   - WALLETS_NOT_OMITTABLE: a node controls wallet rows only through its repo-spec addresses.
- *   - OMIT_ONLY_NAMED_BASELINE: `omit` accepts only `OMITTABLE_PLANE_IDS`; any other id throws.
+ *   - NO_READER_NO_ROW: a reader is composed only when its inputs exist (a set wallet address, an injected query); a missing input is a gap, never a row.
+ *   - ONE_FLOW_ONE_ROW: the vendor account that funds a cost is the row's `paidFrom` label, never its own row.
  *   - NODE_ADDS_ONLY: an added plane id that equals a baseline id, or that two sources add, throws naming both sources.
  *   - ORDER_FREE: the composed rows do not depend on the order of the sources.
  * Side-effects: none
@@ -23,17 +23,30 @@ import {
   type CreditPurchaseTotals,
   creditPurchaseIncomeReader,
 } from "./readers/credit-purchase-income";
-import { OPENROUTER_PLANE } from "./readers/openrouter";
 import { unknownRow } from "./row";
 import type {
   FetchLike,
   MoneyPlaneRow,
   PayAction,
-  PlaneKind,
   PlaneReader,
   Rail,
-  ReasonCode,
 } from "./types";
+
+/** A cost or income the node knows it has but cannot read. Named once; Burn lists it and Runway is unknown. @beta */
+export interface MoneyPlaneGap {
+  readonly id: string;
+  readonly label: string;
+  /** Work item that closes the gap, e.g. "task.5361". */
+  readonly workItem: string;
+}
+
+/** Aggregated in the database: priced AI spend and the number of receipts with no cost. */
+export interface AiSpendTotals {
+  /** Σ response_cost_usd of receipts that carry a cost; a real $0 counts here. */
+  pricedUsd: number;
+  /** Receipts whose cost is null. Unpriced, never $0. */
+  unpricedCount: number;
+}
 
 /** The services the baseline readers and a node's added planes receive. Not the tool host. @beta */
 export interface MoneyPlaneHost {
@@ -42,41 +55,41 @@ export interface MoneyPlaneHost {
   readonly rpcUrl: string;
   /** USDC token on Base; defaults to `BASE_USDC_ADDRESS`. */
   readonly usdcAddress?: string;
-  /** Repo-spec addresses; null or undefined when the node names none. */
+  /** Repo-spec addresses; null or undefined when the node names none (no address, no row). */
   readonly wallets: {
     readonly daoTreasury?: string | null | undefined;
     readonly operator?: string | null | undefined;
     readonly steward?: string | null | undefined;
   };
-  /** The credited-purchases income query, or null when no ledger is reachable. */
+  /** The credited-purchases income query, or null when no ledger is reachable (gap `income-ledger`). */
   readonly creditPurchases: ((since: Date, signal: AbortSignal) => Promise<CreditPurchaseTotals>) | null;
   /** Income window in days; default 30. */
   readonly incomeWindowDays?: number;
+  /** This node's LiteLLM AI receipts since `since`, or null when no receipt ledger is reachable (gap `ai`). */
+  readonly aiSpend: ((since: Date, signal: AbortSignal) => Promise<AiSpendTotals>) | null;
+  /** AI window in days; default 7. */
+  readonly aiWindowDays?: number;
+  /** Who funds the AI row. Default "Operator". */
+  readonly ai?: { readonly paidFrom?: { readonly label: string } };
+  /** `operator-unshared` (default): the operator hosts this node and does not share the cost, a baseline gap. `node-reads`: the node reads it itself. */
+  readonly hostingCost?: "operator-unshared" | "node-reads";
   /** One dialog line on the operator wallet row: how money moves. */
   readonly moneyChain?: string;
   readonly now?: () => Date;
 }
 
-/** Baseline rows a node may remove with `omit`. Wallet rows are not here: they follow repo-spec. @beta */
-export const OMITTABLE_PLANE_IDS = [
-  CREDIT_PURCHASE_INCOME_PLANE,
-  "income:node-services",
-  OPENROUTER_PLANE,
-  "hosting:operator-covered",
-  "ai:operator-covered",
-] as const;
-/** @beta */
-export type OmittablePlaneId = (typeof OMITTABLE_PLANE_IDS)[number];
-
+/** Row ids the baseline owns. A node can add none of them, whether or not the row exists this time. @beta */
+export const CREDIT_PURCHASES_PLANE = CREDIT_PURCHASE_INCOME_PLANE;
+export const AI_COST_PLANE = "cost:ai";
 /** Wallet row ids, in role order. The first role on a shared address names the row. @beta */
 export const WALLET_PLANE_IDS = ["base:dao-treasury", "base:operator-wallet", "base:steward-wallet"] as const;
 
 /** What a node declares. @beta */
 export interface MoneyPlaneExtension {
-  /** Planes this node adds. New ids use the node prefix `<node>.<plane>`. */
+  /** Planes this node adds. New ids use the node prefix `<node>.<flow>`. A factory whose credential is missing returns none and declares a gap. */
   readonly add?: (host: MoneyPlaneHost) => readonly PlaneReader[];
-  /** Baseline rows this node removes. */
-  readonly omit?: readonly OmittablePlaneId[];
+  /** Costs this node has but cannot read. */
+  readonly gaps?: readonly MoneyPlaneGap[];
 }
 
 /** One named declaration; `source` appears in every construction error. @beta */
@@ -88,6 +101,8 @@ export interface MoneyPlaneSource {
 /** @beta */
 export interface BaselinePlanes {
   readonly readers: readonly PlaneReader[];
+  /** Baseline gaps, from host configuration before any read. */
+  readonly gaps: readonly MoneyPlaneGap[];
   /** Plane id of the row that holds the DAO treasury address, or null. */
   readonly treasuryPlane: string | null;
   /** Explorer page of the steward wallet, or null. */
@@ -96,35 +111,11 @@ export interface BaselinePlanes {
 
 const STEWARD_RAIL: Rail = { kind: "steward-manual", status: "supported" };
 const NO_RAIL: Rail = { kind: "none", status: "unsupported" };
-const OPERATOR_FUNDED: Rail = { kind: "none", status: "planned", guide: "Operator-funded" };
 const DEFAULT_MONEY_CHAIN = "User payments → operator wallet → steward wallet → OpenRouter";
 /** Human checkout for OpenRouter credit, paid from the steward wallet. */
 export const OPENROUTER_CHECKOUT_URL = "https://openrouter.ai/settings/credits";
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
-
-function staticReader(
-  plane: string,
-  label: string,
-  kind: PlaneKind,
-  reasonCode: ReasonCode,
-  detail: string,
-  extra: Partial<MoneyPlaneRow>,
-  now: () => Date,
-): PlaneReader {
-  return {
-    plane,
-    label,
-    kind,
-    ...(extra.payAction ? { payAction: extra.payAction } : {}),
-    ...(extra.rail ? { rail: extra.rail } : {}),
-    async read(): Promise<MoneyPlaneRow> {
-      return {
-        ...unknownRow({ plane, label, kind, reasonCode, observedAt: now().toISOString(), detail }),
-        ...extra,
-      };
-    },
-  };
-}
+const GAP_WORK_ITEM = "task.0282";
 
 function withRow(reader: PlaneReader, extra: Partial<MoneyPlaneRow>): PlaneReader {
   return {
@@ -137,22 +128,97 @@ function withRow(reader: PlaneReader, extra: Partial<MoneyPlaneRow>): PlaneReade
 interface WalletRole {
   name: string;
   label: string;
-  address: string | null | undefined;
+  address: string;
   payAction?: PayAction;
   rail: Rail;
   note?: string;
 }
 
 /**
- * The rows every node ships: credit-purchase and node-services income, one row per distinct wallet address, the
- * OpenRouter row, and the operator-covered hosting and AI rows. Never throws; an unreadable source is an UNKNOWN row.
+ * This node's own AI use: LiteLLM `llm_usage` receipts in the window ÷ window days → USD per day. A receipt with a null
+ * cost is unpriced, never $0: any such receipt makes the row `burn_unmeasured`. A real $0 (a free model) is priced.
+ */
+function aiCostReader(
+  query: (since: Date, signal: AbortSignal) => Promise<AiSpendTotals>,
+  windowDays: number,
+  paidFrom: string,
+  now: () => Date,
+): PlaneReader {
+  const plane = AI_COST_PLANE;
+  const label = "AI";
+  return {
+    plane,
+    label,
+    kind: "usage",
+    async read(signal): Promise<MoneyPlaneRow> {
+      const at = now();
+      const observedAt = at.toISOString();
+      const since = new Date(at.getTime() - windowDays * 86_400_000);
+      try {
+        if (signal.aborted) throw new Error("aborted");
+        const totals = await query(since, signal);
+        const pricedUsd = Number(totals?.pricedUsd);
+        const unpricedCount = Number(totals?.unpricedCount);
+        if (
+          !Number.isFinite(pricedUsd) ||
+          pricedUsd < 0 ||
+          !Number.isInteger(unpricedCount) ||
+          unpricedCount < 0
+        )
+          throw new Error("totals invalid");
+        if (unpricedCount > 0)
+          return {
+            ...unknownRow({
+              plane,
+              label,
+              kind: "usage",
+              reasonCode: "burn_unmeasured",
+              observedAt,
+              detail: `${unpricedCount} calls unpriced · ${windowDays}d`,
+            }),
+            payer: paidFrom,
+            beneficiary: "This node",
+          };
+        return {
+          plane,
+          label,
+          kind: "usage",
+          balance: null,
+          currency: "USD",
+          burnPerDay: pricedUsd / windowDays,
+          runwayDays: null,
+          grade: "INFO",
+          observedAt,
+          source: `charge_receipts · litellm llm_usage · trailing ${windowDays} days`,
+          sourceObservedAt: observedAt,
+          freshness: "current",
+          payer: paidFrom,
+          beneficiary: "This node",
+          coverage: "direct",
+          detail: `this node's AI use · ${windowDays}d · paid by ${paidFrom}`,
+        };
+      } catch {
+        return {
+          ...unknownRow({ plane, label, kind: "usage", reasonCode: "unreadable", observedAt, detail: "AI receipts read failed" }),
+          payer: paidFrom,
+          beneficiary: "This node",
+        };
+      }
+    },
+  };
+}
+
+/**
+ * The rows every node ships: credit-purchase income, this node's AI cost, and one row per set wallet address. A reader
+ * exists only when its inputs do; a missing ledger, AI receipts query or the operator-hosted cost is a baseline gap.
+ * Never throws; an unreadable source is an UNKNOWN row.
  * @beta
  */
 export function baselinePlanes(host: MoneyPlaneHost): BaselinePlanes {
   const now = host.now ?? (() => new Date());
   const usdcAddress = host.usdcAddress ?? BASE_USDC_ADDRESS;
   const steward = host.wallets.steward ?? null;
-  const roles: WalletRole[] = [
+  const roles: (Omit<WalletRole, "address"> & { address: string | null | undefined })[] = [
     {
       name: "dao-treasury",
       label: "DAO treasury",
@@ -180,9 +246,11 @@ export function baselinePlanes(host: MoneyPlaneHost): BaselinePlanes {
   let treasuryPlane: string | null = null;
   const accounts = new Map<string, WalletRole>();
   for (const role of roles) {
-    const key = role.address && ADDRESS.test(role.address) ? role.address.toLowerCase() : role.name;
+    // No address, no row: a wallet the node does not name is not a read that failed.
+    if (!role.address || !ADDRESS.test(role.address)) continue;
+    const key = role.address.toLowerCase();
     const prior = accounts.get(key);
-    if (role.name === "dao-treasury" && role.address) treasuryPlane = `base:${prior?.name ?? role.name}`;
+    if (role.name === "dao-treasury") treasuryPlane = `base:${prior?.name ?? role.name}`;
     if (prior) {
       prior.label = `${prior.label} · ${role.label}`;
       if (prior.payAction === undefined && role.payAction !== undefined) {
@@ -190,112 +258,71 @@ export function baselinePlanes(host: MoneyPlaneHost): BaselinePlanes {
         prior.rail = role.rail;
       }
       if (prior.note === undefined && role.note !== undefined) prior.note = role.note;
-    } else accounts.set(key, { ...role });
+    } else accounts.set(key, { ...role, address: role.address });
   }
 
+  const gaps: MoneyPlaneGap[] = [];
+  const readers: PlaneReader[] = [];
   const windowDays = host.incomeWindowDays ?? 30;
-  const income = host.creditPurchases
-    ? creditPurchaseIncomeReader({ query: host.creditPurchases, windowDays, now })
-    : staticReader(
-        CREDIT_PURCHASE_INCOME_PLANE,
-        "Credit purchases",
-        "income",
-        "unreadable",
-        "ledger unavailable",
-        { rail: { kind: "split-inflow", status: "supported" } },
-        now,
-      );
-  const openRouterPay: PayAction = {
-    kind: "steward-checkout",
-    vendor: "openrouter",
-    checkoutUrl: OPENROUTER_CHECKOUT_URL,
-  };
-  const operatorCovered = (plane: OmittablePlaneId, label: string, detail: string) =>
-    staticReader(
-      plane,
-      label,
-      "usage",
-      "unconfigured",
-      detail,
-      {
-        source: "Operator sponsorship",
-        payer: "Operator",
-        beneficiary: "This node",
-        coverage: "operator-covered",
-        rail: OPERATOR_FUNDED,
-      },
-      now,
+  if (host.creditPurchases) readers.push(creditPurchaseIncomeReader({ query: host.creditPurchases, windowDays, now }));
+  else gaps.push({ id: "income-ledger", label: "Credit purchases ledger", workItem: GAP_WORK_ITEM });
+  if (host.aiSpend)
+    readers.push(aiCostReader(host.aiSpend, host.aiWindowDays ?? 7, host.ai?.paidFrom?.label ?? "Operator", now));
+  else gaps.push({ id: "ai", label: "AI spend", workItem: GAP_WORK_ITEM });
+  for (const { rail, note, ...account } of accounts.values())
+    readers.push(
+      withRow(
+        baseWalletReader({
+          name: account.name,
+          label: account.label,
+          address: account.address,
+          rpcUrl: host.rpcUrl,
+          fetch: host.fetch,
+          usdcAddress,
+          now,
+          ...(account.payAction ? { payAction: account.payAction } : {}),
+        }),
+        { rail, ...(note ? { note } : {}) },
+      ),
     );
+  if ((host.hostingCost ?? "operator-unshared") === "operator-unshared")
+    gaps.push({ id: "hosting", label: "Hosting, paid by the operator, not shared yet", workItem: GAP_WORK_ITEM });
 
   return {
+    readers,
+    gaps,
     treasuryPlane,
     stewardWalletUrl: steward ? `https://basescan.org/address/${steward}` : null,
-    readers: [
-      income,
-      staticReader(
-        "income:node-services",
-        "Node services",
-        "income",
-        "unconfigured",
-        "no USDC service income yet",
-        { rail: { kind: "x402-auto", status: "planned", guide: "node-service-usdc-northstar" } },
-        now,
-      ),
-      ...[...accounts.values()].map(({ rail, note, ...account }) =>
-        withRow(
-          baseWalletReader({
-            name: account.name,
-            label: account.label,
-            address: account.address,
-            rpcUrl: host.rpcUrl,
-            fetch: host.fetch,
-            usdcAddress,
-            now,
-            ...(account.payAction ? { payAction: account.payAction } : {}),
-          }),
-          { rail, ...(note ? { note } : {}) },
-        ),
-      ),
-      staticReader(
-        OPENROUTER_PLANE,
-        "OpenRouter credit",
-        "prepaid",
-        "unconfigured",
-        "needs a management key · task.5361",
-        { rail: STEWARD_RAIL, payAction: openRouterPay },
-        now,
-      ),
-      operatorCovered("hosting:operator-covered", "Hosting", "Funded by operator · cost not yet shared"),
-      operatorCovered("ai:operator-covered", "AI", "Funded by operator · usage not yet shared"),
-    ],
   };
 }
 
-const RESERVED = new Set<string>([...OMITTABLE_PLANE_IDS, ...WALLET_PLANE_IDS]);
+const RESERVED = new Set<string>([CREDIT_PURCHASES_PLANE, AI_COST_PLANE, ...WALLET_PLANE_IDS]);
 
 /**
- * The one composition path: baseline rows minus each source's `omit`, plus each source's `add`.
- * Throws on an unknown omit, an added id that is reserved, or an id two sources add; every error names the sources.
+ * The one composition path: baseline rows plus each source's `add`, baseline gaps plus each source's `gaps`.
+ * Throws on an added id that is reserved or that two sources add, and on a gap id declared twice; every error names the sources.
  * @beta
  */
 export function composeMoneyPlanes(
-  baseline: readonly PlaneReader[],
+  baseline: Pick<BaselinePlanes, "readers" | "gaps">,
   sources: readonly MoneyPlaneSource[],
   host: MoneyPlaneHost,
-): PlaneReader[] {
-  const omitted = new Set<string>();
-  for (const { source, extension } of sources) {
-    for (const id of extension.omit ?? []) {
-      if (!(OMITTABLE_PLANE_IDS as readonly string[]).includes(id))
-        throw new Error(`MONEY_PLANE_OMIT_UNKNOWN: ${source} omits "${id}", which is not an omittable baseline plane`);
-      omitted.add(id);
-    }
-  }
+): { readers: PlaneReader[]; gaps: MoneyPlaneGap[] } {
   const added = new Map<string, string>();
   const extra: PlaneReader[] = [];
+  const gapSource = new Map<string, string>();
+  const gaps: MoneyPlaneGap[] = [];
+  const addGap = (gap: MoneyPlaneGap, source: string) => {
+    const prior = gapSource.get(gap.id);
+    if (prior !== undefined)
+      throw new Error(`MONEY_PLANE_DUPLICATE_GAP: gap "${gap.id}" is declared by both ${prior} and ${source}`);
+    gapSource.set(gap.id, source);
+    gaps.push(gap);
+  };
+  for (const gap of baseline.gaps) addGap(gap, "baseline");
   for (const { source, extension } of [...sources].sort((a, b) => a.source.localeCompare(b.source))) {
     for (const reader of extension.add?.(host) ?? []) {
-      if (RESERVED.has(reader.plane) || baseline.some((b) => b.plane === reader.plane))
+      if (RESERVED.has(reader.plane) || baseline.readers.some((b) => b.plane === reader.plane))
         throw new Error(`MONEY_PLANE_RESERVED: ${source} adds "${reader.plane}", which is a baseline plane`);
       const prior = added.get(reader.plane);
       if (prior !== undefined)
@@ -303,13 +330,16 @@ export function composeMoneyPlanes(
       added.set(reader.plane, source);
       extra.push(reader);
     }
+    for (const gap of extension.gaps ?? []) addGap(gap, source);
   }
-  return [...baseline.filter((reader) => !omitted.has(reader.plane)), ...extra];
+  return { readers: [...baseline.readers, ...extra], gaps };
 }
 
 /**
- * Package conformance (plugin rule 6): unique ids, and every reader answers an already-aborted signal with a row
- * for its own plane instead of throwing. Run it over the composed list in a node test.
+ * Package conformance (plugin rule 6): unique ids; a read with an aborted signal returns a row for its own plane
+ * without throwing; a read with a live signal never returns `unconfigured`. Run it in a node test over the composed
+ * readers with stub credentials, `fetch` and queries, so a real reader never fails it for a missing key. In
+ * production a missing credential is a gap, so `unconfigured` cannot reach the page.
  * @beta
  */
 export async function assertMoneyPlaneConformance(readers: readonly PlaneReader[]): Promise<void> {
@@ -328,5 +358,18 @@ export async function assertMoneyPlaneConformance(readers: readonly PlaneReader[
     }
     if (row.plane !== reader.plane)
       throw new Error(`MONEY_PLANE_CONFORMANCE: reader "${reader.plane}" returned a row for "${row.plane}"`);
+  }
+  const live = new AbortController().signal;
+  for (const reader of readers) {
+    let row: MoneyPlaneRow;
+    try {
+      row = await reader.read(live);
+    } catch (error) {
+      throw new Error(`MONEY_PLANE_CONFORMANCE: plane "${reader.plane}" threw on a live read: ${String(error)}`);
+    }
+    if (row.reasonCode === "unconfigured")
+      throw new Error(
+        `MONEY_PLANE_CONFORMANCE: plane "${reader.plane}" returned unconfigured on a live read; a missing input is a gap, not a row`,
+      );
   }
 }
