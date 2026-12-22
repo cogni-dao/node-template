@@ -154,6 +154,11 @@ function admit() {
 	mocks.ai.mockReturnValue(async () => ({ pricedUsd: 0.7, unpricedCount: 0 }));
 }
 
+// jsdom has no ResizeObserver; the kit Tooltip (Radix) measures its trigger on mount. Every test that renders the report needs it.
+beforeEach(() => {
+	vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+});
+
 describe("finance authorization at the read boundary", () => {
 	beforeEach(() => {
 		admit();
@@ -769,7 +774,6 @@ describe("the Financials page and its package binding", () => {
 		render(createElement(FinanceReportClient, { report }));
 		// The card is label + value only; the deadline and unmeasured costs live in the Runway tooltip.
 		expect(document.querySelector("[data-finance-deadline]")).toBeNull();
-		vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
 		screen.getByRole("button", { name: "Runway details" }).focus();
 		expect((await screen.findAllByText("Next deadline 3d · Demo credit")).length).toBeGreaterThan(0);
 		expect((await screen.findAllByText("Not measured: Hosting, paid by the operator, not shared yet")).length).toBeGreaterThan(0);
