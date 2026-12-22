@@ -17,6 +17,7 @@ import type { AiSpendTotals, CreditPurchaseTotals } from "@cogni/money-plane";
 import { getServiceDb } from "@/adapters/server/db/drizzle.service-client";
 import { aiReceiptsQuery } from "@/adapters/server/finance/ai-receipts.query";
 import { creditedPurchasesQuery } from "@/adapters/server/finance/credit-purchase-income.query";
+import { serverEnv } from "@/shared/env";
 
 export type CreditPurchasesQuery = (since: Date, signal: AbortSignal) => Promise<CreditPurchaseTotals>;
 
@@ -31,10 +32,10 @@ export function creditPurchasesQuery(): CreditPurchasesQuery | null {
 
 export type AiSpendQuery = (since: Date, signal: AbortSignal) => Promise<AiSpendTotals>;
 
-/** The query the package AI cost reader runs, or null when no service database is reachable. */
+/** The query the package AI cost reader runs (provider cost: user price ÷ markup), or null when no service database is reachable. */
 export function aiSpendQuery(): AiSpendQuery | null {
 	try {
-		return aiReceiptsQuery(getServiceDb());
+		return aiReceiptsQuery(getServiceDb(), serverEnv().USER_PRICE_MARKUP_FACTOR);
 	} catch {
 		return null;
 	}

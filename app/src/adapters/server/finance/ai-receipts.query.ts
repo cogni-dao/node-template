@@ -9,6 +9,8 @@
  *   only LiteLLM usage is paid through the operator's OpenRouter account. Returns numbers only.
  * Invariants:
  *   - NULL_IS_UNPRICED: a null `response_cost_usd` counts in `unpricedCount`, never as $0. A real 0 (free model) is priced.
+ *   - PROVIDER_COST_NOT_USER_PRICE: `response_cost_usd` stores the user price (provider cost × USER_PRICE_MARKUP_FACTOR, see
+ *     llmPricingPolicy); the sum is divided by that factor so the row is what the provider charged, not what users paid.
  *   - STATEMENT_TIMEOUT_IS_LOCAL: no index starts with `created_at`, so the scan runs under `SET LOCAL statement_timeout` inside a
  *     transaction; it ends with the transaction and cannot leak onto the pooled connection.
  *   - Honours the reader's signal: aborted before the query => no query; aborted after => the result is discarded.
@@ -29,7 +31,7 @@ function throwIfAborted(signal: AbortSignal): void {
 	if (signal.aborted) throw new Error("ai receipts query aborted");
 }
 
-export function aiReceiptsQuery(db: Database) {
+export function aiReceiptsQuery(db: Database, markupFactor: number) {
 	return async (since: Date, signal: AbortSignal): Promise<AiSpendTotals> => {
 		throwIfAborted(signal);
 		const rows = await db.transaction(async (tx) => {
@@ -51,7 +53,7 @@ export function aiReceiptsQuery(db: Database) {
 		throwIfAborted(signal);
 		const first = rows[0];
 		return {
-			pricedUsd: Number(first?.pricedUsd ?? 0),
+			pricedUsd: Number(first?.pricedUsd ?? 0) / markupFactor,
 			unpricedCount: Number(first?.unpricedCount ?? 0),
 		};
 	};
