@@ -79,11 +79,20 @@ async function readRoute(
 	name: WebMcpToolName,
 	input: Record<string, unknown>,
 ): Promise<unknown> {
-	const response = await fetcher(MCP_READ_ROUTES[name](input), {
-		method: "GET",
-		credentials: "same-origin",
-		headers: { accept: "application/json" },
-	});
+	const validated = MCP_TOOL_INPUT_SCHEMAS[name].safeParse(input);
+	if (!validated.success) {
+		throw new Error(
+			`${name} invalid input: ${validated.error.issues[0]?.message ?? "invalid arguments"}`,
+		);
+	}
+	const response = await fetcher(
+		MCP_READ_ROUTES[name](validated.data as Record<string, unknown>),
+		{
+			method: "GET",
+			credentials: "same-origin",
+			headers: { accept: "application/json" },
+		},
+	);
 	const body: unknown = await response.json().catch(() => null);
 	if (!response.ok) {
 		const parsed = body as {

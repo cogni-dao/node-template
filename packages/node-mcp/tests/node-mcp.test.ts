@@ -451,6 +451,31 @@ describe("falsifier 6: WebMCP registers 7 read tools, strips $schema, fetches sa
 		await expect(
 			registered.get("knowledge_read")?.execute({ id: "missing" }),
 		).rejects.toThrow(/HTTP 404 not_found — Check knowledge_index\./);
+		const callsBeforeDot = fetcher.mock.calls.length;
+		await expect(
+			registered.get("knowledge_read")?.execute({ id: ".." }),
+		).rejects.toThrow(/invalid input/i);
+		expect(fetcher.mock.calls.length).toBe(callsBeforeDot);
+	});
+
+	it("unregisters a legacy handle when an async registerTool resolves after cleanup", async () => {
+		const unregister = vi.fn();
+		const resolvers: Array<(h: { unregister: () => void }) => void> = [];
+		const modelContext: ModelContextLike = {
+			registerTool: () =>
+				new Promise((resolve) => {
+					resolvers.push(resolve);
+				}),
+		};
+		const cleanup = registerNodeWebMcpTools({
+			modelContext,
+			fetch: vi.fn() as unknown as typeof fetch,
+		});
+		cleanup();
+		for (const resolve of resolvers) resolve({ unregister });
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(unregister).toHaveBeenCalledTimes(WEBMCP_TOOL_NAMES.length);
 	});
 
 	it("no-ops when the browser has no modelContext", () => {
@@ -698,8 +723,8 @@ describe("falsifier 11: bounded slug errorCode and self-correcting error envelop
 		});
 	});
 
-	it("enforces 415 on non-JSON Content-Type, 413 on oversized bodies, allowlists logged RPC method, and rejects dot-segment ids", async () => {
-		const { handler, log } = harness();
+	it("enforces 415 before parse, streamed 413, stream error mcp.request, allowlisted RPC method, errorCode/errorName parity, and dot-segment ids", async () => {
+		const { handler, reads, log } = harness();
 		const nonJson = await handler(
 			new Request("https://node.internal/api/v1/mcp", {
 				method: "POST",
@@ -707,34 +732,90 @@ describe("falsifier 11: bounded slug errorCode and self-correcting error envelop
 					"content-type": "text/plain",
 					accept: "application/json, text/event-stream",
 				},
-				body: "{}",
+				body: "not-json{",
 			}),
 			{ caller, reqId: "req-415" },
 		);
 		expect(nonJson.status).toBe(415);
 
+		const bigStream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				const chunk = new Uint8Array(1024 * 1024);
+				for (let i = 0; i < 5; i++) controller.enqueue(chunk);
+				controller.close();
+			},
+		});
 		const huge = await handler(
 			new Request("https://node.internal/api/v1/mcp", {
 				method: "POST",
 				headers: {
 					"content-type": "application/json",
-					"content-length": String(5 * 1024 * 1024),
 					accept: "application/json, text/event-stream",
 				},
-				body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
-			}),
+				body: bigStream,
+				duplex: "half",
+			} as RequestInit),
 			{ caller, reqId: "req-413" },
 		);
 		expect(huge.status).toBe(413);
+
+		const brokenStream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.error(new TypeError("socket closed"));
+			},
+		});
+		const streamErr = await handler(
+			new Request("https://node.internal/api/v1/mcp", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					accept: "application/json, text/event-stream",
+				},
+				body: brokenStream,
+				duplex: "half",
+			} as RequestInit),
+			{ caller, reqId: "req-stream-err" },
+		);
+		expect(streamErr.status).toBe(400);
 
 		await rpc(handler, "secret_user_email@example.com/inject", {});
 		const reqEvents = log.info.mock.calls
 			.map(([f]) => f)
 			.filter((f) => f.event === NODE_MCP_EVENTS.MCP_REQUEST);
+		expect(reqEvents.find((e) => e.reqId === "req-415")?.outcome).toBe(
+			"unsupported_media_type",
+		);
+		expect(reqEvents.find((e) => e.reqId === "req-413")?.outcome).toBe(
+			"payload_too_large",
+		);
+		expect(reqEvents.find((e) => e.reqId === "req-stream-err")?.outcome).toBe(
+			"stream_error",
+		);
 		expect(
 			reqEvents.some((e) => String(e.method).includes("secret_user_email")),
 		).toBe(false);
 		expect(reqEvents.at(-1)?.method).toBe("unknown");
+
+		vi.mocked(reads.work_item_read).mockRejectedValueOnce(
+			new TypeError("boom"),
+		);
+		const thrown = await callTool(handler, "work_item_read", { id: "task.1" });
+		expect(thrown.body.result.structuredContent).toMatchObject({
+			status: 500,
+			code: "internal_error",
+			retryable: true,
+		});
+		const toolWarn = log.warn.mock.calls
+			.map(([f]) => f)
+			.find(
+				(f) =>
+					f.event === NODE_MCP_EVENTS.MCP_TOOL_CALL &&
+					f.tool === "work_item_read",
+			);
+		expect(toolWarn).toMatchObject({
+			errorCode: "internal_error",
+			errorName: "typeerror",
+		});
 
 		expect(
 			MCP_TOOL_INPUT_SCHEMAS.knowledge_read.safeParse({ id: ".." }).success,

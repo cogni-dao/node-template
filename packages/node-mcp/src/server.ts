@@ -175,7 +175,6 @@ const ALLOWED_LOG_METHODS = new Set([
 	"ping",
 	"tools/list",
 	"tools/call",
-	"batch",
 ]);
 
 function methodOf(body: unknown): string {
@@ -191,10 +190,11 @@ function methodOf(body: unknown): string {
 }
 
 function errorNameOf(error: unknown): string {
-	const raw = error instanceof Error ? error.name : "UnknownError";
-	return BOUNDED_ERROR_SLUG.test(raw.toLowerCase())
-		? raw.toLowerCase()
-		: "unknown_error";
+	if (!(error instanceof Error) || typeof error.name !== "string") {
+		return "unknown_error";
+	}
+	const lowered = error.name.toLowerCase();
+	return BOUNDED_ERROR_SLUG.test(lowered) ? lowered : "unknown_error";
 }
 
 /**
@@ -292,10 +292,24 @@ export function createNodeMcpHandler<TAttribution>(
 					"Unsupported Media Type: Content-Type must be application/json",
 				);
 			}
-			const body = await readRequestBody(
-				request,
-				DEFAULT_MAX_REQUEST_BODY_SIZE,
-			);
+			let body: Awaited<ReturnType<typeof readRequestBody>>;
+			try {
+				body = await readRequestBody(request, DEFAULT_MAX_REQUEST_BODY_SIZE);
+			} catch (error) {
+				const aborted = request.signal.aborted;
+				const status = aborted ? 499 : 400;
+				logRequest(
+					"unknown",
+					status,
+					aborted ? "client_aborted" : "stream_error",
+					errorNameOf(error),
+				);
+				return jsonRpcError(
+					status,
+					-32700,
+					aborted ? "Request aborted" : "Error reading request body",
+				);
+			}
 			if (body.tooLarge) {
 				logRequest("unknown", 413, "payload_too_large");
 				return jsonRpcError(
@@ -320,7 +334,12 @@ export function createNodeMcpHandler<TAttribution>(
 			run: (attribution: TAttribution) => Promise<NodeMcpToolResult>,
 		): Promise<ToolResult> => {
 			const toolStartedAt = performance.now();
-			const logTool = (outcome: string, status: number, errorCode?: string) =>
+			const logTool = (
+				outcome: string,
+				status: number,
+				errorCode?: string,
+				errorName?: string,
+			) =>
 				(outcome === "success" ? deps.log.info : deps.log.warn).call(
 					deps.log,
 					{
@@ -332,6 +351,7 @@ export function createNodeMcpHandler<TAttribution>(
 						durationMs: Math.round(performance.now() - toolStartedAt),
 						callerVia: caller.via,
 						...(errorCode ? { errorCode } : {}),
+						...(errorName ? { errorName } : {}),
 					},
 					NODE_MCP_EVENTS.MCP_TOOL_CALL,
 				);
@@ -344,13 +364,18 @@ export function createNodeMcpHandler<TAttribution>(
 						via: caller.via,
 					});
 					if (decision.decision !== "allow") {
-						const unavailable = decision.code === "authz_unavailable";
+						const rawCode =
+							"code" in decision && typeof decision.code === "string"
+								? decision.code
+								: undefined;
+						const unavailable = rawCode === "authz_unavailable";
 						const status = unavailable ? 503 : 403;
-						const safeCode = BOUNDED_ERROR_SLUG.test(decision.code)
-							? decision.code
-							: unavailable
-								? "authz_unavailable"
-								: "policy_denied";
+						const safeCode =
+							rawCode && BOUNDED_ERROR_SLUG.test(rawCode)
+								? rawCode
+								: unavailable
+									? "authz_unavailable"
+									: "policy_denied";
 						logTool("denied", status, safeCode);
 						return toToolResult(tool, {
 							status,
@@ -370,7 +395,7 @@ export function createNodeMcpHandler<TAttribution>(
 				logTool(errorCode ? "error" : "success", result.status, errorCode);
 				return toToolResult(tool, result);
 			} catch (error) {
-				logTool("error", 500, errorNameOf(error));
+				logTool("error", 500, "internal_error", errorNameOf(error));
 				return toToolResult(tool, {
 					status: 500,
 					body: {
