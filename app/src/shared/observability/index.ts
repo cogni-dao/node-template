@@ -11,11 +11,14 @@
  */
 
 import { EVENT_NAMES as NODE_SHARED_EVENT_NAMES } from "@cogni/node-shared/browser";
+import { NODE_MCP_EVENTS } from "@cogni-dao/node-mcp";
 import { logEvent as logSharedEvent } from "./server";
 
 // App-local event registry: the shared registry plus node-local events.
 export const EVENT_NAMES = {
   ...NODE_SHARED_EVENT_NAMES,
+  // MCP endpoint (task.0289): mcp.request per HTTP request, mcp.tool_call per tool call.
+  ...NODE_MCP_EVENTS,
   ATTRIBUTION_SETTLEMENT_LIFECYCLE_READ: "attribution.settlement_lifecycle.read",
   IDENTITY_WALLET_CHALLENGE_COMPLETE: "identity.wallet.challenge.complete",
   IDENTITY_WALLET_BIND_COMPLETE: "identity.wallet.bind.complete",

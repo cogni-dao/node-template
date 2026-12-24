@@ -9,66 +9,36 @@
 
 ## Purpose
 
-MCP host entrypoint. Registers tools that mirror src/contracts/\*\* operations and delegates to feature use-cases. Shared guard enforces auth, rate limits, and idempotency.
+Binds the published `@cogni-dao/node-mcp` server to this node: the container's `agentAuthority.authorizeRoute`, `routeAttribution` (direct caller), the request logger and `APP_BASE_URL` as the accepted Origin. The protocol, tool allowlist and write door live in the package; the read and write ports live with the route (`app/api/v1/mcp/_ports.ts`).
 
 ## Pointers
 
-- [Root AGENTS.md](../../../../AGENTS.md)
-- [Architecture](https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/architecture.md)
-- [Related ADRs](../../../../docs/decisions/adr/)
+- [node-mcp-design](https://node-template.cognidao.org/knowledge/node-mcp-design)
+- [packages/node-mcp](../../../packages/node-mcp/AGENTS.md)
+- [Root AGENTS.md](../../../AGENTS.md)
 
 ## Boundaries
 
 ```json
 {
   "layer": "mcp",
-  "may_import": ["mcp", "features", "ports", "contracts", "bootstrap"],
+  "may_import": ["mcp", "features", "ports", "contracts", "bootstrap", "shared"],
   "must_not_import": ["app", "core"]
 }
 ```
 
 ## Public Surface
 
-- **Exports:** server.ts (bootstrap for MCP), minimal helpers
-- **CLI (if any):** pnpm mcp:serve (future)
-- **Env/Config keys:** none now
+- **Exports:** `createNodeMcpServer(ports, log)` and `NodeMcpPorts` from `server.ts`
+- **Env/Config keys:** `APP_BASE_URL` (accepted Origin), `APP_BUILD_SHA` (server version)
 - **Files considered API:** server.ts
-
-## Ports (optional)
-
-- **Uses ports:** Telemetry, RateLimiter, Clock, Rng, repos via container
-- **Implements ports:** none
-- **Contracts:** must validate against src/contracts/\*\*
 
 ## Responsibilities
 
-- This directory **does**: register tools 1:1 with contracts; run guard; call feature use-cases; emit telemetry.
-- This directory **does not**: implement domain rules or persistence; render UI.
-
-## Usage
-
-```bash
-pnpm -w typecheck
-# Future:
-# pnpm mcp:serve
-```
+- This directory **does**: bind the package to this node's authority, attribution, logger and origin.
+- This directory **does not**: define tools, cap pages, implement handlers or persistence. A new tool is a package change (P2 `mcpTools` slot for node tools).
 
 ## Standards
 
-- Tool names must equal contract id.
-- Input/output validation must use the contract's Zod.
-- Guard precedes execution; failures are audited.
-
-## Dependencies
-
-- **Internal:** contracts/, bootstrap/container, features/ services, shared/, ports/
-- **External:** MCP TypeScript SDK (when adopted)
-
-## Change Protocol
-
-- Update this file when **Exports** change.
-- If registration shape changes, bump affected contract versions and update ADR.
-
-## Notes
-
-- Future: server may be generated from src/contracts/\*\*. Keep hand-written code minimal until then.
+- Never register a banned tool (`core__sandbox_shell`, `core__repo_*`, `core__web_search`, `core__knowledge_write`, `core__vcs_*`, `core__schedule_manage`, `core__account_credits_read`).
+- A write never derives its actor from a tool argument.

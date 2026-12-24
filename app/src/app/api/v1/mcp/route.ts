@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@app/api/v1/mcp/route`
+ * Purpose: POST /api/v1/mcp — this node's stateless Streamable HTTP MCP endpoint (`@cogni-dao/node-mcp`): 10 read tools and 4 gated write tools.
+ * Scope: Auth and transport hand-off. A signed-in human or a registered bearer agent; anything else is 401 before MCP runs.
+ * Invariants:
+ *   - STATELESS_CONTAINERS: no session id, JSON responses; GET and DELETE are not served (405).
+ *   - SAME_AUTHORITY_PLANE: route auth verifies the caller; each write tool's `authorizeRoute` (routeId `mcp.<tool>`) decides its write.
+ *   - NO_SECRETS_IN_LOGS: `mcp.request` and `mcp.tool_call` carry ids, names, outcomes and durations only.
+ * Side-effects: IO (HTTP response; reads and writes through the existing routes and handlers)
+ * Links: https://node-template.cognidao.org/knowledge/node-mcp-design
+ * @public
+ */
+
+import { NextResponse } from "next/server";
+import { getSessionUser } from "@/app/_lib/auth/session";
+import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
+import { createNodeMcpServer } from "@/mcp/server";
+import { nodeMcpPorts } from "./_ports";
+
+export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
+
+export const POST = wrapRouteHandlerWithLogging(
+	{
+		routeId: "mcp",
+		// One POST carries any MCP method, reads and writes alike, so no single route door fits: reads share POST (KNOWLEDGE_READ_OPEN); each write tool calls authorizeRoute itself (mcp.<tool>).
+		bearerWrite:
+			"per-tool door: reads share POST (KNOWLEDGE_READ_OPEN); every write tool calls agentAuthority.authorizeRoute (routeId mcp.<tool>) before its handler runs",
+		auth: { mode: "required", getSessionUser },
+	},
+	async (ctx, request, sessionUser) => {
+		const handle = createNodeMcpServer(nodeMcpPorts(sessionUser, ctx), ctx.log);
+		const response = await handle(request, {
+			caller: {
+				userId: sessionUser.id,
+				via: sessionUser.via === "session" ? "session" : "bearer",
+			},
+			reqId: ctx.reqId,
+		});
+		return new NextResponse(response.body, {
+			status: response.status,
+			headers: response.headers,
+		});
+	},
+);
