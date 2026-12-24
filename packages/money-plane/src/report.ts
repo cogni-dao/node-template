@@ -27,13 +27,15 @@ export interface ReportSummary {
   incomeCoverageGaps: string[];
   /** Σ cost rows' USD per day (children not double counted); null when nothing is measured. */
   burnPerDay: number | null;
-  /** `cashUsd` ÷ known daily costs; null for any coverage gap (row-derived or declared), null cash, zero burn or invalid result. */
+  /** `cashUsd` ÷ known daily costs; null for any coverage gap (row-derived or declared), null cash, zero burn (`no_burn`) or invalid result. */
   runwayDays: number | null;
   /** Why the estimate is absent; null only for a finite estimate. */
   runwayReason:
     | "treasury_unreadable"
     | "costs_incomplete"
     | "no_measured_burn"
+    /** Every cost is measured and they sum to $0/day. Not "unlimited": the card says "No burn", never a day count. */
+    | "no_burn"
     | "estimate_unavailable"
     | null;
   /** Labels of cost lines with missing, failed, stale or invalid rate evidence (including rollup children), plus declared gaps. */
@@ -217,8 +219,10 @@ export function summarize(
         ? "costs_incomplete"
         : totalOverflow
           ? "estimate_unavailable"
-          : burnPerDay === null || burnPerDay === 0
+          : burnPerDay === null
             ? "no_measured_burn"
+            : burnPerDay === 0
+              ? "no_burn"
             : !finiteAmount(estimate)
               ? "estimate_unavailable"
               : null;

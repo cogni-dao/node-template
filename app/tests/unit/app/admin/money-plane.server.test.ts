@@ -15,7 +15,7 @@
  */
 
 import type { MoneyPlaneRow, PlaneReader } from "@cogni/money-plane";
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -208,7 +208,7 @@ describe("finance authorization at the read boundary", () => {
 				burnPerDay: null,
 				runwayDays: null,
 				runwayReason: "treasury_unreadable",
-				costCoverageGaps: ["Hosting, paid by the operator, not shared yet"],
+				costCoverageGaps: [],
 				nextDeadline: null,
 				windowDays: 30,
 				ratesUsed: [],
@@ -237,7 +237,7 @@ describe("node composition", () => {
 		return Promise.all(readers.map((reader) => reader.read(new AbortController().signal)));
 	}
 
-	it("runs income, AI, then one row per set wallet in that order with short labels", async () => {
+	it("runs income, AI, one row per set wallet, then Hosting, in that order with short labels", async () => {
 		mocks.treasury.mockReturnValue(address);
 		mocks.operator.mockReturnValue({ address: other("1234") });
 		mocks.steward.mockReturnValue({ address: other("5678") });
@@ -250,6 +250,7 @@ describe("node composition", () => {
 			"base:dao-treasury",
 			"base:operator-wallet",
 			"base:steward-wallet",
+			"cost:hosting",
 		]);
 		expect(walletReaders().map((reader) => reader.label)).toEqual([
 			"DAO treasury",
@@ -292,11 +293,13 @@ describe("node composition", () => {
 			note: "User payments → operator wallet → steward wallet → OpenRouter",
 		});
 		expect(by["base:steward-wallet"]?.rail).toEqual({ kind: "none", status: "unsupported" });
+		expect(by["cost:hosting"]).toMatchObject({ label: "Hosting", burnPerDay: 0, payer: "Operator", notes: ["Free tier"] });
 		expect(Object.keys(by).sort()).toEqual([
 			"base:dao-treasury",
 			"base:operator-wallet",
 			"base:steward-wallet",
 			"cost:ai",
+			"cost:hosting",
 			"income:credit-purchases",
 		]);
 	});
@@ -419,7 +422,7 @@ describe("node composition", () => {
 		const result = await getMoneyPlaneSnapshot();
 		expect((await rowsOf()).map((row) => row.plane)).not.toContain("income:credit-purchases");
 		expect(result.summary.costCoverageGaps).toContain("Credit purchases ledger");
-		expect(mocks.info.mock.calls.at(-1)?.[0]).toMatchObject({ gaps: expect.arrayContaining(["income-ledger", "hosting"]) });
+		expect(mocks.info.mock.calls.at(-1)?.[0]).toMatchObject({ gaps: ["income-ledger"] });
 	});
 
 	it("AI row: a free-model $0 receipt is a real $0; an unpriced receipt is burn_unmeasured and makes Runway null", async () => {
@@ -578,8 +581,9 @@ describe("node composition", () => {
 			nextDeadline: { days: 10, label: "EUR credit" },
 			ratesUsed: [{ pair: "EURUSD" }],
 		});
-		expect(result.summary.runwayDays).toBeNull();
-		expect(result.summary.runwayReason).toBe("costs_incomplete");
+		// No declared gap: Runway is cash ÷ the measured burn.
+		expect(result.summary.runwayDays).toBeCloseTo(74.52 / 1.1188, 6);
+		expect(result.summary.runwayReason).toBeNull();
 	});
 });
 
@@ -600,12 +604,15 @@ describe("the Financials page and its package binding", () => {
 		expect(document.querySelector("[data-finance-stat='Cash']")?.textContent).toBe("$92.36");
 		expect(document.querySelector("[data-finance-stat='Cash received']")?.textContent).toBe("$0.00/day");
 		expect(document.querySelector("[data-finance-stat='Burn']")?.textContent).toBe("$0.42/day");
-		expect(document.querySelector("[data-finance-stat='Runway']")?.textContent).toBe("—");
-		// No inline annotations: the cards carry only label + value; the gap lives in the Runway tooltip trigger.
-		expect(screen.queryByText("credit purchases · 30d")).toBeNull();
-		expect(screen.queryByText(/known subtotal/)).toBeNull();
-		expect(screen.queryByText("Costs incomplete")).toBeNull();
-		expect(document.querySelector("[data-finance-gaps]")).toBeTruthy();
+		expect(document.querySelector("[data-finance-stat='Runway']")?.textContent).toBe("219d");
+		// The cards are plain totals: label + value, no tooltip, no line, payer or gap named.
+		const cards = document.querySelector("[data-finance-summary]");
+		expect(cards?.querySelectorAll("button")).toHaveLength(0);
+		expect(cards?.textContent).not.toMatch(/Hosting|Operator|Not measured|30d|subtotal/);
+		const hostingRow = screen.getByRole("table").querySelector<HTMLElement>("tr[data-finance-row='cost:hosting']");
+		expect(hostingRow?.textContent).toContain("Hosting");
+		expect(hostingRow?.textContent).toContain("$0.00/day");
+		expect(hostingRow?.textContent).toContain("Paid by Operator · Free tier");
 		const table = screen.getByRole("table");
 		expect(Array.from(table.querySelectorAll("tr[data-finance-group]")).map((tr) => tr.getAttribute("data-finance-group"))).toEqual([
 			"Income",
@@ -750,7 +757,7 @@ describe("the Financials page and its package binding", () => {
 		vi.unstubAllGlobals();
 	});
 
-	it("surfaces the Next deadline in the Runway tooltip from the earliest graded row, apart from DAO runway", async () => {
+	it("keeps line deadlines in the table, never on the Runway card", () => {
 		const graded: MoneyPlaneRow = {
 			plane: "vendor:demo",
 			label: "Demo credit",
@@ -769,19 +776,25 @@ describe("the Financials page and its package binding", () => {
 		const report = {
 			...liveShapedPreview,
 			rows,
-			summary: summarize({ rows }, { treasuryPlane: "base:dao-treasury", windowDays: 30, gaps: [{ id: "hosting", label: "Hosting, paid by the operator, not shared yet", workItem: "task.0282" }] }),
+			summary: summarize({ rows }, { treasuryPlane: "base:dao-treasury", windowDays: 30, gaps: [{ id: "saas", label: "SaaS", workItem: "task.1" }] }),
 		} as NodeFinanceSnapshot;
 		render(createElement(FinanceReportClient, { report }));
-		// The card is label + value only; the deadline and unmeasured costs live in the Runway tooltip.
-		expect(document.querySelector("[data-finance-deadline]")).toBeNull();
-		screen.getByRole("button", { name: "Runway details" }).focus();
-		expect((await screen.findAllByText("Next deadline 3d · Demo credit")).length).toBeGreaterThan(0);
-		expect((await screen.findAllByText("Not measured: Hosting, paid by the operator, not shared yet")).length).toBeGreaterThan(0);
-		// Known hosting/AI gaps prevent a whole-DAO estimate, while the measured deadline stays visible.
+		const cards = document.querySelector("[data-finance-summary]");
+		expect(cards?.textContent).not.toMatch(/Demo credit|SaaS|deadline/i);
 		expect(document.querySelector("[data-finance-stat='Runway']")?.textContent).toBe("—");
-		expect(screen.queryByText("Costs incomplete")).toBeNull();
-		expect(document.querySelector("[data-finance-gaps]")).toBeTruthy();
-		expect(document.querySelector("[data-finance-summary]")?.textContent).not.toContain("∞");
+		const demo = screen.getByRole("table").querySelector<HTMLElement>("tr[data-finance-row='vendor:demo']");
+		expect(demo?.textContent).toContain("3d");
+	});
+
+	it("spins the kit Refresh icon for the whole re-read, then stops", async () => {
+		render(createElement(FinanceReportClient, { report: liveShapedPreview as NodeFinanceSnapshot }));
+		const button = screen.getByRole("button", { name: "Refresh" });
+		expect(button.querySelector("svg")?.getAttribute("class")).not.toContain("animate-spin");
+		await userEvent.click(button);
+		expect(mocks.refresh).toHaveBeenCalledTimes(1);
+		expect(button.querySelector("svg")?.getAttribute("class")).toContain("animate-spin");
+		expect((button as HTMLButtonElement).disabled).toBe(true);
+		await waitFor(() => expect(button.querySelector("svg")?.getAttribute("class")).not.toContain("animate-spin"), { timeout: 2000 });
 	});
 
 	it("a 500 with an error body locks the control like a lost response", async () => {

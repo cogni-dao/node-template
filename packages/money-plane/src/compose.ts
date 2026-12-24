@@ -12,6 +12,7 @@
  *   - ONE_FLOW_ONE_ROW: the vendor account that funds a cost is the row's `paidFrom` label, never its own row.
  *   - NODE_ADDS_ONLY: an added plane id that equals a baseline id, or that two sources add, throws naming both sources.
  *   - ORDER_FREE: the composed rows do not depend on the order of the sources.
+ *   - GAP_IS_A_ROW: a declared gap renders as its own cost row, burn not measured; the summary cards never list gaps.
  * Side-effects: none
  * Links: https://node-template.cognidao.org/knowledge/money-plane-extension-point, https://node-template.cognidao.org/knowledge/node-plugin-architecture
  * @beta
@@ -32,7 +33,7 @@ import type {
   Rail,
 } from "./types";
 
-/** A cost or income the node knows it has but cannot read. Named once; Burn lists it and Runway is unknown. @beta */
+/** A cost the node knows it has but cannot read. It renders as a cost row with burn not measured, and Runway is unknown. @beta */
 export interface MoneyPlaneGap {
   readonly id: string;
   readonly label: string;
@@ -71,8 +72,16 @@ export interface MoneyPlaneHost {
   readonly aiWindowDays?: number;
   /** Who funds the AI row. Default "Operator". */
   readonly ai?: { readonly paidFrom?: { readonly label: string } };
-  /** `operator-unshared` (default): the operator hosts this node and does not share the cost, a baseline gap. `node-reads`: the node reads it itself. */
-  readonly hostingCost?: "operator-unshared" | "node-reads";
+  /**
+   * The Hosting row. Default: paid by the operator at $0/day on its free tier. `null`: the node reads hosting itself
+   * and adds its own row.
+   */
+  readonly hosting?: {
+    readonly paidFrom?: { readonly label: string };
+    readonly usdPerDay?: number;
+    /** One Notes cell entry, e.g. "Free tier". */
+    readonly note?: string;
+  } | null;
   /** One dialog line on the operator wallet row: how money moves. */
   readonly moneyChain?: string;
   readonly now?: () => Date;
@@ -81,6 +90,7 @@ export interface MoneyPlaneHost {
 /** Row ids the baseline owns. A node can add none of them, whether or not the row exists this time. @beta */
 export const CREDIT_PURCHASES_PLANE = CREDIT_PURCHASE_INCOME_PLANE;
 export const AI_COST_PLANE = "cost:ai";
+export const HOSTING_COST_PLANE = "cost:hosting";
 /** Wallet row ids, in role order. The first role on a shared address names the row. @beta */
 export const WALLET_PLANE_IDS = ["base:dao-treasury", "base:operator-wallet", "base:steward-wallet"] as const;
 
@@ -208,9 +218,62 @@ function aiCostReader(
   };
 }
 
+/** A declared cost: one row, no IO. Default: the operator pays $0/day on its free tier. */
+function hostingReader(
+  hosting: NonNullable<MoneyPlaneHost["hosting"]>,
+  now: () => Date,
+): PlaneReader {
+  const plane = HOSTING_COST_PLANE;
+  const label = "Hosting";
+  const usdPerDay = hosting.usdPerDay ?? 0;
+  const note = hosting.note ?? (usdPerDay === 0 ? "Free tier" : undefined);
+  return {
+    plane,
+    label,
+    kind: "usage",
+    async read(): Promise<MoneyPlaneRow> {
+      const observedAt = now().toISOString();
+      return {
+        plane,
+        label,
+        kind: "usage",
+        balance: null,
+        currency: "USD",
+        burnPerDay: usdPerDay,
+        runwayDays: null,
+        grade: "INFO",
+        observedAt,
+        source: "declared by the node configuration",
+        sourceObservedAt: observedAt,
+        freshness: "current",
+        payer: hosting.paidFrom?.label ?? "Operator",
+        beneficiary: "This node",
+        coverage: "direct",
+        ...(note ? { notes: [note] } : {}),
+      };
+    },
+  };
+}
+
+/** A gap is a cost row too: burn not measured, the closing work item in Notes. */
+function gapReader(gap: MoneyPlaneGap, now: () => Date): PlaneReader {
+  const plane = `gap:${gap.id}`;
+  return {
+    plane,
+    label: gap.label,
+    kind: "usage",
+    async read(): Promise<MoneyPlaneRow> {
+      return {
+        ...unknownRow({ plane, label: gap.label, kind: "usage", reasonCode: "burn_unmeasured", observedAt: now().toISOString() }),
+        notes: [gap.workItem],
+      };
+    },
+  };
+}
+
 /**
- * The rows every node ships: credit-purchase income, this node's AI cost, and one row per set wallet address. A reader
- * exists only when its inputs do; a missing ledger, AI receipts query or the operator-hosted cost is a baseline gap.
+ * The rows every node ships: credit-purchase income, this node's AI and hosting costs, and one row per set wallet
+ * address. A reader exists only when its inputs do; a missing ledger or AI receipts query is a baseline gap.
  * Never throws; an unreadable source is an UNKNOWN row.
  * @beta
  */
@@ -285,8 +348,7 @@ export function baselinePlanes(host: MoneyPlaneHost): BaselinePlanes {
         { rail, ...(note ? { note } : {}) },
       ),
     );
-  if ((host.hostingCost ?? "operator-unshared") === "operator-unshared")
-    gaps.push({ id: "hosting", label: "Hosting, paid by the operator, not shared yet", workItem: GAP_WORK_ITEM });
+  if (host.hosting !== null) readers.push(hostingReader(host.hosting ?? {}, now));
 
   return {
     readers,
@@ -296,10 +358,11 @@ export function baselinePlanes(host: MoneyPlaneHost): BaselinePlanes {
   };
 }
 
-const RESERVED = new Set<string>([CREDIT_PURCHASES_PLANE, AI_COST_PLANE, ...WALLET_PLANE_IDS]);
+const RESERVED = new Set<string>([CREDIT_PURCHASES_PLANE, AI_COST_PLANE, HOSTING_COST_PLANE, ...WALLET_PLANE_IDS]);
 
 /**
- * The one composition path: baseline rows plus each source's `add`, baseline gaps plus each source's `gaps`.
+ * The one composition path: baseline rows plus each source's `add`, baseline gaps plus each source's `gaps`; each gap
+ * also becomes a cost row (`gap:<id>`), so the table shows it and the summary cards stay plain totals.
  * Throws on an added id that is reserved or that two sources add, and on a gap id declared twice; every error names the sources.
  * @beta
  */
@@ -322,7 +385,7 @@ export function composeMoneyPlanes(
   for (const gap of baseline.gaps) addGap(gap, "baseline");
   for (const { source, extension } of [...sources].sort((a, b) => a.source.localeCompare(b.source))) {
     for (const reader of extension.add?.(host) ?? []) {
-      if (RESERVED.has(reader.plane) || baseline.readers.some((b) => b.plane === reader.plane))
+      if (RESERVED.has(reader.plane) || reader.plane.startsWith("gap:") || baseline.readers.some((b) => b.plane === reader.plane))
         throw new Error(`MONEY_PLANE_RESERVED: ${source} adds "${reader.plane}", which is a baseline plane`);
       const prior = added.get(reader.plane);
       if (prior !== undefined)
@@ -332,7 +395,8 @@ export function composeMoneyPlanes(
     }
     for (const gap of extension.gaps ?? []) addGap(gap, source);
   }
-  return { readers: [...baseline.readers, ...extra], gaps };
+  const now = host.now ?? (() => new Date());
+  return { readers: [...baseline.readers, ...extra, ...gaps.map((gap) => gapReader(gap, now))], gaps };
 }
 
 /**

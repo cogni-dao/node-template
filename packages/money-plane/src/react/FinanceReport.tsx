@@ -3,12 +3,13 @@
 
 /**
  * Module: `@cogni-dao/money-plane/react/FinanceReport`
- * Purpose: The one Financials UI every node renders: header + four USD stat cards (Treasury · Income · Burn · Runway), one table (Line · Balance · Burn/day · Runway · Action)
- *   grouped Income / Costs / Reserves, expandable children, the Line dialog, and rail-driven actions.
+ * Purpose: The one Financials UI every node renders: header + four USD stat cards (Cash · Cash received · Burn · Runway), one table
+ *   (Line · Balance · Burn/day · Notes · Action) grouped Income / Costs / Reserves, expandable children, the Line dialog, and rail-driven actions.
  * Scope: Presentation only. The kit (Dialog, Button, Input) and the actions (fundSteward, refresh) are injected by the node;
  *   no env, no fetch, no routing here. Container query (@2xl) switches to stacked cards; no horizontal scroll.
  * Invariants: ONE_UI — nodes do not keep their own table. USD columns read `row.usd`; native exact amounts stay in the dialog.
  *   A rail that is not `supported` renders a greyed label, never a clickable control. A numeric column no row can fill is omitted.
+ *   SUMMARY_IS_TOTALS: the cards are label + value over every line; no card names a line, a payer or a gap.
  * Side-effects: local expand/sort state; actions.refresh on request
  * Links: ../report.ts, ../fx.ts, https://cognidao.org/knowledge/finances-expert
  * @public
@@ -23,6 +24,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  useTransition,
 } from "react";
 
 import { usdBalance, usdBurn } from "../fx";
@@ -72,7 +74,6 @@ export interface FinanceKit {
   TooltipContent: AnyComponent;
   /** Icons are injected so the package imports no icon set; each takes `className`. */
   RefreshIcon: AnyComponent;
-  InfoIcon: AnyComponent;
   ChevronIcon: AnyComponent;
   ExternalLinkIcon: AnyComponent;
 }
@@ -597,11 +598,14 @@ function SortHeader({
   );
 }
 
+/** The shortest time the Refresh icon spins, so a fast re-read still shows feedback. */
+const REFRESH_MIN_SPIN_MS = 600;
+
 function days(value: number): string {
   return value < 1 ? "<1d" : `${Math.floor(value)}d`;
 }
 
-/** The four stat cards above the table; a missing figure is a muted dash, never a guess. */
+/** The four stat cards above the table: plain totals over every line, label + value only. Line detail lives in the table. */
 function StatCards({
   summary,
   kit,
@@ -610,42 +614,16 @@ function StatCards({
   kit: FinanceKit;
 }) {
   const runwayValue =
-    summary.runwayDays !== null && Number.isFinite(summary.runwayDays)
-      ? days(summary.runwayDays)
-      : DASH;
-  const gaps = summary.costCoverageGaps;
-  const tooltipLines = [
-    ...(summary.runwayReason === "costs_incomplete" && gaps.length
-      ? [`Not measured: ${gaps.join(", ")}`]
-      : []),
-    ...(summary.nextDeadline
-      ? [`Next deadline ${days(summary.nextDeadline.days)} · ${summary.nextDeadline.label}`]
-      : []),
-  ];
-  const stats: {
-    label: string;
-    value: string;
-    className?: string;
-    /** Lines for the info tooltip; the card itself shows only label + value. */
-    tooltip?: string[];
-  }[] = [
-    {
-      label: "Cash",
-      value: summary.cashUsd === null ? DASH : usd(summary.cashUsd),
-    },
-    {
-      label: "Cash received",
-      value: dailyUsd(summary.incomePerDay),
-    },
-    {
-      label: "Burn",
-      value: dailyUsd(summary.burnPerDay),
-    },
-    {
-      label: "Runway",
-      value: runwayValue,
-      ...(tooltipLines.length ? { tooltip: tooltipLines } : {}),
-    },
+    summary.runwayReason === "no_burn"
+      ? "No burn"
+      : summary.runwayDays !== null && Number.isFinite(summary.runwayDays)
+        ? days(summary.runwayDays)
+        : DASH;
+  const stats: { label: string; value: string }[] = [
+    { label: "Cash", value: summary.cashUsd === null ? DASH : usd(summary.cashUsd) },
+    { label: "Cash received", value: dailyUsd(summary.incomePerDay) },
+    { label: "Burn", value: dailyUsd(summary.burnPerDay) },
+    { label: "Runway", value: runwayValue },
   ];
   return (
     <div
@@ -655,34 +633,11 @@ function StatCards({
       {stats.map((stat) => (
         <kit.Card key={stat.label} className="py-0">
           <kit.CardContent className="space-y-1 p-4">
-            <div className="flex items-center gap-1 text-muted-foreground text-xs">
-              <p>{stat.label}</p>
-              {stat.tooltip ? (
-                <kit.Tooltip>
-                  <kit.TooltipTrigger asChild>
-                    <kit.Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      className="h-5 w-5 p-0"
-                      aria-label="Runway details"
-                      data-finance-gaps
-                    >
-                      <kit.InfoIcon aria-hidden="true" className="size-3.5" />
-                    </kit.Button>
-                  </kit.TooltipTrigger>
-                  <kit.TooltipContent>
-                    {stat.tooltip.map((line) => (
-                      <p key={line}>{line}</p>
-                    ))}
-                  </kit.TooltipContent>
-                </kit.Tooltip>
-              ) : null}
-            </div>
+            <p className="text-muted-foreground text-xs">{stat.label}</p>
             <p
               className={cx(
                 "font-semibold text-2xl tabular-nums tracking-tight",
-                stat.value === DASH ? "text-muted-foreground" : stat.className
+                stat.value === DASH && "text-muted-foreground"
               )}
               data-finance-stat={stat.label}
             >
@@ -717,7 +672,9 @@ export function FinanceReport({
   const withdrawal = useStewardWithdrawal(actions.fundSteward);
   const [sort, setSort] = useState<Sort>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const [refreshing, setRefreshing] = useState(false);
+  // A transition stays pending until the refreshed server render commits (router.refresh inside it), so the icon
+  // spins for the whole re-read; the floor keeps a fast refresh visible.
+  const [refreshing, startRefresh] = useTransition();
   const [message, setMessage] = useState("");
   const groups = useMemo(
     () =>
@@ -748,22 +705,22 @@ export function FinanceReport({
           : { key, desc: true }
     );
   }
-  async function refresh() {
-    if (!actions.refresh) return;
+  function refresh() {
+    const run = actions.refresh;
+    if (!run) return;
     if (typeof navigator !== "undefined" && !navigator.onLine) {
       setMessage("You're offline. Reconnect to refresh this report.");
       return;
     }
-    setRefreshing(true);
     setMessage("");
-    try {
-      await actions.refresh();
-      setMessage("Refresh requested.");
-    } catch {
-      setMessage("Refresh failed. Try again.");
-    } finally {
-      setRefreshing(false);
-    }
+    startRefresh(async () => {
+      try {
+        await Promise.all([run(), new Promise((resolve) => setTimeout(resolve, REFRESH_MIN_SPIN_MS))]);
+        setMessage("Refresh requested.");
+      } catch {
+        setMessage("Refresh failed. Try again.");
+      }
+    });
   }
   const toggle = (plane: string) =>
     setExpanded((e) => ({ ...e, [plane]: !e[plane] }));

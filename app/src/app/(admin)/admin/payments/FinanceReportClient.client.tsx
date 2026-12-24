@@ -15,7 +15,7 @@
 
 import { readStewardWithdrawal, StewardWithdrawalRejected } from "@cogni/money-plane";
 import { type FinanceActions, FinanceReport } from "@cogni/money-plane/react";
-import { ChevronRight, ExternalLink, Info, RefreshCw } from "lucide-react";
+import { ChevronRight, ExternalLink, RefreshCw } from "lucide-react";
 import { useRouter } from "next/navigation";
 
 import {
@@ -89,7 +89,6 @@ const kit = {
 	TooltipTrigger,
 	TooltipContent,
 	RefreshIcon: RefreshCw,
-	InfoIcon: Info,
 	ChevronIcon: ChevronRight,
 	ExternalLinkIcon: ExternalLink,
 };

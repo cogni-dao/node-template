@@ -291,7 +291,7 @@ describe("honest runway coverage", () => {
     expect(summaryOf(row({ plane: "zero", burnPerDay: 0 }))).toMatchObject({
       burnPerDay: 0,
       runwayDays: null,
-      runwayReason: "no_measured_burn",
+      runwayReason: "no_burn",
       costCoverageGaps: [],
     });
   });

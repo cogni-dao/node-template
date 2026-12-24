@@ -11,7 +11,6 @@
  * @internal
  */
 import {
-	type MoneyPlaneGap,
 	type MoneyPlaneRow,
 	type PayAction,
 	type Rail,
@@ -138,11 +137,24 @@ function aiCost(perDay: number): MoneyPlaneRow {
 		notes: ["7d"],
 	};
 }
-/** The baseline gap every operator-hosted node declares until the operator shares hosting cost. */
-const HOSTING_GAP: MoneyPlaneGap = {
-	id: "hosting",
-	label: "Hosting, paid by the operator, not shared yet",
-	workItem: "task.0282",
+/** The baseline Hosting row: the operator hosts this node on its free tier, $0/day. */
+const hosting: MoneyPlaneRow = {
+	plane: "cost:hosting",
+	label: "Hosting",
+	kind: "usage",
+	balance: null,
+	currency: "USD",
+	burnPerDay: 0,
+	runwayDays: null,
+	grade: "INFO",
+	observedAt,
+	source: "declared by the node configuration",
+	sourceObservedAt: observedAt,
+	freshness: "current",
+	payer: "Operator",
+	beneficiary: "This node",
+	coverage: "direct",
+	notes: ["Free tier"],
 };
 
 function model(rows: MoneyPlaneRow[], worst: MoneyPlaneRow["grade"]): NodeFinanceSnapshot {
@@ -152,16 +164,17 @@ function model(rows: MoneyPlaneRow[], worst: MoneyPlaneRow["grade"]): NodeFinanc
 		worst,
 		treasuryPlane: "base:dao-treasury",
 		rows: projected,
-		summary: summarize({ rows: projected }, { treasuryPlane: "base:dao-treasury", windowDays: 30, gaps: [HOSTING_GAP] }),
+		summary: summarize({ rows: projected }, { treasuryPlane: "base:dao-treasury", windowDays: 30 }),
 		stewardWalletUrl: "https://basescan.org/address/0x3333333333333333333333333333333333333333",
 	};
 }
 
-/** Every reader answered: no purchases yet, this node's AI use, three wallets; hosting is a declared gap. */
+/** Every reader answered: no purchases yet, this node's AI use, three wallets, free-tier Hosting. */
 export const liveShapedPreview: NodeFinanceSnapshot = model(
 	[
 		income(0, 0, 0),
 		aiCost(0.42),
+		hosting,
 		wallet("base:dao-treasury", "DAO treasury", 74.52, "0.0021 ETH", DAO_VOTE),
 		wallet("base:operator-wallet", "Operator wallet", 10.77, "0.0008 ETH", STEWARD_RAIL, {
 			payAction: FUND_STEWARD,
@@ -199,6 +212,7 @@ export const sparsePreview: NodeFinanceSnapshot = model(
 			sourceObservedAt: null,
 			freshness: "unknown",
 		},
+		hosting,
 		unreadableWallet("base:dao-treasury", "DAO treasury", DAO_VOTE),
 		unreadableWallet("base:operator-wallet", "Operator wallet", STEWARD_RAIL, {
 			payAction: FUND_STEWARD,

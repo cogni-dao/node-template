@@ -43,6 +43,7 @@ import FinancePreviewPage from "@/app/dev/finance-preview/page";
 const PLANES = [
 	"income:credit-purchases",
 	"cost:ai",
+	"cost:hosting",
 	"base:dao-treasury",
 	"base:operator-wallet",
 	"base:steward-wallet",
@@ -143,9 +144,9 @@ describe("fixture scenarios", () => {
 			cashUsd: 74.52 + 10.77 + 7.07,
 			incomePerDay: 0,
 			burnPerDay: 0.42,
-			runwayDays: null,
-			runwayReason: "costs_incomplete",
-			costCoverageGaps: ["Hosting, paid by the operator, not shared yet"],
+			runwayDays: (74.52 + 10.77 + 7.07) / 0.42,
+			runwayReason: null,
+			costCoverageGaps: [],
 			nextDeadline: null,
 			windowDays: 30,
 			ratesUsed: [],
@@ -156,6 +157,8 @@ describe("fixture scenarios", () => {
 	it("sparse keeps every plane but reads nothing: RPC unavailable, no AI receipts, no ledger", () => {
 		expect(sparsePreview.rows.map((r) => r.plane)).toEqual(PLANES);
 		expect(sparsePreview.rows.every((r) => r.balance === null)).toBe(true);
+		// Hosting is declared, not read: it stays a $0 free-tier line when every reader fails.
+		expect(sparsePreview.rows.find((r) => r.plane === "cost:hosting")).toMatchObject({ burnPerDay: 0, notes: ["Free tier"] });
 		expect(
 			sparsePreview.rows.filter((r) => r.kind === "wallet").every((r) => r.reasonCode === "unreadable"),
 		).toBe(true);
@@ -164,7 +167,8 @@ describe("fixture scenarios", () => {
 		expect(sparsePreview.rows.find((r) => r.plane === "base:operator-wallet")).toMatchObject({
 			payAction: { kind: "fund-steward" },
 		});
-		expect(sparsePreview.summary).toMatchObject({ treasuryUsd: null, cashUsd: null, incomePerDay: null, burnPerDay: null });
+		// Burn is the known subtotal (free-tier Hosting, $0); the unreadable AI row keeps Runway unknown.
+		expect(sparsePreview.summary).toMatchObject({ treasuryUsd: null, cashUsd: null, incomePerDay: null, burnPerDay: 0, runwayDays: null });
 	});
 
 	it("selects sparse by query and defaults to live-shaped", () => {

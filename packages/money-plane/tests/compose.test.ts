@@ -3,9 +3,9 @@
 
 /**
  * Module: `@cogni-dao/money-plane/tests/compose`
- * Purpose: Prove the money-plane extension point: baseline rows exist only when their inputs do (else a gap), a node adds rows and declares gaps only as the contract allows, null is unpriced and 0 is $0, cash and runway follow, and conformance catches bad readers.
+ * Purpose: Prove the money-plane extension point: baseline rows exist only when their inputs do (else a gap), Hosting is a $0 free-tier row by default, a node adds rows and declares gaps only as the contract allows, each gap is a cost row, null is unpriced and 0 is $0, cash and runway follow, and conformance catches bad readers.
  * Scope: Composition over a fake host; no network.
- * Invariants: ONE_WALLET_ROW_PER_ADDRESS, NO_READER_NO_ROW, NODE_ADDS_ONLY, ORDER_FREE, ONE_FLOW_ONE_ROW
+ * Invariants: ONE_WALLET_ROW_PER_ADDRESS, NO_READER_NO_ROW, NODE_ADDS_ONLY, ORDER_FREE, ONE_FLOW_ONE_ROW, GAP_IS_A_ROW
  * Side-effects: none
  * Links: src/compose.ts
  * @internal
@@ -82,7 +82,7 @@ const gap = (id: string): MoneyPlaneGap => ({ id, label: `Gap ${id}`, workItem: 
 const read = (r: PlaneReader | undefined) => r?.read(new AbortController().signal);
 
 describe("baselinePlanes", () => {
-  it("ships credit purchases, AI and one row per set wallet; hosting is a baseline gap", () => {
+  it("ships credit purchases, AI, one row per set wallet and a Hosting row; no baseline gap", () => {
     const b = baselinePlanes(host());
     expect(ids(b.readers)).toEqual([
       "income:credit-purchases",
@@ -90,9 +90,19 @@ describe("baselinePlanes", () => {
       "base:dao-treasury",
       "base:operator-wallet",
       "base:steward-wallet",
+      "cost:hosting",
     ]);
-    expect(gapIds(b.gaps)).toEqual(["hosting"]);
-    expect(b.gaps[0]?.label).toBe("Hosting, paid by the operator, not shared yet");
+    expect(b.gaps).toEqual([]);
+  });
+
+  it("Hosting defaults to the operator's free tier: $0/day, paid by Operator, note Free tier", async () => {
+    const row = await read(baselinePlanes(host()).readers.find((r) => r.plane === "cost:hosting"));
+    expect(row).toMatchObject({ label: "Hosting", burnPerDay: 0, currency: "USD", grade: "INFO", payer: "Operator", notes: ["Free tier"] });
+    const paid = await read(
+      baselinePlanes(host({ hosting: { paidFrom: { label: "This node" }, usdPerDay: 1.5 } })).readers.find((r) => r.plane === "cost:hosting"),
+    );
+    expect(paid).toMatchObject({ burnPerDay: 1.5, payer: "This node" });
+    expect(paid?.notes).toBeUndefined();
   });
 
   it("removed rows are gone: no node-services, openrouter, operator-covered", () => {
@@ -102,14 +112,14 @@ describe("baselinePlanes", () => {
   });
 
   it("no reader, no row: null queries and unset wallets make gaps and no rows", () => {
-    const b = baselinePlanes(host({ creditPurchases: null, aiSpend: null, wallets: {}, hostingCost: "node-reads" }));
+    const b = baselinePlanes(host({ creditPurchases: null, aiSpend: null, wallets: {}, hosting: null }));
     expect(b.readers).toEqual([]);
     expect(gapIds(b.gaps)).toEqual(["income-ledger", "ai"]);
     expect(b.treasuryPlane).toBeNull();
   });
 
-  it("hostingCost node-reads removes the hosting gap", () => {
-    expect(gapIds(baselinePlanes(host({ hostingCost: "node-reads" })).gaps)).toEqual([]);
+  it("hosting null removes the Hosting row so the node can add its own", () => {
+    expect(ids(baselinePlanes(host({ hosting: null })).readers)).not.toContain("cost:hosting");
   });
 
   it("an invalid address is not a wallet: no row", () => {
@@ -167,14 +177,26 @@ describe("composeMoneyPlanes", () => {
     expect(composeMoneyPlanes(baseline, [], h)).toEqual({ readers: baseline.readers, gaps: baseline.gaps });
   });
 
-  it("appends added planes and declared gaps", () => {
+  it("appends added planes and declared gaps; each gap is also a cost row, burn not measured", async () => {
     const out = composeMoneyPlanes(
       baseline,
       [{ source: "n", extension: { add: () => [reader("acme.fees")], gaps: [gap("acme-saas")] } }],
       h,
     );
-    expect(ids(out.readers)).toEqual([...ids(baseline.readers), "acme.fees"]);
-    expect(gapIds(out.gaps)).toEqual(["hosting", "acme-saas"]);
+    expect(ids(out.readers)).toEqual([...ids(baseline.readers), "acme.fees", "gap:acme-saas"]);
+    expect(gapIds(out.gaps)).toEqual(["acme-saas"]);
+    expect(await read(out.readers.at(-1))).toMatchObject({
+      label: "Gap acme-saas",
+      kind: "usage",
+      burnPerDay: null,
+      grade: "UNKNOWN",
+      reasonCode: "burn_unmeasured",
+      notes: ["task.1"],
+    });
+  });
+
+  it("a node cannot add a gap: row id", () => {
+    expect(() => composeMoneyPlanes(baseline, [adding("node-a", "gap:x")], h)).toThrow(/node-a adds "gap:x"/);
   });
 
   it("hands the host to add", () => {
@@ -192,6 +214,7 @@ describe("composeMoneyPlanes", () => {
   it.each([
     "income:credit-purchases",
     "cost:ai",
+    "cost:hosting",
     "base:dao-treasury",
     "base:operator-wallet",
     "base:steward-wallet",
@@ -211,8 +234,9 @@ describe("composeMoneyPlanes", () => {
     expect(() => composeMoneyPlanes(baseline, [withGap("node-a", "z"), withGap("node-b", "z")], h)).toThrow(
       /gap "z" is declared by both node-a and node-b/,
     );
-    expect(() => composeMoneyPlanes(baseline, [withGap("node-a", "hosting")], h)).toThrow(
-      /gap "hosting" is declared by both baseline and node-a/,
+    const noAi = host({ aiSpend: null });
+    expect(() => composeMoneyPlanes(baselinePlanes(noAi), [withGap("node-a", "ai")], noAi)).toThrow(
+      /gap "ai" is declared by both baseline and node-a/,
     );
   });
 
@@ -252,33 +276,40 @@ describe("cash and runway over the composed rows", () => {
     expect(summarize({ rows: broken }).cashUsd).toBeNull();
   });
 
-  it("the baseline hosting gap makes Runway null (costs_incomplete) while Burn is the known subtotal", async () => {
+  it("the free-tier Hosting row adds $0: Burn is AI alone and Runway is computed", async () => {
     const { summary } = await summaryOf({});
     expect(summary.burnPerDay).toBeCloseTo(0.1, 9);
+    expect(summary.costCoverageGaps).toEqual([]);
+    expect(summary.runwayDays).toBeCloseTo((3 * 7.07) / 0.1, 4);
+  });
+
+  it("every cost measured at $0/day: Runway reason no_burn, never costs_incomplete", async () => {
+    const { summary } = await summaryOf({ aiSpend: async () => ({ pricedUsd: 0, unpricedCount: 0 }) });
+    expect(summary.burnPerDay).toBe(0);
     expect(summary.runwayDays).toBeNull();
-    expect(summary.runwayReason).toBe("costs_incomplete");
-    expect(summary.costCoverageGaps).toEqual(["Hosting, paid by the operator, not shared yet"]);
+    expect(summary.runwayReason).toBe("no_burn");
   });
 
   it("with no gap, Runway = cashUsd ÷ burnPerDay; receipts never offset costs", async () => {
-    const { summary } = await summaryOf({ hostingCost: "node-reads" });
+    const { summary } = await summaryOf({ hosting: null });
     expect(summary.incomePerDay).toBe(0);
     expect(summary.runwayReason).toBeNull();
     expect(summary.runwayDays).toBeCloseTo((3 * 7.07) / 0.1, 4);
-    const rich = await summaryOf({ hostingCost: "node-reads", creditPurchases: async () => ({ totalUsdCents: 300_000, count: 9 }) });
+    const rich = await summaryOf({ hosting: null, creditPurchases: async () => ({ totalUsdCents: 300_000, count: 9 }) });
     expect(rich.summary.runwayDays).toBeCloseTo((3 * 7.07) / 0.1, 4);
   });
 
   it("a declared extension gap forces Runway null even with every row read", async () => {
-    const { summary } = await summaryOf({ hostingCost: "node-reads" }, [{ source: "n", extension: { gaps: [gap("saas")] } }]);
+    const { rows, summary } = await summaryOf({ hosting: null }, [{ source: "n", extension: { gaps: [gap("saas")] } }]);
     expect(summary.runwayDays).toBeNull();
     expect(summary.runwayReason).toBe("costs_incomplete");
     expect(summary.costCoverageGaps).toEqual(["Gap saas"]);
+    expect(rows.find((r) => r.plane === "gap:saas")?.grade).toBe("UNKNOWN");
     expect(summary.burnPerDay).toBeCloseTo(0.1, 9);
   });
 
   it("one unpriced AI receipt makes Runway null", async () => {
-    const { summary } = await summaryOf({ hostingCost: "node-reads", aiSpend: async () => ({ pricedUsd: 7, unpricedCount: 1 }) });
+    const { summary } = await summaryOf({ hosting: null, aiSpend: async () => ({ pricedUsd: 7, unpricedCount: 1 }) });
     expect(summary.runwayDays).toBeNull();
     expect(summary.runwayReason).toBe("costs_incomplete");
     expect(summary.costCoverageGaps).toEqual(["AI"]);
