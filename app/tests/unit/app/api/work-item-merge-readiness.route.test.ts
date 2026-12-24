@@ -94,7 +94,8 @@ function makeSql(): AgentAuthoritySql {
 const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), child: vi.fn() };
 const getItem = vi.fn();
 const listArtifacts = vi.fn();
-const getHistory = vi.fn();
+const latestArtifacts = vi.fn();
+const getHistoryPage = vi.fn();
 const getKnowledge = vi.fn();
 
 const passingItem = {
@@ -178,14 +179,29 @@ beforeEach(() => {
   };
   getItem.mockResolvedValue(passingItem);
   listArtifacts.mockResolvedValue(passingArtifacts);
-  getHistory.mockResolvedValue([
-    { actor: "later-editor", actorKind: "internal" },
-    {
-      actor: "original-author",
-      actorKind: "internal",
-      run: { id: "run-42", kind: "agent" },
-    },
-  ]);
+  latestArtifacts.mockResolvedValue(passingArtifacts);
+  getHistoryPage.mockResolvedValue({
+    entries: [
+      {
+        actor: "later-editor",
+        actorKind: "internal",
+        diff: { status: { before: "needs_validation", after: "needs_merge", truncated: false } },
+      },
+      {
+        actor: "submitter-author",
+        actorKind: "internal",
+        run: { id: "run-42", kind: "agent" },
+        diff: {
+          status: {
+            before: "needs_implement",
+            after: "needs_implementation_review",
+            truncated: false,
+          },
+        },
+      },
+    ],
+    nextCursor: null,
+  });
   getKnowledge.mockResolvedValue({ id: "work-merge-readiness-gate" });
   fake.container = {
     nodeId: NODE_ID,
@@ -198,8 +214,8 @@ beforeEach(() => {
       log: log as never,
       toolBundle: CORE_TOOL_BUNDLE as never,
     }),
-    doltgresWorkItems: { get: getItem, history: getHistory },
-    workItemArtifacts: { artifacts: { list: listArtifacts } },
+    doltgresWorkItems: { get: getItem, historyPage: getHistoryPage },
+    workItemArtifacts: { artifacts: { list: listArtifacts, latest: latestArtifacts } },
     knowledgeStorePort: { getKnowledge },
   };
 });
@@ -241,24 +257,110 @@ describe("GET /api/v1/work/items/[id]/merge-readiness", () => {
     expect(await res.json()).toMatchObject({ errorCode: "merge_readiness_unavailable" });
   });
 
-  it("returns 200 ok: true with work_item:read grant and resolves oldest workAuthor from history", async () => {
+  it("returns 200 ok: true with work_item:read grant and resolves workAuthor from needs_implement -> needs_implementation_review across pages", async () => {
+    getHistoryPage
+      .mockResolvedValueOnce({
+        entries: [
+          {
+            actor: "later-editor",
+            actorKind: "internal",
+            diff: { status: { before: "needs_validation", after: "needs_merge", truncated: false } },
+          },
+        ],
+        nextCursor: "commit-page-1",
+      })
+      .mockResolvedValueOnce({
+        entries: [
+          {
+            actor: "submitter-author",
+            actorKind: "internal",
+            run: { id: "run-42", kind: "agent" },
+            diff: {
+              status: {
+                before: "needs_implement",
+                after: "needs_implementation_review",
+                truncated: false,
+              },
+            },
+          },
+          {
+            actor: "creator-not-author",
+            actorKind: "human",
+            diff: { status: { before: null, after: "needs_triage", truncated: false } },
+          },
+        ],
+        nextCursor: null,
+      });
+
     const res = await GET(makeReq(), params());
     expect(res.status).toBe(200);
+    expect(getHistoryPage).toHaveBeenCalledTimes(2);
     const body = MergeReadinessReceiptSchema.parse(await res.json());
     expect(body.contractVersion).toBe(MERGE_READINESS_CONTRACT_VERSION);
     expect(body.ok).toBe(true);
     expect(body.missing).toEqual([]);
     expect(body.workAuthor).toEqual({
-      actor: "original-author",
+      actor: "submitter-author",
       actorKind: "internal",
       runId: "run-42",
       runKind: "agent",
     });
   });
 
+  it("B1: returns workAuthor: null with workAuthorDegraded when historyPage hits page cap, and null without degradation when complete history lacks transition", async () => {
+    let pageNum = 0;
+    getHistoryPage.mockImplementation(async () => ({
+      entries: [
+        {
+          actor: `editor-${pageNum}`,
+          actorKind: "internal",
+          diff: { labels: { before: [], after: [`l-${pageNum}`], truncated: false } },
+        },
+      ],
+      nextCursor: `cursor-${++pageNum}`,
+    }));
+
+    const cappedRes = await GET(makeReq(), params());
+    expect(cappedRes.status).toBe(200);
+    expect(getHistoryPage).toHaveBeenCalledTimes(10);
+    const cappedBody = MergeReadinessReceiptSchema.parse(await cappedRes.json());
+    expect(cappedBody.workAuthor).toBeNull();
+    expect(
+      log.info.mock.calls.some(
+        ([entry]) =>
+          (entry as Record<string, unknown>)?.event === "work.items.merge_readiness_read" &&
+          (entry as Record<string, unknown>)?.workAuthorDegraded === true
+      )
+    ).toBe(true);
+
+    log.info.mockClear();
+    getHistoryPage.mockReset();
+    getHistoryPage.mockResolvedValue({
+      entries: [
+        {
+          actor: "creator-only",
+          actorKind: "human",
+          diff: { status: { before: null, after: "needs_triage", truncated: false } },
+        },
+      ],
+      nextCursor: null,
+    });
+    const completeRes = await GET(makeReq(), params());
+    const completeBody = MergeReadinessReceiptSchema.parse(await completeRes.json());
+    expect(completeBody.workAuthor).toBeNull();
+    expect(
+      log.info.mock.calls.some(
+        ([entry]) =>
+          (entry as Record<string, unknown>)?.event === "work.items.merge_readiness_read" &&
+          (entry as Record<string, unknown>)?.workAuthorDegraded === true
+      )
+    ).toBe(false);
+  });
+
   it("returns 200 ok: false with missing codes when PR is at needs_design_review", async () => {
     getItem.mockResolvedValue({ ...passingItem, status: "needs_design_review" });
     listArtifacts.mockResolvedValue([passingArtifacts[0]!]);
+    latestArtifacts.mockResolvedValue([passingArtifacts[0]!]);
     const res = await GET(makeReq(), params());
     expect(res.status).toBe(200);
     const body = MergeReadinessReceiptSchema.parse(await res.json());
@@ -271,11 +373,14 @@ describe("GET /api/v1/work/items/[id]/merge-readiness", () => {
     ]);
   });
 
-  it("pre-train seam matches packages/work-items/src/merge-readiness.ts byte-for-byte", () => {
+  it("pre-train seam matches packages/work-items/src/merge-readiness.ts byte-for-byte across all core branches", () => {
     // When this flips true after adopting work-items-v0.36.0, delete _pre-train-seam.ts.
     expect(hasPackageMergeReadiness()).toBe(false);
 
+    const otherPr = "https://github.com/cogni-dao/node-template/pull/809";
+    const oldSha = "b".repeat(40);
     const scenarios = [
+      // Primary PR happy path
       {
         item: passingItem,
         artifacts: passingArtifacts,
@@ -286,11 +391,71 @@ describe("GET /api/v1/work/items/[id]/merge-readiness", () => {
           workAuthor: { actor: "author-1", actorKind: "internal" },
         },
       },
+      // PR #806/#809 missing triage fields & reviews
       {
         item: { ...passingItem, status: "needs_design_review" as const, labels: [], moves: [] },
         artifacts: [passingArtifacts[0]!],
         facts: { nodeId: NODE_ID, prUrl: PR_URL, headSha: HEAD_SHA },
       },
+      // Unlinked PR (no misleading status_not_ready)
+      {
+        item: { ...passingItem, status: "needs_implement" as const, pr: otherPr },
+        artifacts: passingArtifacts,
+        facts: { nodeId: NODE_ID, prUrl: PR_URL, headSha: HEAD_SHA },
+      },
+      // Secondary PR via externalRefs at needs_implement
+      {
+        item: {
+          ...passingItem,
+          status: "needs_implement" as const,
+          pr: otherPr,
+          externalRefs: [{ system: "github", kind: "pr", url: PR_URL }],
+        },
+        artifacts: passingArtifacts,
+        facts: { nodeId: NODE_ID, prUrl: PR_URL, headSha: HEAD_SHA },
+      },
+      // request_changes overrides earlier approve
+      {
+        item: passingItem,
+        artifacts: [
+          ...passingArtifacts,
+          { ...passingArtifacts[2]!, id: "art-5", seq: 5, verdict: "request_changes" },
+        ],
+        facts: { nodeId: NODE_ID, prUrl: PR_URL, headSha: HEAD_SHA },
+      },
+      // Stale SHA on review and validation
+      {
+        item: passingItem,
+        artifacts: [
+          passingArtifacts[0]!,
+          passingArtifacts[1]!,
+          { ...passingArtifacts[2]!, subject: `${PR_URL}@${oldSha}` },
+          { ...passingArtifacts[3]!, subject: `${PR_URL}@${oldSha}` },
+        ],
+        facts: { nodeId: NODE_ID, prUrl: PR_URL, headSha: HEAD_SHA },
+      },
+      // validation_predates_review (seq <= review.seq)
+      {
+        item: passingItem,
+        artifacts: [
+          passingArtifacts[0]!,
+          passingArtifacts[1]!,
+          { ...passingArtifacts[3]!, seq: 3 },
+          { ...passingArtifacts[2]!, seq: 4 },
+        ],
+        facts: { nodeId: NODE_ID, prUrl: PR_URL, headSha: HEAD_SHA },
+      },
+      // Legacy triage verdict 'implement'
+      {
+        item: { ...passingItem, specRefs: [], rankScore: null },
+        artifacts: [
+          { ...passingArtifacts[0]!, verdict: "implement" },
+          passingArtifacts[2]!,
+          passingArtifacts[3]!,
+        ],
+        facts: { nodeId: NODE_ID, prUrl: PR_URL, headSha: HEAD_SHA },
+      },
+      // Shared design inheritance + all N/A validation row
       {
         item: { ...passingItem, parentId: "story.0100" },
         artifacts: [
@@ -304,12 +469,7 @@ describe("GET /api/v1/work/items/[id]/merge-readiness", () => {
           headSha: HEAD_SHA,
           sharedDesign: {
             specAtomExistsOnMain: true,
-            parentArtifacts: [
-              {
-                ...passingArtifacts[1]!,
-                itemId: "story.0100",
-              },
-            ],
+            parentArtifacts: [{ ...passingArtifacts[1]!, itemId: "story.0100" }],
           },
         },
       },

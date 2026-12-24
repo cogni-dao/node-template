@@ -15,7 +15,7 @@
  * @public
  */
 
-import { toWorkItemId } from "@cogni/work-items";
+import { type HistoryEntry, HISTORY_READ_ROWS, toWorkItemId } from "@cogni/work-items";
 import { NextResponse } from "next/server";
 
 import { getSessionUser } from "@/app/_lib/auth/session";
@@ -31,34 +31,58 @@ import {
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
+/** Bounded backward walk over `historyPage()` when locating the latest review submitter. */
+const MAX_HISTORY_PAGES = 10;
+
 async function resolveWorkAuthor(
   store: {
-    history?: (
-      id: ReturnType<typeof toWorkItemId>
-    ) => Promise<
-      readonly {
-        readonly actor: string | null;
-        readonly actorKind?: string | undefined;
-        readonly run?: { readonly id: string; readonly kind: string } | undefined;
-      }[]
-    >;
+    historyPage?: (
+      id: ReturnType<typeof toWorkItemId>,
+      options: { readonly cursor?: string | undefined; readonly limit: number }
+    ) => Promise<{
+      readonly entries: readonly Pick<HistoryEntry, "actor" | "actorKind" | "run" | "diff">[];
+      readonly nextCursor: string | null;
+    }>;
   },
   id: string
 ): Promise<MergeReadinessWorkAuthor | null> {
-  if (typeof store.history !== "function") return null;
-  const entries = await store.history(toWorkItemId(id));
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const entry = entries[i];
-    if (entry?.actor) {
-      return {
-        actor: entry.actor,
-        ...(entry.actorKind !== undefined ? { actorKind: entry.actorKind } : {}),
-        ...(entry.run?.id !== undefined ? { runId: entry.run.id } : {}),
-        ...(entry.run?.kind !== undefined ? { runKind: entry.run.kind } : {}),
-      };
-    }
+  if (typeof store.historyPage !== "function") {
+    throw new Error("work-item historyPage is unavailable");
   }
-  return null;
+  const itemId = toWorkItemId(id);
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+
+  for (let pageIndex = 0; pageIndex < MAX_HISTORY_PAGES; pageIndex++) {
+    const page = await store.historyPage(
+      itemId,
+      cursor !== undefined
+        ? { cursor, limit: HISTORY_READ_ROWS }
+        : { limit: HISTORY_READ_ROWS }
+    );
+    for (const entry of page.entries) {
+      const statusDiff = entry.diff.status;
+      if (
+        statusDiff?.before === "needs_implement" &&
+        statusDiff?.after === "needs_implementation_review"
+      ) {
+        if (!entry.actor) return null;
+        return {
+          actor: entry.actor,
+          ...(entry.actorKind !== undefined ? { actorKind: entry.actorKind } : {}),
+          ...(entry.run?.id !== undefined ? { runId: entry.run.id } : {}),
+          ...(entry.run?.kind !== undefined ? { runKind: entry.run.kind } : {}),
+        };
+      }
+    }
+    if (page.nextCursor === null) return null;
+    if (seenCursors.has(page.nextCursor)) {
+      throw new Error("work-item history cursor did not advance");
+    }
+    seenCursors.add(page.nextCursor);
+    cursor = page.nextCursor;
+  }
+  throw new Error("work-item history page cap exceeded");
 }
 
 export const GET = wrapRouteHandlerWithLogging<{

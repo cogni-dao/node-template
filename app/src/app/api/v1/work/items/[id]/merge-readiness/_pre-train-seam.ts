@@ -17,6 +17,7 @@
 import { createHash } from "node:crypto";
 import * as workItemsPkg from "@cogni/work-items";
 import {
+  ARTIFACTS_LIST_MAX,
   type ExternalRef,
   isLegacyStatus,
   isPassGrade,
@@ -35,6 +36,8 @@ import {
 import { z } from "zod";
 
 export const MERGE_READINESS_CONTRACT_VERSION = "work.merge-readiness.v1" as const;
+export const MAX_ARTIFACT_REF_PAGES = 10;
+export const MAX_SPEC_REF_LOOKUPS = 16;
 
 const GIT_SHA_40 = /^[0-9a-f]{40}$/i;
 const ALL_NA_OVERALL = "⚪ N/A";
@@ -132,7 +135,15 @@ export interface MergeReadinessSharedDesignFacts {
 export interface MergeReadinessDeps {
   readonly nodeId: string;
   readonly items: { get(id: WorkItemId): Promise<MergeReadinessItem | null> };
-  readonly artifacts: { list(itemId: string): Promise<readonly WorkItemArtifact[]> };
+  readonly artifacts: {
+    list(itemId: string): Promise<readonly WorkItemArtifact[]>;
+    latest?(itemId: string): Promise<readonly WorkItemArtifact[]>;
+    refs?(
+      itemId: string,
+      options: { readonly before?: number; readonly limit: number }
+    ): Promise<readonly WorkItemArtifact[]>;
+    get?(itemId: string, artifactId: string): Promise<WorkItemArtifact | null>;
+  };
   readonly knowledgeExists?: ((atomId: string) => Promise<boolean>) | undefined;
   readonly resolveWorkAuthor?: ((itemId: string) => Promise<MergeReadinessWorkAuthor | null>) | undefined;
 }
@@ -145,7 +156,11 @@ export interface MergeReadinessLog {
   readonly ok?: boolean;
   readonly missingCodes?: readonly string[];
   readonly workAuthorDegraded?: true;
-  readonly errorCode?: "invalid_input" | "not_found" | "merge_readiness_unavailable";
+  readonly errorCode?:
+    | "invalid_input"
+    | "not_found"
+    | "merge_readiness_unavailable"
+    | "artifacts_truncated";
   readonly errorName?: string;
 }
 
@@ -283,7 +298,7 @@ export function evaluateMergeReadinessFallback(input: {
         detail: `secondary PR requires status needs_implement or later before done/cancelled (got ${item.status})`,
       });
     }
-  } else if (item.status !== "needs_merge") {
+  } else if (isPrimaryPr && item.status !== "needs_merge") {
     missing.push({
       code: "status_not_ready",
       detail: `primary PR requires status needs_merge (got ${item.status})`,
@@ -318,7 +333,8 @@ export function evaluateMergeReadinessFallback(input: {
   }
 
   const movesCount = item.moves?.length ?? 0;
-  if (movesCount === 0 && !triage?.note?.trim()) {
+  const triageNote = triageOnItem ? triage.note?.trim() : undefined;
+  if (movesCount === 0 && !triageNote) {
     missing.push({
       code: "moves_or_gap_missing",
       detail: "item requires declared moves or a measurement-gap note on the triage artifact",
@@ -431,7 +447,7 @@ export function evaluateMergeReadinessFallback(input: {
   }
 
   const computedRank =
-    item.rankScore !== undefined
+    item.rankScore != null
       ? item.rankScore
       : (rankScore(item.scores ?? undefined) ?? null);
 
@@ -465,6 +481,46 @@ export function evaluateMergeReadinessFallback(input: {
   };
 }
 
+function mergeArtifactsById(
+  primary: readonly WorkItemArtifact[],
+  secondary: readonly WorkItemArtifact[]
+): WorkItemArtifact[] {
+  const byId = new Map<string, WorkItemArtifact>();
+  for (const artifact of primary) byId.set(artifact.id, artifact);
+  for (const artifact of secondary) {
+    const existing = byId.get(artifact.id);
+    if (!existing || (existing.rows === undefined && artifact.rows !== undefined)) {
+      byId.set(artifact.id, artifact);
+    }
+  }
+  return [...byId.values()];
+}
+
+function minSeqOf(artifacts: readonly WorkItemArtifact[]): number | undefined {
+  let min: number | undefined;
+  for (const artifact of artifacts) {
+    if (min === undefined || artifact.seq < min) min = artifact.seq;
+  }
+  return min;
+}
+
+function artifactsTruncated(itemId: string): MergeReadinessResult {
+  return {
+    status: 503,
+    body: {
+      error: "artifacts_truncated",
+      errorCode: "artifacts_truncated",
+    },
+    log: {
+      event: EVENT,
+      status: 503,
+      outcome: "error",
+      workItemId: itemId,
+      errorCode: "artifacts_truncated",
+    },
+  };
+}
+
 async function fallbackHandleWorkItemMergeReadiness(
   deps: MergeReadinessDeps,
   itemId: string,
@@ -492,8 +548,14 @@ async function fallbackHandleWorkItemMergeReadiness(
     };
   }
 
+  const prUrl = parsedQuery.data.prUrl;
+  const matchesPr = (artifact: WorkItemArtifact): boolean => {
+    const subject = parseArtifactSubject(artifact.subject);
+    return subject?.form === "pr" && prUrlsMatch(subject.url, prUrl);
+  };
+
   let item: MergeReadinessItem | null;
-  let artifacts: readonly WorkItemArtifact[];
+  let artifacts: WorkItemArtifact[];
   let sharedDesign: MergeReadinessSharedDesignFacts | undefined;
   let workAuthor: MergeReadinessWorkAuthor | null = null;
   let workAuthorDegraded = false;
@@ -514,7 +576,68 @@ async function fallbackHandleWorkItemMergeReadiness(
       };
     }
 
-    artifacts = await deps.artifacts.list(item.id);
+    const listed = await deps.artifacts.list(item.id);
+    const latestRows =
+      typeof deps.artifacts.latest === "function" ? await deps.artifacts.latest(item.id) : [];
+    artifacts = mergeArtifactsById(listed, latestRows);
+
+    if (listed.length >= ARTIFACTS_LIST_MAX) {
+      let hasImpl =
+        latestArtifactOfKind(artifacts, "implementation_review", item.id, matchesPr) !== undefined;
+      let hasValidation =
+        latestArtifactOfKind(artifacts, "validation", item.id, matchesPr) !== undefined;
+
+      if (!hasImpl || !hasValidation) {
+        if (
+          typeof deps.artifacts.refs !== "function" ||
+          typeof deps.artifacts.get !== "function"
+        ) {
+          return artifactsTruncated(item.id);
+        }
+        let before = minSeqOf(listed);
+        for (let pageIndex = 0; pageIndex < MAX_ARTIFACT_REF_PAGES; pageIndex++) {
+          if (before === undefined) return artifactsTruncated(item.id);
+          const page = await deps.artifacts.refs(item.id, { before, limit: ARTIFACTS_LIST_MAX });
+          for (const ref of page) {
+            if (
+              !hasImpl &&
+              ref.kind === "implementation_review" &&
+              ref.itemId === item.id &&
+              matchesPr(ref)
+            ) {
+              const full = await deps.artifacts.get(item.id, ref.id);
+              if (full) {
+                artifacts = mergeArtifactsById(artifacts, [full]);
+                hasImpl = true;
+              }
+            }
+            if (
+              !hasValidation &&
+              ref.kind === "validation" &&
+              ref.itemId === item.id &&
+              matchesPr(ref)
+            ) {
+              const full = await deps.artifacts.get(item.id, ref.id);
+              if (full) {
+                artifacts = mergeArtifactsById(artifacts, [full]);
+                hasValidation = true;
+              }
+            }
+            if (hasImpl && hasValidation) break;
+          }
+          if (hasImpl && hasValidation) break;
+          if (page.length < ARTIFACTS_LIST_MAX) break;
+          const nextBefore = minSeqOf(page);
+          if (nextBefore === undefined || nextBefore >= before) {
+            return artifactsTruncated(item.id);
+          }
+          if (pageIndex === MAX_ARTIFACT_REF_PAGES - 1) {
+            return artifactsTruncated(item.id);
+          }
+          before = nextBefore;
+        }
+      }
+    }
 
     const directDesignReview = latestArtifactOfKind(artifacts, "design_review", item.id);
     const triage = latestArtifactOfKind(artifacts, "triage", item.id);
@@ -528,7 +651,8 @@ async function fallbackHandleWorkItemMergeReadiness(
     if (!isLegacyImplement && !directDesignReview && item.parentId && deps.knowledgeExists) {
       const atomIds = (item.specRefs ?? [])
         .map((ref) => parseSpecRef(ref))
-        .filter((id): id is string => id !== null);
+        .filter((id): id is string => id !== null)
+        .slice(0, MAX_SPEC_REF_LOOKUPS);
       let specAtomExistsOnMain = false;
       for (const atomId of atomIds) {
         if (await deps.knowledgeExists(atomId)) {
@@ -537,8 +661,19 @@ async function fallbackHandleWorkItemMergeReadiness(
         }
       }
       if (specAtomExistsOnMain) {
-        const parentArtifacts = await deps.artifacts.list(item.parentId);
-        sharedDesign = { specAtomExistsOnMain: true, parentArtifacts };
+        if (typeof deps.artifacts.latest === "function") {
+          const parentArtifacts = await deps.artifacts.latest(item.parentId);
+          sharedDesign = { specAtomExistsOnMain: true, parentArtifacts };
+        } else {
+          const parentArtifacts = await deps.artifacts.list(item.parentId);
+          if (
+            parentArtifacts.length >= ARTIFACTS_LIST_MAX &&
+            latestArtifactOfKind(parentArtifacts, "design_review", item.parentId) === undefined
+          ) {
+            return artifactsTruncated(item.id);
+          }
+          sharedDesign = { specAtomExistsOnMain: true, parentArtifacts };
+        }
       } else {
         sharedDesign = { specAtomExistsOnMain: false };
       }
@@ -575,7 +710,7 @@ async function fallbackHandleWorkItemMergeReadiness(
     artifacts,
     facts: {
       nodeId: deps.nodeId,
-      prUrl: parsedQuery.data.prUrl,
+      prUrl,
       headSha: parsedQuery.data.headSha,
       workAuthor,
       ...(sharedDesign ? { sharedDesign } : {}),

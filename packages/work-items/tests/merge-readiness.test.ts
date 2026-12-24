@@ -13,11 +13,13 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 
-import type { ScorecardRow, WorkItemArtifact } from "../src/artifacts.js";
+import { ARTIFACTS_LIST_MAX, type ScorecardRow, type WorkItemArtifact } from "../src/artifacts.js";
 import {
   computeReadinessDigest,
   evaluateMergeReadiness,
   handleWorkItemMergeReadiness,
+  MAX_ARTIFACT_REF_PAGES,
+  MAX_SPEC_REF_LOOKUPS,
   MERGE_READINESS_CONTRACT_VERSION,
   type MergeReadinessItem,
   MergeReadinessReceiptSchema,
@@ -214,9 +216,10 @@ describe("evaluateMergeReadiness", () => {
     expect(codes).not.toContain("triage_missing");
   });
 
-  it("reports pr_not_linked and incomplete triage details", () => {
+  it("reports pr_not_linked without misleading status_not_ready, plus incomplete triage details", () => {
     const receipt = evaluateMergeReadiness({
       item: makeItem({
+        status: "needs_implement",
         pr: OTHER_PR_URL,
         scores: { goal: { v: 3 } },
         labels: [],
@@ -228,7 +231,9 @@ describe("evaluateMergeReadiness", () => {
     });
 
     expect(receipt.ok).toBe(false);
-    expect(receipt.missing.map((m) => m.code)).toEqual(
+    const codes = receipt.missing.map((m) => m.code);
+    expect(codes).not.toContain("status_not_ready");
+    expect(codes).toEqual(
       expect.arrayContaining([
         "pr_not_linked",
         "triage_missing",
@@ -241,6 +246,29 @@ describe("evaluateMergeReadiness", () => {
         "validation_missing",
       ])
     );
+  });
+
+  it("ignores triage note from a wrong subject when checking moves_or_gap and computes rankScore when null", () => {
+    const artifacts = passingArtifacts();
+    artifacts[0] = makeArtifact({
+      id: "art-1",
+      seq: 1,
+      kind: "triage",
+      subject: "work:other.item",
+      verdict: "design",
+      note: "Wrong item note must not satisfy moves_or_gap.",
+    });
+    const receipt = evaluateMergeReadiness({
+      item: makeItem({ moves: [], rankScore: null }),
+      artifacts,
+      facts: { nodeId: NODE_ID, prUrl: PR_URL, headSha: HEAD_SHA },
+    });
+
+    expect(receipt.ok).toBe(false);
+    expect(receipt.missing.map((m) => m.code)).toEqual(
+      expect.arrayContaining(["triage_missing", "moves_or_gap_missing"])
+    );
+    expect(typeof receipt.evaluation.rankScore).toBe("number");
   });
 
   it("accepts a triage note as satisfying moves_or_gap when moves is empty", () => {
@@ -683,5 +711,172 @@ describe("handleWorkItemMergeReadiness", () => {
     expect(body.ok).toBe(true);
     expect(body.workAuthor).toBeNull();
     expect(body.artifacts.design_review?.inheritedFromItemId).toBe("story.0100");
+  });
+
+  it("B2: keeps triage/design_review from latest() and finds older PR-scoped review/validation via refs() + get() when >50 artifacts exist", async () => {
+    const noiseNewest50 = Array.from({ length: ARTIFACTS_LIST_MAX }, (_, idx) =>
+      makeArtifact({
+        id: `noise-${ARTIFACTS_LIST_MAX - idx}`,
+        seq: 100 - idx,
+        kind: "implementation_review",
+        subject: `${OTHER_PR_URL}@${OLD_SHA}`,
+        verdict: "approve",
+      })
+    );
+    const triage = makeArtifact({
+      id: "art-1",
+      seq: 1,
+      kind: "triage",
+      subject: "work:task.0300",
+      verdict: "design",
+    });
+    const designReview = makeArtifact({
+      id: "art-2",
+      seq: 2,
+      kind: "design_review",
+      subject: `knowledge:contrib-design@${CONTRIB_HEAD}`,
+      verdict: "approve",
+    });
+    const implReviewFull = makeArtifact({
+      id: "art-3",
+      seq: 3,
+      kind: "implementation_review",
+      subject: `${PR_URL}@${HEAD_SHA}`,
+      verdict: "approve",
+    });
+    const validationFull = makeArtifact({
+      id: "art-4",
+      seq: 4,
+      kind: "validation",
+      subject: `${PR_URL}@${HEAD_SHA}`,
+      verdict: "pass",
+      rows: [PASS_ROW],
+    });
+    const { rows: _omitRows, ...validationRef } = validationFull;
+    const refs = vi.fn().mockResolvedValue([validationRef, implReviewFull]);
+    const get = vi.fn().mockImplementation(async (_itemId: string, artifactId: string) => {
+      if (artifactId === "art-3") return implReviewFull;
+      if (artifactId === "art-4") return validationFull;
+      return null;
+    });
+
+    const result = await handleWorkItemMergeReadiness(
+      {
+        nodeId: NODE_ID,
+        items: { get: vi.fn().mockResolvedValue(makeItem()) },
+        artifacts: {
+          list: vi.fn().mockResolvedValue(noiseNewest50),
+          latest: vi.fn().mockResolvedValue([noiseNewest50[0]!, designReview, triage]),
+          refs,
+          get,
+        },
+      },
+      "task.0300",
+      { prUrl: PR_URL, headSha: HEAD_SHA }
+    );
+
+    expect(result.status).toBe(200);
+    expect(refs).toHaveBeenCalledWith("task.0300", { before: 51, limit: ARTIFACTS_LIST_MAX });
+    expect(get).toHaveBeenCalledWith("task.0300", "art-3");
+    expect(get).toHaveBeenCalledWith("task.0300", "art-4");
+    const body = MergeReadinessReceiptSchema.parse(result.body);
+    expect(body.ok).toBe(true);
+    expect(body.artifacts.triage?.id).toBe("art-1");
+    expect(body.artifacts.design_review?.id).toBe("art-2");
+    expect(body.artifacts.implementation_review?.id).toBe("art-3");
+    expect(body.artifacts.validation?.passGrade).toBe(true);
+  });
+
+  it("B2: fails closed with 503 artifacts_truncated when >50 artifacts cannot be paged or exceed MAX_ARTIFACT_REF_PAGES", async () => {
+    const noisePage = (startSeq: number) =>
+      Array.from({ length: ARTIFACTS_LIST_MAX }, (_, idx) =>
+        makeArtifact({
+          id: `noise-${startSeq - idx}`,
+          seq: startSeq - idx,
+          kind: "implementation_review",
+          subject: `${OTHER_PR_URL}@${OLD_SHA}`,
+          verdict: "approve",
+        })
+      );
+
+    const noPagingResult = await handleWorkItemMergeReadiness(
+      {
+        nodeId: NODE_ID,
+        items: { get: vi.fn().mockResolvedValue(makeItem()) },
+        artifacts: {
+          list: vi.fn().mockResolvedValue(noisePage(100)),
+          latest: vi.fn().mockResolvedValue([noisePage(100)[0]!]),
+        },
+      },
+      "task.0300",
+      { prUrl: PR_URL, headSha: HEAD_SHA }
+    );
+    expect(noPagingResult.status).toBe(503);
+    expect(noPagingResult.log.errorCode).toBe("artifacts_truncated");
+
+    const refs = vi.fn().mockImplementation(async (_id: string, opts: { before: number }) =>
+      noisePage(opts.before - 1)
+    );
+    const cappedResult = await handleWorkItemMergeReadiness(
+      {
+        nodeId: NODE_ID,
+        items: { get: vi.fn().mockResolvedValue(makeItem()) },
+        artifacts: {
+          list: vi.fn().mockResolvedValue(noisePage(1000)),
+          latest: vi.fn().mockResolvedValue([noisePage(1000)[0]!]),
+          refs,
+          get: vi.fn(),
+        },
+      },
+      "task.0300",
+      { prUrl: PR_URL, headSha: HEAD_SHA }
+    );
+    expect(cappedResult.status).toBe(503);
+    expect(cappedResult.log.errorCode).toBe("artifacts_truncated");
+    expect(refs).toHaveBeenCalledTimes(MAX_ARTIFACT_REF_PAGES);
+  });
+
+  it("B2 & #6: uses latest(parentId) for shared design inheritance and caps knowledgeExists lookups", async () => {
+    const childArtifacts = passingArtifacts().filter((a) => a.kind !== "design_review");
+    const parentDesignReview = makeArtifact({
+      id: "parent-dr",
+      itemId: "story.0100",
+      seq: 1,
+      kind: "design_review",
+      subject: `knowledge:contrib-shared@${CONTRIB_HEAD}`,
+      verdict: "approve",
+    });
+    const latestMock = vi.fn().mockImplementation(async (id: string) =>
+      id === "story.0100" ? [parentDesignReview] : childArtifacts
+    );
+    const knowledgeExists = vi.fn().mockResolvedValue(false);
+    const manyRefs = Array.from({ length: MAX_SPEC_REF_LOOKUPS + 5 }, (_, i) => `knowledge:atom-${i}`);
+
+    const cappedLookups = await handleWorkItemMergeReadiness(
+      {
+        nodeId: NODE_ID,
+        items: { get: vi.fn().mockResolvedValue(makeItem({ parentId: "story.0100", specRefs: manyRefs })) },
+        artifacts: { list: vi.fn().mockResolvedValue(childArtifacts), latest: latestMock },
+        knowledgeExists,
+      },
+      "task.0300",
+      { prUrl: PR_URL, headSha: HEAD_SHA }
+    );
+    expect(cappedLookups.status).toBe(200);
+    expect(knowledgeExists).toHaveBeenCalledTimes(MAX_SPEC_REF_LOOKUPS);
+
+    const parentViaLatest = await handleWorkItemMergeReadiness(
+      {
+        nodeId: NODE_ID,
+        items: { get: vi.fn().mockResolvedValue(makeItem({ parentId: "story.0100" })) },
+        artifacts: { list: vi.fn().mockResolvedValue(childArtifacts), latest: latestMock },
+        knowledgeExists: vi.fn().mockResolvedValue(true),
+      },
+      "task.0300",
+      { prUrl: PR_URL, headSha: HEAD_SHA }
+    );
+    expect(parentViaLatest.status).toBe(200);
+    expect(latestMock).toHaveBeenCalledWith("story.0100");
+    expect(MergeReadinessReceiptSchema.parse(parentViaLatest.body).ok).toBe(true);
   });
 });

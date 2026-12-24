@@ -443,6 +443,8 @@ export {
   computeReadinessDigest,
   evaluateMergeReadiness,
   handleWorkItemMergeReadiness,
+  MAX_ARTIFACT_REF_PAGES,
+  MAX_SPEC_REF_LOOKUPS,
   MERGE_READINESS_CONTRACT_VERSION,
   MergeReadinessArtifactRefSchema,
   MergeReadinessMissingSchema,
