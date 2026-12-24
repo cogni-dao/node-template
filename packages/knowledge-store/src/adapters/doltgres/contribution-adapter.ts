@@ -58,7 +58,7 @@ import {
 import type { Sql } from "postgres";
 import {
   initializeConfidence,
-  isConfidenceExempt,
+  isCitationRecomputed,
   recomputeConfidence as recomputeConfidenceByPolicy,
 } from "../../domain/confidence-policy.js";
 import type {
@@ -83,10 +83,6 @@ import {
   isWorkItemEndpointId,
   requiresEvaluateAt,
 } from "../../domain/schemas.js";
-import {
-  confidenceClock,
-  stabilityConfidence,
-} from "../../domain/stability-confidence.js";
 import {
   type ParityCitationEdge,
   TOC_PARITY_QUERY_CHUNK_SIZE,
@@ -647,8 +643,8 @@ async function recomputeConfidenceOnConn(
     throw new Error(`recomputeConfidence: entry '${entryId}' not found`);
   }
   const entryRow = entryRows[0] as Record<string, unknown>;
-  // A DAO goal's confidence is not citation-driven (CONFIDENCE_EXEMPT_ENTRY_TYPES).
-  if (isConfidenceExempt(entryRow.entry_type as string | null)) {
+  // Only hypotheses are recomputed from citations (task.0291).
+  if (!isCitationRecomputed(entryRow.entry_type as string | null)) {
     return Number(entryRow.confidence_pct ?? 0);
   }
   const sourceType = entryRow.source_type as string;
@@ -729,18 +725,6 @@ async function applyEdit(input: {
       `DELETE FROM citations WHERE citing_id = ${escapeValue(edit.citingId)} AND cited_id = ${escapeValue(edit.citedId)} AND citation_type = ${escapeValue(edit.citationType)}`
     );
 
-    // supports/contradicts affect the cited atom's confidence. Recompute only
-    // when that atom exists on the contribution branch; cross-plane work-item
-    // edges and main-only endpoints have no branch knowledge row to update.
-    if (
-      edit.citationType !== "tracks" &&
-      (edit.citationType === "supports" || edit.citationType === "contradicts")
-    ) {
-      const cited = await resolveCitationEndpoint(conn, mainSql, edit.citedId);
-      if (cited?.kind === "knowledge" && cited.onBranch) {
-        await recomputeConfidenceOnConn(conn, edit.citedId);
-      }
-    }
     return;
   }
 
@@ -773,7 +757,7 @@ async function applyEdit(input: {
         throw new CitationTargetNotFoundError(knowledgeId);
       }
     }
-    const { citedEndpoint } = await insertCitationRow({
+    await insertCitationRow({
       conn,
       mainSql,
       citingId: edit.citingId,
@@ -782,18 +766,6 @@ async function applyEdit(input: {
       context: edit.context,
       citedEndpoint: cited,
     });
-    // Recompute the cited row's confidence inside the branch so the reviewer
-    // sees the supports/contradicts effect pre-merge (mirrors the EDO outcome
-    // path). Skip when the target lives only on `main` (cross-plane cite,
-    // bug.5024): there is no branch row to UPDATE, and the edge recomputes on
-    // main's own write path. The edge itself is still recorded on the branch.
-    if (
-      citedEndpoint.kind === "knowledge" &&
-      citedEndpoint.onBranch &&
-      edit.citationType !== "tracks"
-    ) {
-      await recomputeConfidenceOnConn(conn, edit.citedId);
-    }
     return;
   }
 
@@ -1318,7 +1290,7 @@ export class DoltgresKnowledgeContributionAdapter
         provenance,
       });
       for (const evidenceId of input.evidenceForIds ?? []) {
-        await insertCitationRow({
+        const { citedEndpoint } = await insertCitationRow({
           conn,
           mainSql: this.sql,
           citingId: input.entry.id,
@@ -1360,7 +1332,7 @@ export class DoltgresKnowledgeContributionAdapter
         ...(input.entry.tags !== undefined ? { tags: input.entry.tags } : {}),
         provenance,
       });
-      await insertCitationRow({
+      const { citedEndpoint } = await insertCitationRow({
         conn,
         mainSql: this.sql,
         citingId: input.entry.id,
@@ -1620,7 +1592,7 @@ export class DoltgresKnowledgeContributionAdapter
         provenance,
       });
       for (const evidenceId of input.evidenceForIds ?? []) {
-        await insertCitationRow({
+        const { citedEndpoint } = await insertCitationRow({
           conn,
           mainSql: this.sql,
           citingId: input.entry.id,
@@ -1657,7 +1629,7 @@ export class DoltgresKnowledgeContributionAdapter
         ...(input.entry.tags !== undefined ? { tags: input.entry.tags } : {}),
         provenance,
       });
-      await insertCitationRow({
+      const { citedEndpoint } = await insertCitationRow({
         conn,
         mainSql: this.sql,
         citingId: input.entry.id,
@@ -1987,17 +1959,6 @@ export class DoltgresKnowledgeContributionAdapter
         `SELECT * FROM dolt_diff(${escapeRef(rec.baseCommit)}, ${escapeRef(toRef)}, 'knowledge')`
       )
     );
-    const now = confidenceClock();
-    const served = (row: Record<string, unknown>, side: "from" | "to") =>
-      stabilityConfidence(
-        {
-          entryType: row[`${side}_entry_type`] as string | null,
-          storedPct: row[`${side}_confidence_pct`] as number | null,
-          updatedAt: row[`${side}_updated_at`] as Date | string | null,
-          createdAt: row[`${side}_created_at`] as Date | string | null,
-        },
-        now
-      );
     return rows.map((r) => {
       const row = r as Record<string, unknown>;
       const diffType = String(row.diff_type ?? "modified");
@@ -2011,7 +1972,7 @@ export class DoltgresKnowledgeContributionAdapter
             kpiBindings: row.from_kpi_bindings ?? null,
             entryType: row.from_entry_type ?? null,
             domain: row.from_domain ?? null,
-            confidencePct: served(row, "from"),
+            confidencePct: row.from_confidence_pct ?? null,
           }
         : null;
       const after: Record<string, unknown> | null = row.to_id
@@ -2024,7 +1985,7 @@ export class DoltgresKnowledgeContributionAdapter
             kpiBindings: row.to_kpi_bindings ?? null,
             entryType: row.to_entry_type ?? null,
             domain: row.to_domain ?? null,
-            confidencePct: served(row, "to"),
+            confidencePct: row.to_confidence_pct ?? null,
           }
         : null;
       const rowId = String(row.to_id ?? row.from_id ?? "");

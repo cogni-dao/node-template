@@ -85,7 +85,7 @@ describe("ContributionDiff citations", () => {
     expect(screen.queryByText(/No changes detected/)).toBeNull();
   });
 
-  it("hides a confidence move whose served value did not change (stability@1 cite-only recompute)", async () => {
+  it("hides a confidence move whose served value did not change", async () => {
     const row = {
       id: "agent-human-boundary",
       title: "Human boundary",

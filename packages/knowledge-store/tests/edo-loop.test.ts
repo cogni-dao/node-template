@@ -464,13 +464,14 @@ describe("EDO foundation — full hypothesis loop", () => {
       );
     }
 
-    // Compute twice — must converge to the same value regardless of intervening calls.
+    // task.0291: only hypotheses are recomputed from citations. A finding keeps
+    // the confidence it was written with, however many edges point at it.
+    const written = (await store.getKnowledge("f:base"))?.confidencePct;
     const first = await resolver.recomputeConfidence("f:base");
     const second = await resolver.recomputeConfidence("f:base");
+    expect(first).toBe(written);
     expect(second).toBe(first);
-
-    // Formula sanity: initial(agent)=30 + min(50, 10*5) - 15*2 = 30 + 50 - 30 = 50.
-    expect(first).toBe(50);
+    expect((await store.getKnowledge("f:base"))?.confidencePct).toBe(written);
   });
 });
 

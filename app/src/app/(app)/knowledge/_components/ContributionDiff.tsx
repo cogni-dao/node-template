@@ -164,8 +164,7 @@ export function ContributionDiff({
 									{row.entryType}
 								</span>
 							)}
-							{/* Served confidence (stability@1) moves only when a write moves the
-							    atom's age; a cite-only recompute changes the stored column alone. */}
+							{/* Show confidence only when the served value moved. */}
 							{change.confidence &&
 								change.confidence.from !== change.confidence.to && (
 									<span className="text-muted-foreground tabular-nums">

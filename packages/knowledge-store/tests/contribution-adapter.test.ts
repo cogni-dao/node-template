@@ -1167,7 +1167,7 @@ describe("DoltgresKnowledgeContributionAdapter", () => {
     ).toBe(true);
   });
 
-  it("applies a cite edit as a citations insert + cited-row confidence recompute", async () => {
+  it("applies a cite edit as a citations insert only, leaving the cited row's confidence alone (task.0291)", async () => {
     const fake = new FakeSql();
 
     await adapterFor(fake).appendCommit({
@@ -1193,14 +1193,10 @@ describe("DoltgresKnowledgeContributionAdapter", () => {
           q.includes("'supports'")
       )
     ).toBe(true);
-    // the edge recomputes the cited row's confidence inside the branch
+    // a cite writes only the citations table: the cited row is never modified
     expect(
-      fake.conn.queries.some(
-        (q) =>
-          q.includes("UPDATE knowledge SET confidence_pct") &&
-          q.includes("'oss-promptfoo'")
-      )
-    ).toBe(true);
+      fake.conn.queries.some((q) => q.includes("confidence_pct"))
+    ).toBe(false);
   });
 
   // bug.5024: a branch contribution citing a row that was merged to main AFTER

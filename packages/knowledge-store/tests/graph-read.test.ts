@@ -230,7 +230,7 @@ describe("DoltgresKnowledgeStoreAdapter.readKnowledgeGraphSnapshot", () => {
       { id: "c", citingId: "a", citedId: "a", citationType: "supports" },
     ]);
     expect(queries).toContain(
-      "SELECT id, domain, title, entry_type, confidence_pct, source_type, created_at, updated_at FROM knowledge",
+      "SELECT id, domain, title, entry_type, confidence_pct, source_type FROM knowledge",
     );
     expect(queries).toContain("SELECT id, citing_id, cited_id, citation_type FROM citations");
     expect(queries.some((q) => /SELECT \*|\bcontent\b/.test(q))).toBe(false);

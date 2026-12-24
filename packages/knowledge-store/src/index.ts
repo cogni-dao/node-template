@@ -76,16 +76,10 @@ export {
   clampConfidence,
   explainConfidence,
   initializeConfidence,
+  isCitationRecomputed,
   isConfidenceExempt,
   recomputeConfidence,
 } from "./domain/confidence-policy.js";
-export {
-  confidenceClock,
-  STABILITY_CONFIDENCE_V1,
-  type StabilityConfidencePolicy,
-  type StabilityConfidenceRow,
-  stabilityConfidence,
-} from "./domain/stability-confidence.js";
 export {
   type AtomHistory,
   type AtomTrust,
