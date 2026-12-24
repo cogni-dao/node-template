@@ -49,7 +49,7 @@ describe("mergeGateSpecSchema", () => {
     const specText = readFileSync(resolve(REPO_ROOT, ".cogni/repo-spec.yaml"), "utf8");
     const parsed = parseRepoSpec(specText);
     expect(parsed.merge_gate).toEqual({
-      mode: "strict",
+      mode: "advisory",
       require_candidate_release: true,
       allow_owner_waiver: true,
     });
