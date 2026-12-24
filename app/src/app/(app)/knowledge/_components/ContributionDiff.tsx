@@ -164,12 +164,14 @@ export function ContributionDiff({
 									{row.entryType}
 								</span>
 							)}
-							{change.confidence && (
-								<span className="text-muted-foreground tabular-nums">
-									confidence {percent(change.confidence.from)} →{" "}
-									{percent(change.confidence.to)}
-								</span>
-							)}
+							{/* Show confidence only when the served value moved. */}
+							{change.confidence &&
+								change.confidence.from !== change.confidence.to && (
+									<span className="text-muted-foreground tabular-nums">
+										confidence {percent(change.confidence.from)} →{" "}
+										{percent(change.confidence.to)}
+									</span>
+								)}
 						</div>
 						{d?.changeType === "modified" && change.authored && (
 							<p className="mt-1 text-muted-foreground text-xs">
