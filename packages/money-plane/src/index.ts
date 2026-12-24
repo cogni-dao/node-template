@@ -12,6 +12,21 @@
  */
 
 export {
+  AI_COST_PLANE,
+  type AiSpendTotals,
+  assertMoneyPlaneConformance,
+  type BaselinePlanes,
+  baselinePlanes,
+  CREDIT_PURCHASES_PLANE,
+  composeMoneyPlanes,
+  type MoneyPlaneExtension,
+  type MoneyPlaneGap,
+  type MoneyPlaneHost,
+  type MoneyPlaneSource,
+  OPENROUTER_CHECKOUT_URL,
+  WALLET_PLANE_IDS,
+} from "./compose";
+export {
   FRANKFURTER_URL,
   fetchEcbRate,
   rateFor,

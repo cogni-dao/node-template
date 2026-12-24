@@ -1,6 +1,6 @@
 {
   "name": "@cogni-dao/extension-kit",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "LicenseRef-PolyForm-Shield-1.0.0",
   "repository": {
     "type": "git",
@@ -28,10 +28,17 @@
   },
   "peerDependencies": {
     "@cogni/agent-grants": ">=0.11.0",
-    "@cogni/ai-tools": ">=0.26.0"
+    "@cogni/ai-tools": ">=0.26.0",
+    "@cogni/money-plane": ">=0.3.0"
+  },
+  "peerDependenciesMeta": {
+    "@cogni/money-plane": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@cogni/agent-grants": "workspace:@cogni-dao/agent-grants@*",
+    "@cogni/money-plane": "workspace:@cogni-dao/money-plane@*",
     "@cogni/ai-tools": "https://github.com/cogni-dao/node-template/releases/download/ai-tools-v0.35.0/cogni-dao-ai-tools-0.35.0.tgz",
     "@cogni-dao/work-items": "https://github.com/cogni-dao/node-template/releases/download/work-items-v0.35.0/cogni-dao-work-items-0.35.0.tgz",
     "@cogni-dao/knowledge-store": "https://github.com/cogni-dao/node-template/releases/download/knowledge-store-v0.35.0/cogni-dao-knowledge-store-0.35.0.tgz",

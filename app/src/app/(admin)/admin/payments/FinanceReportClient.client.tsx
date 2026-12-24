@@ -15,6 +15,7 @@
 
 import { readStewardWithdrawal, StewardWithdrawalRejected } from "@cogni/money-plane";
 import { type FinanceActions, FinanceReport } from "@cogni/money-plane/react";
+import { ChevronRight, ExternalLink, RefreshCw } from "lucide-react";
 import { useRouter } from "next/navigation";
 
 import {
@@ -28,6 +29,9 @@ import {
 	DialogTitle,
 	DialogTrigger,
 	Input,
+	Tooltip,
+	TooltipContent,
+	TooltipTrigger,
 } from "@/components";
 
 import type { NodeFinanceSnapshot } from "./money-plane.server";
@@ -81,6 +85,12 @@ const kit = {
 	DialogTitle,
 	DialogDescription,
 	DialogTrigger,
+	Tooltip,
+	TooltipTrigger,
+	TooltipContent,
+	RefreshIcon: RefreshCw,
+	ChevronIcon: ChevronRight,
+	ExternalLinkIcon: ExternalLink,
 };
 
 export function FinanceReportClient({ report, actions }: {

@@ -3,9 +3,8 @@
 
 /**
  * Module: `@app/(admin)/admin/payments/money-plane.server`
- * Purpose: This node's money-plane composition — income (credited purchases; node services planned), the repo-spec wallets,
- *   the OpenRouter line (balance unknown until a management-scoped read exists, Top up still reachable), and the operator-funded
- *   Hosting and AI lines — as one snapshot projected
+ * Purpose: This node's money-plane composition — the package baseline (credited purchases, this node's AI use from LiteLLM receipts,
+ *   the repo-spec wallets that are set) plus whatever the node declares, with the costs it cannot read named as gaps — as one snapshot projected
  *   to USD (ECB rate, fetched only when a non-dollar row exists) with the one summary the package UI renders.
  * Scope: Server-only. Reads repo-spec + server env and hands them to the package readers. Does not move funds,
  *   decide alerts, or render.
@@ -20,27 +19,27 @@ import "server-only";
 
 import {
 	BASE_PUBLIC_RPC_URL,
-	baseWalletReader,
-	creditPurchaseIncomeReader,
+	baselinePlanes,
+	composeMoneyPlanes,
 	fetchEcbRate,
 	type FetchLike,
-	type MoneyPlaneRow,
+	type MoneyPlaneGap,
+	type MoneyPlaneHost,
 	type MoneyPlaneSnapshot,
-	type PayAction,
+	OPENROUTER_CHECKOUT_URL as PACKAGE_OPENROUTER_CHECKOUT_URL,
 	type PlaneReader,
-	type Rail,
 	type ReportSummary,
 	summarize,
 	takeSnapshot,
 	toUsd,
 	type UsdRate,
-	unknownRow,
 } from "@cogni/money-plane";
 import { redirect } from "next/navigation";
 
-import { creditPurchasesQuery } from "@/bootstrap/capabilities/finance";
+import { aiSpendQuery, creditPurchasesQuery } from "@/bootstrap/capabilities/finance";
 import { getContainer } from "@/bootstrap/container";
 import { getServerSessionUser } from "@/lib/auth/server";
+import { nodeExtensions } from "@/node-extensions";
 import {
 	getDaoTreasuryAddress,
 	getOperatorWalletConfig,
@@ -54,14 +53,10 @@ const log = makeLogger({ route: "admin.payments" });
 
 const SNAPSHOT_TIMEOUT_MS = 8_000;
 /** The human checkout the steward wallet pays into; the row's Action opens it. */
-export const OPENROUTER_CHECKOUT_URL = "https://openrouter.ai/settings/credits";
+export const OPENROUTER_CHECKOUT_URL = PACKAGE_OPENROUTER_CHECKOUT_URL;
 const DOLLAR = new Set(["USD", "USDC"]);
 /** Trailing window for credited purchases; the Cash received card names it. */
 const INCOME_WINDOW_DAYS = 30;
-const STEWARD_RAIL: Rail = { kind: "steward-manual", status: "supported" };
-const NO_RAIL: Rail = { kind: "none", status: "unsupported" };
-/** Paid by the operator on this node's behalf until task.5354 shares the scoped cost. */
-const OPERATOR_FUNDED: Rail = { kind: "none", status: "planned", guide: "Operator-funded" };
 const MONEY_CHAIN = "User payments → operator wallet → steward wallet → OpenRouter";
 
 const noStoreFetch: FetchLike = (url, init) => fetch(url, { ...init, cache: "no-store" });
@@ -74,200 +69,42 @@ export interface NodeFinanceSnapshot extends MoneyPlaneSnapshot {
 	stewardWalletUrl: string | null;
 }
 
-/**
- * OpenRouter `/credits` needs a management key; the inference key must not carry that authority, so the
- * balance stays unknown until task.5361 lands a scoped read. The Top up action stays reachable.
- */
-function openRouterUnavailableReader(): PlaneReader {
-	const plane = "openrouter:account";
-	const label = "OpenRouter credit";
-	const payAction: PayAction = {
-		kind: "steward-checkout",
-		vendor: "openrouter",
-		checkoutUrl: OPENROUTER_CHECKOUT_URL,
-	};
-	return {
-		plane,
-		label,
-		kind: "prepaid",
-		payAction,
-		async read(): Promise<MoneyPlaneRow> {
-			return {
-				...unknownRow({
-					plane,
-					label,
-					kind: "prepaid",
-					reasonCode: "unconfigured",
-					observedAt: new Date().toISOString(),
-					detail: "needs a management key · task.5361",
-				}),
-				rail: STEWARD_RAIL,
-				payAction,
-			};
-		},
-	};
-}
-
-/**
- * A cost the operator pays on this node's behalf. The node holds no credential for it,
- * so balance and burn stay null until the operator shares the scoped cost (task.5354).
- */
-function operatorCoveredReader(plane: string, label: string, detail: string): PlaneReader {
-	return {
-		plane,
-		label,
-		kind: "usage",
-		async read(): Promise<MoneyPlaneRow> {
-			return {
-				...unknownRow({
-					plane,
-					label,
-					kind: "usage",
-					reasonCode: "unconfigured",
-					observedAt: new Date().toISOString(),
-					detail,
-				}),
-				source: "Operator sponsorship",
-				payer: "Operator",
-				beneficiary: "This node",
-				coverage: "operator-covered",
-				rail: OPERATOR_FUNDED,
-			};
-		},
-	};
-}
-
-/** Attach node metadata; expose the rail on the reader for the existing timeout fallback. */
-function withRow(reader: PlaneReader, extra: Partial<MoneyPlaneRow>): PlaneReader {
-	return {
-		...reader,
-		...(extra.rail === undefined ? {} : { rail: extra.rail }),
-		read: async (signal) => ({ ...(await reader.read(signal)), ...extra }),
-	};
-}
-
-function plannedIncomeReader(): PlaneReader {
-	const plane = "income:node-services";
-	const label = "Node services";
-	return {
-		plane,
-		label,
-		kind: "income",
-		async read(): Promise<MoneyPlaneRow> {
-			return {
-				...unknownRow({
-					plane,
-					label,
-					kind: "income",
-					reasonCode: "unconfigured",
-					observedAt: new Date().toISOString(),
-					detail: "no USDC service income yet",
-				}),
-				rail: { kind: "x402-auto", status: "planned", guide: "node-service-usdc-northstar" },
-			};
-		},
-	};
-}
-
-function incomeReader(): PlaneReader {
-	const query = creditPurchasesQuery();
-	if (query) return creditPurchaseIncomeReader({ query, windowDays: INCOME_WINDOW_DAYS });
-	const plane = "income:credit-purchases";
-	const label = "Credit purchases";
-	return {
-		plane,
-		label,
-		kind: "income",
-		async read(): Promise<MoneyPlaneRow> {
-			return {
-				...unknownRow({
-					plane,
-					label,
-					kind: "income",
-					reasonCode: "unreadable",
-					observedAt: new Date().toISOString(),
-					detail: "ledger unavailable",
-				}),
-				rail: { kind: "split-inflow", status: "supported" },
-			};
-		},
-	};
-}
-
-function readers(): { readers: PlaneReader[]; treasuryPlane: string | null; stewardWalletUrl: string | null } {
+/** The composed rows: the package baseline, then this node's declared planes (none in node-template). */
+function composition(): {
+	readers: PlaneReader[];
+	gaps: MoneyPlaneGap[];
+	treasuryPlane: string | null;
+	stewardWalletUrl: string | null;
+} {
 	const env = serverEnv();
-	const wallet = {
-		rpcUrl: env.EVM_RPC_URL ?? BASE_PUBLIC_RPC_URL,
+	const host: MoneyPlaneHost = {
 		fetch: noStoreFetch,
+		rpcUrl: env.EVM_RPC_URL ?? BASE_PUBLIC_RPC_URL,
 		usdcAddress: USDC_TOKEN_ADDRESS,
+		wallets: {
+			daoTreasury: getDaoTreasuryAddress(),
+			operator: getOperatorWalletConfig()?.address,
+			steward: getStewardWalletConfig()?.address,
+		},
+		creditPurchases: creditPurchasesQuery(),
+		aiSpend: aiSpendQuery(),
+		ai: { paidFrom: { label: "Operator" } },
+		incomeWindowDays: INCOME_WINDOW_DAYS,
+		moneyChain: MONEY_CHAIN,
 	};
-	const operator = getOperatorWalletConfig()?.address;
-	const steward = getStewardWalletConfig()?.address;
-	const configured: {
-		name: string;
-		label: string;
-		address: string | null | undefined;
-		payAction?: PayAction;
-		rail: Rail;
-		note?: string;
-	}[] = [
-		{
-			name: "dao-treasury",
-			label: "DAO treasury",
-			address: getDaoTreasuryAddress(),
-			rail: { kind: "dao-vote", status: "planned", guide: "governance" },
-		},
-		{
-			name: "operator-wallet",
-			label: "Operator wallet",
-			address: operator,
-			// Fund-steward moves operator USDC to the steward; without a steward there is nowhere to send it.
-			...(steward
-				? { payAction: { kind: "fund-steward" as const }, rail: STEWARD_RAIL }
-				: { rail: { kind: "steward-manual" as const, status: "unsupported" as const } }),
-			note: MONEY_CHAIN,
-		},
-		{
-			name: "steward-wallet",
-			label: "Steward wallet",
-			address: steward,
-			rail: NO_RAIL,
-			note: "Human-custodied; pays OpenRouter in USDC",
-		},
-	];
-	// One reader per distinct address: two roles on the same account are one balance, not two.
-	let treasuryPlane: string | null = null;
-	const accounts = new Map<string, (typeof configured)[number]>();
-	for (const account of configured) {
-		const address = account.address;
-		const key =
-			address && /^0x[0-9a-fA-F]{40}$/.test(address)
-				? `base:${wallet.usdcAddress.toLowerCase()}:${address.toLowerCase()}`
-				: account.name;
-		const prior = accounts.get(key);
-		if (account.name === "dao-treasury" && address) treasuryPlane = `base:${prior?.name ?? account.name}`;
-		if (prior) {
-			prior.label = `${prior.label} / ${account.label}`;
-			if (prior.payAction === undefined && account.payAction !== undefined) {
-				prior.payAction = account.payAction;
-				prior.rail = account.rail;
-			}
-			if (prior.note === undefined && account.note !== undefined) prior.note = account.note;
-		} else accounts.set(key, { ...account });
-	}
+	const baseline = baselinePlanes(host);
+	const composed = composeMoneyPlanes(
+		baseline,
+		nodeExtensions.moneyPlanes
+			? [{ source: "node-extensions", extension: nodeExtensions.moneyPlanes }]
+			: [],
+		host,
+	);
 	return {
-		treasuryPlane,
-		stewardWalletUrl: steward ? `https://basescan.org/address/${steward}` : null,
-		readers: [
-			incomeReader(),
-			plannedIncomeReader(),
-			...[...accounts.values()].map(({ rail, note, ...account }) =>
-				withRow(baseWalletReader({ ...wallet, ...account }), { rail, ...(note ? { note } : {}) }),
-			),
-			openRouterUnavailableReader(),
-			operatorCoveredReader("hosting:operator-covered", "Hosting", "Funded by operator · cost not yet shared"),
-			operatorCoveredReader("ai:operator-covered", "AI", "Funded by operator · usage not yet shared"),
-		],
+		readers: composed.readers,
+		gaps: composed.gaps,
+		treasuryPlane: baseline.treasuryPlane,
+		stewardWalletUrl: baseline.stewardWalletUrl,
 	};
 }
 
@@ -283,8 +120,8 @@ export async function getMoneyPlaneSnapshot(): Promise<NodeFinanceSnapshot> {
 
 	const started = Date.now();
 	try {
-		const composition = readers();
-		const snapshot = await takeSnapshot(composition.readers, {
+		const composed = composition();
+		const snapshot = await takeSnapshot(composed.readers, {
 			timeoutMs: SNAPSHOT_TIMEOUT_MS,
 		});
 		const foreign = new Set(
@@ -303,7 +140,7 @@ export async function getMoneyPlaneSnapshot(): Promise<NodeFinanceSnapshot> {
 		const rows = snapshot.rows.map((row) => toUsd(row, rates));
 		const summary = summarize(
 			{ rows },
-			{ treasuryPlane: composition.treasuryPlane, windowDays: INCOME_WINDOW_DAYS },
+			{ treasuryPlane: composed.treasuryPlane, windowDays: INCOME_WINDOW_DAYS, gaps: composed.gaps },
 		);
 		log.info(
 			{
@@ -315,16 +152,19 @@ export async function getMoneyPlaneSnapshot(): Promise<NodeFinanceSnapshot> {
 					plane: r.plane,
 					grade: r.grade,
 					reasonCode: r.reasonCode ?? null,
+					hasBurn: r.burnPerDay !== null,
+					hasBalance: r.balance !== null,
 				})),
+				gaps: composed.gaps.map((g) => g.id),
 			},
 			EVENT_NAMES.MONEY_PLANE_SNAPSHOT,
 		);
 		return {
 			...snapshot,
 			rows,
-			treasuryPlane: composition.treasuryPlane,
+			treasuryPlane: composed.treasuryPlane,
 			summary,
-			stewardWalletUrl: composition.stewardWalletUrl,
+			stewardWalletUrl: composed.stewardWalletUrl,
 		};
 	} catch (error) {
 		// takeSnapshot never rejects; this is the composition failing (env or
@@ -337,6 +177,7 @@ export async function getMoneyPlaneSnapshot(): Promise<NodeFinanceSnapshot> {
 				durationMs: Date.now() - started,
 				worst: "UNKNOWN",
 				planes: [],
+				gaps: [],
 			},
 			EVENT_NAMES.MONEY_PLANE_SNAPSHOT,
 		);

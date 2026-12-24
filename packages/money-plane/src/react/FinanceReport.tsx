@@ -3,12 +3,13 @@
 
 /**
  * Module: `@cogni-dao/money-plane/react/FinanceReport`
- * Purpose: The one Financials UI every node renders: header + four USD stat cards (Treasury · Income · Burn · Runway), one table (Line · Balance · Burn/day · Runway · Action)
- *   grouped Income / Costs / Reserves, expandable children, the Line dialog, and rail-driven actions.
+ * Purpose: The one Financials UI every node renders: header + four USD stat cards (Cash · Cash received · Burn · Runway), one table
+ *   (Line · Balance · Burn/day · Notes · Action) grouped Income / Costs / Reserves, expandable children, the Line dialog, and rail-driven actions.
  * Scope: Presentation only. The kit (Dialog, Button, Input) and the actions (fundSteward, refresh) are injected by the node;
  *   no env, no fetch, no routing here. Container query (@2xl) switches to stacked cards; no horizontal scroll.
  * Invariants: ONE_UI — nodes do not keep their own table. USD columns read `row.usd`; native exact amounts stay in the dialog.
  *   A rail that is not `supported` renders a greyed label, never a clickable control. A numeric column no row can fill is omitted.
+ *   SUMMARY_IS_TOTALS: the cards are label + value over every line; no card names a line, a payer or a gap.
  * Side-effects: local expand/sort state; actions.refresh on request
  * Links: ../report.ts, ../fx.ts, https://cognidao.org/knowledge/finances-expert
  * @public
@@ -23,6 +24,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  useTransition,
 } from "react";
 
 import { usdBalance, usdBurn } from "../fx";
@@ -67,6 +69,13 @@ export interface FinanceKit {
   DialogTitle: AnyComponent;
   DialogDescription: AnyComponent;
   DialogTrigger: AnyComponent;
+  Tooltip: AnyComponent;
+  TooltipTrigger: AnyComponent;
+  TooltipContent: AnyComponent;
+  /** Icons are injected so the package imports no icon set; each takes `className`. */
+  RefreshIcon: AnyComponent;
+  ChevronIcon: AnyComponent;
+  ExternalLinkIcon: AnyComponent;
 }
 
 export interface FinanceActions {
@@ -109,41 +118,42 @@ function useViewerTimeZone(): string | undefined {
   );
 }
 
-function Chevron({ open }: { open: boolean }) {
+function ChevronToggle({
+  kit,
+  open,
+  label,
+  onToggle,
+}: {
+  kit: FinanceKit;
+  open: boolean;
+  label: string;
+  onToggle: () => void;
+}) {
   return (
-    <svg
-      aria-hidden="true"
-      viewBox="0 0 16 16"
-      className={cx(
-        "size-4 shrink-0 text-muted-foreground transition-transform",
-        open && "rotate-90"
-      )}
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.5"
+    <kit.Button
+      type="button"
+      variant="ghost"
+      size="sm"
+      className="mt-0.5 h-6 w-6 shrink-0 p-0"
+      aria-expanded={open}
+      aria-label={`${open ? "Collapse" : "Expand"} ${label}`}
+      onClick={onToggle}
     >
-      <path d="M6 4l4 4-4 4" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
+      <kit.ChevronIcon
+        aria-hidden="true"
+        className={cx(
+          "size-4 text-muted-foreground transition-transform",
+          open && "rotate-90"
+        )}
+      />
+    </kit.Button>
   );
 }
 
-function ExternalIcon() {
-  return (
-    <svg
-      aria-hidden="true"
-      viewBox="0 0 16 16"
-      className="size-3"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.5"
-    >
-      <path
-        d="M7 3H3.5A1.5 1.5 0 0 0 2 4.5v8A1.5 1.5 0 0 0 3.5 14h8a1.5 1.5 0 0 0 1.5-1.5V9M9 2h5v5M14 2 7 9"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  );
+/** The Notes cell: the payer (unless it is this node) followed by the row's structured notes. */
+function rowNotes(row: MoneyPlaneRow, thisNode: string): string {
+  const payer = row.payer && row.payer !== thisNode ? `Paid by ${row.payer}` : "";
+  return [payer, ...(row.notes ?? [])].filter(Boolean).join(" · ");
 }
 
 function Fact({ term, children }: { term: string; children: ReactNode }) {
@@ -187,7 +197,7 @@ function WalletFact({ wallet, kit }: { wallet: WalletIdentity; kit: FinanceKit }
         {explorerUrl && (
           <kit.Button variant="link" size="sm" asChild>
             <a href={explorerUrl} target="_blank" rel="noopener noreferrer">
-              Explorer <ExternalIcon />
+              Explorer <kit.ExternalLinkIcon aria-hidden="true" className="size-3" />
             </a>
           </kit.Button>
         )}
@@ -204,14 +214,12 @@ function LineDialog({
   kit,
   timeZone,
   formatTime,
-  thisNode,
   child,
 }: {
   row: MoneyPlaneRow;
   kit: FinanceKit;
   timeZone: string | undefined;
   formatTime: FinanceReportProps["formatTime"];
-  thisNode: string;
   child?: boolean;
 }) {
   const reason = unavailableReason(row);
@@ -224,7 +232,6 @@ function LineDialog({
   const read = formatTime
     ? formatTime(row.observedAt, "observed")
     : observedLabel(row.observedAt, timeZone);
-  const payer = row.payer && row.payer !== thisNode ? `Paid by ${row.payer}` : "";
   const who = [row.payer ?? "", row.beneficiary ? `for ${row.beneficiary}` : ""]
     .filter(Boolean)
     .join(" · ");
@@ -241,9 +248,6 @@ function LineDialog({
           )}
         >
           <span className="block font-medium text-sm">{row.label}</span>
-          {payer && (
-            <span className="block text-muted-foreground text-xs">{payer}</span>
-          )}
         </kit.Button>
       </kit.DialogTrigger>
       <kit.DialogContent className="max-h-dvh w-11/12 min-w-0 max-w-lg overflow-y-auto break-words">
@@ -418,7 +422,7 @@ function FundSteward({ kit, withdrawal, stewardWalletUrl }: {
             className={cx("inline-flex items-center gap-1 font-mono text-xs hover:underline", phase === "success" ? "text-success" : "text-muted-foreground")}
           >
             {phase === "reverted" ? "Transaction" : "Sent"} {txHash.slice(0, 6)}…{txHash.slice(-4)}
-            <ExternalIcon />
+            <kit.ExternalLinkIcon aria-hidden="true" className="size-3" />
           </a>
           {phase === "pending" ? (
             <span className="ml-2 text-muted-foreground text-xs">
@@ -446,7 +450,7 @@ function FundSteward({ kit, withdrawal, stewardWalletUrl }: {
                   className="inline-flex items-center gap-1 underline"
                 >
                   on BaseScan
-                  <ExternalIcon />
+                  <kit.ExternalLinkIcon aria-hidden="true" className="size-3" />
                 </a>
               </>
             ) : (
@@ -481,7 +485,7 @@ function TopUp({
     <kit.Button asChild variant="outline" size="sm" className="h-9">
       <a href={href} target="_blank" rel="noopener noreferrer">
         {label}
-        <ExternalIcon />
+        <kit.ExternalLinkIcon aria-hidden="true" className="size-3" />
       </a>
     </kit.Button>
   );
@@ -557,12 +561,14 @@ function sortRows(rows: MoneyPlaneRow[], sort: Sort): MoneyPlaneRow[] {
 }
 
 function SortHeader({
+  kit,
   title,
   column,
   sort,
   onSort,
   className,
 }: {
+  kit: FinanceKit;
   title: string;
   column: SortKey;
   sort: Sort;
@@ -576,87 +582,48 @@ function SortHeader({
       className={cx("px-3 py-2 text-left font-medium", className)}
       aria-sort={active ? (sort.desc ? "descending" : "ascending") : "none"}
     >
-      <button
+      <kit.Button
         type="button"
-        className="inline-flex items-center gap-1 rounded-sm text-muted-foreground text-xs hover:text-foreground"
+        variant="ghost"
+        size="sm"
+        className="h-auto gap-1 px-1 py-0.5 text-muted-foreground text-xs"
         onClick={() => onSort(column)}
       >
         {title}
         <span aria-hidden="true" className="text-[10px]">
           {active ? (sort.desc ? "▼" : "▲") : "⇅"}
         </span>
-      </button>
+      </kit.Button>
     </th>
   );
 }
+
+/** The shortest time the Refresh icon spins, so a fast re-read still shows feedback. */
+const REFRESH_MIN_SPIN_MS = 600;
 
 function days(value: number): string {
   return value < 1 ? "<1d" : `${Math.floor(value)}d`;
 }
 
-/** The four stat cards above the table; a missing figure is a muted dash, never a guess. */
+/** The four stat cards above the table: plain totals over every line, label + value only. Line detail lives in the table. */
 function StatCards({
   summary,
-  rows,
   kit,
 }: {
   summary: ReportSummary;
-  rows: MoneyPlaneRow[];
   kit: FinanceKit;
 }) {
-  const deadlineRow = summary.nextDeadline
-    ? rows
-        .flatMap((row) => [row, ...(row.children ?? [])])
-        .find((row) => row.label === summary.nextDeadline?.label)
-    : undefined;
   const runwayValue =
-    summary.runwayDays !== null && Number.isFinite(summary.runwayDays)
-      ? days(summary.runwayDays)
-      : DASH;
-  const stats: {
-    label: string;
-    value: string;
-    sub: string;
-    className?: string;
-    extra?: { text: string; className?: string };
-  }[] = [
-    {
-      label: "Treasury",
-      value: summary.treasuryUsd === null ? DASH : usd(summary.treasuryUsd),
-      sub: "USDC on Base",
-    },
-    {
-      label: "Cash received",
-      value:
-        dailyUsd(summary.incomePerDay),
-      sub: summary.incomeCoverageGaps.length
-        ? `partial receipts · ${summary.incomeCoverageGaps.length} ${summary.incomeCoverageGaps.length === 1 ? "gap" : "gaps"} · ${summary.windowDays}d`
-        : `credit purchases · ${summary.windowDays}d`,
-    },
-    {
-      label: "Burn",
-      value: dailyUsd(summary.burnPerDay),
-      sub: summary.costCoverageGaps.length
-        ? `known subtotal · ${summary.costCoverageGaps.length} gaps`
-        : "all known lines",
-    },
-    {
-      label: "Runway",
-      value: runwayValue,
-      sub: summary.runwayReason === "costs_incomplete" ? "Costs incomplete"
-        : summary.runwayReason === "treasury_unreadable" ? "Treasury unreadable"
-        : summary.runwayReason === "no_measured_burn" ? "No measured burn"
-        : summary.runwayReason === "estimate_unavailable" ? "Estimate unavailable"
-        : "known-cost estimate",
-      ...(summary.nextDeadline
-        ? {
-            extra: {
-              text: `Next deadline ${days(summary.nextDeadline.days)} · ${summary.nextDeadline.label}`,
-              ...(deadlineRow ? { className: runwayClass(deadlineRow.grade) } : {}),
-            },
-          }
-        : {}),
-    },
+    summary.runwayReason === "no_burn"
+      ? "No burn"
+      : summary.runwayDays !== null && Number.isFinite(summary.runwayDays)
+        ? days(summary.runwayDays)
+        : DASH;
+  const stats: { label: string; value: string }[] = [
+    { label: "Cash", value: summary.cashUsd === null ? DASH : usd(summary.cashUsd) },
+    { label: "Cash received", value: dailyUsd(summary.incomePerDay) },
+    { label: "Burn", value: dailyUsd(summary.burnPerDay) },
+    { label: "Runway", value: runwayValue },
   ];
   return (
     <div
@@ -670,21 +637,12 @@ function StatCards({
             <p
               className={cx(
                 "font-semibold text-2xl tabular-nums tracking-tight",
-                stat.value === DASH ? "text-muted-foreground" : stat.className
+                stat.value === DASH && "text-muted-foreground"
               )}
               data-finance-stat={stat.label}
             >
               {stat.value}
             </p>
-            <p className="text-muted-foreground text-xs">{stat.sub}</p>
-            {stat.extra ? (
-              <p
-                className={cx("text-xs", stat.extra.className ?? "text-muted-foreground")}
-                data-finance-deadline
-              >
-                {stat.extra.text}
-              </p>
-            ) : null}
           </kit.CardContent>
         </kit.Card>
       ))}
@@ -714,7 +672,9 @@ export function FinanceReport({
   const withdrawal = useStewardWithdrawal(actions.fundSteward);
   const [sort, setSort] = useState<Sort>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const [refreshing, setRefreshing] = useState(false);
+  // A transition stays pending until the refreshed server render commits (router.refresh inside it), so the icon
+  // spins for the whole re-read; the floor keeps a fast refresh visible.
+  const [refreshing, startRefresh] = useTransition();
   const [message, setMessage] = useState("");
   const groups = useMemo(
     () =>
@@ -734,7 +694,7 @@ export function FinanceReport({
     ? formatTime(report.takenAt, "refreshed")
     : refreshedLabel(report.takenAt, timeZone);
   const fx = fxLine(summary);
-  const columns = 2 + (hasBurn ? 1 : 0) + (hasRunway ? 1 : 0) + 1;
+  const columns = 2 + (hasBurn ? 1 : 0) + (hasRunway ? 1 : 0) + 2;
 
   function onSort(key: SortKey) {
     setSort((current) =>
@@ -745,22 +705,22 @@ export function FinanceReport({
           : { key, desc: true }
     );
   }
-  async function refresh() {
-    if (!actions.refresh) return;
+  function refresh() {
+    const run = actions.refresh;
+    if (!run) return;
     if (typeof navigator !== "undefined" && !navigator.onLine) {
       setMessage("You're offline. Reconnect to refresh this report.");
       return;
     }
-    setRefreshing(true);
     setMessage("");
-    try {
-      await actions.refresh();
-      setMessage("Refresh requested.");
-    } catch {
-      setMessage("Refresh failed. Try again.");
-    } finally {
-      setRefreshing(false);
-    }
+    startRefresh(async () => {
+      try {
+        await Promise.all([run(), new Promise((resolve) => setTimeout(resolve, REFRESH_MIN_SPIN_MS))]);
+        setMessage("Refresh requested.");
+      } catch {
+        setMessage("Refresh failed. Try again.");
+      }
+    });
   }
   const toggle = (plane: string) =>
     setExpanded((e) => ({ ...e, [plane]: !e[plane] }));
@@ -789,14 +749,25 @@ export function FinanceReport({
           <p className="text-muted-foreground text-xs">Refreshed {refreshed}</p>
         </div>
         {actions.refresh && (
-          <kit.Button
-            variant="outline"
-            className="min-h-11"
-            disabled={refreshing}
-            onClick={refresh}
-          >
-            {refreshing ? "Refreshing…" : "Refresh"}
-          </kit.Button>
+          <kit.Tooltip>
+            <kit.TooltipTrigger asChild>
+              <kit.Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="min-h-11 min-w-11 px-0"
+                aria-label="Refresh"
+                disabled={refreshing}
+                onClick={refresh}
+              >
+                <kit.RefreshIcon
+                  aria-hidden="true"
+                  className={cx("size-4", refreshing && "animate-spin")}
+                />
+              </kit.Button>
+            </kit.TooltipTrigger>
+            <kit.TooltipContent>Refresh</kit.TooltipContent>
+          </kit.Tooltip>
         )}
         <output className="sr-only" aria-live="polite">
           {refreshing
@@ -806,7 +777,7 @@ export function FinanceReport({
               : ""}
         </output>
       </header>
-      <StatCards summary={summary} rows={report.rows} kit={kit} />
+      <StatCards summary={summary} kit={kit} />
       {fx && (
         <p className="text-muted-foreground text-xs" data-finance-fx>
           {fx}
@@ -818,14 +789,17 @@ export function FinanceReport({
           <table className="w-full table-auto border-collapse text-sm">
             <thead className="bg-muted/50">
               <tr>
-                <SortHeader title="Line" column="line" sort={sort} onSort={onSort} />
-                <SortHeader title="Balance" column="balance" sort={sort} onSort={onSort} />
+                <SortHeader kit={kit} title="Line" column="line" sort={sort} onSort={onSort} />
+                <SortHeader kit={kit} title="Balance" column="balance" sort={sort} onSort={onSort} />
                 {hasBurn && (
-                  <SortHeader title="Burn/day" column="burn" sort={sort} onSort={onSort} />
+                  <SortHeader kit={kit} title="Burn/day" column="burn" sort={sort} onSort={onSort} />
                 )}
                 {hasRunway && (
-                  <SortHeader title="Runway" column="runway" sort={sort} onSort={onSort} />
+                  <SortHeader kit={kit} title="Runway" column="runway" sort={sort} onSort={onSort} />
                 )}
+                <th scope="col" className="px-3 py-2 text-left font-medium text-muted-foreground text-xs">
+                  Notes
+                </th>
                 <th scope="col" className="px-3 py-2 text-right font-medium text-muted-foreground text-xs">
                   Action
                 </th>
@@ -897,17 +871,9 @@ export function FinanceReport({
                   <div className="min-w-0 space-y-3">
                     <div className="flex items-start gap-2">
                       {row.children?.length ? (
-                        <button
-                          type="button"
-                          className="mt-0.5 rounded-sm"
-                          aria-expanded={Boolean(expanded[row.plane])}
-                          aria-label={`${expanded[row.plane] ? "Collapse" : "Expand"} ${row.label}`}
-                          onClick={() => toggle(row.plane)}
-                        >
-                          <Chevron open={Boolean(expanded[row.plane])} />
-                        </button>
+                        <ChevronToggle kit={kit} open={Boolean(expanded[row.plane])} label={row.label} onToggle={() => toggle(row.plane)} />
                       ) : null}
-                      <LineDialog row={row} kit={kit} timeZone={timeZone} formatTime={formatTime} thisNode={thisNode} />
+                      <LineDialog row={row} kit={kit} timeZone={timeZone} formatTime={formatTime} />
                     </div>
                     <dl className="grid min-w-0 grid-cols-3 gap-2">
                       <div>
@@ -927,11 +893,16 @@ export function FinanceReport({
                         </div>
                       )}
                     </dl>
+                    {rowNotes(row, thisNode) && (
+                      <p className="text-muted-foreground text-xs" data-finance-notes>
+                        {rowNotes(row, thisNode)}
+                      </p>
+                    )}
                     {expanded[row.plane] && row.children?.length ? (
                       <ul className="space-y-1 border-border border-l pl-3">
                         {row.children.map((child) => (
                           <li key={child.plane} className="flex items-center justify-between gap-2 text-sm">
-                            <LineDialog row={child} kit={kit} timeZone={timeZone} formatTime={formatTime} thisNode={thisNode} child />
+                            <LineDialog row={child} kit={kit} timeZone={timeZone} formatTime={formatTime} child />
                             {cell(burnLabel(child))}
                           </li>
                         ))}
@@ -1005,22 +976,17 @@ function GroupRows({
               <td className="px-3 py-2">
                 <div className="flex items-start gap-2">
                   {row.children?.length ? (
-                    <button
-                      type="button"
-                      className="mt-0.5 rounded-sm"
-                      aria-expanded={open}
-                      aria-label={`${open ? "Collapse" : "Expand"} ${row.label}`}
-                      onClick={() => toggle(row.plane)}
-                    >
-                      <Chevron open={open} />
-                    </button>
+                    <ChevronToggle kit={kit} open={open} label={row.label} onToggle={() => toggle(row.plane)} />
                   ) : null}
-                  <LineDialog row={row} kit={kit} timeZone={timeZone} formatTime={formatTime} thisNode={thisNode} />
+                  <LineDialog row={row} kit={kit} timeZone={timeZone} formatTime={formatTime} />
                 </div>
               </td>
               <td className="whitespace-nowrap px-3 py-2">{cell(balanceLabel(row))}</td>
               {hasBurn && <td className="whitespace-nowrap px-3 py-2">{cell(burnLabel(row))}</td>}
               {hasRunway && <td className="whitespace-nowrap px-3 py-2">{runwayCell(row)}</td>}
+              <td className="px-3 py-2 text-muted-foreground text-xs" data-finance-notes>
+                {rowNotes(row, thisNode)}
+              </td>
               <td className="px-3 py-2 text-right">
                 <div className="flex justify-end">
                   <RowAction
@@ -1040,11 +1006,14 @@ function GroupRows({
                   data-finance-child={child.plane}
                 >
                   <td className="py-1.5 pr-3 pl-10">
-                    <LineDialog row={child} kit={kit} timeZone={timeZone} formatTime={formatTime} thisNode={thisNode} child />
+                    <LineDialog row={child} kit={kit} timeZone={timeZone} formatTime={formatTime} child />
                   </td>
                   <td className="whitespace-nowrap px-3 py-1.5">{cell(balanceLabel(child))}</td>
                   {hasBurn && <td className="whitespace-nowrap px-3 py-1.5">{cell(burnLabel(child))}</td>}
                   {hasRunway && <td className="whitespace-nowrap px-3 py-1.5">{runwayCell(child)}</td>}
+                  <td className="px-3 py-1.5 text-muted-foreground text-xs" data-finance-notes>
+                    {rowNotes(child, thisNode)}
+                  </td>
                   <td />
                 </tr>
               ))}

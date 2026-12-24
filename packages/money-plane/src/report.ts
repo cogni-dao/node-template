@@ -12,28 +12,33 @@
  * @public
  */
 
+import { WALLET_PLANE_IDS, type MoneyPlaneGap } from "./compose";
 import { usdBalance, usdBurn } from "./fx";
 import type { MoneyPlaneRow, MoneyPlaneSnapshot, UsdRate } from "./types";
 
 export interface ReportSummary {
   /** The configured treasury's USD balance, or null when unknown or unidentified. */
   treasuryUsd: number | null;
+  /** Cash the node holds: Σ of its wallet rows (one per address). Null when it has no wallet row, or any wallet row is unreadable or stale. */
+  cashUsd: number | null;
   /** Σ income rows' USD per day; null when no income row is measured. */
   incomePerDay: number | null;
   /** Registered income lines without current, dated, valid USD evidence. */
   incomeCoverageGaps: string[];
   /** Σ cost rows' USD per day (children not double counted); null when nothing is measured. */
   burnPerDay: number | null;
-  /** Current treasury ÷ known daily costs; null for any coverage gap, unreadable treasury, zero burn or invalid result. */
+  /** `cashUsd` ÷ known daily costs; null for any coverage gap (row-derived or declared), null cash, zero burn (`no_burn`) or invalid result. */
   runwayDays: number | null;
   /** Why the estimate is absent; null only for a finite estimate. */
   runwayReason:
     | "treasury_unreadable"
     | "costs_incomplete"
     | "no_measured_burn"
+    /** Every cost is measured and they sum to $0/day. Not "unlimited": the card says "No burn", never a day count. */
+    | "no_burn"
     | "estimate_unavailable"
     | null;
-  /** Registered cost lines with missing, failed, stale or invalid rate evidence, including rollup children. */
+  /** Labels of cost lines with missing, failed, stale or invalid rate evidence (including rollup children), plus declared gaps. */
   costCoverageGaps: string[];
   /** The graded line that runs out or expires first (a vendor credit, a lease escrow, a domain). */
   nextDeadline: { days: number; label: string } | null;
@@ -49,6 +54,8 @@ export interface SummarizeOptions {
   treasuryPlane?: string | null;
   /** The income reader's window, so the card label matches the math. */
   windowDays?: number;
+  /** Costs the node knows it has but cannot read (baseline and extension gaps). Each forces `costs_incomplete`. */
+  gaps?: readonly MoneyPlaneGap[];
 }
 
 function flows(rows: readonly MoneyPlaneRow[]): MoneyPlaneRow[] {
@@ -151,8 +158,22 @@ export function summarize(
   }).map((row) => row.label))];
   const costs = flows(snapshot.rows.filter(costRow)).filter(costRow);
   const costCoverageGaps = [
-    ...new Set(all.filter(missingCost).map((row) => row.label)),
+    ...new Set([
+      ...all.filter(missingCost).map((row) => row.label),
+      ...(options.gaps ?? []).map((gap) => gap.label),
+    ]),
   ];
+  // Cash is identified by plane id: the three wallet rows (and the host's named treasury row, for legacy planes).
+  const cashPlanes = new Set<string>(WALLET_PLANE_IDS);
+  if (options.treasuryPlane) cashPlanes.add(options.treasuryPlane);
+  const wallets = snapshot.rows.filter((row) => cashPlanes.has(row.plane));
+  const walletUsd = wallets.map((row) => {
+    const value = usdBalance(row);
+    return currentEvidence(row) && finiteAmount(row.balance) && finiteAmount(value) ? value : undefined;
+  });
+  const cashSum = walletUsd.reduce<number>((a, b) => a + (b ?? 0), 0);
+  const cashUsd =
+    wallets.length > 0 && walletUsd.every(finiteAmount) && finiteAmount(cashSum) ? cashSum : null;
   const shortest = all
     .filter(graded)
     .reduce<MoneyPlaneRow | null>(
@@ -188,24 +209,27 @@ export function summarize(
   const burnPerDay = sumOrNull(costValues);
   const totalOverflow = burnPerDay === null && costValues.some(finiteAmount);
   const estimate =
-    treasuryUsd !== null && burnPerDay !== null && burnPerDay > 0
-      ? treasuryUsd / burnPerDay
+    cashUsd !== null && burnPerDay !== null && burnPerDay > 0
+      ? cashUsd / burnPerDay
       : null;
   const runwayReason: ReportSummary["runwayReason"] =
-    treasuryUsd === null
+    cashUsd === null
       ? "treasury_unreadable"
       : costCoverageGaps.length
         ? "costs_incomplete"
         : totalOverflow
           ? "estimate_unavailable"
-          : burnPerDay === null || burnPerDay === 0
+          : burnPerDay === null
             ? "no_measured_burn"
+            : burnPerDay === 0
+              ? "no_burn"
             : !finiteAmount(estimate)
               ? "estimate_unavailable"
               : null;
   const runwayDays = runwayReason === null ? estimate : null;
   return {
     treasuryUsd,
+    cashUsd,
     incomePerDay,
     incomeCoverageGaps,
     burnPerDay,
