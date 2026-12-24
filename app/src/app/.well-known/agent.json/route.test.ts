@@ -29,9 +29,13 @@ describe("GET /.well-known/agent.json", () => {
     );
     const body = await response.json();
 
+    expect(body.workMergeReadinessContract).toBe("work.merge-readiness.v1");
     expect(body.endpoints.openapi).toBe("https://node.example/openapi.json");
     expect(body.endpoints.workItems).toBe(
       "https://node.example/api/v1/work/items"
+    );
+    expect(body.endpoints.workItemMergeReadiness).toBe(
+      "https://node.example/api/v1/work/items/{id}/merge-readiness"
     );
     expect(body.actions.createWorkItem).toMatchObject({
       method: "POST",

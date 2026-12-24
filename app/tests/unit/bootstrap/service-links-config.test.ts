@@ -3,7 +3,7 @@
 
 /**
  * Module: `@tests/unit/bootstrap/service-links-config`
- * Purpose: Public URLs are Git config (story.0038): the shipped `.cogni/service-links.yaml` gives candidate-a its trusted home and its toks5 target, production none, and any
+ * Purpose: Public URLs are Git config (story.0038): the shipped `.cogni/service-links.yaml` gives candidate-a its trusted homes (toks5-test and test.cognidao.org) and its toks5 target, production trusts cognidao.org, and any
  *   missing, unreadable or malformed input is no homes and no targets (fail closed).
  * Side-effects: filesystem read of the committed file
  */
@@ -25,14 +25,20 @@ const load = (environment: string | undefined, read: (file: string) => string = 
   loadServiceLinksConfig({ environment, repoRoot, log: log as never, read });
 
 describe("the shipped .cogni/service-links.yaml", () => {
-  it("candidate-a trusts toks5-test's node-ai and may call toks5; production has none", () => {
+  it("candidate-a trusts toks5-test and test.cognidao.org and may call toks5; production trusts cognidao.org", () => {
     expect(load("candidate-a")).toEqual({
       trustedHomes: [
         { issuer: "https://toks5-test.cognidao.org", jwksUri: "https://toks5-test.cognidao.org/.well-known/jwks.json", services: ["node-ai"] },
+        { issuer: "https://test.cognidao.org", jwksUri: "https://test.cognidao.org/.well-known/jwks.json", services: ["git-review", "merge-gate"] },
       ],
       targets: [{ alias: "toks5", nodeId: "f66b260b-4633-41e2-8711-b7c1b8449cc1", origin: "https://toks5-test.cognidao.org" }],
     });
-    expect(load("production")).toEqual({ trustedHomes: [], targets: [] });
+    expect(load("production")).toEqual({
+      trustedHomes: [
+        { issuer: "https://cognidao.org", jwksUri: "https://cognidao.org/.well-known/jwks.json", services: ["git-review", "merge-gate"] },
+      ],
+      targets: [],
+    });
   });
 
   it("an environment with no key, a missing environment name and a missing repo root are none", () => {

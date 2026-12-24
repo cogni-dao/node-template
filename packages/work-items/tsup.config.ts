@@ -15,7 +15,7 @@ import { defineConfig } from "tsup";
 
 export const tsupConfig = defineConfig([
   {
-    entry: ["src/index.ts"],
+    entry: ["src/index.ts", "src/merge-readiness.ts"],
     format: ["esm"],
     dts: { compilerOptions: { composite: false, incremental: false } },
     clean: false,

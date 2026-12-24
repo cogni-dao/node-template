@@ -431,6 +431,7 @@ export async function GET(request: Request) {
 				{
 					name: "Cogni Node API",
 					version: "v1",
+					workMergeReadinessContract: "work.merge-readiness.v1",
 					buildSha: env.APP_BUILD_SHA,
 					// The audience of an org's signed connect (`urn:cogni:node:<nodeId>`): an org's node reads it here before it connects (task.0181).
 					nodeId: getNodeId(),
@@ -470,6 +471,7 @@ export async function GET(request: Request) {
 						workItemCoordination: `${origin}/api/v1/work/items/{id}/coordination`,
 						workItemArtifacts: `${origin}/api/v1/work/items/{id}/artifacts`,
 						workItemHistory: `${origin}/api/v1/work/items/{id}/history`,
+						workItemMergeReadiness: `${origin}/api/v1/work/items/{id}/merge-readiness`,
 					},
 					// Scopes an outside agent can ask for (requestPermission). Derived from the declarations, not listed here.
 					permissions,
