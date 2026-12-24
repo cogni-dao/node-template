@@ -15,6 +15,7 @@ export {
   WorkItemDeletionRetiredError,
   WorkItemGateFactsUnavailableError,
   WorkItemGateUnmetError,
+  WorkItemHumanQuoteForbiddenError,
   WorkItemScoresInvalidError,
   WorkItemWriteOutcomeUnknownError,
 } from "../../errors.js";

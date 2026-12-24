@@ -163,3 +163,14 @@ export class WorkItemGateFactsUnavailableError extends Error {
     this.name = "WorkItemGateFactsUnavailableError";
   }
 }
+
+/** A write introduced or duplicated a human chat quote or authority stamp (`NO_HUMAN_QUOTES`). Nothing was written. */
+export class WorkItemHumanQuoteForbiddenError extends Error {
+  readonly code = "human_quote_forbidden" as const;
+  constructor(readonly fields: readonly ("title" | "summary" | "outcome")[]) {
+    super(
+      "Human chat quotes and authority stamps are forbidden in work items. Distill goal and invariants; put requester provenance in commit history."
+    );
+    this.name = "WorkItemHumanQuoteForbiddenError";
+  }
+}

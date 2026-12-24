@@ -13,6 +13,14 @@
  */
 
 export { runGateChain } from "./chain.js";
+export {
+  createNoHumanQuotesGate,
+  findHumanQuoteAttributionLines,
+  HUMAN_QUOTE_FORBIDDEN_CODE,
+  HUMAN_QUOTE_FORBIDDEN_MESSAGE,
+  type NoHumanQuotesOptions,
+  noHumanQuotesGate,
+} from "./no-human-quotes.gate.js";
 export { provenanceGate } from "./provenance.gate.js";
 export { shapeGate } from "./shape.gate.js";
 export type {
@@ -24,6 +32,7 @@ export type {
 } from "./types.js";
 export { KnowledgeGateError } from "./types.js";
 
+import { noHumanQuotesGate } from "./no-human-quotes.gate.js";
 import { provenanceGate } from "./provenance.gate.js";
 import { shapeGate } from "./shape.gate.js";
 import type { KnowledgeGate } from "./types.js";
@@ -35,4 +44,14 @@ import type { KnowledgeGate } from "./types.js";
 export const V0_DETERMINISTIC_GATES: readonly KnowledgeGate[] = [
   shapeGate,
   provenanceGate,
+  noHumanQuotesGate,
+];
+
+/**
+ * The v0 gate set for external contribution edits: excludes `provenanceGate`
+ * because the contribution adapter stamps provenance on commit.
+ */
+export const V0_CONTRIBUTION_EDIT_GATES: readonly KnowledgeGate[] = [
+  shapeGate,
+  noHumanQuotesGate,
 ];

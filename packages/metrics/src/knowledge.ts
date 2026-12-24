@@ -39,7 +39,9 @@ import {
 	readGithubStars,
 	readKnowledgeMerges,
 	readNoInlineHistoryScope,
+	readNoInlineHistoryScopeV2,
 	readNoInlineHistoryState,
+	readNoInlineHistoryStateV2,
 	readWorkConvergence,
 	readWorkCount,
 	readWorkDesignLinked,
@@ -83,6 +85,7 @@ export const PACKAGE_CALCULATOR_IDS = [
 	"github.stars@1",
 	"github.actions@1",
 	"no-inline-history@1",
+	"no-inline-history@2",
 	"knowledge.merge-review@1",
 	"fleet.train-lag@1",
 	"http.requests@1",
@@ -308,6 +311,44 @@ export function createGoalMetrics(deps: {
 					readNoInlineHistoryState(sourceSql, p.subject, signal),
 				);
 			return ctx.read((signal) => readNoInlineHistoryScope(sourceSql, signal));
+		},
+	});
+	const noInlineHistoryParamsV2 = z.discriminatedUnion("measure", [
+		z.strictObject({
+			measure: z.literal("state"),
+			subject: z.enum(["work-items", "atoms"]),
+			names: z.array(z.string().min(1).max(64)).max(50).optional(),
+		}),
+		z.strictObject({
+			measure: z.literal("scope"),
+			subject: z.literal("work-items"),
+		}),
+	]);
+	registry.register({
+		id: "no-inline-history@2",
+		unit: "%",
+		unitFor: (params) =>
+			noInlineHistoryParamsV2.parse(params).measure === "scope" ? "items" : "%",
+		displayFor: (params) =>
+			noInlineHistoryParamsV2.parse(params).measure === "scope"
+				? "volume"
+				: "progress",
+		paramsSchema: noInlineHistoryParamsV2,
+		budget: {
+			timeoutMs: 15000,
+			maxSourceCalls: 1,
+			maxRows: NO_INLINE_HISTORY_MAX_ROWS,
+			maxResponseBytes: NO_INLINE_HISTORY_MAX_BYTES,
+		},
+		compute: async (params, ctx) => {
+			const p = noInlineHistoryParamsV2.parse(params);
+			if (p.measure === "state")
+				return ctx.read((signal) =>
+					readNoInlineHistoryStateV2(sourceSql, p.subject, signal, {
+						names: p.names ?? [],
+					}),
+				);
+			return ctx.read((signal) => readNoInlineHistoryScopeV2(sourceSql, signal));
 		},
 	});
 	const mergeReviewParams = z.strictObject({

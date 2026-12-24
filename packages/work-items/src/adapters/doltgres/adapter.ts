@@ -16,12 +16,17 @@ import {
   WorkItemDeletionRetiredError,
   WorkItemGateFactsUnavailableError,
   WorkItemGateUnmetError,
+  WorkItemHumanQuoteForbiddenError,
   WorkItemRevisionConflictError,
   WorkItemScoresInvalidError,
   WorkItemsBusyError,
   WorkItemsCapacityError,
   WorkItemWriteOutcomeUnknownError,
 } from "../../errors.js";
+import {
+  findHumanQuoteViolationsOnCreate,
+  findHumanQuoteViolationsOnPatch,
+} from "../../no-human-quotes.js";
 import type {
   WorkItemReaderHealth,
   WorkItemWriterHealth,
@@ -4326,6 +4331,14 @@ export class DoltgresWorkItemAdapter
         "path"
       );
     }
+    const quotedFields = findHumanQuoteViolationsOnCreate({
+      title: input.title,
+      summary: input.summary,
+      outcome: input.outcome,
+    });
+    if (quotedFields.length > 0) {
+      throw new WorkItemHumanQuoteForbiddenError(quotedFields);
+    }
     const scores =
       input.scores === undefined
         ? undefined
@@ -4567,6 +4580,10 @@ export class DoltgresWorkItemAdapter
           if (!current) throw new Error(`Work item not found: ${id}`);
           const conflict = revisionConflict(current);
           if (conflict) throw conflict;
+          const quotedFields = findHumanQuoteViolationsOnPatch(current, set);
+          if (quotedFields.length > 0) {
+            throw new WorkItemHumanQuoteForbiddenError(quotedFields);
+          }
           proof.beforeRow = current;
           // GATE_IS_ONE_PREDICATE: the move this patch makes must be allowed (task.0122).
           await this.enforceGate(conn, current, set, prefetched);

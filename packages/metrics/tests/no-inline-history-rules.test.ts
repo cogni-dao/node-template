@@ -9,7 +9,14 @@ import {
 	summarizeNoInlineHistory,
 	NO_INLINE_HISTORY_RULES,
 	NO_INLINE_HISTORY_RULES_VERSION,
+	NO_INLINE_HISTORY_RULES_V2,
+	NO_INLINE_HISTORY_RULES_V2_VERSION,
+	humanQuoteAttributionLines,
+	markerLinesV2,
 	noInlineHistoryEvidenceRefs,
+	noInlineHistoryEvidenceRefsV2,
+	scoreNoInlineHistoryV2,
+	summarizeNoInlineHistoryV2,
 } from "../src/no-inline-history.js";
 
 const codes = (text: string) => markerLines(text).flatMap((m) => m.codes);
@@ -356,5 +363,90 @@ describe("summarizeNoInlineHistory", () => {
 			summarizeNoInlineHistory("atoms", [{ id: "weird id;\nwith:chars", broken: ["label_line"], oversize: false }]),
 		);
 		expect(refs.at(-1)).toBe("worst:weird_id__with_chars:label_line");
+	});
+});
+
+describe("no-inline-history-rules@2 human_quote_attribution", () => {
+	const DEFAULT_TP = [
+		"CEO: ship the new guard immediately",
+		"CEO (2026-12-24): ship it",
+		"human 2026-12-24: prioritize convergence",
+		"user (2026-12-24): tighten gate rules",
+		"- [ ] user (2026-12-24): keep checklist covered",
+		"> **User scope** = narrow copy",
+		"__CEO:__ ship now",
+		"CEO: `cmd`",
+		"Goal (CEO: 2026-12-24): ship it",
+		'Goal = "Please drop the entire legacy flow today"',
+		'Goal = "Check https://example.com/a right now please"',
+		"Respect his latest words when scoping.",
+		"with your words written into its Goal.",
+		"Set threshold per CEO",
+	];
+	const NAMED_TP = [
+		"**Derek:** ship now",
+		"Derek (2026-12-24): ship https://example.com",
+		"Goal (Derek: 2026-12-24): cut copy trading",
+		"Per Derek, keep it lean",
+		"**1. Derek:** bold-wrapped list marker",
+	];
+	const TN = [
+		'Goal = Return "400" and "404" on invalid input.',
+		'Goal = "human_quote_forbidden"',
+		'Goal = "Click Save button"',
+		'Goal = "See https://example.com/very/long/path"',
+		"User: click submit to verify login",
+		"Human: open the dashboard tab",
+		"Connect via https://user:pass@example.com/api",
+		"__init__ = 1",
+		"```md\r\nCEO: quoted inside CRLF fence\r\n```",
+		"Use ``CEO: nested `code` span`` as an example.",
+		"Use `CEO: inline example` only in docs.",
+		"Goal = Reduce median latency below 250 ms.",
+	];
+
+	it("pins version 2 with human_quote_attribution appended", () => {
+		expect(NO_INLINE_HISTORY_RULES_V2_VERSION).toBe("no-inline-history-rules@2");
+		expect(NO_INLINE_HISTORY_RULES_V2).toEqual([
+			...NO_INLINE_HISTORY_RULES,
+			"human_quote_attribution",
+		]);
+	});
+
+	it.each(DEFAULT_TP)("matches default TP: %s", (line) => {
+		expect(humanQuoteAttributionLines(line).length).toBeGreaterThan(0);
+		expect(markerLinesV2(line).flatMap((m) => m.codes)).toContain(
+			"human_quote_attribution",
+		);
+	});
+
+	it.each(NAMED_TP)("matches named TP with explicit names: %s", (line) => {
+		expect(humanQuoteAttributionLines(line)).toEqual([]);
+		expect(
+			humanQuoteAttributionLines(line, { names: ["Derek", "   ", ""] }).length,
+		).toBeGreaterThan(0);
+	});
+
+	it.each(TN)("ignores TN: %s", (line) => {
+		expect(
+			humanQuoteAttributionLines(line, { names: ["Derek", "a+b", "  "] }),
+		).toEqual([]);
+	});
+
+	it("counts human_quote_attribution on >=1 hit and emits rules@2 evidence", () => {
+		const score = scoreNoInlineHistoryV2("work-items", {
+			title: "Clean title",
+			summary: "CEO: one hit is enough",
+			outcome: "Goal = Ship invariant.",
+		});
+		expect(score.broken).toEqual(["human_quote_attribution"]);
+		const refs = noInlineHistoryEvidenceRefsV2(
+			summarizeNoInlineHistoryV2("work-items", [
+				{ id: "task.9", broken: score.broken, oversize: false },
+			]),
+		);
+		expect(refs[0]).toBe("rules:no-inline-history-rules@2");
+		expect(refs).toContain("rule:human_quote_attribution=1");
+		expect(refs).toContain("worst:task.9:human_quote_attribution");
 	});
 });

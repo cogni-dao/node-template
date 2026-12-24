@@ -322,3 +322,314 @@ export function noInlineHistoryEvidenceRefs(summary: NoInlineHistorySummary): st
 		),
 	];
 }
+
+// ---------------------------------------------------------------------------
+// no-inline-history-rules@2: adds `human_quote_attribution` while keeping @1
+// untouched for overlap comparisons (metrics-expert §6).
+// ---------------------------------------------------------------------------
+
+export const NO_INLINE_HISTORY_RULES_V2_VERSION = "no-inline-history-rules@2";
+export const NO_INLINE_HISTORY_RULES_V2 = [
+	...NO_INLINE_HISTORY_RULES,
+	"human_quote_attribution",
+] as const;
+export type NoInlineHistoryRuleV2 = (typeof NO_INLINE_HISTORY_RULES_V2)[number];
+
+export interface NoInlineHistoryV2Options {
+	/** Optional node-specific human speaker names (never hardcoded in defaults). */
+	names?: readonly string[] | undefined;
+}
+
+export interface HumanQuoteAttributionMatch {
+	/** Zero-based line index in the field. */
+	line: number;
+	/** Original trimmed line text (for multiset comparison in callers). */
+	text: string;
+}
+
+function escapeRegExp(value: string): string {
+	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Exact-length CommonMark inline backtick-run scanner; replaces spans with one space. */
+function stripInlineCode(line: string): string {
+	let out = "";
+	for (let i = 0; i < line.length; ) {
+		if (line[i] !== "`") {
+			out += line[i] as string;
+			i += 1;
+			continue;
+		}
+		let ticks = 0;
+		while (i + ticks < line.length && line[i + ticks] === "`") ticks += 1;
+		const contentStart = i + ticks;
+		let closeIndex = -1;
+		for (let j = contentStart; j < line.length; ) {
+			if (line[j] !== "`") {
+				j += 1;
+				continue;
+			}
+			let run = 0;
+			while (j + run < line.length && line[j + run] === "`") run += 1;
+			if (run === ticks) {
+				closeIndex = j;
+				break;
+			}
+			j += run;
+		}
+		if (closeIndex !== -1) {
+			out += " ";
+			i = closeIndex + ticks;
+		} else {
+			out += line.slice(i, contentStart);
+			i = contentStart;
+		}
+	}
+	return out;
+}
+
+/** Strip Markdown link destinations first, then delimiter-safe bare URLs. */
+function stripUrls(line: string): string {
+	return line
+		.replace(/\[([^\]]*)\]\([^)]*\)/g, "[$1]()")
+		.replace(/https?:\/\/[^\s"“”<>)\]]+/gi, " ");
+}
+
+/**
+ * Normalize line-leading Markdown wrappers without skipping checklists or link lines
+ * (unlike `bodyOf` for @1). Strips paired `**...**` and non-identifier `__...__`.
+ */
+function normalizeQuoteLine(line: string): string {
+	let s = line.trimStart();
+	for (let pass = 0; pass < 6; pass++) {
+		const next = s
+			.replace(/^(?:>\s?|#{1,6}\s+)/, "")
+			.replace(/^(?:[-*+]|\d{1,9}[.)])\s+/, "")
+			.replace(/^\[[ xX]\](?:[ \t]+|$)/, "")
+			.replace(/^\*\*([^*]+)\*\*/, "$1")
+			.replace(/^__([^_\s](?:[^_]*\s[^_]*|[^_\s]*:))__(?!\w)/, "$1")
+			.trimStart();
+		if (next === s) break;
+		s = next;
+	}
+	return s
+		.replace(/\*\*([^*]+)\*\*/g, "$1")
+		.replace(/(?<!\w)__([^_\s](?:[^_]*\s[^_]*|[^_\s]*:))__(?!\w)/g, "$1")
+		.trimStart();
+}
+
+function buildQuotePatterns(names: readonly string[] | undefined): {
+	lineStart: RegExp[];
+	anywhere: RegExp[];
+} {
+	const escapedNames = (names ?? [])
+		.map((n) => n.trim())
+		.filter((n) => n.length > 0)
+		.map(escapeRegExp);
+	const speakers = [...escapedNames, "CEO", "human", "user"].join("|");
+	const colonSpeakers = [...escapedNames, "CEO"].join("|");
+	return {
+		lineStart: [
+			new RegExp(
+				`^(?:${speakers})[ \\t]*(?:\\([ \\t]*\\d{4}-\\d{2}-\\d{2}[^)]*\\)|\\d{4}-\\d{2}-\\d{2})[ \\t]*:?`,
+				"i",
+			),
+			new RegExp(`^(?:${colonSpeakers}):[ \\t]`, "i"),
+			new RegExp(
+				`^Goal[ \\t]*\\([ \\t]*(?:${speakers})\\b[^)]*(?:\\d{4}-\\d{2}-\\d{2}|:)`,
+				"i",
+			),
+			/^User[ \t]+scope[ \t]*=/i,
+		],
+		anywhere: [
+			/\b(?:his|her|their|your)[ \t]+latest[ \t]+words\b/i,
+			/\bwith[ \t]+your[ \t]+words[ \t]+written\b/i,
+			new RegExp(`\\bper[ \\t]+(?:${colonSpeakers})\\b`, "i"),
+		],
+	};
+}
+
+function hasQuotedGoalPair(norm: string): boolean {
+	if (!/^Goal\b/i.test(norm)) return false;
+	const pair = /["“]([^"”]*)["”]/g;
+	for (let m = pair.exec(norm); m !== null; m = pair.exec(norm)) {
+		const inner = m[1] ?? "";
+		if (
+			inner.length >= 20 &&
+			inner.trim().split(/\s+/).filter(Boolean).length >= 3
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Pure detector for `human_quote_attribution` under `no-inline-history-rules@2`.
+ * Skips closed fenced code blocks and exact-length inline code spans; does not
+ * skip checklists or link-bearing speaker lines.
+ */
+export function humanQuoteAttributionLines(
+	text: string | null | undefined,
+	options?: NoInlineHistoryV2Options,
+): HumanQuoteAttributionMatch[] {
+	const patterns = buildQuotePatterns(options?.names);
+	const matches: HumanQuoteAttributionMatch[] = [];
+	const lines = toLines(text ?? "");
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i];
+		if (!line || line.fenced) continue;
+		const cleaned = stripUrls(stripInlineCode(line.text));
+		const norm = normalizeQuoteLine(cleaned);
+		if (
+			patterns.lineStart.some((re) => re.test(norm)) ||
+			hasQuotedGoalPair(norm) ||
+			patterns.anywhere.some((re) => re.test(cleaned))
+		) {
+			matches.push({ line: i, text: line.text.trim() });
+		}
+	}
+	return matches;
+}
+
+export interface MarkerLineV2 {
+	line: number;
+	codes: NoInlineHistoryRuleV2[];
+}
+
+/** All @1 marker lines plus `human_quote_attribution` (fires on >=1 match per field). */
+export function markerLinesV2(
+	text: string | null | undefined,
+	options?: NoInlineHistoryV2Options,
+): MarkerLineV2[] {
+	const byLine = new Map<number, Set<NoInlineHistoryRuleV2>>();
+	for (const m of markerLines(text)) {
+		byLine.set(m.line, new Set(m.codes));
+	}
+	for (const q of humanQuoteAttributionLines(text, options)) {
+		const existing = byLine.get(q.line) ?? new Set<NoInlineHistoryRuleV2>();
+		existing.add("human_quote_attribution");
+		byLine.set(q.line, existing);
+	}
+	return [...byLine.entries()]
+		.sort(([a], [b]) => a - b)
+		.map(([line, set]) => ({
+			line,
+			codes: NO_INLINE_HISTORY_RULES_V2.filter((r) => set.has(r)),
+		}));
+}
+
+export interface NoInlineHistoryScoreV2 {
+	broken: NoInlineHistoryRuleV2[];
+	oversize: boolean;
+	markerLines: number;
+}
+
+export function scoreNoInlineHistoryV2(
+	subject: NoInlineHistorySubject,
+	fields: NoInlineHistoryFields,
+	options?: NoInlineHistoryV2Options,
+): NoInlineHistoryScoreV2 {
+	const held = new Set<NoInlineHistoryRuleV2>();
+	let lines = 0;
+	let oversize = fields.oversize === true;
+	for (const name of NO_INLINE_HISTORY_FIELDS[subject]) {
+		const value = fields[name] ?? "";
+		if (value.length > NO_INLINE_HISTORY_MAX_FIELD_CHARS) {
+			oversize = true;
+			continue;
+		}
+		const found = markerLinesV2(value, options);
+		lines += found.length;
+		for (const m of found) for (const c of m.codes) held.add(c);
+	}
+	return {
+		broken: NO_INLINE_HISTORY_RULES_V2.filter((r) => held.has(r)),
+		oversize,
+		markerLines: lines,
+	};
+}
+
+export function passesNoInlineHistoryV2(score: NoInlineHistoryScoreV2): boolean {
+	return score.broken.length === 0 && !score.oversize;
+}
+
+export interface NoInlineHistoryRowV2 {
+	id: string;
+	broken: readonly NoInlineHistoryRuleV2[];
+	oversize: boolean;
+	missingGoal?: boolean;
+	missingDoneWhen?: boolean;
+}
+
+export interface NoInlineHistorySummaryV2 {
+	subject: NoInlineHistorySubject;
+	evaluated: number;
+	passing: number;
+	ruleCounts: Array<{ rule: NoInlineHistoryRuleV2; rows: number }>;
+	oversize: number;
+	missingGoal: number;
+	missingDoneWhen: number;
+	worst: Array<{ id: string; codes: string[] }>;
+	percent: number | null;
+}
+
+export function summarizeNoInlineHistoryV2(
+	subject: NoInlineHistorySubject,
+	rows: ReadonlyArray<NoInlineHistoryRowV2>,
+): NoInlineHistorySummaryV2 {
+	const ruleCounts = NO_INLINE_HISTORY_RULES_V2.map((rule) => ({ rule, rows: 0 }));
+	let passing = 0;
+	let oversize = 0;
+	let missingGoal = 0;
+	let missingDoneWhen = 0;
+	const failing: Array<{ id: string; codes: string[] }> = [];
+	for (const row of rows) {
+		for (const entry of ruleCounts)
+			if (row.broken.includes(entry.rule)) entry.rows++;
+		if (row.oversize) oversize++;
+		if (row.missingGoal) missingGoal++;
+		if (row.missingDoneWhen) missingDoneWhen++;
+		const codes: string[] = NO_INLINE_HISTORY_RULES_V2.filter((r) =>
+			row.broken.includes(r),
+		);
+		if (row.oversize) codes.push("oversize");
+		if (codes.length === 0) passing++;
+		else failing.push({ id: row.id, codes });
+	}
+	failing.sort(
+		(a, b) =>
+			b.codes.length - a.codes.length ||
+			(a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+	);
+	return {
+		subject,
+		evaluated: rows.length,
+		passing,
+		ruleCounts,
+		oversize,
+		missingGoal,
+		missingDoneWhen,
+		worst: failing.slice(0, 10),
+		percent: rows.length === 0 ? null : (100 * passing) / rows.length,
+	};
+}
+
+export function noInlineHistoryEvidenceRefsV2(
+	summary: NoInlineHistorySummaryV2,
+): string[] {
+	return [
+		`rules:${NO_INLINE_HISTORY_RULES_V2_VERSION}`,
+		`counts:evaluated=${summary.evaluated};passing=${summary.passing}`,
+		...summary.ruleCounts.map((r) => `rule:${r.rule}=${r.rows}`),
+		`rule:oversize=${summary.oversize}`,
+		...(summary.subject === "work-items"
+			? [
+					`missing_goal=${summary.missingGoal};missing_done_when=${summary.missingDoneWhen}`,
+				]
+			: []),
+		...summary.worst.map(
+			(w) => `worst:${evidenceLabel(w.id)}:${w.codes.join("+")}`,
+		),
+	];
+}

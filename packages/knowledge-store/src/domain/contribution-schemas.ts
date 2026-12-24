@@ -7,12 +7,12 @@
  * Scope: Pure validation schemas used by port, adapter, service, and HTTP contracts. Does not contain I/O, business logic, or framework dependencies.
  * Invariants:
  *   - EXTERNAL_CONTRIB_VIA_BRANCH (per knowledge-data-plane spec).
- *   - PATCH_CARRIES_ONLY_UNGATED_FIELDS: the `patch` op's partial carries ONLY
- *     fields no write gate governs (`useWhen`, `entryType`). Every gate-governed
- *     field — `title`, `tags`, `content`, `id` (shape gate), `sourceType`,
- *     `sourceRef` (provenance gate) — and `domain` are absent from the shape, so
- *     `patch` cannot be a route around the gate chain. Editing any of those is
- *     `op:'update'`, where the chain runs. See `KnowledgeEntryPatchSchema`.
+ *   - PATCH_CARRIES_ONLY_UNGATED_FIELDS: the `patch` op's partial carries
+ *     `useWhen`, `entryType`, and `evaluateAt`. Every shape/provenance-governed
+ *     field (`title`, `tags`, `content`, `id`, `sourceType`, `sourceRef`) and
+ *     `domain` are absent from the shape, so `patch` cannot route around those
+ *     gates. When `useWhen` is patched, `noHumanQuotesGate` still runs on
+ *     `entry.useWhen`. See `KnowledgeEntryPatchSchema`.
  *   - PATCH_IS_NOT_EMPTY: a `patch` with no settable field is a typed
  *     validation error, never a silent no-op write.
  * Side-effects: none
@@ -83,9 +83,9 @@ export type KnowledgeEntryInput = z.infer<typeof KnowledgeEntryInputSchema>;
  * so it cannot run against a partial. Rather than let `patch` bypass it, the
  * partial is narrowed to the fields the chain has no opinion about:
  *
- *   - `useWhen` — governed by nothing today. That absence IS the defect
- *     task.5204 exists to fix; checklist item 8 adds its rules.
- *   - `entryType` — governed by nothing in either v0 gate.
+ *   - `useWhen` — governed by `noHumanQuotesGate` when patched (other rules are
+ *     tracked separately in task.5204); shape/provenance rules do not run on partials.
+ *   - `entryType` — governed by nothing in the v0 gates.
  *
  * Everything the gates do govern is ABSENT FROM THE SHAPE, not merely optional:
  *

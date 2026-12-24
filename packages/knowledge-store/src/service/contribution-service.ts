@@ -96,7 +96,7 @@ export interface ContributionServiceDeps {
    * external-contribution path, so cross-field provenance enforcement lives
    * on the internal-write path instead).
    *
-   * @default V0_CONTRIBUTION_EDIT_GATES (shape gate only)
+   * @default [] (callers pass `V0_CONTRIBUTION_EDIT_GATES` for shape + no_human_quotes)
    */
   gates?: readonly KnowledgeGate[];
   /**
@@ -200,6 +200,22 @@ export function createContributionService(
   deps: ContributionServiceDeps
 ): ContributionService {
   const gates = deps.gates ?? [];
+  const quoteGates = gates.filter((g) => g.name === "no_human_quotes");
+
+  async function gateQuoteText(input: {
+    id: string;
+    domain: string;
+    title: string;
+    content: string;
+    useWhen?: string | undefined;
+    entryType?: string | undefined;
+  }): Promise<void> {
+    if (quoteGates.length === 0) return;
+    const result = await runGateChain(quoteGates, input, {});
+    if (!result.ok) {
+      throw new KnowledgeGateError(result.errors);
+    }
+  }
 
   async function gateEdits(
     edits: KnowledgeContributionEdit[] | undefined
@@ -207,14 +223,27 @@ export function createContributionService(
     if (!edits || edits.length === 0 || gates.length === 0) return edits;
     const out: KnowledgeContributionEdit[] = [];
     for (const edit of edits) {
-      // delete + cite + uncite carry no entry payload. Patch carries only fields that
-      // the current gate chain does not govern, so forward all three unchanged.
+      // delete + cite + uncite carry no entry payload. Patch carries only
+      // useWhen / entryType / evaluateAt; run no_human_quotes when useWhen is set.
       if (
         edit.op === "delete" ||
         edit.op === "cite" ||
-        edit.op === "uncite" ||
-        edit.op === "patch"
+        edit.op === "uncite"
       ) {
+        out.push(edit);
+        continue;
+      }
+      if (edit.op === "patch") {
+        if (edit.entry.useWhen !== undefined) {
+          await gateQuoteText({
+            id: edit.targetRowId,
+            domain: "patch",
+            title: "patch",
+            content: "patch",
+            useWhen: edit.entry.useWhen,
+            ...(edit.entry.entryType ? { entryType: edit.entry.entryType } : {}),
+          });
+        }
         out.push(edit);
         continue;
       }
@@ -386,6 +415,13 @@ export function createContributionService(
     async createEdoHypothesisContribution({ principal, body }) {
       const replayed = await idempotencyReplay(principal, body.idempotencyKey);
       if (replayed) return replayed;
+      await gateQuoteText({
+        id: body.entry.id,
+        domain: body.entry.domain,
+        title: body.entry.title,
+        content: body.entry.content,
+        entryType: "hypothesis",
+      });
       // COMPOUNDING_VIA_ONE_OPEN_CONTRIBUTION_PER_PRINCIPAL: if this principal
       // already has an open contribution, append the EDO batch onto its
       // branch so a hypothesize -> decide -> record-outcome chain compounds
@@ -407,6 +443,13 @@ export function createContributionService(
     async createEdoDecisionContribution({ principal, body }) {
       const replayed = await idempotencyReplay(principal, body.idempotencyKey);
       if (replayed) return replayed;
+      await gateQuoteText({
+        id: body.entry.id,
+        domain: body.entry.domain,
+        title: body.entry.title,
+        content: body.entry.content,
+        entryType: "decision",
+      });
       const existing = await deps.port.findOpenForPrincipal(principal.id);
       if (existing) {
         return deps.port.appendEdoDecision({
@@ -422,6 +465,13 @@ export function createContributionService(
     async createEdoOutcomeContribution({ principal, body }) {
       const replayed = await idempotencyReplay(principal, body.idempotencyKey);
       if (replayed) return replayed;
+      await gateQuoteText({
+        id: body.entry.id,
+        domain: body.entry.domain,
+        title: body.entry.title,
+        content: body.entry.content,
+        entryType: "outcome",
+      });
       const existing = await deps.port.findOpenForPrincipal(principal.id);
       if (existing) {
         return deps.port.appendEdoOutcome({

@@ -29,6 +29,12 @@ import type {
 } from "./contracts.js";
 
 import { attributedCommitMessage } from "./attribution.js";
+import {
+  type KnowledgeGate,
+  KnowledgeGateError,
+  noHumanQuotesGate,
+  runGateChain,
+} from "./domain/gates/index.js";
 import { assertCitationReplay } from "./domain/write-replay.js";
 import type { EdoResolverPort } from "./port/edo-resolver.port.js";
 import type { KnowledgeStorePort } from "./port/knowledge-store.port.js";
@@ -45,15 +51,44 @@ import { toKnowledgeRow as toEntry } from "./domain/schemas.js";
  * which writes the outcome + citation + recomputes confidence on the
  * hypothesis. Idempotent on already-resolved hypotheses.
  */
+export interface EdoCapabilityOptions {
+  /** Gates checked on `title` and `content` before writes; defaults to `[noHumanQuotesGate]`. */
+  readonly gates?: readonly KnowledgeGate[];
+}
+
 export function createEdoCapability(
   store: KnowledgeStorePort,
-  resolver: EdoResolverPort
+  resolver: EdoResolverPort,
+  options: EdoCapabilityOptions = {}
 ): EdoCapability {
+  const gates = options.gates ?? [noHumanQuotesGate];
+
+  async function enforceGates(input: {
+    id: string;
+    domain: string;
+    title: string;
+    content: string;
+    entryType: "hypothesis" | "decision" | "outcome";
+  }): Promise<void> {
+    if (gates.length === 0) return;
+    const result = await runGateChain(gates, input, {});
+    if (!result.ok) {
+      throw new KnowledgeGateError(result.errors);
+    }
+  }
+
   return {
     async hypothesize(
       params: HypothesizeParams,
       attribution: WriteAttribution
     ): Promise<KnowledgeEntry> {
+      await enforceGates({
+        id: params.id,
+        domain: params.domain,
+        title: params.title,
+        content: params.content,
+        entryType: "hypothesis",
+      });
       return store.withWrite(
         {
           operationId: `edo.hypothesize:${params.id}`,
@@ -107,6 +142,13 @@ export function createEdoCapability(
       params: DecideParams,
       attribution: WriteAttribution
     ): Promise<KnowledgeEntry> {
+      await enforceGates({
+        id: params.id,
+        domain: params.domain,
+        title: params.title,
+        content: params.content,
+        entryType: "decision",
+      });
       return store.withWrite(
         {
           operationId: `edo.decide:${params.id}`,
@@ -155,6 +197,13 @@ export function createEdoCapability(
       params: RecordOutcomeParams,
       attribution: WriteAttribution
     ): Promise<RecordOutcomeResult> {
+      await enforceGates({
+        id: params.id,
+        domain: params.domain,
+        title: params.title,
+        content: params.content,
+        entryType: "outcome",
+      });
       // resolveHypothesis writes outcome + citation + recomputes confidence +
       // commits — all enforced through the same port.
       const result = await resolver.resolveHypothesis({

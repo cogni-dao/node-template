@@ -14,7 +14,9 @@ import {
 import * as knowledge from "../src/knowledge.js";
 import {
 	readNoInlineHistoryScope,
+	readNoInlineHistoryScopeV2,
 	readNoInlineHistoryState,
+	readNoInlineHistoryStateV2,
 	NO_INLINE_HISTORY_MAX_BYTES,
 	NO_INLINE_HISTORY_MAX_ROWS,
 	noInlineHistoryStateSql,
@@ -400,5 +402,50 @@ describe("package-served definitions are gone", () => {
 			"work-items-no-inline-history",
 		]);
 		expect(page.catalog.map((c) => c.id)).toContain("no-inline-history@1");
+		expect(page.catalog.map((c) => c.id)).toContain("no-inline-history@2");
+	});
+
+	it("computes no-inline-history@2 with optional names while keeping @1 unchanged", async () => {
+		const rows: Row[] = [
+			{
+				as_of: ASOF,
+				n: 2,
+				bytes: 120,
+				id: "task.1",
+				title: "Clean title",
+				summary: "Derek: ship it",
+				outcome: "Goal = Keep invariant.\nDone when = Tests pass.",
+				oversize: false,
+			},
+			{
+				as_of: ASOF,
+				n: 2,
+				bytes: 120,
+				id: "task.2",
+				title: "Clean title",
+				summary: "Clean summary",
+				outcome: "Goal = Keep invariant.\nDone when = Tests pass.",
+				oversize: false,
+			},
+		];
+		const sql = fakeSql(() => rows).sql;
+		const v1 = await readNoInlineHistoryState(sql, "work-items", signal);
+		const v2Default = await readNoInlineHistoryStateV2(sql, "work-items", signal);
+		const v2Named = await readNoInlineHistoryStateV2(sql, "work-items", signal, {
+			names: ["Derek"],
+		});
+		expect(v1.value).toBe(100);
+		expect(v1.evidenceRefs[0]).toBe("rules:no-inline-history-rules@1");
+		expect(v2Default.value).toBe(100);
+		expect(v2Default.evidenceRefs[0]).toBe("rules:no-inline-history-rules@2");
+		expect(v2Named.value).toBe(50);
+		expect(v2Named.evidenceRefs).toContain("rule:human_quote_attribution=1");
+
+		const scopeV2 = await readNoInlineHistoryScopeV2(
+			fakeSql(() => [{ as_of: ASOF, value: 2 }]).sql,
+			signal,
+		);
+		expect(scopeV2.evidenceRefs[0]).toBe("rules:no-inline-history-rules@2");
+		expect(PACKAGE_CALCULATOR_IDS).toContain("no-inline-history@2");
 	});
 });
