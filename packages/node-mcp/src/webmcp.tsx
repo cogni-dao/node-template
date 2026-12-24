@@ -126,7 +126,19 @@ export function registerNodeWebMcpTools(
 			});
 			if (handle instanceof Promise) {
 				handle
-					.then((resolved) => handles.push(resolved))
+					.then((resolved) => {
+						if (controller.signal.aborted) {
+							if (hasUnregister(resolved)) {
+								try {
+									resolved.unregister();
+								} catch {
+									// Already gone.
+								}
+							}
+							return;
+						}
+						handles.push(resolved);
+					})
 					.catch(() => undefined);
 			} else {
 				handles.push(handle);

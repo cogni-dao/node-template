@@ -181,6 +181,7 @@ export const MCP_TOOL_ANNOTATIONS: Readonly<
 const id = z
 	.string()
 	.min(1)
+	.refine((v) => v !== "." && v !== "..", "id must not be a dot segment")
 	.describe("Exact id, e.g. `knowledge-syntropy-protocol` or `task.0289`.");
 const limit = z
 	.number()

@@ -697,4 +697,50 @@ describe("falsifier 11: bounded slug errorCode and self-correcting error envelop
 			action: "Fix the invalid fields in issues and retry.",
 		});
 	});
+
+	it("enforces 415 on non-JSON Content-Type, 413 on oversized bodies, allowlists logged RPC method, and rejects dot-segment ids", async () => {
+		const { handler, log } = harness();
+		const nonJson = await handler(
+			new Request("https://node.internal/api/v1/mcp", {
+				method: "POST",
+				headers: {
+					"content-type": "text/plain",
+					accept: "application/json, text/event-stream",
+				},
+				body: "{}",
+			}),
+			{ caller, reqId: "req-415" },
+		);
+		expect(nonJson.status).toBe(415);
+
+		const huge = await handler(
+			new Request("https://node.internal/api/v1/mcp", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"content-length": String(5 * 1024 * 1024),
+					accept: "application/json, text/event-stream",
+				},
+				body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+			}),
+			{ caller, reqId: "req-413" },
+		);
+		expect(huge.status).toBe(413);
+
+		await rpc(handler, "secret_user_email@example.com/inject", {});
+		const reqEvents = log.info.mock.calls
+			.map(([f]) => f)
+			.filter((f) => f.event === NODE_MCP_EVENTS.MCP_REQUEST);
+		expect(
+			reqEvents.some((e) => String(e.method).includes("secret_user_email")),
+		).toBe(false);
+		expect(reqEvents.at(-1)?.method).toBe("unknown");
+
+		expect(
+			MCP_TOOL_INPUT_SCHEMAS.knowledge_read.safeParse({ id: ".." }).success,
+		).toBe(false);
+		expect(
+			MCP_TOOL_INPUT_SCHEMAS.knowledge_read.safeParse({ id: "." }).success,
+		).toBe(false);
+	});
 });

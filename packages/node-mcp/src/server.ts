@@ -19,7 +19,10 @@
  */
 
 import {
+	DEFAULT_MAX_REQUEST_BODY_SIZE,
+	isJsonContentType,
 	McpServer,
+	readRequestBody,
 	WebStandardStreamableHTTPServerTransport,
 } from "@modelcontextprotocol/server";
 import { NODE_MCP_EVENTS } from "./events";
@@ -166,11 +169,32 @@ function jsonRpcError(status: number, code: number, message: string): Response {
 	);
 }
 
+const ALLOWED_LOG_METHODS = new Set([
+	"initialize",
+	"notifications/initialized",
+	"ping",
+	"tools/list",
+	"tools/call",
+	"batch",
+]);
+
 function methodOf(body: unknown): string {
 	if (Array.isArray(body)) return "batch";
-	if (isPlainObject(body) && typeof body.method === "string")
+	if (
+		isPlainObject(body) &&
+		typeof body.method === "string" &&
+		ALLOWED_LOG_METHODS.has(body.method)
+	) {
 		return body.method;
+	}
 	return "unknown";
+}
+
+function errorNameOf(error: unknown): string {
+	const raw = error instanceof Error ? error.name : "UnknownError";
+	return BOUNDED_ERROR_SLUG.test(raw.toLowerCase())
+		? raw.toLowerCase()
+		: "unknown_error";
 }
 
 /**
@@ -224,8 +248,14 @@ export function createNodeMcpHandler<TAttribution>(
 
 	return async (request, { caller, reqId }) => {
 		const startedAt = performance.now();
-		const logRequest = (method: string, status: number, outcome: string) =>
-			deps.log.info(
+		const logRequest = (
+			method: string,
+			status: number,
+			outcome: string,
+			errorName?: string,
+		) =>
+			(status >= 500 ? deps.log.warn : deps.log.info).call(
+				deps.log,
 				{
 					event: NODE_MCP_EVENTS.MCP_REQUEST,
 					reqId,
@@ -234,6 +264,7 @@ export function createNodeMcpHandler<TAttribution>(
 					status,
 					durationMs: Math.round(performance.now() - startedAt),
 					callerVia: caller.via,
+					...(errorName ? { errorName } : {}),
 				},
 				NODE_MCP_EVENTS.MCP_REQUEST,
 			);
@@ -253,8 +284,28 @@ export function createNodeMcpHandler<TAttribution>(
 
 		let parsedBody: unknown;
 		if (request.method === "POST") {
+			if (!isJsonContentType(request.headers.get("content-type"))) {
+				logRequest("unknown", 415, "unsupported_media_type");
+				return jsonRpcError(
+					415,
+					-32000,
+					"Unsupported Media Type: Content-Type must be application/json",
+				);
+			}
+			const body = await readRequestBody(
+				request,
+				DEFAULT_MAX_REQUEST_BODY_SIZE,
+			);
+			if (body.tooLarge) {
+				logRequest("unknown", 413, "payload_too_large");
+				return jsonRpcError(
+					413,
+					-32000,
+					`Payload Too Large: Request body exceeds ${DEFAULT_MAX_REQUEST_BODY_SIZE} bytes`,
+				);
+			}
 			try {
-				parsedBody = JSON.parse(await request.text());
+				parsedBody = JSON.parse(body.text);
 			} catch {
 				logRequest("unknown", 400, "parse_error");
 				return jsonRpcError(400, -32700, "Parse error: Invalid JSON");
@@ -292,7 +343,7 @@ export function createNodeMcpHandler<TAttribution>(
 						userId: caller.userId,
 						via: caller.via,
 					});
-					if (decision.decision === "deny") {
+					if (decision.decision !== "allow") {
 						const unavailable = decision.code === "authz_unavailable";
 						const status = unavailable ? 503 : 403;
 						const safeCode = BOUNDED_ERROR_SLUG.test(decision.code)
@@ -318,8 +369,8 @@ export function createNodeMcpHandler<TAttribution>(
 				const errorCode = errorCodeOf(result);
 				logTool(errorCode ? "error" : "success", result.status, errorCode);
 				return toToolResult(tool, result);
-			} catch {
-				logTool("error", 500, "internal_error");
+			} catch (error) {
+				logTool("error", 500, errorNameOf(error));
 				return toToolResult(tool, {
 					status: 500,
 					body: {
@@ -400,8 +451,8 @@ export function createNodeMcpHandler<TAttribution>(
 				response.status < 400 ? "success" : "error",
 			);
 			return response;
-		} catch {
-			logRequest(method, 500, "error");
+		} catch (error) {
+			logRequest(method, 500, "error", errorNameOf(error));
 			return jsonRpcError(500, -32603, "Internal error");
 		} finally {
 			await server.close().catch(() => undefined);

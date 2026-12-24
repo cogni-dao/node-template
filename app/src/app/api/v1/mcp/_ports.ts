@@ -86,7 +86,10 @@ const READ_ROUTE_HANDLERS: Readonly<Record<RouteBackedReadToolName, RouteGet>> =
 const OUTER_ONLY_HEADERS = [
 	"content-type",
 	"content-length",
+	"content-encoding",
+	"transfer-encoding",
 	"if-none-match",
+	"if-modified-since",
 	"mcp-protocol-version",
 	"mcp-session-id",
 ];
@@ -283,6 +286,7 @@ export function nodeMcpPorts(
 						method: "POST",
 						headers,
 						body: JSON.stringify(args),
+						signal: request.signal,
 					},
 				);
 				const response = await createContribution(inner, sessionUser);
