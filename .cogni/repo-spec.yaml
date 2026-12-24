@@ -87,6 +87,11 @@ gates:
     with:
       rule_file: repo-goal-alignment.yaml
 
+merge_gate:
+  mode: strict
+  require_candidate_release: true
+  allow_owner_waiver: true
+
 # Akash lane (story.5016). Declares WHAT this node runs so the operator can
 # render a provider-neutral workload. Emitted verbatim by
 # `renderNodeDeploymentYaml()` in @cogni/repo-spec -- the SAME renderer the node

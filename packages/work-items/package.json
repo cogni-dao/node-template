@@ -15,6 +15,11 @@
       "import": "./dist/index.js",
       "default": "./dist/index.js"
     },
+    "./merge-readiness": {
+      "types": "./dist/merge-readiness.d.ts",
+      "import": "./dist/merge-readiness.js",
+      "default": "./dist/merge-readiness.js"
+    },
     "./markdown": {
       "types": "./dist/adapters/markdown/index.d.ts",
       "import": "./dist/adapters/markdown/index.js",

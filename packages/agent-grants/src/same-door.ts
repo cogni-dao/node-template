@@ -105,6 +105,16 @@ export const ROUTE_ONLY_CAPABILITIES: Readonly<Record<string, RouteOnlyCapabilit
       "knowledge.domains.create",
     ],
   },
+  "work.merge_readiness": {
+    requires: {
+      scope: "work_item:read",
+      kind: "node",
+      subject: "member",
+      label: "Check work-item merge readiness",
+      description: "Read work-item checklist readiness for PR merge gating.",
+    },
+    routes: ["work.items.merge_readiness"],
+  },
 };
 
 /** Tools that have no node route, with the reason. A new tool must be added here or to `SAME_DOOR_ROUTES`. */
