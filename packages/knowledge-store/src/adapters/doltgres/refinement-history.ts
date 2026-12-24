@@ -5,7 +5,7 @@
  * Module: `@cogni/knowledge-store/adapters/doltgres/refinement-history`
  * Purpose: Read every atom's content revisions, review status, added citations and validated
  *   uses from Dolt history, shaped for the refinement standard.
- * Scope: Three bounded reads on the main branch, up to an end instant. No writes.
+ * Scope: Four bounded reads on the main branch, up to an end instant. No writes.
  * Invariants:
  *   - FULL_CONTENT: content comes from `dolt_diff_knowledge` columns, never the truncated
  *     history API.
@@ -42,7 +42,12 @@ const EXEMPT = new Set(["goal", "hypothesis"]);
 
 export interface RefinementHistory {
   readonly histories: ReadonlyMap<string, AtomHistory>;
-  readonly rows: { revisions: number; citations: number; uses: number };
+  readonly rows: {
+    revisions: number;
+    merges: number;
+    citations: number;
+    uses: number;
+  };
   readonly capped: boolean;
 }
 
@@ -76,7 +81,11 @@ export async function readRefinementHistory(
   const before = doltUtc(end);
   const cap = REFINEMENT_HISTORY_MAX_ROWS;
   const revisionRows = await query(
-    `SELECT COALESCE(d.to_id, d.from_id) AS atom, d.diff_type, CAST(d.to_commit_date AS TEXT) AS at, d.to_commit, d.to_content, COALESCE(d.to_entry_type, d.from_entry_type) AS entry_type, COALESCE(c.contribution_id, m.id) AS contribution_id, m.id AS merged_by_commit, k.state, k.principal_id, k.resolved_by FROM dolt_diff_knowledge d LEFT JOIN knowledge_contribution_commits c ON c.commit_hash = d.to_commit LEFT JOIN knowledge_contributions m ON c.contribution_id IS NULL AND m.merged_commit = d.to_commit LEFT JOIN knowledge_contributions k ON k.id = COALESCE(c.contribution_id, m.id) WHERE d.to_commit <> 'WORKING' AND d.to_commit_date < '${before}' AND (d.diff_type <> 'modified' OR d.from_content IS DISTINCT FROM d.to_content) ORDER BY d.to_commit_date, d.to_commit LIMIT ${cap + 1}`,
+    `SELECT COALESCE(d.to_id, d.from_id) AS atom, d.diff_type, CAST(d.to_commit_date AS TEXT) AS at, d.to_commit, d.to_content, COALESCE(d.to_entry_type, d.from_entry_type) AS entry_type, c.contribution_id, k.state, k.principal_id, k.resolved_by FROM dolt_diff_knowledge d LEFT JOIN knowledge_contribution_commits c ON c.commit_hash = d.to_commit LEFT JOIN knowledge_contributions k ON k.id = c.contribution_id WHERE d.to_commit <> 'WORKING' AND d.to_commit_date < '${before}' AND (d.diff_type <> 'modified' OR d.from_content IS DISTINCT FROM d.to_content) ORDER BY d.to_commit_date, d.to_commit LIMIT ${cap + 1}`,
+  );
+  // Separate read: Doltgres 0.57.3 panics on a third join keyed by a dolt_diff commit column.
+  const mergeRows = await query(
+    `SELECT id, merged_commit, state, principal_id, resolved_by FROM knowledge_contributions WHERE merged_commit IS NOT NULL LIMIT ${cap + 1}`,
   );
   const citationRows = await query(
     `SELECT d.to_citing_id AS atom, c.contribution_id FROM dolt_diff_citations d JOIN knowledge_contribution_commits c ON c.commit_hash = d.to_commit WHERE d.to_commit <> 'WORKING' AND d.diff_type = 'added' AND d.to_commit_date < '${before}' LIMIT ${cap + 1}`,
@@ -92,7 +101,23 @@ export async function readRefinementHistory(
   const revisions = new Map<string, KnowledgeRevision[]>();
   const lastContribution = new Map<string, string | null>();
   const entryType = new Map<string, string>();
-  const kept = revisionRows.slice(0, cap);
+  const mergedBy = new Map(
+    mergeRows.slice(0, cap).map((r) => [String(r.merged_commit), r]),
+  );
+  // MERGE_COMMIT_IS_THE_REVISION: a merge commit that is not an inbox commit speaks for its inbox.
+  const kept = revisionRows.slice(0, cap).map((row) => {
+    if (row.contribution_id != null) return row;
+    const merge = mergedBy.get(String(row.to_commit));
+    if (!merge) return row;
+    return {
+      ...row,
+      contribution_id: merge.id,
+      merged_by_commit: merge.id,
+      state: merge.state,
+      principal_id: merge.principal_id,
+      resolved_by: merge.resolved_by,
+    };
+  });
   const mergeCommitted = new Set(
     kept
       .filter((r) => r.merged_by_commit != null)
@@ -166,11 +191,13 @@ export async function readRefinementHistory(
     histories,
     rows: {
       revisions: revisionRows.length,
+      merges: mergeRows.length,
       citations: citationRows.length,
       uses: useRows.length,
     },
     capped:
       revisionRows.length > cap ||
+      mergeRows.length > cap ||
       citationRows.length > cap ||
       useRows.length > cap,
   };

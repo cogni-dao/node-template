@@ -22,7 +22,6 @@ const rev = (o: Record<string, unknown>) => ({
   diff_type: "modified",
   entry_type: "guide",
   contribution_id: null,
-  merged_by_commit: null,
   state: null,
   principal_id: null,
   resolved_by: null,
@@ -30,7 +29,7 @@ const rev = (o: Record<string, unknown>) => ({
 });
 
 describe("readRefinementHistory", () => {
-  it("shapes revisions, citations and uses from three reads", async () => {
+  it("shapes revisions, citations and uses from four reads", async () => {
     const queries: string[] = [];
     const result = await readRefinementHistory(async (text) => {
       queries.push(text);
@@ -44,6 +43,7 @@ describe("readRefinementHistory", () => {
           rev({ atom: "a", diff_type: "removed", at: "2026-11-04 00:00:00", to_content: null }),
         ];
       if (text.includes("dolt_diff_citations")) return [{ atom: "a", contribution_id: "c1" }];
+      if (text.includes("merged_commit IS NOT NULL")) return [];
       return [
         { item_id: "task.1", seq: 1, verdict: "fail", at: "2026-11-02 12:00:00", spec_refs: ["knowledge:a"] },
         { item_id: "task.1", seq: 2, verdict: "pass", at: "2026-11-02 13:00:00", spec_refs: ["knowledge:a"] },
@@ -51,7 +51,7 @@ describe("readRefinementHistory", () => {
       ];
     }, new Date("2026-12-01T00:00:00Z"));
 
-    expect(queries).toHaveLength(3);
+    expect(queries).toHaveLength(4);
     expect(queries[0]).toContain("d.to_commit_date < '2026-12-01 00:00:00.000'");
     expect(result.capped).toBe(false);
     expect(result.histories.has("g")).toBe(false);
@@ -75,11 +75,13 @@ describe("readRefinementHistory", () => {
           // Branch commit dated before main moved; the merge commit below supersedes it.
           rev({ atom: "a", at: "2026-11-02 00:00:00", to_content: "branch", ...merged }),
           rev({ atom: "a", at: "2026-11-03 00:00:00", to_content: "main moved" }),
-          rev({ atom: "a", at: "2026-11-04 00:00:00", to_content: "merged", ...merged, merged_by_commit: "c1" }),
+          rev({ atom: "a", at: "2026-11-04 00:00:00", to_content: "merged", to_commit: "m1" }),
           // c1 also touched b, fast-forward style, with no merge row for b: kept.
           rev({ atom: "b", diff_type: "added", at: "2026-11-02 00:00:00", to_content: "bee", ...merged }),
         ];
       if (text.includes("dolt_diff_citations")) return [];
+      if (text.includes("merged_commit IS NOT NULL"))
+        return [{ id: "c1", merged_commit: "m1", state: "merged", principal_id: "agent", resolved_by: "derek" }];
       return [
         { item_id: "task.1", seq: 0, verdict: "fail", at: "2026-11-05 00:00:00", spec_refs: ["knowledge:a"] },
         { item_id: "task.1", seq: 0, verdict: "pass", at: "2026-11-06 00:00:00", spec_refs: ["knowledge:a"] },
