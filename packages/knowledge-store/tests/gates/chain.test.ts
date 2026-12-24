@@ -141,10 +141,11 @@ describe("runGateChain", () => {
 });
 
 describe("V0_DETERMINISTIC_GATES", () => {
-  it("exposes shape + provenance in that order", () => {
+  it("exposes shape, provenance, and no_human_quotes in that order", () => {
     expect(V0_DETERMINISTIC_GATES.map((g) => g.name)).toEqual([
       "shape",
       "provenance",
+      "no_human_quotes",
     ]);
   });
 

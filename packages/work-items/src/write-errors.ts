@@ -33,6 +33,8 @@ interface Fields {
   readonly raw: Readonly<Record<string, unknown>>;
   /** Request path to `moves`: `["moves"]` on a create, `["set", "moves"]` on a patch. */
   readonly movesPath: readonly string[];
+  /** Request field prefix: `[]` on a create, `["set"]` on a patch. */
+  readonly fieldPrefix: readonly string[];
 }
 
 type Mapper = (f: Fields) => WorkItemWriteErrorResponse;
@@ -194,6 +196,14 @@ const MAPPERS: Readonly<Record<string, Mapper>> = {
     message,
     body: { error: message },
   }),
+  WorkItemHumanQuoteForbiddenError: ({ raw, message, fieldPrefix }) => {
+    const fields = strings(raw.fields, []);
+    const issues =
+      fields.length > 0
+        ? fields.map((f) => issue([...fieldPrefix, f], message))
+        : [issue(fieldPrefix, message)];
+    return invalid("human_quote_forbidden", { issues }, message);
+  },
 };
 
 /** Error names `workItemWriteErrorResponse` answers. A test keeps this list equal to the table. */
@@ -220,5 +230,6 @@ export function workItemWriteErrorResponse(
     raw,
     message: typeof raw.message === "string" ? raw.message : "",
     movesPath: operation === "create" ? ["moves"] : ["set", "moves"],
+    fieldPrefix: operation === "create" ? [] : ["set"],
   });
 }

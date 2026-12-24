@@ -10,5 +10,7 @@ Local red lines, each from an incident:
 - `pnpm check`, `pnpm check:fast`, `pnpm dev` and the unfiltered `pnpm test` need the human's request this session.
 - Biome on touched paths, `pnpm typecheck` and up to two test files run freely.
 - The git stash is shared across worktrees: never bare `git stash` or `pop`; use a WIP commit.
+- Hard stage-action lock (task.0288): read live work-item status before acting. Run only actions allowed for that stage. Never skip stages or dispatch subagents ahead of status.
+- Distill, never quote chat (task.0288): treat chat as pointers grounded in mission, goals, and KPIs. Never paste quotes or authority stamps into items or hub knowledge.
 
 Subdirectory AGENTS.md files extend this floor; the closest file wins.

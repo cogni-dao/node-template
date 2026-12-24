@@ -11,10 +11,15 @@ import {
 	NO_INLINE_HISTORY_FIELDS,
 	NO_INLINE_HISTORY_MAX_FIELD_CHARS,
 	NO_INLINE_HISTORY_RULES_VERSION,
+	NO_INLINE_HISTORY_RULES_V2_VERSION,
 	type NoInlineHistorySubject,
+	type NoInlineHistoryV2Options,
 	noInlineHistoryEvidenceRefs,
+	noInlineHistoryEvidenceRefsV2,
 	scoreNoInlineHistory,
+	scoreNoInlineHistoryV2,
 	summarizeNoInlineHistory,
+	summarizeNoInlineHistoryV2,
 } from "./no-inline-history.js";
 
 export * from "./fleet-sources.js";
@@ -1074,6 +1079,110 @@ export async function readNoInlineHistoryScope(
 		complete: counted.complete && valid,
 		evidenceRefs: [
 			`rules:${NO_INLINE_HISTORY_RULES_VERSION}`,
+			...counted.evidenceRefs,
+			...(valid ? [`counts:evaluated=${counted.value}`] : []),
+		],
+	};
+}
+
+/**
+ * State of one subject under `no-inline-history-rules@2` (adds `human_quote_attribution`).
+ * Reuses `noInlineHistoryStateSql(subject)` so `createTickReads().share()` deduplicates `@1` and `@2`.
+ */
+export async function readNoInlineHistoryStateV2(
+	sql: Sql,
+	subject: NoInlineHistorySubject,
+	signal: AbortSignal,
+	options?: NoInlineHistoryV2Options,
+): Promise<MetricSample> {
+	const source = NO_INLINE_HISTORY_SOURCE[subject];
+	const unknown = (
+		reason: NonNullable<MetricSample["reason"]>,
+		asOf: string | null,
+		evidenceRefs: string[] = [],
+	): MetricSample => ({
+		value: 0,
+		unit: "%",
+		complete: false,
+		sourceWatermarks: [{ source, asOf }],
+		evidenceRefs,
+		reason,
+	});
+	let rows: ReadonlyArray<Record<string, unknown>>;
+	try {
+		rows = await run(sql, noInlineHistoryStateSql(subject), signal);
+	} catch (error) {
+		if (signal.aborted) throw error;
+		return unknown("source_failed", null, [errorClass(error)]);
+	}
+	const first = rows[0];
+	if (!first) return unknown("incomplete_or_invalid_source", null);
+	const asOf = first.as_of
+		? new Date(first.as_of as string).toISOString()
+		: null;
+	const n = Number(first.n);
+	const bytes = Number(first.bytes);
+	if (!Number.isFinite(n) || !Number.isFinite(bytes))
+		return unknown("incomplete_or_invalid_source", asOf);
+	if (n === 0) return unknown("zero_denominator", asOf, ["counts:evaluated=0"]);
+	if (
+		n > NO_INLINE_HISTORY_MAX_ROWS ||
+		bytes > NO_INLINE_HISTORY_MAX_BYTES ||
+		rows.length !== n ||
+		rows.some((r) => r.id == null)
+	)
+		return unknown("incomplete_or_invalid_source", asOf, [
+			`counts:evaluated=${n};bytes=${bytes};cap_hit`,
+		]);
+	const text = (value: unknown) => (value == null ? null : String(value));
+	const summary = summarizeNoInlineHistoryV2(
+		subject,
+		rows.map((row) => {
+			const score = scoreNoInlineHistoryV2(
+				subject,
+				{
+					title: text(row.title),
+					summary: text(row.summary),
+					outcome: text(row.outcome),
+					use_when: text(row.use_when),
+					content: text(row.content),
+					oversize: row.oversize === true || row.oversize === "t",
+				},
+				options,
+			);
+			const approved =
+				subject === "work-items" ? approvedLines(text(row.outcome)) : null;
+			return {
+				id: String(row.id),
+				broken: score.broken,
+				oversize: score.oversize,
+				...(approved
+					? { missingGoal: !approved.goal, missingDoneWhen: !approved.doneWhen }
+					: {}),
+			};
+		}),
+	);
+	return {
+		value: summary.percent ?? 0,
+		unit: "%",
+		complete: summary.percent !== null,
+		sourceWatermarks: [{ source, asOf }],
+		evidenceRefs: noInlineHistoryEvidenceRefsV2(summary),
+	};
+}
+
+/** Open work items in scope for `no-inline-history@2`. */
+export async function readNoInlineHistoryScopeV2(
+	sql: Sql,
+	signal: AbortSignal,
+): Promise<MetricSample> {
+	const counted = await readWorkCount(sql, "open", signal);
+	const valid = Number.isInteger(counted.value) && counted.value >= 0;
+	return {
+		...counted,
+		complete: counted.complete && valid,
+		evidenceRefs: [
+			`rules:${NO_INLINE_HISTORY_RULES_V2_VERSION}`,
 			...counted.evidenceRefs,
 			...(valid ? [`counts:evaluated=${counted.value}`] : []),
 		],

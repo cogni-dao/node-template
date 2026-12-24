@@ -254,12 +254,21 @@ export {
 export {
   WorkItemGateFactsUnavailableError,
   WorkItemGateUnmetError,
+  WorkItemHumanQuoteForbiddenError,
   WorkItemRevisionConflictError,
   WorkItemScoresInvalidError,
   WorkItemsCapacityError,
   WorkItemWriteOutcomeUnknownError,
 } from "./errors.js";
 export type { WorkItemsBusyReason } from "./errors.js";
+export {
+  findHumanQuoteAttributionLines,
+  findHumanQuoteViolationsOnCreate,
+  findHumanQuoteViolationsOnPatch,
+  WORK_ITEM_QUOTED_FIELDS,
+  type WorkItemNoHumanQuotesOptions,
+  type WorkItemQuotedField,
+} from "./no-human-quotes.js";
 
 export type {
   WorkItemLease,

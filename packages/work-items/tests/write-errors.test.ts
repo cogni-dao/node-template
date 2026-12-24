@@ -25,6 +25,7 @@ import {
 import {
   WorkItemGateFactsUnavailableError,
   WorkItemGateUnmetError,
+  WorkItemHumanQuoteForbiddenError,
   WorkItemRevisionConflictError,
   WorkItemScoresInvalidError,
   WorkItemWriteOutcomeUnknownError,
@@ -227,6 +228,32 @@ const rows: Row[] = [
     errorCode: "work_item_exists",
     patchBody: { error: "work item id 'task.0001' already exists" },
   },
+  {
+    name: "WorkItemHumanQuoteForbiddenError",
+    make: () => new WorkItemHumanQuoteForbiddenError(["outcome"]),
+    status: 400,
+    errorCode: "human_quote_forbidden",
+    patchBody: {
+      error: "invalid input",
+      errorCode: "human_quote_forbidden",
+      issues: [
+        custom(
+          ["set", "outcome"],
+          "Human chat quotes and authority stamps are forbidden in work items. Distill goal and invariants; put requester provenance in commit history.",
+        ),
+      ],
+    },
+    createBody: {
+      error: "invalid input",
+      errorCode: "human_quote_forbidden",
+      issues: [
+        custom(
+          ["outcome"],
+          "Human chat quotes and authority stamps are forbidden in work items. Distill goal and invariants; put requester provenance in commit history.",
+        ),
+      ],
+    },
+  },
 ];
 
 /** Error classes the package exports that this map leaves to the node, each with the reason. */
@@ -279,6 +306,7 @@ describe("workItemWriteErrorResponse", () => {
     expect(issues("MovesInvalidError")).toEqual([custom(["set", "moves"], "m")]);
     expect(issues("WorkItemScoresInvalidError")).toEqual([]);
     expect(issues("EntryUnresolvedError")).toEqual([]);
+    expect(issues("WorkItemHumanQuoteForbiddenError")).toEqual([custom(["set"], "m")]);
     const unresolved = workItemWriteErrorResponse(
       { name: "EntryUnresolvedError", message: "m", ids: ["x"], field: "weird" },
       "patch",

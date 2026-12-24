@@ -132,15 +132,22 @@ export {
 } from "./domain/dao-goals.js";
 // Write-pipeline gates (proj.knowledge-syntropy — W0 Gates tier)
 export {
+  createNoHumanQuotesGate,
+  findHumanQuoteAttributionLines,
   type GateContext,
   type GateError,
   type GateResult,
+  HUMAN_QUOTE_FORBIDDEN_CODE,
+  HUMAN_QUOTE_FORBIDDEN_MESSAGE,
   type KnowledgeGate,
   KnowledgeGateError,
   type KnowledgeWriteCandidate,
+  type NoHumanQuotesOptions,
+  noHumanQuotesGate,
   provenanceGate,
   runGateChain,
   shapeGate,
+  V0_CONTRIBUTION_EDIT_GATES,
   V0_DETERMINISTIC_GATES,
 } from "./domain/gates/index.js";
 // Goal codec (tags ⇄ Goal) + KPI reader registry (goal-loop controller seam)
