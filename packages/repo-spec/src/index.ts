@@ -99,6 +99,8 @@ export {
   type KnowledgeSpec,
   knowledgeRemoteSpecSchema,
   knowledgeSpecSchema,
+  type MergeGateSpec,
+  mergeGateSpecSchema,
   type NodeRegistryEntry,
   type NodeScheduleSpec,
   type NodeSchedules,

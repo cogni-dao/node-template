@@ -423,3 +423,32 @@ export {
   WORK_READ_CLIENT_CLOSED,
   WORK_READ_ERROR_CODES,
 } from "./read-handlers.js";
+export type {
+  EvaluateMergeReadinessInput,
+  MergeReadinessArtifactRef,
+  MergeReadinessArtifactStore,
+  MergeReadinessDeps,
+  MergeReadinessFacts,
+  MergeReadinessItem,
+  MergeReadinessItemStore,
+  MergeReadinessLog,
+  MergeReadinessMissing,
+  MergeReadinessQuery,
+  MergeReadinessReceipt,
+  MergeReadinessResult,
+  MergeReadinessSharedDesignFacts,
+  MergeReadinessWorkAuthor,
+} from "./merge-readiness.js";
+export {
+  computeReadinessDigest,
+  evaluateMergeReadiness,
+  handleWorkItemMergeReadiness,
+  MAX_ARTIFACT_REF_PAGES,
+  MAX_SPEC_REF_LOOKUPS,
+  MERGE_READINESS_CONTRACT_VERSION,
+  MergeReadinessArtifactRefSchema,
+  MergeReadinessMissingSchema,
+  MergeReadinessQuerySchema,
+  MergeReadinessReceiptSchema,
+  MergeReadinessWorkAuthorSchema,
+} from "./merge-readiness.js";

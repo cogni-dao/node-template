@@ -770,6 +770,17 @@ export const reviewConfigSchema = z.object({
 
 export type ReviewConfig = z.infer<typeof reviewConfigSchema>;
 
+/** Work-item and artifact merge-readiness gate configuration (optional). */
+export const mergeGateSpecSchema = z
+  .object({
+    mode: z.enum(["strict", "advisory", "off"]).default("strict"),
+    require_candidate_release: z.boolean().default(true),
+    allow_owner_waiver: z.boolean().default(true),
+  })
+  .strict();
+
+export type MergeGateSpec = z.infer<typeof mergeGateSpecSchema>;
+
 // ---------------------------------------------------------------------------
 // Scope identity primitives
 // ---------------------------------------------------------------------------
@@ -941,6 +952,9 @@ export const repoSpecSchema = z
 
     /** PR review gate configuration (optional — gates run in declared order). */
     gates: gatesArraySchema.optional(),
+
+    /** Work-item and artifact merge-readiness gate configuration (optional). */
+    merge_gate: mergeGateSpecSchema.optional(),
 
     /** Whether gate errors/timeouts result in failure instead of neutral. */
     fail_on_error: z.boolean().optional().default(false),

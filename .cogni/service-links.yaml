@@ -18,8 +18,15 @@ candidate-a:
     - issuer: "https://toks5-test.cognidao.org"
       jwks_uri: "https://toks5-test.cognidao.org/.well-known/jwks.json"
       services: ["node-ai"]
+    - issuer: "https://test.cognidao.org"
+      jwks_uri: "https://test.cognidao.org/.well-known/jwks.json"
+      services: ["git-review", "merge-gate"]
   targets:
     - alias: toks5
       node_id: "f66b260b-4633-41e2-8711-b7c1b8449cc1"
       origin: "https://toks5-test.cognidao.org"
-production: {}
+production:
+  trusted_homes:
+    - issuer: "https://cognidao.org"
+      jwks_uri: "https://cognidao.org/.well-known/jwks.json"
+      services: ["git-review", "merge-gate"]
