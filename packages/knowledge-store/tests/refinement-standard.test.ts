@@ -3,11 +3,11 @@
 
 /**
  * Module: `@cogni/knowledge-store/tests/refinement-standard`
- * Purpose: Guards revision-class@1: each revision class, line trust, earned confidence and the
- *   two KPI reductions.
+ * Purpose: Guards revision-class@1: trust units, each revision class, unit trust, earned
+ *   confidence and the two KPI reductions (with controls).
  * Scope: Pure policy; no database.
  * Invariants: TRUST_LIVES_IN_TEXT, NO_TIME_NO_LINKS, CHURN_EARNS_NOTHING,
- *   RESTRUCTURE_RESETS_REPLACED, SURVIVAL_NEEDS_EXPOSURE.
+ *   RESTRUCTURE_RESETS_REPLACED, SURVIVAL_NEEDS_EXPOSURE, TRUST_BEATS_CONTROLS.
  * Side-effects: none
  * Links: packages/knowledge-store/src/domain/refinement-standard.ts
  * @internal
@@ -18,8 +18,9 @@ import { describe, expect, it } from "vitest";
 import {
   type AtomHistory,
   atomConfidence,
+  contentUnits,
   type KnowledgeRevision,
-  matchLines,
+  matchUnits,
   rankAuc,
   REVISION_STANDARD_V1 as STD,
   refinementShare,
@@ -113,8 +114,31 @@ describe("revision-class@1", () => {
     expect(state.revisions).toHaveLength(1);
   });
 
-  it("matchLines keeps the longest common subsequence", () => {
-    expect([...matchLines(["a", "b", "c"], ["a", "x", "c"])]).toEqual([0, -1, 2]);
+  it("units are sentences and table cells; separators drop", () => {
+    expect(
+      contentUnits("## Rules\nKeep one topic. Link every owner.\n| a | b |\n|---|:-:|\n| yes | x \\| y |"),
+    ).toEqual(["## Rules", "Keep one topic.", "Link every owner.", "a", "b", "yes", "x \\| y"]);
+  });
+
+  it("editing one sentence leaves its paragraph neighbours trusted", () => {
+    const para = "Alpha rule holds. Beta guard holds. Gamma recovery holds. Omega owner holds.";
+    const vetted = `${para}\nDelta evidence holds.`;
+    const edited = `Alpha rule holds. Beta guard tightened. Gamma recovery holds. Omega owner holds.\nDelta evidence holds.`;
+    const state = replay([rev(0, para), rev(10, vetted), rev(20, edited)]);
+    expect(state.revisions.at(-1)?.class).toBe("refinement");
+    expect(state.trust[0]).toBeGreaterThan(STD.floor);
+    expect(state.trust[1]).toBe(STD.floor);
+  });
+
+  it("re-adding a heading or separator is not oscillation", () => {
+    const withHeading = body("## Rules", "alpha rule", "beta guard", "gamma recovery");
+    const without = body("alpha rule", "beta guard", "gamma recovery");
+    const state = replay([rev(0, withHeading), rev(10, without), rev(20, withHeading)]);
+    expect(state.revisions.at(-1)?.class).toBe("refinement");
+  });
+
+  it("matchUnits keeps the longest common subsequence", () => {
+    expect([...matchUnits(["a", "b", "c"], ["a", "x", "c"])]).toEqual([0, -1, 2]);
   });
 
   it("rankAuc handles ties and degenerate labels", () => {
@@ -150,8 +174,41 @@ describe("revision-class@1", () => {
     const dormant: AtomHistory = { revisions: [rev(0, BASE)], uses: [] };
     const result = trustSurvival([revised, dormant], 20 * DAY, 50 * DAY);
     expect(result.atoms).toBe(1);
-    expect(result.lines).toBe(5);
+    expect(result.units).toBe(5);
     expect(result.survived).toBe(4);
     expect(result.auc).toBe(1);
+    expect(result.liftInterval).toBeNull();
+  });
+
+  it("trust survival reports lift over age and ungated-count controls", () => {
+    // Unreviewed churn ages a unit and counts as a survived revision, but earns no trust.
+    const churned: AtomHistory = {
+      revisions: [
+        rev(0, body("old churned claim", "steady base line")),
+        rev(5, body("old churned claim", "steady base line", "noise one here"), { reviewed: false }),
+        rev(6, body("old churned claim", "steady base line", "noise two here"), { reviewed: false }),
+        rev(30, body("steady base line", "replacement claim")),
+      ],
+      uses: [],
+    };
+    const refined: AtomHistory = {
+      revisions: [
+        rev(0, body("first draft claim", "kept core rule")),
+        rev(15, body("refined claim here", "kept core rule")),
+        rev(30, body("kept core rule", "another new claim")),
+      ],
+      uses: [],
+    };
+    const result = trustSurvival([churned, refined], 20 * DAY, 40 * DAY, { resamples: 50 });
+    expect(result.atoms).toBe(2);
+    expect(result.auc).not.toBeNull();
+    expect(result.controls.age).not.toBeNull();
+    expect(result.controls.revisionsSurvived).not.toBeNull();
+    const best = Math.max(result.controls.age ?? 0, result.controls.revisionsSurvived ?? 0);
+    expect(result.lift).toBeCloseTo((result.auc ?? 0) - best);
+    expect(result.liftInterval).not.toBeNull();
+    const [low, high] = result.liftInterval ?? [1, 0];
+    expect(low).toBeLessThanOrEqual(high);
+    expect(trustSurvival([churned, refined], 20 * DAY, 40 * DAY, { resamples: 50 })).toEqual(result);
   });
 });
