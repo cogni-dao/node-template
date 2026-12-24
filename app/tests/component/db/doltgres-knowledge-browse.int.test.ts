@@ -6,7 +6,11 @@ import { execSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
-import { readKnowledgeGraph } from "@cogni/knowledge-store";
+import {
+	confidenceClock,
+	readKnowledgeGraph,
+	stabilityConfidence,
+} from "@cogni/knowledge-store";
 import {
 	buildDoltgresClient,
 	DoltgresKnowledgeStoreAdapter,
@@ -367,7 +371,7 @@ describe("native Doltgres knowledge browsing", () => {
 				).toHaveLength(edges);
 				// Pinned (HEAD before and after), projected, never bodies.
 				expect(statements).toContain(
-					"SELECT id, domain, title, entry_type, confidence_pct, source_type FROM knowledge",
+					"SELECT id, domain, title, entry_type, confidence_pct, source_type, created_at, updated_at FROM knowledge",
 				);
 				expect(statements).toContain(
 					"SELECT id, citing_id, cited_id, citation_type FROM citations",
@@ -531,8 +535,20 @@ describe("native Doltgres knowledge browsing", () => {
 
 	it("traverses all IDs for each global sort and direction, including microsecond ties", async () => {
 		const rows = await sql.unsafe(
-			"SELECT id,domain,entry_type,source_type,confidence_pct,CAST(created_at AS TEXT) AS ts FROM knowledge",
+			"SELECT id,domain,entry_type,source_type,confidence_pct,created_at,updated_at,CAST(created_at AS TEXT) AS ts FROM knowledge",
 		);
+		// stability@1: browse sorts by the served value, not the stored column.
+		const clock = confidenceClock();
+		for (const row of rows)
+			row.served = stabilityConfidence(
+				{
+					entryType: row.entry_type,
+					storedPct: row.confidence_pct,
+					updatedAt: row.updated_at,
+					createdAt: row.created_at,
+				},
+				clock,
+			);
 		for (const fraction of ["123455", "123456", "123457"]) {
 			expect(
 				rows.filter((row) => String(row.ts).includes(`.${fraction}`)).length,
@@ -544,7 +560,7 @@ describe("native Doltgres knowledge browsing", () => {
 			domain: "domain",
 			entryType: "entry_type",
 			sourceType: "source_type",
-			confidencePct: "confidence_pct",
+			confidencePct: "served",
 			createdAt: "ts",
 		} as const;
 		for (const sort of Object.keys(fields) as (keyof typeof fields)[]) {
@@ -647,5 +663,59 @@ describe("native Doltgres knowledge browsing", () => {
 		).toEqual([id(6)]);
 		expect(await store.listKnowledge("a", { q: "%_literal" })).toEqual([]);
 		expect(await store.listKnowledge("a", { q: "titleneedle" })).toEqual([]);
+	}, 120_000);
+
+	it("serves and sorts stability@1 confidence natively, keeping stored goal and hypothesis values", async () => {
+		const day = 86_400_000;
+		const at = (days: number) =>
+			new Date(Date.now() - days * day).toISOString();
+		// [id, entry_type, stored confidence, days since last write, served]
+		const fixture: [string, string, number, number, number][] = [
+			["conf-goal", "goal", 90, 0, 90],
+			["conf-hyp", "hypothesis", 64, 400, 64],
+			["conf-d0", "guide", 100, 0, 20],
+			["conf-d1", "rule", 100, 1.5, 25],
+			["conf-d4", "guide", 5, 4, 30],
+			["conf-d7", "design", 100, 7, 35],
+			["conf-d15", "guide", 100, 15, 40],
+			["conf-d45", "reference", 100, 45, 50],
+			["conf-d400", "guide", 100, 400, 70],
+		];
+		await sql.unsafe("INSERT INTO domains (id,name) VALUES ('conf','Conf')");
+		await sql.unsafe(
+			`INSERT INTO knowledge (id,domain,title,content,entry_type,source_type,confidence_pct,created_at,updated_at) VALUES ${fixture
+				.map(
+					([rowId, type, stored, days]) =>
+						`(${[rowId, "conf", "Conf", "body", type, "human", stored, at(days), at(days)].map(literal).join(",")})`,
+				)
+				.join(",")}`,
+		);
+		try {
+			for (const [rowId, , , , served] of fixture)
+				expect((await store.getKnowledge(rowId))?.confidencePct, rowId).toBe(
+					served,
+				);
+			for (const direction of ["asc", "desc"] as const) {
+				const expected = [...fixture]
+					.sort(
+						(a, b) =>
+							(a[4] - b[4]) * (direction === "asc" ? 1 : -1) ||
+							(a[0] < b[0] ? -1 : 1),
+					)
+					.map(([rowId, , , , served]) => ({ id: rowId, confidencePct: served }));
+				const page = await store.browseKnowledge({
+					domains: ["conf"],
+					sort: "confidencePct",
+					direction,
+				});
+				expect(
+					page.items.map((row) => ({ id: row.id, confidencePct: row.confidencePct })),
+					direction,
+				).toEqual(expected);
+			}
+		} finally {
+			await sql.unsafe("DELETE FROM knowledge WHERE domain = 'conf'");
+			await sql.unsafe("DELETE FROM domains WHERE id = 'conf'");
+		}
 	}, 120_000);
 });
