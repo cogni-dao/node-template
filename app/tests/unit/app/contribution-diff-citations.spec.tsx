@@ -85,36 +85,6 @@ describe("ContributionDiff citations", () => {
     expect(screen.queryByText(/No changes detected/)).toBeNull();
   });
 
-  it("hides a confidence move whose served value did not change (stability@1 cite-only recompute)", async () => {
-    const row = {
-      id: "agent-human-boundary",
-      title: "Human boundary",
-      content: "Unchanged body",
-      useWhen: null,
-      metricSpec: null,
-      kpiBindings: null,
-      entryType: "design",
-      domain: "meta",
-    };
-    respond({
-      contributionId: "c",
-      branch: "b",
-      entries: [
-        {
-          changeType: "modified",
-          rowId: "agent-human-boundary",
-          before: { ...row, confidencePct: 50 },
-          after: { ...row, confidencePct: 50 },
-          changedFields: ["confidencePct"],
-        },
-      ],
-      citations: [],
-    });
-    render(<ContributionDiff contributionId="c" />);
-    await screen.findByText("agent-human-boundary");
-    expect(screen.queryByText(/confidence 50% → 50%/)).toBeNull();
-  });
-
   it("shows each entry once, with its confidence move and links inside its card", async () => {
     const row = {
       id: "agent-development",

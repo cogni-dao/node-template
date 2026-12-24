@@ -8,8 +8,9 @@
  * Invariants:
  *   - CONFIDENCE_IS_POLICY: application writes initialize confidence explicitly.
  *   - DB_DEFAULT_IS_GUARDRAIL: database defaults are not normal write semantics.
- *   - DERIVED_INIT_THEN_RECOMPUTE: derived rows init to min-of-cited when a basis
- *     is supplied, else a conservative baseline; never NULL, never throws.
+ *   - DERIVED_INIT: derived rows init to min-of-cited when a basis is supplied,
+ *     else a conservative baseline; never NULL, never throws. Only hypotheses
+ *     are recomputed later (isCitationRecomputed).
  * Side-effects: none
  * Links: https://node-template.cognidao.org/knowledge/knowledge-confidence-policy
  * @public
@@ -36,10 +37,9 @@ const MIN_CONFIDENCE = 0;
 const MAX_CONFIDENCE = 100;
 
 // Derived rows (e.g. the goal-loop's system-sourced hypotheses/outcomes) are
-// created before their evidence chain exists — citations + the judge recompute
-// confidence post-hoc. So derived initializes to a conservative baseline and is
-// recomputed as evidence accrues; it computes min-of-cited only when a cited
-// basis is actually supplied at write time. Matches the pre-policy base.
+// created before their evidence chain exists. Derived initializes to a
+// conservative baseline, or min-of-cited when a cited basis is supplied at
+// write time; it is not recomputed afterwards unless it is a hypothesis.
 const DERIVED_BASELINE = 40;
 
 export interface ConfidenceCitationBasis {
@@ -91,6 +91,16 @@ export function initializeConfidence(
  * human commitment, not a claim agents can prove or erode by citing it.
  */
 export const CONFIDENCE_EXEMPT_ENTRY_TYPES: readonly string[] = ["goal"];
+
+/**
+ * Only hypotheses are recomputed from their citations (task.0291). Every other
+ * row keeps the confidence it was written with until its own row is written.
+ */
+export function isCitationRecomputed(
+  entryType: string | null | undefined
+): boolean {
+  return entryType === "hypothesis";
+}
 
 /** True when citation-driven recompute must leave this row's confidence alone. */
 export function isConfidenceExempt(
@@ -156,7 +166,7 @@ function derivedConfidence(
   citations: readonly ConfidenceCitationBasis[]
 ): number {
   // Compute min-of-cited when a basis is supplied; otherwise fall back to the
-  // conservative derived baseline (recomputed once the evidence chain exists).
+  // conservative derived baseline.
   const cited = citations
     .map((c) => c.citedConfidencePct)
     .filter((v): v is number => v != null);

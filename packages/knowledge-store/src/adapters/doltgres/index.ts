@@ -35,7 +35,6 @@ import {
   type KnowledgeSummary,
 } from "../../contracts.js";
 import { readBrowseWithinBudget } from "./browse-budget.js";
-import { stabilityConfidenceSql } from "./stability-confidence-sql.js";
 import {
   browseQuery,
   matchesBrowseFields,
@@ -44,10 +43,6 @@ import {
   sortValue,
 } from "../../domain/browse.js";
 import { initializeConfidence } from "../../domain/confidence-policy.js";
-import {
-  confidenceClock,
-  stabilityConfidence,
-} from "../../domain/stability-confidence.js";
 import {
   type ActiveGoal,
   GOAL_ENTRY_TYPE,
@@ -117,19 +112,6 @@ import {
 // Row mapping
 // ---------------------------------------------------------------------------
 
-/** The stability@1 confidence a reader serves for one projected `knowledge` row. */
-function servedConfidence(row: Record<string, unknown>, now: Date): number | null {
-  return stabilityConfidence(
-    {
-      entryType: row.entry_type as string | null,
-      storedPct: row.confidence_pct as number | null,
-      updatedAt: row.updated_at as Date | string | null,
-      createdAt: row.created_at as Date | string | null,
-    },
-    now
-  );
-}
-
 function rowToKnowledge(row: Record<string, unknown>): Knowledge {
   return {
     id: row.id as string,
@@ -139,7 +121,8 @@ function rowToKnowledge(row: Record<string, unknown>): Knowledge {
     content: row.content as string,
     useWhen: (row.use_when as string) ?? null,
     entryType: row.entry_type as string,
-    confidencePct: servedConfidence(row, confidenceClock()),
+    confidencePct:
+      row.confidence_pct != null ? Number(row.confidence_pct) : null,
     sourceType: row.source_type as Knowledge["sourceType"],
     sourceRef: (row.source_ref as string) ?? null,
     tags: row.tags as string[] | null,
@@ -467,13 +450,11 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
     signal?: AbortSignal
   ): Promise<KnowledgeBrowsePage> {
     const { query, signature, position } = browseQuery(input, operation);
-    // Every page of one chain serves and seeks confidence at the first page's clock.
-    const now = position?.asOf ? new Date(position.asOf) : confidenceClock();
     const columns = {
       id: "id",
       domain: "domain",
       entryType: "entry_type",
-      confidencePct: `COALESCE(${stabilityConfidenceSql(now)}, -1)`,
+      confidencePct: "COALESCE(confidence_pct, -1)",
       sourceType: "source_type",
       // NOW() retains hidden nanoseconds; native timestamp text exposes only
       // microseconds. Order, seek and cursor must share that public precision.
@@ -518,7 +499,7 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
     // The exact total counts the filters only, never the cursor position.
     const filterWhere = filters.length ? ` WHERE ${filters.join(" AND ")}` : "";
     const search = query.search?.toLowerCase();
-    const fields = `id, domain, entity_id, title, entry_type, confidence_pct, source_type, use_when, created_at, updated_at, CAST(date_trunc('microseconds', created_at) AS TEXT) AS browse_created_at${search ? ", content" : ""}`;
+    const fields = `id, domain, entity_id, title, entry_type, confidence_pct, source_type, use_when, created_at, CAST(date_trunc('microseconds', created_at) AS TEXT) AS browse_created_at${search ? ", content" : ""}`;
     const selectAfter = (
       after: { id: string; value: string | number } | undefined,
       limit: number
@@ -536,7 +517,8 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
       title: String(row.title),
       useWhen: row.use_when == null ? null : String(row.use_when),
       entryType: String(row.entry_type),
-      confidencePct: servedConfidence(row, now),
+      confidencePct:
+        row.confidence_pct == null ? null : Number(row.confidence_pct),
       sourceType: String(row.source_type),
       createdAt: row.created_at
         ? new Date(row.created_at as string).toISOString()
@@ -629,8 +611,7 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
             signature,
             toSummary(resume),
             query.sort,
-            keyOf(resume).value,
-            query.sort === "confidencePct" ? now : undefined
+            keyOf(resume).value
           )
         : null,
     };
@@ -799,14 +780,12 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
   }
 
   async listKnowledgeGraphNodes(): Promise<KnowledgeGraphNode[]> {
-    const now = confidenceClock();
     // ONE projected read of every entry (INDEX_BUILT_BY_OWN_QUERY, same idiom
-    // as listGoverningIndex): the 6 graph-node columns plus the two timestamps that
-    // derive confidence (stability@1), never `content`.
+    // as listGoverningIndex): the 6 graph-node columns only, never `content`.
     // All rows, EDO included (the graph view opts into the full shelf), no
     // LIMIT — memory is bounded by node count, not body bytes (bug.5547).
     const rows = await this.sql.unsafe(
-      "SELECT id, domain, title, entry_type, confidence_pct, source_type, created_at, updated_at FROM knowledge"
+      "SELECT id, domain, title, entry_type, confidence_pct, source_type FROM knowledge"
     );
     return rows.map((r) => {
       const row = r as Record<string, unknown>;
@@ -817,7 +796,8 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
         // `?? "finding"` keeps parity with the fake adapter and honors the
         // non-null KnowledgeGraphNode.entryType type if entry_type is NULL.
         entryType: (row.entry_type as string | null) ?? "finding",
-        confidencePct: servedConfidence(row, now),
+        confidencePct:
+          row.confidence_pct != null ? Number(row.confidence_pct) : null,
         sourceType: row.source_type as string,
       };
     });
@@ -845,11 +825,10 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
           const domainRows = await read(
             "SELECT DISTINCT domain FROM knowledge ORDER BY domain"
           );
-          // Projected: the 6 graph columns plus confidence timestamps, never `content`; citations by endpoints.
+          // Projected: the 6 graph columns, never `content`; citations by endpoints.
           const nodeRows = await read(
-            "SELECT id, domain, title, entry_type, confidence_pct, source_type, created_at, updated_at FROM knowledge"
+            "SELECT id, domain, title, entry_type, confidence_pct, source_type FROM knowledge"
           );
-          const now = confidenceClock();
           const citationRows = await read(
             "SELECT id, citing_id, cited_id, citation_type FROM citations"
           );
@@ -863,7 +842,8 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
               domain: String(row.domain),
               title: String(row.title),
               entryType: (row.entry_type as string | null) ?? "finding",
-              confidencePct: servedConfidence(row, now),
+              confidencePct:
+                row.confidence_pct != null ? Number(row.confidence_pct) : null,
               sourceType: String(row.source_type),
             })),
             citations: citationRows.map((row) => ({
@@ -1017,16 +997,8 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
       return existing;
     }
 
-    // WRITE_MOVES_UPDATED_AT: a write that changes anything besides confidence moves
-    // `updated_at`, the age stability@1 serves confidence from. A confidence-only
-    // write (EDO recompute) leaves it.
-    const movesAge = Object.keys(update).some(
-      (key) =>
-        key !== "confidencePct" &&
-        update[key as keyof NewKnowledge] !== undefined
-    );
     const rows = await this.sql.unsafe(
-      `UPDATE knowledge SET ${setClauses}${movesAge ? ", updated_at = now()" : ""} WHERE id = ${escapeValue(id)} RETURNING *`
+      `UPDATE knowledge SET ${setClauses} WHERE id = ${escapeValue(id)} RETURNING *`
     );
     if (rows.length === 0) throw new Error(`Knowledge ${id} not found`);
     return rowToKnowledge(rows[0] as Record<string, unknown>);

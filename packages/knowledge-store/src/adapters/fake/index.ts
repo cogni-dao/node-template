@@ -27,7 +27,7 @@ import {
 } from "../../domain/browse.js";
 import {
   initializeConfidence,
-  isConfidenceExempt,
+  isCitationRecomputed,
   recomputeConfidence as recomputeConfidenceByPolicy,
 } from "../../domain/confidence-policy.js";
 import {
@@ -838,7 +838,8 @@ export class FakeEdoResolverAdapter implements EdoResolverPort {
     if (!entry) {
       throw new Error(`recomputeConfidence: entry '${entryId}' not found`);
     }
-    if (isConfidenceExempt(entry.entryType)) return entry.confidencePct ?? 0;
+    // Only hypotheses are recomputed from citations (task.0291).
+    if (!isCitationRecomputed(entry.entryType)) return entry.confidencePct ?? 0;
 
     const incoming: Citation[] = await write.listCitationsByCitedId(entryId);
     const confidenceEdges = incoming.filter((c) => c.citationType !== "tracks");
