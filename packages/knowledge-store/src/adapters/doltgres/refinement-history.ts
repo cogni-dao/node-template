@@ -5,7 +5,7 @@
  * Module: `@cogni/knowledge-store/adapters/doltgres/refinement-history`
  * Purpose: Read every atom's content revisions, review status, added citations and validated
  *   uses from Dolt history, shaped for the refinement standard.
- * Scope: Four bounded reads on the main branch, up to an end instant. No writes.
+ * Scope: Five bounded reads on the main branch, up to an end instant. No writes.
  * Invariants:
  *   - FULL_CONTENT: content comes from `dolt_diff_knowledge` columns, never the truncated
  *     history API.
@@ -19,6 +19,8 @@
  *     `resolved_by` differs from the contributor.
  *   - USE_IS_VALIDATED_SPEC: a use is a done item whose latest validation is pass or notes and
  *     whose spec refs name the atom.
+ *   - NO_DIFF_JOINS: dolt_diff tables are read alone and joined in code (Doltgres 0.57.3 panics
+ *     on hash joins keyed by their commit columns).
  *   - CAPPED_IS_INCOMPLETE: a read past its row cap is reported, never silently truncated.
  *   - EXEMPT_ROWS_SKIPPED: goal and hypothesis atoms are not scored.
  * Side-effects: IO (database reads)
@@ -44,7 +46,8 @@ export interface RefinementHistory {
   readonly histories: ReadonlyMap<string, AtomHistory>;
   readonly rows: {
     revisions: number;
-    merges: number;
+    commits: number;
+    contributions: number;
     citations: number;
     uses: number;
   };
@@ -80,42 +83,58 @@ export async function readRefinementHistory(
 ): Promise<RefinementHistory> {
   const before = doltUtc(end);
   const cap = REFINEMENT_HISTORY_MAX_ROWS;
+  // NO_DIFF_JOINS: Doltgres 0.57.3 panics on a hash join keyed by a dolt_diff commit column once
+  // history grows, so each table is read alone and joined here.
   const revisionRows = await query(
-    `SELECT COALESCE(d.to_id, d.from_id) AS atom, d.diff_type, CAST(d.to_commit_date AS TEXT) AS at, d.to_commit, d.to_content, COALESCE(d.to_entry_type, d.from_entry_type) AS entry_type, c.contribution_id, k.state, k.principal_id, k.resolved_by FROM dolt_diff_knowledge d LEFT JOIN knowledge_contribution_commits c ON c.commit_hash = d.to_commit LEFT JOIN knowledge_contributions k ON k.id = c.contribution_id WHERE d.to_commit <> 'WORKING' AND d.to_commit_date < '${before}' AND (d.diff_type <> 'modified' OR d.from_content IS DISTINCT FROM d.to_content) ORDER BY d.to_commit_date, d.to_commit LIMIT ${cap + 1}`,
+    `SELECT COALESCE(d.to_id, d.from_id) AS atom, d.diff_type, CAST(d.to_commit_date AS TEXT) AS at, d.to_commit, d.to_content, COALESCE(d.to_entry_type, d.from_entry_type) AS entry_type FROM dolt_diff_knowledge d WHERE d.to_commit <> 'WORKING' AND d.to_commit_date < '${before}' AND (d.diff_type <> 'modified' OR d.from_content IS DISTINCT FROM d.to_content) ORDER BY d.to_commit_date, d.to_commit LIMIT ${cap + 1}`,
   );
-  // Separate read: Doltgres 0.57.3 panics on a third join keyed by a dolt_diff commit column.
-  const mergeRows = await query(
-    `SELECT id, merged_commit, state, principal_id, resolved_by FROM knowledge_contributions WHERE merged_commit IS NOT NULL LIMIT ${cap + 1}`,
+  const commitRows = await query(
+    `SELECT contribution_id, commit_hash FROM knowledge_contribution_commits LIMIT ${cap + 1}`,
+  );
+  const contributionRows = await query(
+    `SELECT id, state, principal_id, resolved_by, merged_commit FROM knowledge_contributions LIMIT ${cap + 1}`,
   );
   const citationRows = await query(
-    `SELECT d.to_citing_id AS atom, c.contribution_id FROM dolt_diff_citations d JOIN knowledge_contribution_commits c ON c.commit_hash = d.to_commit WHERE d.to_commit <> 'WORKING' AND d.diff_type = 'added' AND d.to_commit_date < '${before}' LIMIT ${cap + 1}`,
+    `SELECT d.to_citing_id AS atom, d.to_commit FROM dolt_diff_citations d WHERE d.to_commit <> 'WORKING' AND d.diff_type = 'added' AND d.to_commit_date < '${before}' LIMIT ${cap + 1}`,
   );
   const useRows = await query(
     `SELECT a.item_id, a.seq, a.verdict, CAST(a.created_at AS TEXT) AS at, w.spec_refs FROM work_item_artifacts a JOIN work_items w ON w.id = a.item_id WHERE a.kind = 'validation' AND w.status = 'done' AND a.created_at < '${before}' LIMIT ${cap + 1}`,
   );
 
-  const citedBy = new Set(
-    citationRows.map((r) => `${String(r.atom)}\u0000${String(r.contribution_id)}`),
+  const inboxOf = new Map(
+    commitRows
+      .slice(0, cap)
+      .map((r) => [String(r.commit_hash), String(r.contribution_id)]),
   );
+  const contributions = new Map(
+    contributionRows.slice(0, cap).map((r) => [String(r.id), r]),
+  );
+  const mergedBy = new Map<string, string>();
+  for (const r of contributions.values())
+    if (r.merged_commit != null && !inboxOf.has(String(r.merged_commit)))
+      mergedBy.set(String(r.merged_commit), String(r.id));
+  const citedBy = new Set<string>();
+  for (const r of citationRows.slice(0, cap)) {
+    const contribution = inboxOf.get(String(r.to_commit));
+    if (contribution) citedBy.add(`${String(r.atom)}\u0000${contribution}`);
+  }
 
   const revisions = new Map<string, KnowledgeRevision[]>();
   const lastContribution = new Map<string, string | null>();
   const entryType = new Map<string, string>();
-  const mergedBy = new Map(
-    mergeRows.slice(0, cap).map((r) => [String(r.merged_commit), r]),
-  );
   // MERGE_COMMIT_IS_THE_REVISION: a merge commit that is not an inbox commit speaks for its inbox.
-  const kept = revisionRows.slice(0, cap).map((row) => {
-    if (row.contribution_id != null) return row;
-    const merge = mergedBy.get(String(row.to_commit));
-    if (!merge) return row;
+  const kept = revisionRows.slice(0, cap).map((row): Record<string, unknown> => {
+    const commit = String(row.to_commit);
+    const merged = mergedBy.get(commit);
+    const contribution = inboxOf.get(commit) ?? merged ?? null;
+    const k = contribution ? contributions.get(contribution) : undefined;
     return {
       ...row,
-      contribution_id: merge.id,
-      merged_by_commit: merge.id,
-      state: merge.state,
-      principal_id: merge.principal_id,
-      resolved_by: merge.resolved_by,
+      contribution_id: contribution,
+      merged_by_commit: merged ?? null,
+      state: k?.state ?? null,
+      principal_id: k?.principal_id ?? null,
+      resolved_by: k?.resolved_by ?? null,
     };
   });
   const mergeCommitted = new Set(
@@ -191,13 +210,15 @@ export async function readRefinementHistory(
     histories,
     rows: {
       revisions: revisionRows.length,
-      merges: mergeRows.length,
+      commits: commitRows.length,
+      contributions: contributionRows.length,
       citations: citationRows.length,
       uses: useRows.length,
     },
     capped:
       revisionRows.length > cap ||
-      mergeRows.length > cap ||
+      commitRows.length > cap ||
+      contributionRows.length > cap ||
       citationRows.length > cap ||
       useRows.length > cap,
   };
