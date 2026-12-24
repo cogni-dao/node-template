@@ -106,8 +106,12 @@ beforeAll(async () => {
 	await db.unsafe("SELECT dolt_checkout('main')");
 	await db.unsafe("UPDATE knowledge SET content = 'a goal, moved' WHERE id = 'g'");
 	await commit("main moves");
-	const merged = await db.unsafe("SELECT dolt_merge('contrib/c2')");
-	const mergeCommit = firstValue(merged[0]?.dolt_merge);
+	const merged = await db.unsafe(
+		"SELECT hash, fast_forward, conflicts FROM dolt_merge('contrib/c2')",
+	);
+	const mergeCommit = String(merged[0]?.hash);
+	expect(Number(merged[0]?.conflicts)).toBe(0);
+	expect(String(merged[0]?.fast_forward)).toMatch(/^(0|f|false)$/);
 	expect(mergeCommit).toMatch(/^[a-z0-9]{32}$/);
 	expect(mergeCommit).not.toBe(branchCommit);
 	const logged = await db.unsafe(
