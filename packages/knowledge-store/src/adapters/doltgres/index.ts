@@ -1355,4 +1355,10 @@ export {
   DoltBranchSessionRunner,
   KNOWLEDGE_BRANCH_LOCK_KEY,
 } from "./session-admission.js";
+export {
+  REFINEMENT_HISTORY_MAX_ROWS,
+  type RefinementHistory,
+  type RefinementHistoryQuery,
+  readRefinementHistory,
+} from "./refinement-history.js";
 export type { DoltgresAdapterConfig as Config };

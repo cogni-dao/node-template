@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@cogni/knowledge-store/adapters/doltgres/refinement-history`
+ * Purpose: Read every atom's content revisions, review status, added citations and validated
+ *   uses from Dolt history, shaped for the refinement standard.
+ * Scope: Three bounded reads on the main branch, up to an end instant. No writes.
+ * Invariants:
+ *   - FULL_CONTENT: content comes from `dolt_diff_knowledge` columns, never the truncated
+ *     history API.
+ *   - ONE_INBOX_ONE_REVISION: consecutive commits of one contribution on one atom are one
+ *     revision (drafts inside an inbox are not churn).
+ *   - REVIEWED_MEANS_OTHER_MERGER: a revision is reviewed when its contribution merged and
+ *     `resolved_by` differs from the contributor.
+ *   - USE_IS_VALIDATED_SPEC: a use is a done item whose latest validation is pass or notes and
+ *     whose spec refs name the atom.
+ *   - CAPPED_IS_INCOMPLETE: a read past its row cap is reported, never silently truncated.
+ *   - EXEMPT_ROWS_SKIPPED: goal and hypothesis atoms are not scored.
+ * Side-effects: IO (database reads)
+ * Links: packages/knowledge-store/src/domain/refinement-standard.ts
+ * @public
+ */
+
+import type {
+  AtomHistory,
+  KnowledgeRevision,
+  KnowledgeUse,
+} from "../../domain/refinement-standard.js";
+
+/** Runs one read-only query; the caller owns budgets and cancellation. */
+export type RefinementHistoryQuery = (
+  text: string,
+) => Promise<readonly Record<string, unknown>[]>;
+
+export const REFINEMENT_HISTORY_MAX_ROWS = 20_000;
+const EXEMPT = new Set(["goal", "hypothesis"]);
+
+export interface RefinementHistory {
+  readonly histories: ReadonlyMap<string, AtomHistory>;
+  readonly rows: { revisions: number; citations: number; uses: number };
+  readonly capped: boolean;
+}
+
+function doltUtc(at: Date): string {
+  if (Number.isNaN(at.getTime())) throw new Error("invalid_window");
+  return at.toISOString().replace("T", " ").replace("Z", "");
+}
+
+/** A Dolt timestamp as text ("2026-12-16 19:59:59.301", zone optional) to epoch ms, UTC. */
+function ms(value: unknown): number {
+  const text = String(value).trim().replace(" ", "T");
+  return Date.parse(/(Z|[+-]\d\d(:?\d\d)?)$/i.test(text) ? text : `${text}Z`);
+}
+
+export async function readRefinementHistory(
+  query: RefinementHistoryQuery,
+  end: Date,
+): Promise<RefinementHistory> {
+  const before = doltUtc(end);
+  const cap = REFINEMENT_HISTORY_MAX_ROWS;
+  const revisionRows = await query(
+    `SELECT COALESCE(d.to_id, d.from_id) AS atom, d.diff_type, CAST(d.to_commit_date AS TEXT) AS at, d.to_commit, d.to_content, COALESCE(d.to_entry_type, d.from_entry_type) AS entry_type, c.contribution_id, k.state, k.principal_id, k.resolved_by FROM dolt_diff_knowledge d LEFT JOIN knowledge_contribution_commits c ON c.commit_hash = d.to_commit LEFT JOIN knowledge_contributions k ON k.id = c.contribution_id WHERE d.to_commit <> 'WORKING' AND d.to_commit_date < '${before}' AND (d.diff_type <> 'modified' OR d.from_content IS DISTINCT FROM d.to_content) ORDER BY d.to_commit_date, d.to_commit LIMIT ${cap + 1}`,
+  );
+  const citationRows = await query(
+    `SELECT d.to_citing_id AS atom, c.contribution_id FROM dolt_diff_citations d JOIN knowledge_contribution_commits c ON c.commit_hash = d.to_commit WHERE d.to_commit <> 'WORKING' AND d.diff_type = 'added' AND d.to_commit_date < '${before}' LIMIT ${cap + 1}`,
+  );
+  const useRows = await query(
+    `SELECT a.item_id, a.seq, a.verdict, CAST(a.created_at AS TEXT) AS at, w.spec_refs FROM work_item_artifacts a JOIN work_items w ON w.id = a.item_id WHERE a.kind = 'validation' AND w.status = 'done' AND a.created_at < '${before}' LIMIT ${cap + 1}`,
+  );
+
+  const citedBy = new Set(
+    citationRows.map((r) => `${String(r.atom)}\u0000${String(r.contribution_id)}`),
+  );
+
+  const revisions = new Map<string, KnowledgeRevision[]>();
+  const lastContribution = new Map<string, string | null>();
+  const entryType = new Map<string, string>();
+  for (const row of revisionRows.slice(0, cap)) {
+    const atom = String(row.atom);
+    if (row.entry_type) entryType.set(atom, String(row.entry_type));
+    const contribution = row.contribution_id ? String(row.contribution_id) : null;
+    const reviewed =
+      contribution !== null &&
+      row.state === "merged" &&
+      row.resolved_by != null &&
+      String(row.resolved_by) !== String(row.principal_id);
+    const revision: KnowledgeRevision = {
+      at: ms(row.at),
+      content: row.diff_type === "removed" ? null : String(row.to_content ?? ""),
+      reviewed,
+      addsCitation:
+        contribution !== null && citedBy.has(`${atom}\u0000${contribution}`),
+    };
+    const list = revisions.get(atom) ?? [];
+    // ONE_INBOX_ONE_REVISION: a later commit of the same inbox replaces the draft.
+    if (contribution !== null && lastContribution.get(atom) === contribution && list.length > 0)
+      list[list.length - 1] = revision;
+    else list.push(revision);
+    revisions.set(atom, list);
+    lastContribution.set(atom, contribution);
+  }
+
+  const latestValidation = new Map<string, Record<string, unknown>>();
+  for (const row of useRows.slice(0, cap)) {
+    const id = String(row.item_id);
+    const prev = latestValidation.get(id);
+    if (!prev || Number(row.seq) > Number(prev.seq)) latestValidation.set(id, row);
+  }
+  const uses = new Map<string, KnowledgeUse[]>();
+  for (const row of latestValidation.values()) {
+    if (row.verdict !== "pass" && row.verdict !== "notes") continue;
+    const refs = Array.isArray(row.spec_refs)
+      ? row.spec_refs
+      : typeof row.spec_refs === "string"
+        ? (JSON.parse(row.spec_refs) as unknown[])
+        : [];
+    const at = ms(row.at);
+    for (const ref of refs) {
+      const text = String(ref);
+      if (!text.startsWith("knowledge:")) continue;
+      const atom = text.slice("knowledge:".length).split("@")[0] ?? "";
+      if (!atom) continue;
+      const list = uses.get(atom) ?? [];
+      list.push({ at });
+      uses.set(atom, list);
+    }
+  }
+
+  const histories = new Map<string, AtomHistory>();
+  for (const [atom, list] of revisions) {
+    if (EXEMPT.has(entryType.get(atom) ?? "")) continue;
+    histories.set(atom, { revisions: list, uses: uses.get(atom) ?? [] });
+  }
+  return {
+    histories,
+    rows: {
+      revisions: revisionRows.length,
+      citations: citationRows.length,
+      uses: useRows.length,
+    },
+    capped:
+      revisionRows.length > cap ||
+      citationRows.length > cap ||
+      useRows.length > cap,
+  };
+}

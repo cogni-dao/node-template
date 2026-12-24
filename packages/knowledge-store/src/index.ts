@@ -86,6 +86,29 @@ export {
   type StabilityConfidenceRow,
   stabilityConfidence,
 } from "./domain/stability-confidence.js";
+export {
+  type AtomHistory,
+  type AtomTrust,
+  applyRevision,
+  applyUse,
+  atomConfidence,
+  type ChurnReason,
+  type ClassifiedRevision,
+  contentLines,
+  EMPTY_ATOM_TRUST,
+  type KnowledgeRevision,
+  type KnowledgeUse,
+  matchLines,
+  rankAuc,
+  REVISION_STANDARD_V1,
+  type RefinementShare,
+  refinementShare,
+  replayAtom,
+  type RevisionClass,
+  type RevisionStandard,
+  type TrustSurvival,
+  trustSurvival,
+} from "./domain/refinement-standard.js";
 // Contribution domain
 export {
   type ContributionCitationDiffEntry,
