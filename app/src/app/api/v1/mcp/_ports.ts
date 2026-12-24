@@ -75,15 +75,21 @@ const READ_ROUTE_HANDLERS: Readonly<Record<RouteBackedReadToolName, RouteGet>> =
 /** Headers that belong to the outer MCP POST, not to an inner GET. Auth headers stay, so the route sees the same caller. */
 const OUTER_ONLY_HEADERS = ["content-type", "content-length", "if-none-match", "mcp-protocol-version", "mcp-session-id"];
 
+/** The outer request's caller headers for an inner request: auth and cookies stay, the outer POST's body and MCP headers go. */
+function innerHeaders(request: Request, json: "accept" | "content-type"): Headers {
+  const headers = new Headers(request.headers);
+  for (const header of OUTER_ONLY_HEADERS) headers.delete(header);
+  headers.set(json, "application/json");
+  return headers;
+}
+
 async function readThroughRoute(
   name: RouteBackedReadToolName,
   args: Record<string, unknown>,
   request: Request
 ): Promise<NodeMcpToolResult> {
   const url = new URL(MCP_READ_ROUTES[name](args), request.url);
-  const headers = new Headers(request.headers);
-  for (const header of OUTER_ONLY_HEADERS) headers.delete(header);
-  headers.set("accept", "application/json");
+  const headers = innerHeaders(request, "accept");
   const id = typeof args.id === "string" ? args.id : undefined;
   const response = await READ_ROUTE_HANDLERS[name](
     new NextRequest(url, { method: "GET", headers, signal: request.signal }),
@@ -98,22 +104,28 @@ const viaRoute =
   (args, { request }) =>
     readThroughRoute(name, args, request);
 
-/** `knowledge_search`: the store's text search over one domain, validated by the knowledge index contract; ids and routing columns, no bodies. */
+/**
+ * `knowledge_search`: the store's text search over one domain, validated by the knowledge index contract (its domain, query and limit bounds).
+ * Ids and routing columns, no bodies. Reads one row past `limit` so `hasMore` is true only when more matches exist.
+ */
 const knowledgeSearch: NodeMcpReadPort = async (args) => {
   const parsed = KnowledgeIndexQuerySchema.safeParse({ domain: args.domain, q: args.query, limit: args.limit });
   if (!parsed.success || !parsed.data.domain || !parsed.data.q) {
-    return { status: 400, body: { error: "invalid query", issues: parsed.success ? [{ path: ["domain"], message: "domain and query are required" }] : parsed.error.issues } };
+    const issues = parsed.success ? [{ path: ["domain"], message: "domain and query are required" }] : parsed.error.issues;
+    return { status: 400, body: { error: "invalid query", issues } };
   }
   const port = getContainer().knowledgeStorePort;
   if (!port) return { status: 503, body: { error: "knowledge store not configured", retryable: true } };
-  const rows = await port.searchKnowledge(parsed.data.domain, parsed.data.q, { limit: parsed.data.limit });
-  return {
-    status: 200,
-    body: {
-      items: rows.map((r) => ({ id: r.id, domain: r.domain, entryType: r.entryType ?? "finding", title: r.title, useWhen: r.useWhen ?? null })),
-      total: rows.length,
-    },
-  };
+  const { domain, q, limit } = parsed.data;
+  const rows = await port.searchKnowledge(domain, q, { limit: limit + 1 });
+  const items = rows.slice(0, limit).map((r) => ({
+    id: r.id,
+    domain: r.domain,
+    entryType: r.entryType ?? "finding",
+    title: r.title,
+    useWhen: r.useWhen ?? null,
+  }));
+  return { status: 200, body: { items, hasMore: rows.length > limit } };
 };
 
 function workItemErrors(e: unknown) {
@@ -194,9 +206,7 @@ export function nodeMcpPorts(sessionUser: SessionUser, ctx: RequestContext): Nod
       },
       // The contribution service attributes the inbox to the session principal (`sessionUserToPrincipal`), the same caller the attribution names.
       knowledge_contribution_create: async (args, { request }) => {
-        const headers = new Headers(request.headers);
-        for (const header of OUTER_ONLY_HEADERS) headers.delete(header);
-        headers.set("content-type", "application/json");
+        const headers = innerHeaders(request, "content-type");
         const inner = new Request(new URL("/api/v1/knowledge/contributions", request.url), {
           method: "POST",
           headers,

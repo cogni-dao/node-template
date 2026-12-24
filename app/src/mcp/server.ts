@@ -7,7 +7,7 @@
  * Scope: Node binding only. The read and write ports come from the `/api/v1/mcp` route (`_ports.ts`), which owns the delegation to existing routes and handlers.
  * Invariants:
  *   - SAME_AUTHORITY_PLANE: `authorizeRoute` is the container's `agentAuthority.authorizeRoute`, the one door every route and tool uses.
- *   - DIRECT_CALLER_ATTRIBUTION: `routeAttribution` from `@cogni-dao/work-items`; no requester, no run id.
+ *   - DIRECT_CALLER_ATTRIBUTION: `routeAttribution` from `@cogni/work-items`; no requester, no run id.
  *   - ORIGIN_CHECK: `APP_BASE_URL` is the one origin accepted besides the request URL's own.
  * Side-effects: none at import; the returned handler does IO through the container and the ports.
  * Links: https://node-template.cognidao.org/knowledge/node-mcp-design
