@@ -80,6 +80,31 @@ export {
   isConfidenceExempt,
   recomputeConfidence,
 } from "./domain/confidence-policy.js";
+export {
+  type AtomHistory,
+  type AtomTrust,
+  applyRevision,
+  applyUse,
+  atomConfidence,
+  type ChurnReason,
+  type ClassifiedRevision,
+  contentUnits,
+  EMPTY_ATOM_TRUST,
+  isStructuralUnit,
+  type KnowledgeRevision,
+  type KnowledgeUse,
+  matchUnits,
+  rankAuc,
+  REVISION_STANDARD_V1,
+  type RefinementShare,
+  refinementShare,
+  replayAtom,
+  type RevisionClass,
+  type RevisionStandard,
+  type TrustSurvival,
+  type TrustSurvivalOptions,
+  trustSurvival,
+} from "./domain/refinement-standard.js";
 // Contribution domain
 export {
   type ContributionCitationDiffEntry,
