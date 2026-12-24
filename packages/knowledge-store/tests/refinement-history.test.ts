@@ -6,7 +6,8 @@
  * Purpose: Guards the refinement history reader's shaping: inbox drafts fold into one
  *   revision, review means another merger, citations and validated uses attach, exempt rows drop.
  * Scope: Fake query function; the native Doltgres read is proven by the app component test.
- * Invariants: ONE_INBOX_ONE_REVISION, REVIEWED_MEANS_OTHER_MERGER, USE_IS_VALIDATED_SPEC,
+ * Invariants: ONE_INBOX_ONE_REVISION, MERGE_COMMIT_IS_THE_REVISION, REVIEWED_MEANS_OTHER_MERGER,
+ *   USE_IS_VALIDATED_SPEC,
  *   CAPPED_IS_INCOMPLETE, EXEMPT_ROWS_SKIPPED.
  * Side-effects: none
  * Links: packages/knowledge-store/src/adapters/doltgres/refinement-history.ts
@@ -21,6 +22,7 @@ const rev = (o: Record<string, unknown>) => ({
   diff_type: "modified",
   entry_type: "guide",
   contribution_id: null,
+  merged_by_commit: null,
   state: null,
   principal_id: null,
   resolved_by: null,
@@ -62,5 +64,36 @@ describe("readRefinementHistory", () => {
     ]);
     expect(a?.revisions[1]?.at).toBe(Date.parse("2026-11-02T01:00:00Z"));
     expect(a?.uses).toEqual([{ at: Date.parse("2026-11-02T13:00:00Z") }]);
+  });
+
+  it("a merge commit replaces its inbox's branch commits; bad spec refs and seq ties are safe", async () => {
+    const merged = { contribution_id: "c1", state: "merged", principal_id: "agent", resolved_by: "derek" };
+    const result = await readRefinementHistory(async (text) => {
+      if (text.includes("dolt_diff_knowledge"))
+        return [
+          rev({ atom: "a", diff_type: "added", at: "2026-11-01 00:00:00", to_content: "one" }),
+          // Branch commit dated before main moved; the merge commit below supersedes it.
+          rev({ atom: "a", at: "2026-11-02 00:00:00", to_content: "branch", ...merged }),
+          rev({ atom: "a", at: "2026-11-03 00:00:00", to_content: "main moved" }),
+          rev({ atom: "a", at: "2026-11-04 00:00:00", to_content: "merged", ...merged, merged_by_commit: "c1" }),
+          // c1 also touched b, fast-forward style, with no merge row for b: kept.
+          rev({ atom: "b", diff_type: "added", at: "2026-11-02 00:00:00", to_content: "bee", ...merged }),
+        ];
+      if (text.includes("dolt_diff_citations")) return [];
+      return [
+        { item_id: "task.1", seq: 0, verdict: "fail", at: "2026-11-05 00:00:00", spec_refs: ["knowledge:a"] },
+        { item_id: "task.1", seq: 0, verdict: "pass", at: "2026-11-06 00:00:00", spec_refs: ["knowledge:a"] },
+        { item_id: "task.2", seq: 1, verdict: "pass", at: "2026-11-06 00:00:00", spec_refs: "not json" },
+      ];
+    }, new Date("2026-12-01T00:00:00Z"));
+    const a = result.histories.get("a");
+    expect(a?.revisions.map((r) => [r.content, r.reviewed])).toEqual([
+      ["one", false],
+      ["main moved", false],
+      ["merged", true],
+    ]);
+    expect(a?.revisions[2]?.at).toBe(Date.parse("2026-11-04T00:00:00Z"));
+    expect(result.histories.get("b")?.revisions).toHaveLength(1);
+    expect(a?.uses).toEqual([{ at: Date.parse("2026-11-06T00:00:00Z") }]);
   });
 });

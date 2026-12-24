@@ -385,7 +385,10 @@ export function replayAtom(
   ]
     .filter((e) => e.at <= until)
     // Same instant: the revision lands before the use that read it.
-    .sort((a, b) => a.at - b.at || (a.revision ? -1 : 1));
+    .sort(
+      (a, b) =>
+        a.at - b.at || (a.revision ? 0 : 1) - (b.revision ? 0 : 1),
+    );
   let state = EMPTY_ATOM_TRUST;
   for (const e of events)
     state = e.revision

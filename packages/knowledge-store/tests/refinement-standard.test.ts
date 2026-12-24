@@ -200,13 +200,11 @@ describe("revision-class@1", () => {
       uses: [],
     };
     const result = trustSurvival([churned, refined], 20 * DAY, 40 * DAY, { resamples: 50 });
-    expect(result.atoms).toBe(2);
-    expect(result.auc).not.toBeNull();
-    expect(result.controls.age).not.toBeNull();
-    expect(result.controls.revisionsSurvived).not.toBeNull();
-    const best = Math.max(result.controls.age ?? 0, result.controls.revisionsSurvived ?? 0);
-    expect(result.lift).toBeCloseTo((result.auc ?? 0) - best);
-    expect(result.liftInterval).not.toBeNull();
+    // Hand-scored: 5 units, 2 survive. Trust ties four units at the floor; age separates more.
+    expect(result).toMatchObject({ atoms: 2, units: 5, survived: 2, auc: 0.75 });
+    expect(result.controls.age).toBeCloseTo(5 / 6);
+    expect(result.controls.revisionsSurvived).toBe(0.75);
+    expect(result.lift).toBeCloseTo(0.75 - 5 / 6);
     const [low, high] = result.liftInterval ?? [1, 0];
     expect(low).toBeLessThanOrEqual(high);
     expect(trustSurvival([churned, refined], 20 * DAY, 40 * DAY, { resamples: 50 })).toEqual(result);

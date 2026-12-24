@@ -11,6 +11,10 @@
  *     history API.
  *   - ONE_INBOX_ONE_REVISION: consecutive commits of one contribution on one atom are one
  *     revision (drafts inside an inbox are not churn).
+ *   - MERGE_COMMIT_IS_THE_REVISION: when a merge made its own commit (`merged_commit` is not an
+ *     inbox commit), that commit's diff against main is the revision, dated at merge time; the
+ *     inbox's branch commits for the same atom are dropped. A fast-forward merge keeps the
+ *     branch commits, dated at commit time.
  *   - REVIEWED_MEANS_OTHER_MERGER: a revision is reviewed when its contribution merged and
  *     `resolved_by` differs from the contributor.
  *   - USE_IS_VALIDATED_SPEC: a use is a done item whose latest validation is pass or notes and
@@ -53,6 +57,18 @@ function ms(value: unknown): number {
   return Date.parse(/(Z|[+-]\d\d(:?\d\d)?)$/i.test(text) ? text : `${text}Z`);
 }
 
+/** Spec refs arrive as jsonb arrays or JSON text; anything else names no atom. */
+function specRefs(value: unknown): readonly unknown[] {
+  if (Array.isArray(value)) return value;
+  if (typeof value !== "string") return [];
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 export async function readRefinementHistory(
   query: RefinementHistoryQuery,
   end: Date,
@@ -60,7 +76,7 @@ export async function readRefinementHistory(
   const before = doltUtc(end);
   const cap = REFINEMENT_HISTORY_MAX_ROWS;
   const revisionRows = await query(
-    `SELECT COALESCE(d.to_id, d.from_id) AS atom, d.diff_type, CAST(d.to_commit_date AS TEXT) AS at, d.to_commit, d.to_content, COALESCE(d.to_entry_type, d.from_entry_type) AS entry_type, c.contribution_id, k.state, k.principal_id, k.resolved_by FROM dolt_diff_knowledge d LEFT JOIN knowledge_contribution_commits c ON c.commit_hash = d.to_commit LEFT JOIN knowledge_contributions k ON k.id = c.contribution_id WHERE d.to_commit <> 'WORKING' AND d.to_commit_date < '${before}' AND (d.diff_type <> 'modified' OR d.from_content IS DISTINCT FROM d.to_content) ORDER BY d.to_commit_date, d.to_commit LIMIT ${cap + 1}`,
+    `SELECT COALESCE(d.to_id, d.from_id) AS atom, d.diff_type, CAST(d.to_commit_date AS TEXT) AS at, d.to_commit, d.to_content, COALESCE(d.to_entry_type, d.from_entry_type) AS entry_type, COALESCE(c.contribution_id, m.id) AS contribution_id, m.id AS merged_by_commit, k.state, k.principal_id, k.resolved_by FROM dolt_diff_knowledge d LEFT JOIN knowledge_contribution_commits c ON c.commit_hash = d.to_commit LEFT JOIN knowledge_contributions m ON c.contribution_id IS NULL AND m.merged_commit = d.to_commit LEFT JOIN knowledge_contributions k ON k.id = COALESCE(c.contribution_id, m.id) WHERE d.to_commit <> 'WORKING' AND d.to_commit_date < '${before}' AND (d.diff_type <> 'modified' OR d.from_content IS DISTINCT FROM d.to_content) ORDER BY d.to_commit_date, d.to_commit LIMIT ${cap + 1}`,
   );
   const citationRows = await query(
     `SELECT d.to_citing_id AS atom, c.contribution_id FROM dolt_diff_citations d JOIN knowledge_contribution_commits c ON c.commit_hash = d.to_commit WHERE d.to_commit <> 'WORKING' AND d.diff_type = 'added' AND d.to_commit_date < '${before}' LIMIT ${cap + 1}`,
@@ -76,8 +92,20 @@ export async function readRefinementHistory(
   const revisions = new Map<string, KnowledgeRevision[]>();
   const lastContribution = new Map<string, string | null>();
   const entryType = new Map<string, string>();
-  for (const row of revisionRows.slice(0, cap)) {
+  const kept = revisionRows.slice(0, cap);
+  const mergeCommitted = new Set(
+    kept
+      .filter((r) => r.merged_by_commit != null)
+      .map((r) => `${String(r.atom)}\u0000${String(r.merged_by_commit)}`),
+  );
+  for (const row of kept) {
     const atom = String(row.atom);
+    if (
+      row.merged_by_commit == null &&
+      row.contribution_id != null &&
+      mergeCommitted.has(`${atom}\u0000${String(row.contribution_id)}`)
+    )
+      continue;
     if (row.entry_type) entryType.set(atom, String(row.entry_type));
     const contribution = row.contribution_id ? String(row.contribution_id) : null;
     const reviewed =
@@ -105,16 +133,18 @@ export async function readRefinementHistory(
   for (const row of useRows.slice(0, cap)) {
     const id = String(row.item_id);
     const prev = latestValidation.get(id);
-    if (!prev || Number(row.seq) > Number(prev.seq)) latestValidation.set(id, row);
+    // Legacy rows share seq 0; the later artifact wins the tie.
+    if (
+      !prev ||
+      Number(row.seq) > Number(prev.seq) ||
+      (Number(row.seq) === Number(prev.seq) && ms(row.at) > ms(prev.at))
+    )
+      latestValidation.set(id, row);
   }
   const uses = new Map<string, KnowledgeUse[]>();
   for (const row of latestValidation.values()) {
     if (row.verdict !== "pass" && row.verdict !== "notes") continue;
-    const refs = Array.isArray(row.spec_refs)
-      ? row.spec_refs
-      : typeof row.spec_refs === "string"
-        ? (JSON.parse(row.spec_refs) as unknown[])
-        : [];
+    const refs = specRefs(row.spec_refs);
     const at = ms(row.at);
     for (const ref of refs) {
       const text = String(ref);
