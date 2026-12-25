@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "cogni-node": {
+      "type": "http",
+      "url": "https://<slug>.cognidao.org/api/v1/mcp",
+      "headers": {
+        "Authorization": "Bearer ${COGNI_NODE_API_KEY}"
+      }
+    },
+    "node-template": {
+      "type": "http",
+      "url": "https://node-template.cognidao.org/api/v1/mcp",
+      "headers": {
+        "Authorization": "Bearer ${COGNI_NODE_TEMPLATE_API_KEY}"
+      }
+    }
+  }
+}

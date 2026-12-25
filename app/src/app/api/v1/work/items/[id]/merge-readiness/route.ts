@@ -5,7 +5,7 @@
  * Module: `@app/api/v1/work/items/[id]/merge-readiness/route`
  * Purpose: GET work-item and artifact merge-readiness receipt for operator merge gating (`work.merge-readiness.v1`).
  * Scope: Thin route wrapper enforcing session auth + sameDoor (`work.merge_readiness` / `work_item:read`),
- *   delegating evaluation through `_pre-train-seam.ts` until `work-items-v0.36.0` is adopted.
+ *   delegating evaluation directly to `handleWorkItemMergeReadiness` from `@cogni/work-items`.
  * Invariants:
  *   - SAME_DOOR: bearer callers require a live `work_item:read` role row; signed-in humans pass.
  *   - ONE_TERMINAL_LOG: emits `EVENT_NAMES.WORK_ITEMS_MERGE_READINESS_READ` once per call (codes/counts only).
@@ -15,18 +15,19 @@
  * @public
  */
 
-import { type HistoryEntry, HISTORY_READ_ROWS, toWorkItemId } from "@cogni/work-items";
+import {
+  HISTORY_READ_ROWS,
+  type HistoryEntry,
+  handleWorkItemMergeReadiness,
+  type MergeReadinessWorkAuthor,
+  toWorkItemId,
+} from "@cogni/work-items";
 import { NextResponse } from "next/server";
 
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import { EVENT_NAMES, logEvent } from "@/shared/observability";
-
-import {
-  type MergeReadinessWorkAuthor,
-  resolveWorkItemMergeReadiness,
-} from "./_pre-train-seam";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -123,7 +124,7 @@ export const GET = wrapRouteHandlerWithLogging<{
 
     const params = new URL(request.url).searchParams;
     const knowledgePort = container.knowledgeStorePort;
-    const { status, body, log } = await resolveWorkItemMergeReadiness(
+    const { status, body, log } = await handleWorkItemMergeReadiness(
       {
         nodeId: container.nodeId,
         items: container.doltgresWorkItems,

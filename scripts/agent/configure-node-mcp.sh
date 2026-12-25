@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+# SPDX-FileCopyrightText: 2026 Cogni-DAO
+#
+# Module: scripts/agent/configure-node-mcp.sh
+# Purpose: Generate a gitignored, chmod-600 `.mcp.json` pointing Streamable HTTP MCP clients
+#   at this node's `/api/v1/mcp` endpoint (prod, test, or local) plus the shared
+#   `node-template` foundation MCP on forked nodes when `COGNI_NODE_TEMPLATE_API_KEY` is set.
+# Side-effects: Writes `.mcp.json` (mode 0600) in the repository root; never prints secrets
+#   or puts API keys on command argv. Exits 0 with a notice when `.env.cogni` or keys are absent.
+# Links: https://node-template.cognidao.org/knowledge/use-node-mcp-bootstrap,
+#   https://node-template.cognidao.org/knowledge/credential-handling-invariants
+
+set -euo pipefail
+
+TARGET="${COGNI_MCP_TARGET:-prod}"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --target)
+      TARGET="${2:-}"
+      shift 2
+      ;;
+    --target=*)
+      TARGET="${1#--target=}"
+      shift
+      ;;
+    -h|--help)
+      printf 'Usage: %s [--target prod|test|local]\n' "$0"
+      exit 0
+      ;;
+    *)
+      printf 'warn: configure-node-mcp: unknown argument %s\n' "$1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+case "$TARGET" in
+  prod|test|local) ;;
+  *)
+    printf 'warn: configure-node-mcp: invalid --target %s (expected prod|test|local)\n' "$TARGET" >&2
+    exit 1
+    ;;
+esac
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+cd "$REPO_ROOT"
+
+ENV_FILE=".env.cogni"
+if [[ ! -f "$ENV_FILE" ]]; then
+  printf 'notice: configure-node-mcp: %s not found; skipped .mcp.json\n' "$ENV_FILE"
+  exit 0
+fi
+
+# Derive node slug from .cogni/repo-spec.yaml intent.name (matches scripts/agent/session-cognition.sh).
+NODE_SLUG=""
+if [[ -f .cogni/repo-spec.yaml ]]; then
+  NODE_SLUG="$(awk '
+    /^intent:/ { in_intent = 1; next }
+    in_intent && /^[^[:space:]]/ { in_intent = 0 }
+    in_intent && /^[[:space:]]+name:/ {
+      sub(/^[[:space:]]+name:[[:space:]]*/, ""); gsub(/["'"'"']/, ""); print; exit
+    }
+  ' .cogni/repo-spec.yaml 2>/dev/null)"
+fi
+
+if [[ -n "${COGNI_MCP_URL:-}" ]]; then
+  MCP_URL="$COGNI_MCP_URL"
+else
+  case "$TARGET" in
+    local)
+      MCP_URL="http://localhost:${PORT:-3000}/api/v1/mcp"
+      ;;
+    test)
+      case "$NODE_SLUG" in
+        operator|cogni-template|"") MCP_URL="https://test.cognidao.org/api/v1/mcp" ;;
+        *) MCP_URL="https://${NODE_SLUG}-test.cognidao.org/api/v1/mcp" ;;
+      esac
+      ;;
+    prod)
+      case "$NODE_SLUG" in
+        operator|cogni-template|"") MCP_URL="https://cognidao.org/api/v1/mcp" ;;
+        *) MCP_URL="https://${NODE_SLUG}.cognidao.org/api/v1/mcp" ;;
+      esac
+      ;;
+  esac
+fi
+
+TARGET="$TARGET" NODE_SLUG="$NODE_SLUG" MCP_URL="$MCP_URL" ENV_FILE="$ENV_FILE" node <<'EOF'
+const fs = require("node:fs");
+
+function readEnv(filePath) {
+  const map = new Map();
+  for (const rawLine of fs.readFileSync(filePath, "utf8").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    ) {
+      val = val.slice(1, -1);
+    }
+    if (val) map.set(key, val);
+  }
+  return map;
+}
+
+const env = readEnv(process.env.ENV_FILE);
+const target = process.env.TARGET;
+const slug = process.env.NODE_SLUG || "";
+const mcpUrl = process.env.MCP_URL;
+
+const nodeKey =
+  target === "test"
+    ? env.get("COGNI_CANDIDATE_NODE_API_KEY") || env.get("COGNI_NODE_API_KEY")
+    : target === "local"
+      ? env.get("COGNI_NODE_API_KEY_LOCAL") || env.get("COGNI_NODE_API_KEY")
+      : env.get("COGNI_NODE_API_KEY");
+
+if (!nodeKey) {
+  console.log(`notice: configure-node-mcp: no key for target=${target} in ${process.env.ENV_FILE}; skipped .mcp.json`);
+  process.exit(0);
+}
+
+const mcpServers = {
+  "cogni-node": {
+    type: "http",
+    url: mcpUrl,
+    headers: {
+      Authorization: `Bearer ${nodeKey}`,
+    },
+  },
+};
+
+const templateKey = env.get("COGNI_NODE_TEMPLATE_API_KEY");
+if (slug && slug !== "node-template" && templateKey) {
+  mcpServers["node-template"] = {
+    type: "http",
+    url: "https://node-template.cognidao.org/api/v1/mcp",
+    headers: {
+      Authorization: `Bearer ${templateKey}`,
+    },
+  };
+}
+
+const tmpPath = `.mcp.json.tmp.${process.pid}`;
+fs.writeFileSync(tmpPath, `${JSON.stringify({ mcpServers }, null, 2)}\n`, { mode: 0o600 });
+fs.chmodSync(tmpPath, 0o600);
+fs.renameSync(tmpPath, ".mcp.json");
+console.log(
+  `configured .mcp.json (target=${target}, url=${mcpUrl}, servers=${Object.keys(mcpServers).join(",")}, mode=0600)`
+);
+EOF
