@@ -149,6 +149,13 @@ export interface ExecutionGrantUserPort {
     expiresAt?: Date;
   }) => Promise<ExecutionGrant>;
 
+  /** Moves a grant's expiry (owner renewal). No-op for a revoked or missing grant. */
+  extendGrant: (
+    callerUserId: UserId,
+    grantId: string,
+    expiresAt: Date
+  ) => Promise<void>;
+
   /** Revokes a grant (soft delete via revoked_at timestamp). */
   revokeGrant: (callerUserId: UserId, grantId: string) => Promise<void>;
 

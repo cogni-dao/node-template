@@ -84,6 +84,9 @@ const CREATED_SCHEDULE = {
   enabled: true,
   nextRunAt: new Date("2026-01-18T09:00:00.000Z"),
   lastRunAt: null,
+  pausedAt: null,
+  pauseReason: null,
+  resumedAt: null,
   createdAt: new Date("2026-01-18T00:00:00.000Z"),
   updatedAt: new Date("2026-01-18T00:00:00.000Z"),
 };

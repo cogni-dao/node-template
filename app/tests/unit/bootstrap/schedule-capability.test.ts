@@ -39,6 +39,9 @@ function fakeManager() {
         enabled: true,
         nextRunAt: null,
         lastRunAt: null,
+        pausedAt: null,
+        pauseReason: null,
+        resumedAt: null,
         createdAt: now,
         updatedAt: now,
       };

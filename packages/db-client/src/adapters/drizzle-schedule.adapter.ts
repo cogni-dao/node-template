@@ -17,7 +17,6 @@
  * @public
  */
 
-import { schedules } from "@cogni/db-schema/scheduling";
 import { type ActorId, type UserId, userActor } from "@cogni/ids";
 import {
   type CreateScheduleInput,
@@ -26,6 +25,7 @@ import {
   InvalidTimezoneError,
   ScheduleAccessDeniedError,
   type ScheduleControlPort,
+  type ScheduleHealthSnapshot,
   ScheduleNotFoundError,
   type ScheduleSpec,
   type ScheduleUserPort,
@@ -33,7 +33,8 @@ import {
   type UpdateScheduleInput,
 } from "@cogni/scheduler-core";
 import cronParser from "cron-parser";
-import { and, eq, isNull, lt, or } from "drizzle-orm";
+import { graphRuns, schedules } from "@cogni/db-schema/scheduling";
+import { and, desc, eq, gt, inArray, isNull, lt, or } from "drizzle-orm";
 import type { JsonValue } from "type-fest";
 import type { Database, LoggerLike } from "../client";
 import { withTenantScope } from "../tenant-scope";
@@ -46,6 +47,13 @@ const defaultLogger: LoggerLike = {
   error: () => {},
   debug: () => {},
 };
+
+/** A user schedule's grant lives this long unless the owner touches the schedule. */
+export const USER_SCHEDULE_GRANT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+function grantExpiryFromNow(): Date {
+  return new Date(Date.now() + USER_SCHEDULE_GRANT_TTL_MS);
+}
 
 function computeNextRun(cron: string, timezone: string): Date {
   if (!isValidTimezone(timezone)) {
@@ -87,6 +95,9 @@ function toSpec(row: typeof schedules.$inferSelect): ScheduleSpec {
     enabled: row.enabled,
     nextRunAt: row.nextRunAt,
     lastRunAt: row.lastRunAt,
+    pausedAt: row.pausedAt,
+    pauseReason: row.pauseReason,
+    resumedAt: row.resumedAt,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -121,6 +132,7 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
       userId: callerUserId,
       billingAccountId,
       scopes: [`graph:execute:${input.graphId}`],
+      expiresAt: grantExpiryFromNow(),
     });
 
     let row: typeof schedules.$inferSelect | undefined;
@@ -245,6 +257,14 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
     if (patch.enabled !== undefined) {
       updates.enabled = patch.enabled;
     }
+    // Owner resume clears a policy pause and starts a clean failure streak.
+    const resumingFromPolicyPause =
+      patch.enabled === true && existing.pausedAt !== null;
+    if (patch.enabled === true) {
+      updates.pausedAt = null;
+      updates.pauseReason = null;
+      updates.resumedAt = new Date();
+    }
 
     // Recompute next_run_at if cron/timezone/enabled changed
     // Per DB_TIMING_IS_CACHE_ONLY: This is cache-only, Temporal is authoritative
@@ -274,7 +294,11 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
     // Per CRUD_IS_TEMPORAL_AUTHORITY: Handle enabled state changes
     // Order: DB → scheduleControl (on fail: rollback DB)
     try {
-      if (patch.enabled !== undefined && patch.enabled !== existing.enabled) {
+      const enabledChanged =
+        patch.enabled !== undefined && patch.enabled !== existing.enabled;
+      // A policy pause can leave the row paused while Temporal still runs, so an
+      // owner resume always reaches Temporal (resumeSchedule is idempotent).
+      if (patch.enabled !== undefined && (enabledChanged || resumingFromPolicyPause)) {
         if (patch.enabled) {
           await this.scheduleControl.resumeSchedule(scheduleId);
           this.logger.info({ scheduleId }, "Resumed schedule");
@@ -297,6 +321,9 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
             cron: existing.cron,
             timezone: existing.timezone,
             enabled: existing.enabled,
+            pausedAt: existing.pausedAt,
+            pauseReason: existing.pauseReason,
+            resumedAt: existing.resumedAt,
             nextRunAt: existing.nextRunAt,
             updatedAt: existing.updatedAt,
           })
@@ -304,6 +331,13 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
       });
       throw error;
     }
+
+    // Owner activity renews the grant: a schedule nobody touches stops at expiry.
+    await this.grantPort.extendGrant(
+      callerUserId,
+      existing.executionGrantId,
+      grantExpiryFromNow()
+    );
 
     this.logger.info({ scheduleId, patch }, "Updated schedule");
 
@@ -415,6 +449,85 @@ export class DrizzleScheduleWorkerAdapter implements ScheduleWorkerPort {
       });
       this.logger.info({ count: rows.length }, "Found stale schedules");
       return rows.map((row) => toSpec(row));
+    });
+  }
+  async getScheduleHealth(
+    actorId: ActorId,
+    scheduleId: string,
+    limit: number
+  ): Promise<ScheduleHealthSnapshot | null> {
+    return withTenantScope(this.db, actorId, async (tx) => {
+      const row = await tx.query.schedules.findFirst({
+        where: eq(schedules.id, scheduleId),
+      });
+      if (!row) return null;
+      // Only finished runs scheduled after the owner's last resume count.
+      const since = row.resumedAt ?? row.createdAt;
+      const runs = await tx
+        .select({ status: graphRuns.status })
+        .from(graphRuns)
+        .where(
+          and(
+            eq(graphRuns.scheduleId, scheduleId),
+            inArray(graphRuns.status, [
+              "success",
+              "error",
+              "timeout",
+              "skipped",
+              "cancelled",
+            ]),
+            gt(graphRuns.scheduledFor, since)
+          )
+        )
+        .orderBy(desc(graphRuns.scheduledFor))
+        .limit(limit);
+      return {
+        isUserSchedule: row.temporalScheduleId === null,
+        enabled: row.enabled,
+        pausedAt: row.pausedAt,
+        statuses: runs.map((r) => r.status),
+      };
+    });
+  }
+
+  async markSchedulePausedByPolicy(
+    actorId: ActorId,
+    scheduleId: string,
+    reason: string
+  ): Promise<boolean> {
+    const rows = await withTenantScope(this.db, actorId, async (tx) => {
+      return tx
+        .update(schedules)
+        .set({
+          enabled: false,
+          nextRunAt: null,
+          pausedAt: new Date(),
+          pauseReason: reason,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(schedules.id, scheduleId),
+            eq(schedules.enabled, true),
+            isNull(schedules.pausedAt),
+            isNull(schedules.temporalScheduleId)
+          )
+        )
+        .returning({ id: schedules.id });
+    });
+    return rows.length > 0;
+  }
+
+  async findScheduleIdByGrant(
+    actorId: ActorId,
+    grantId: string
+  ): Promise<string | null> {
+    return withTenantScope(this.db, actorId, async (tx) => {
+      const row = await tx.query.schedules.findFirst({
+        where: eq(schedules.executionGrantId, grantId),
+        columns: { id: true },
+      });
+      return row?.id ?? null;
     });
   }
 }

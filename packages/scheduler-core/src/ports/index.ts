@@ -55,6 +55,7 @@ export {
   ScheduleAccessDeniedError,
   ScheduleNotFoundError,
   type ScheduleSpec,
+  type ScheduleHealthSnapshot,
   type ScheduleUserPort,
   type ScheduleWorkerPort,
   type UpdateScheduleInput,

@@ -67,6 +67,12 @@ export interface ScheduleSpec {
   readonly enabled: boolean;
   readonly nextRunAt: Date | null;
   readonly lastRunAt: Date | null;
+  /** Set when the node paused the schedule by policy; null otherwise. */
+  readonly pausedAt: Date | null;
+  /** Why the node paused the schedule by policy; shown to the owner. */
+  readonly pauseReason: string | null;
+  /** Last owner resume; failures before it do not count toward the pause streak. */
+  readonly resumedAt: Date | null;
   readonly createdAt: Date;
   readonly updatedAt: Date;
 }

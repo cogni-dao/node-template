@@ -32,7 +32,12 @@ export class DrizzleGraphRunAdapter implements GraphRunRepository {
 
   constructor(
     private readonly db: Database,
-    logger?: LoggerLike
+    logger?: LoggerLike,
+    /**
+     * Called once when a scheduled run first ends in `error` (the one choke point
+     * for the schedule pause policy). It never fails the run write.
+     */
+    private readonly onScheduledRunError?: (scheduleId: string) => Promise<void>
   ) {
     this.logger = logger ?? {
       info: () => {},
@@ -172,10 +177,10 @@ export class DrizzleGraphRunAdapter implements GraphRunRepository {
     errorMessage?: string,
     errorCode?: string
   ): Promise<void> {
-    await withTenantScope(this.db, actorId, async (tx) => {
+    const changed = await withTenantScope(this.db, actorId, async (tx) => {
       // Timeout is transport-incomplete, so a later node-owned outcome may
       // reconcile it. Definitive success/error remain monotonic terminals.
-      await tx
+      return tx
         .update(graphRuns)
         .set({
           status,
@@ -188,10 +193,23 @@ export class DrizzleGraphRunAdapter implements GraphRunRepository {
             eq(graphRuns.runId, runId),
             inArray(graphRuns.status, ["pending", "running", "timeout"])
           )
-        );
+        )
+        .returning({ scheduleId: graphRuns.scheduleId });
     });
 
     this.logger.info({ runId, status }, "Marked run as completed");
+
+    const scheduleId = changed[0]?.scheduleId;
+    if (status === "error" && scheduleId && this.onScheduledRunError) {
+      try {
+        await this.onScheduledRunError(scheduleId);
+      } catch (error) {
+        this.logger.warn(
+          { runId, scheduleId, error },
+          "Schedule health check failed after run error"
+        );
+      }
+    }
   }
 
   async getRunByRunId(

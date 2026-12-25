@@ -43,6 +43,8 @@ export const ScheduleResponseSchema = z.object({
   enabled: z.boolean(),
   nextRunAt: z.string().datetime().nullable(),
   lastRunAt: z.string().datetime().nullable(),
+  /** Why the node paused this schedule by policy; null while it is not paused by policy. */
+  pauseReason: z.string().nullable().optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
 });

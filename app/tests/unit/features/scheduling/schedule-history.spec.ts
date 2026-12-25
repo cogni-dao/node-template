@@ -29,6 +29,9 @@ const schedule: ScheduleSpec = {
   enabled: true,
   nextRunAt: null,
   lastRunAt: null,
+  pausedAt: null,
+  pauseReason: null,
+  resumedAt: null,
   createdAt: new Date("2026-10-24T00:00:00Z"),
   updatedAt: new Date("2026-10-24T00:00:00Z"),
 };

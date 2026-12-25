@@ -15,7 +15,7 @@
  */
 
 import type { ActorId, UserId } from "@cogni/ids";
-import type { ScheduleSpec } from "../types";
+import type { GraphRunStatus, ScheduleSpec } from "../types";
 
 // Re-export type for adapter convenience
 export type { ScheduleSpec } from "../types";
@@ -88,6 +88,15 @@ export function isInvalidTimezoneError(
   error: unknown
 ): error is InvalidTimezoneError {
   return error instanceof Error && error.name === "InvalidTimezoneError";
+}
+
+/** Input to the schedule pause policy. Statuses are newest first. */
+export interface ScheduleHealthSnapshot {
+  /** True for a user schedule; false for a system (governance) schedule. */
+  readonly isUserSchedule: boolean;
+  readonly enabled: boolean;
+  readonly pausedAt: Date | null;
+  readonly statuses: readonly GraphRunStatus[];
 }
 
 export interface CreateScheduleInput {
@@ -177,4 +186,31 @@ export interface ScheduleWorkerPort {
 
   /** Finds enabled schedules with stale next_run_at (used by reconciler). */
   findStaleSchedules: (actorId: ActorId) => Promise<readonly ScheduleSpec[]>;
+
+  /**
+   * Reads what the pause policy needs: the newest finished run statuses that
+   * count toward the streak (runs scheduled after the owner's last resume).
+   * Returns null when the schedule does not exist.
+   */
+  getScheduleHealth: (
+    actorId: ActorId,
+    scheduleId: string,
+    limit: number
+  ) => Promise<ScheduleHealthSnapshot | null>;
+
+  /**
+   * Pauses a user schedule by policy (enabled=false, paused_at, pause_reason).
+   * Returns true only when this call changed the row.
+   */
+  markSchedulePausedByPolicy: (
+    actorId: ActorId,
+    scheduleId: string,
+    reason: string
+  ) => Promise<boolean>;
+
+  /** Finds the user schedule that holds an execution grant, or null. */
+  findScheduleIdByGrant: (
+    actorId: ActorId,
+    grantId: string
+  ) => Promise<string | null>;
 }

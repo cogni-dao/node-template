@@ -81,7 +81,12 @@ import {
 } from "@cogni/node-streams";
 import { numberToPpm } from "@cogni/operator-wallet";
 import { PrivyOperatorWalletAdapter } from "@cogni/operator-wallet/adapters/privy";
-import type { ScheduleControlPort } from "@cogni/scheduler-core";
+import {
+	createScheduleHealthService,
+	type ScheduleControlPort,
+	type ScheduleHealthService,
+} from "@cogni/scheduler-core";
+import { SYSTEM_ACTOR } from "@cogni/ids/system";
 import {
 	createWorkItemWriters,
 	type WorkItemArtifactDeps,
@@ -112,6 +117,7 @@ import {
 	DrizzleGraphRunAdapter,
 	DrizzleScheduleRunReader,
 	DrizzleScheduleUserAdapter,
+	DrizzleScheduleWorkerAdapter,
 	DrizzleThreadPersistenceAdapter,
 	EvmRpcOnChainVerifierAdapter,
 	GITHUB_ADAPTER_VERSION,
@@ -305,6 +311,8 @@ export interface Container {
 	graphRunRepository: GraphRunRepository;
 	scheduleRunReader: import("@cogni/scheduler-core").ScheduleRunReader;
 	scheduleManager: ScheduleUserPort;
+	/** Pauses failing or grant-refused user schedules by policy (bug.0117). */
+	scheduleHealth: ScheduleHealthService;
 	/** Metrics capability for AI tools - requires PROMETHEUS_URL to be configured */
 	metricsCapability: MetricsCapability;
 	goalMetrics: MetricService | undefined;
@@ -763,9 +771,23 @@ function createContainer(): Container {
 		serviceDb,
 		log.child({ component: "DrizzleExecutionGrantWorkerAdapter" }),
 	);
+	const scheduleHealthLog = log.child({ component: "ScheduleHealth" });
+	const scheduleHealth = createScheduleHealthService({
+		worker: new DrizzleScheduleWorkerAdapter(
+			serviceDb,
+			log.child({ component: "DrizzleScheduleWorkerAdapter" }),
+		),
+		control: scheduleControl,
+		actorId: SYSTEM_ACTOR,
+		log: {
+			info: (obj, msg) => scheduleHealthLog.info(obj, msg),
+			warn: (obj, msg) => scheduleHealthLog.warn(obj, msg),
+		},
+	});
 	const graphRunRepository = new DrizzleGraphRunAdapter(
 		serviceDb,
 		log.child({ component: "DrizzleGraphRunAdapter" }),
+		(scheduleId) => scheduleHealth.onScheduledRunError(scheduleId),
 	);
 
 	// Execution request port (not user-scoped — exempt from RLS)
@@ -1363,6 +1385,7 @@ function createContainer(): Container {
 		graphRunRepository,
 		scheduleRunReader: new DrizzleScheduleRunReader(db),
 		scheduleManager,
+		scheduleHealth,
 		metricsCapability,
 		webSearchCapability,
 		repoCapability,

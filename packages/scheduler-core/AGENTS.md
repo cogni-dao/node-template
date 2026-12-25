@@ -44,6 +44,7 @@ Pure TypeScript types, port interfaces, and orchestration services for the sched
   - `ScheduleUserPort` - User-facing schedule CRUD (callerUserId: UserId)
   - `ExecutionGrantUserPort.ensureGrant` - Idempotent find-or-create grant
   - `syncGovernanceSchedules()` - Pure orchestration service for governance schedule sync
+  - `evaluateScheduleHealth()`, `createScheduleHealthService()` - Pause a user schedule after 5 straight failed runs or a refused grant (bug.0117)
   - `ScheduleWorkerPort` - Worker-only schedule reads/updates (actorId: ActorId)
   - `ExecutionGrantUserPort` - User-facing grant create/revoke/delete (callerUserId: UserId)
   - `ExecutionGrantWorkerPort` - Worker-only grant validation (actorId: ActorId)

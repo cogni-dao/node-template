@@ -148,6 +148,27 @@ export class DrizzleExecutionGrantUserAdapter
     });
   }
 
+  async extendGrant(
+    callerUserId: UserId,
+    grantId: string,
+    expiresAt: Date
+  ): Promise<void> {
+    const actorId = userActor(callerUserId);
+    await withTenantScope(this.db, actorId, async (tx) => {
+      await tx
+        .update(executionGrants)
+        .set({ expiresAt })
+        .where(
+          and(
+            eq(executionGrants.id, grantId),
+            isNull(executionGrants.revokedAt)
+          )
+        );
+    });
+
+    this.logger.info({ grantId }, "Extended execution grant");
+  }
+
   async revokeGrant(callerUserId: UserId, grantId: string): Promise<void> {
     const actorId = userActor(callerUserId);
     await withTenantScope(this.db, actorId, async (tx) => {

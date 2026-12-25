@@ -63,6 +63,7 @@ export {
   ScheduleControlUnavailableError,
   type ScheduleDescription,
   ScheduleNotFoundError,
+  type ScheduleHealthSnapshot,
   type ScheduleOverlapPolicyHint,
   type ScheduleUserPort,
   type ScheduleWorkerPort,
@@ -85,6 +86,15 @@ export {
   syncGovernanceSchedules,
   type UpsertGovernanceScheduleRowParams,
 } from "./services/syncGovernanceSchedules";
+export {
+  createScheduleHealthService,
+  evaluateScheduleHealth,
+  type GrantRefusalReason,
+  SCHEDULE_FAILURE_PAUSE_THRESHOLD,
+  type ScheduleHealthDecision,
+  type ScheduleHealthDeps,
+  type ScheduleHealthService,
+} from "./services/schedule-health";
 // Types
 export {
   type ExecutionGrant,

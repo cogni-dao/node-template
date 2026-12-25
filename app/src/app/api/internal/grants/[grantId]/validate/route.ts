@@ -27,6 +27,7 @@ import {
   COGNI_SYSTEM_PRINCIPAL_USER_ID,
   verifySchedulerBearer,
 } from "@cogni/node-shared";
+import type { GrantRefusalReason } from "@cogni/scheduler-core";
 import { NextResponse } from "next/server";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
@@ -39,6 +40,14 @@ import {
 } from "@/ports/server";
 import { getNodeId } from "@/shared/config";
 import { serverEnv } from "@/shared/env";
+
+const REFUSED_GRANT_REASONS: Partial<
+  Record<InternalValidateGrantError["error"], GrantRefusalReason>
+> = {
+  grant_expired: "expired",
+  grant_revoked: "revoked",
+  grant_not_found: "not_found",
+};
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -179,6 +188,15 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
           { grantId, requiredScope, errorCode },
           "Grant validation rejected"
         );
+        // REFUSED_GRANT_PAUSES_SCHEDULE: a schedule whose grant is gone must stop firing.
+        const refusal = REFUSED_GRANT_REASONS[errorCode];
+        if (refusal) {
+          try {
+            await container.scheduleHealth.onGrantRefused(grantId, refusal);
+          } catch (pauseErr) {
+            log.warn({ grantId, err: pauseErr }, "Schedule pause on refused grant failed");
+          }
+        }
         const response: InternalValidateGrantError = {
           ok: false,
           error: errorCode,

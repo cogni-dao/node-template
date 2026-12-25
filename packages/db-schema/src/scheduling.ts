@@ -133,6 +133,12 @@ export const schedules = pgTable(
     nextRunAt: timestamp("next_run_at", { withTimezone: true }),
     /** Last execution start time */
     lastRunAt: timestamp("last_run_at", { withTimezone: true }),
+    /** Set when the node paused this schedule by policy; cleared when the owner resumes. */
+    pausedAt: timestamp("paused_at", { withTimezone: true }),
+    /** Why the node paused this schedule by policy; shown to the owner. */
+    pauseReason: text("pause_reason"),
+    /** Set when the owner resumes; only runs scheduled after it count toward the failure streak. */
+    resumedAt: timestamp("resumed_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),

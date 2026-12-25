@@ -47,6 +47,7 @@ function toResponse(spec: {
   enabled: boolean;
   nextRunAt: Date | null;
   lastRunAt: Date | null;
+  pauseReason: string | null;
   createdAt: Date;
   updatedAt: Date;
 }) {
@@ -59,6 +60,7 @@ function toResponse(spec: {
     enabled: spec.enabled,
     nextRunAt: spec.nextRunAt?.toISOString() ?? null,
     lastRunAt: spec.lastRunAt?.toISOString() ?? null,
+    pauseReason: spec.pauseReason,
     createdAt: spec.createdAt.toISOString(),
     updatedAt: spec.updatedAt.toISOString(),
   };

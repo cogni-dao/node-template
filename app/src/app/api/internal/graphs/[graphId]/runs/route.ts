@@ -352,6 +352,27 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
           graphId
         );
       } catch (error) {
+        // REFUSED_GRANT_PAUSES_SCHEDULE (defense in depth; the validate route pauses first).
+        const refusal = isGrantNotFoundError(error)
+          ? "not_found"
+          : isGrantExpiredError(error)
+            ? "expired"
+            : isGrantRevokedError(error)
+              ? "revoked"
+              : null;
+        if (refusal) {
+          try {
+            await container.scheduleHealth.onGrantRefused(
+              executionGrantId,
+              refusal
+            );
+          } catch (pauseErr) {
+            log.warn(
+              { executionGrantId, err: pauseErr },
+              "Schedule pause on refused grant failed"
+            );
+          }
+        }
         if (isGrantNotFoundError(error)) {
           log.warn({ executionGrantId }, "Grant not found");
           return NextResponse.json(
