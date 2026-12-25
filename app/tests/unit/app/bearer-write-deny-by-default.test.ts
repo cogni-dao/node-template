@@ -173,6 +173,8 @@ describe("DENY_BY_DEFAULT: every bearer-capable write route declares a door, an 
       // The service runs the one admin check on the caller itself, for a session and a bearer alike; close lets an owner close their own inbox without it (task.0144).
       "knowledge.contributions.close",
       "knowledge.contributions.merge",
+      // One POST carries every MCP method; each write tool calls authorizeRoute itself as routeId mcp.<tool> before its handler (task.0289).
+      "mcp",
       // A subject asks to be billed to an account for itself: grants nothing, an owner decides (PAYER_IS_AUTHORIZED, story.0038 phase 2).
       "payer-bindings.ask",
       // An owner of the account (an org's owners through its owner source) turns a binding On or dismisses it: the one gate is canApprove, never a node-admin session.

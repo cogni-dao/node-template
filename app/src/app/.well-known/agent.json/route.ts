@@ -83,6 +83,11 @@ import {
 	workItemsPatchOperation,
 	workItemsReleaseOperation,
 } from "@cogni/node-contracts";
+import {
+	CORE_MCP_READ_TOOL_NAMES,
+	MCP_WRITE_TOOL_AUTHORITY,
+	WEBMCP_TOOL_NAMES,
+} from "@cogni-dao/node-mcp";
 import { NextResponse } from "next/server";
 import { publicOrigin } from "@/app/_lib/public-origin";
 import { z } from "zod";
@@ -472,12 +477,27 @@ export async function GET(request: Request) {
 						workItemArtifacts: `${origin}/api/v1/work/items/{id}/artifacts`,
 						workItemHistory: `${origin}/api/v1/work/items/{id}/history`,
 						workItemMergeReadiness: `${origin}/api/v1/work/items/{id}/merge-readiness`,
+						// Stateless Streamable HTTP MCP (@cogni-dao/node-mcp); the same bearer key or session.
+						mcp: `${origin}/api/v1/mcp`,
 					},
 					// Scopes an outside agent can ask for (requestPermission). Derived from the declarations, not listed here.
 					permissions,
 					permissionGuideUrl: AGENT_PERMISSION_GUIDE_URL,
 					permissionsHow: AGENT_PERMISSIONS_HOW,
 					actions,
+					mcp: {
+						endpoint: `${origin}/api/v1/mcp`,
+						transport: "streamable-http",
+						stateless: true,
+						auth: { type: "bearer" },
+						readTools: CORE_MCP_READ_TOOL_NAMES,
+						// Each write tool runs authorizeRoute on the capability named here; ask for its scope with requestPermission.
+						writeTools: MCP_WRITE_TOOL_AUTHORITY,
+						browser: {
+							api: "document.modelContext ?? navigator.modelContext",
+							tools: WEBMCP_TOOL_NAMES,
+						},
+					},
 					cognition: {
 						bootstrapUrl: `${origin}/api/v1/cognition`,
 						sessionStartHook: `curl -fsS ${origin}/api/v1/cognition | jq -r .markdown`,

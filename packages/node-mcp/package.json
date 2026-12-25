@@ -1,0 +1,59 @@
+{
+  "name": "@cogni-dao/node-mcp",
+  "version": "0.1.0",
+  "description": "One stateless Streamable HTTP MCP server and one read-only browser WebMCP provider for every Cogni node: an explicit tool allowlist over the node's existing handlers, per-call authorizeRoute on writes.",
+  "license": "LicenseRef-PolyForm-Shield-1.0.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cogni-dao/node-template.git",
+    "directory": "packages/node-mcp"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./webmcp": {
+      "types": "./dist/webmcp.d.ts",
+      "import": "./dist/webmcp.js",
+      "default": "./dist/webmcp.js"
+    }
+  },
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsup && tsc -b --force",
+    "typecheck": "tsc --noEmit --emitDeclarationOnly false",
+    "test": "vitest run --config vitest.config.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.6.0",
+    "zod": "^4.2.0"
+  },
+  "peerDependencies": {
+    "react": ">=19"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@cogni/agent-grants": "workspace:@cogni-dao/agent-grants@*",
+    "@cogni/knowledge-store": "workspace:@cogni-dao/knowledge-store@*",
+    "@cogni/node-contracts": "workspace:*",
+    "@cogni/work-items": "workspace:@cogni-dao/work-items@*",
+    "@types/node": "^22",
+    "@types/react": "^19.0.0",
+    "react": "19.0.0",
+    "tsup": "^8.5.1",
+    "typescript": "^5",
+    "vitest": "^4.0.9"
+  }
+}

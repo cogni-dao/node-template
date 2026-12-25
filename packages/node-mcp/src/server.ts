@@ -1,0 +1,486 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@cogni-dao/node-mcp/server`
+ * Purpose: `createNodeMcpHandler`: one stateless Streamable HTTP MCP request in, one `Response` out, over the node's own handlers.
+ * Scope: Protocol (the official SDK), instructions, allowlist, Origin check, per-call write door, additive error normalization, and log events. Never a store or a route.
+ * Invariants:
+ *   - STATELESS_CONTAINERS: a fresh `McpServer` and `WebStandardStreamableHTTPServerTransport` per request (`sessionIdGenerator: undefined`, JSON responses).
+ *   - MCP_EXPLICIT_ALLOWLIST: only `CORE_MCP_TOOL_NAMES` plus non-banned, non-colliding sorted extra tools are registered.
+ *   - SAME_AUTHORITY_PLANE: a write tool calls `authorizeRoute({ toolId, routeId: "mcp.<tool>", userId, via })` and runs its port only on allow.
+ *   - DIRECT_CALLER_ATTRIBUTION: a write port gets `routeAttribution(caller.userId)`; no requester, no run id.
+ *   - STABLE_CONTEXT_ENVELOPE: `>=400` errors normalize additively to `{ status, code, error, retryable, action }` without dropping owner fields like `issues`.
+ *   - ORIGIN_CHECK: a present `Origin` must equal the request origin or an allowed origin, else 403 before the protocol runs.
+ *   - NO_SECRETS_IN_LOGS: events carry ids, names, outcomes, durations, and bounded slug `errorCode` (`^[a-z0-9_.-]{1,64}$`) only.
+ * Side-effects: IO (calls the host ports; emits log lines through the injected logger)
+ * Links: https://node-template.cognidao.org/knowledge/node-mcp-design
+ * @public
+ */
+
+import {
+	DEFAULT_MAX_REQUEST_BODY_SIZE,
+	isJsonContentType,
+	McpServer,
+	readRequestBody,
+	WebStandardStreamableHTTPServerTransport,
+} from "@modelcontextprotocol/server";
+import { NODE_MCP_EVENTS } from "./events";
+import {
+	CORE_MCP_READ_TOOL_NAMES,
+	CORE_MCP_TOOL_NAMES,
+	CORE_MCP_WRITE_TOOL_NAMES,
+	isBannedMcpToolName,
+	MCP_TOOL_ANNOTATIONS,
+	MCP_TOOL_DESCRIPTIONS,
+	MCP_TOOL_INPUT_SCHEMAS,
+	MCP_TOOL_TITLES,
+	MCP_WRITE_TOOL_AUTHORITY,
+	NODE_MCP_INSTRUCTIONS,
+} from "./tools";
+import type {
+	NodeMcpCallContext,
+	NodeMcpDeps,
+	NodeMcpRequestContext,
+	NodeMcpToolResult,
+} from "./types";
+
+type ToolResult = {
+	content: { type: "text"; text: string }[];
+	structuredContent?: Record<string, unknown>;
+	isError?: boolean;
+};
+
+const BOUNDED_ERROR_SLUG = /^[a-z0-9_.-]{1,64}$/;
+
+const STATUS_ERROR_SLUGS: Readonly<Record<number, string>> = {
+	400: "bad_request",
+	401: "unauthorized",
+	403: "forbidden",
+	404: "not_found",
+	409: "conflict",
+	422: "unprocessable_entity",
+	429: "rate_limited",
+	500: "internal_error",
+	503: "service_unavailable",
+};
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function errorCodeOf(result: NodeMcpToolResult): string | undefined {
+	if (result.status < 400) return undefined;
+	const body = result.body;
+	if (isPlainObject(body)) {
+		for (const key of ["code", "errorCode", "error"] as const) {
+			const candidate = body[key];
+			if (typeof candidate === "string" && BOUNDED_ERROR_SLUG.test(candidate))
+				return candidate;
+		}
+	}
+	return STATUS_ERROR_SLUGS[result.status] ?? `http_${result.status}`;
+}
+
+function defaultAction(
+	tool: string,
+	status: number,
+	code: string,
+): string | undefined {
+	if (status === 404) {
+		if (tool === "knowledge_read" || tool === "skill_read") {
+			return "Check valid ids with knowledge_index(domain), knowledge_search(domain, query), or skill_list.";
+		}
+		if (
+			tool === "work_item_read" ||
+			tool === "work_item_update" ||
+			tool === "work_item_artifact_record"
+		) {
+			return "List valid work item ids with work_item_list.";
+		}
+	}
+	if (
+		code === "gate_unmet" ||
+		(status === 409 && tool === "work_item_update")
+	) {
+		return "Record the required stage exit artifact with work_item_artifact_record before advancing status.";
+	}
+	if (status === 400 || status === 422)
+		return "Fix the invalid fields in issues and retry.";
+	if (status === 429 || status === 503 || status >= 500)
+		return "Transient backend or rate limit error; retry shortly.";
+	return undefined;
+}
+
+function normalizeToolError(
+	tool: string,
+	result: NodeMcpToolResult,
+): Record<string, unknown> {
+	const code = errorCodeOf(result) ?? "internal_error";
+	const base = isPlainObject(result.body)
+		? result.body
+		: { error: result.body ?? code };
+	const retryable =
+		typeof base.retryable === "boolean"
+			? base.retryable
+			: result.status === 429 || result.status === 503 || result.status >= 500;
+	const action =
+		typeof base.action === "string" && base.action.trim().length > 0
+			? base.action
+			: defaultAction(tool, result.status, code);
+	return {
+		...base,
+		status: result.status,
+		code,
+		error: typeof base.error === "string" ? base.error : code,
+		retryable,
+		...(action ? { action } : {}),
+	};
+}
+
+function toToolResult(tool: string, result: NodeMcpToolResult): ToolResult {
+	const ok = result.status >= 200 && result.status < 300;
+	const payload = ok ? result.body : normalizeToolError(tool, result);
+	return {
+		content: [{ type: "text", text: JSON.stringify(payload ?? null) }],
+		...(isPlainObject(payload) ? { structuredContent: payload } : {}),
+		...(ok ? {} : { isError: true }),
+	};
+}
+
+function originOf(value: string): string | null {
+	try {
+		return new URL(value).origin;
+	} catch {
+		return null;
+	}
+}
+
+function jsonRpcError(status: number, code: number, message: string): Response {
+	return new Response(
+		JSON.stringify({ jsonrpc: "2.0", error: { code, message }, id: null }),
+		{
+			status,
+			headers: {
+				"content-type": "application/json",
+				"cache-control": "no-store",
+			},
+		},
+	);
+}
+
+const ALLOWED_LOG_METHODS = new Set([
+	"initialize",
+	"notifications/initialized",
+	"ping",
+	"tools/list",
+	"tools/call",
+]);
+
+function methodOf(body: unknown): string {
+	if (Array.isArray(body)) return "batch";
+	if (
+		isPlainObject(body) &&
+		typeof body.method === "string" &&
+		ALLOWED_LOG_METHODS.has(body.method)
+	) {
+		return body.method;
+	}
+	return "unknown";
+}
+
+function errorNameOf(error: unknown): string {
+	if (!(error instanceof Error) || typeof error.name !== "string") {
+		return "unknown_error";
+	}
+	const lowered = error.name.toLowerCase();
+	return BOUNDED_ERROR_SLUG.test(lowered) ? lowered : "unknown_error";
+}
+
+/**
+ * The MCP SDK's Streamable HTTP transport rejects POST requests without `text/event-stream` in `Accept`
+ * with 406 even when `enableJsonResponse: true`. Normalize JSON-only callers in stateless JSON mode.
+ */
+function normalizeAcceptForJsonMode(request: Request): Request {
+	if (request.method !== "POST") return request;
+	const accept = request.headers.get("accept") ?? "";
+	if (accept.includes("text/event-stream")) return request;
+	if (!accept.includes("application/json") && !accept.includes("*/*"))
+		return request;
+	const headers = new Headers(request.headers);
+	headers.set(
+		"accept",
+		accept.includes("application/json")
+			? `${accept}, text/event-stream`
+			: "application/json, text/event-stream",
+	);
+	return new Request(request.url, {
+		method: request.method,
+		headers,
+		signal: request.signal,
+	});
+}
+
+/** Build the per-node MCP handler once; call it once per HTTP request. Refuses a banned or colliding extra tool at build time. */
+export function createNodeMcpHandler<TAttribution>(
+	deps: NodeMcpDeps<TAttribution>,
+): (request: Request, context: NodeMcpRequestContext) => Promise<Response> {
+	const coreNames = new Set<string>(CORE_MCP_TOOL_NAMES);
+	const extraTools = [...(deps.extraTools ?? [])];
+	for (const tool of extraTools) {
+		if (isBannedMcpToolName(tool.name))
+			throw new Error(
+				`MCP_EXPLICIT_ALLOWLIST: extra tool "${tool.name}" is banned`,
+			);
+		if (coreNames.has(tool.name))
+			throw new Error(
+				`MCP_EXPLICIT_ALLOWLIST: extra tool "${tool.name}" collides with a core tool`,
+			);
+		coreNames.add(tool.name);
+	}
+	extraTools.sort((a, b) => a.name.localeCompare(b.name));
+	const allowedOrigins = new Set(
+		(deps.allowedOrigins ?? [])
+			.map(originOf)
+			.filter((o): o is string => o !== null),
+	);
+	const instructions = deps.instructions ?? NODE_MCP_INSTRUCTIONS;
+
+	return async (request, { caller, reqId }) => {
+		const startedAt = performance.now();
+		const logRequest = (
+			method: string,
+			status: number,
+			outcome: string,
+			errorName?: string,
+		) =>
+			(status >= 500 ? deps.log.warn : deps.log.info).call(
+				deps.log,
+				{
+					event: NODE_MCP_EVENTS.MCP_REQUEST,
+					reqId,
+					method,
+					outcome,
+					status,
+					durationMs: Math.round(performance.now() - startedAt),
+					callerVia: caller.via,
+					...(errorName ? { errorName } : {}),
+				},
+				NODE_MCP_EVENTS.MCP_REQUEST,
+			);
+
+		const origin = request.headers.get("origin");
+		if (origin !== null) {
+			const requestOrigin = originOf(request.url);
+			const given = originOf(origin);
+			if (
+				given === null ||
+				(given !== requestOrigin && !allowedOrigins.has(given))
+			) {
+				logRequest("unknown", 403, "origin_denied");
+				return jsonRpcError(403, -32000, "Forbidden: Origin not allowed");
+			}
+		}
+
+		let parsedBody: unknown;
+		if (request.method === "POST") {
+			if (!isJsonContentType(request.headers.get("content-type"))) {
+				logRequest("unknown", 415, "unsupported_media_type");
+				return jsonRpcError(
+					415,
+					-32000,
+					"Unsupported Media Type: Content-Type must be application/json",
+				);
+			}
+			let body: Awaited<ReturnType<typeof readRequestBody>>;
+			try {
+				body = await readRequestBody(request, DEFAULT_MAX_REQUEST_BODY_SIZE);
+			} catch (error) {
+				const aborted = request.signal.aborted;
+				const status = aborted ? 499 : 400;
+				logRequest(
+					"unknown",
+					status,
+					aborted ? "client_aborted" : "stream_error",
+					errorNameOf(error),
+				);
+				return jsonRpcError(
+					status,
+					-32700,
+					aborted ? "Request aborted" : "Error reading request body",
+				);
+			}
+			if (body.tooLarge) {
+				logRequest("unknown", 413, "payload_too_large");
+				return jsonRpcError(
+					413,
+					-32000,
+					`Payload Too Large: Request body exceeds ${DEFAULT_MAX_REQUEST_BODY_SIZE} bytes`,
+				);
+			}
+			try {
+				parsedBody = JSON.parse(body.text);
+			} catch {
+				logRequest("unknown", 400, "parse_error");
+				return jsonRpcError(400, -32700, "Parse error: Invalid JSON");
+			}
+		}
+		const method = methodOf(parsedBody);
+		const callContext: NodeMcpCallContext = { caller, request };
+
+		const runTool = async (
+			tool: string,
+			authority: string | undefined,
+			run: (attribution: TAttribution) => Promise<NodeMcpToolResult>,
+		): Promise<ToolResult> => {
+			const toolStartedAt = performance.now();
+			const logTool = (
+				outcome: string,
+				status: number,
+				errorCode?: string,
+				errorName?: string,
+			) =>
+				(outcome === "success" ? deps.log.info : deps.log.warn).call(
+					deps.log,
+					{
+						event: NODE_MCP_EVENTS.MCP_TOOL_CALL,
+						reqId,
+						tool,
+						outcome,
+						status,
+						durationMs: Math.round(performance.now() - toolStartedAt),
+						callerVia: caller.via,
+						...(errorCode ? { errorCode } : {}),
+						...(errorName ? { errorName } : {}),
+					},
+					NODE_MCP_EVENTS.MCP_TOOL_CALL,
+				);
+			try {
+				if (authority !== undefined) {
+					const decision = await deps.authorizeRoute({
+						toolId: authority,
+						routeId: `mcp.${tool}`,
+						userId: caller.userId,
+						via: caller.via,
+					});
+					if (decision.decision !== "allow") {
+						const rawCode =
+							"code" in decision && typeof decision.code === "string"
+								? decision.code
+								: undefined;
+						const unavailable = rawCode === "authz_unavailable";
+						const status = unavailable ? 503 : 403;
+						const safeCode =
+							rawCode && BOUNDED_ERROR_SLUG.test(rawCode)
+								? rawCode
+								: unavailable
+									? "authz_unavailable"
+									: "policy_denied";
+						logTool("denied", status, safeCode);
+						return toToolResult(tool, {
+							status,
+							body: {
+								error: safeCode,
+								code: safeCode,
+								retryable: unavailable,
+								action: unavailable
+									? "Retry shortly; the grant store did not answer."
+									: "Ask an admin for the scope this tool needs (POST /api/v1/agent/access-requests), then retry. Check your grants with node_whoami.",
+							},
+						});
+					}
+				}
+				const result = await run(deps.routeAttribution(caller.userId));
+				const errorCode = errorCodeOf(result);
+				logTool(errorCode ? "error" : "success", result.status, errorCode);
+				return toToolResult(tool, result);
+			} catch (error) {
+				logTool("error", 500, "internal_error", errorNameOf(error));
+				return toToolResult(tool, {
+					status: 500,
+					body: {
+						error: "internal_error",
+						code: "internal_error",
+						retryable: true,
+					},
+				});
+			}
+		};
+
+		const server = new McpServer(deps.serverInfo, {
+			capabilities: { tools: {} },
+			instructions,
+		});
+		for (const name of CORE_MCP_READ_TOOL_NAMES) {
+			server.registerTool(
+				name,
+				{
+					title: MCP_TOOL_TITLES[name],
+					description: MCP_TOOL_DESCRIPTIONS[name],
+					inputSchema: MCP_TOOL_INPUT_SCHEMAS[name],
+					annotations: MCP_TOOL_ANNOTATIONS[name],
+				},
+				async (args: Record<string, unknown>) =>
+					runTool(name, undefined, () => deps.reads[name](args, callContext)),
+			);
+		}
+		for (const name of CORE_MCP_WRITE_TOOL_NAMES) {
+			server.registerTool(
+				name,
+				{
+					title: MCP_TOOL_TITLES[name],
+					description: MCP_TOOL_DESCRIPTIONS[name],
+					inputSchema: MCP_TOOL_INPUT_SCHEMAS[name],
+					annotations: MCP_TOOL_ANNOTATIONS[name],
+				},
+				async (args: Record<string, unknown>) =>
+					runTool(name, MCP_WRITE_TOOL_AUTHORITY[name], (attribution) =>
+						deps.writes[name](args, { ...callContext, attribution }),
+					),
+			);
+		}
+		for (const tool of extraTools) {
+			const readOnly = tool.authority === undefined;
+			server.registerTool(
+				tool.name,
+				{
+					...(tool.title ? { title: tool.title } : {}),
+					description: tool.description,
+					inputSchema: tool.inputSchema,
+					annotations: {
+						readOnlyHint: readOnly,
+						destructiveHint: false,
+						idempotentHint: readOnly,
+						openWorldHint: false,
+						...tool.annotations,
+					},
+				},
+				async (args: Record<string, unknown>) =>
+					runTool(tool.name, tool.authority, () => tool.run(args, callContext)),
+			);
+		}
+
+		const transport = new WebStandardStreamableHTTPServerTransport({
+			sessionIdGenerator: undefined,
+			enableJsonResponse: true,
+		});
+		const transportRequest = normalizeAcceptForJsonMode(request);
+		try {
+			await server.connect(transport);
+			const response = await transport.handleRequest(transportRequest, {
+				parsedBody,
+			});
+			logRequest(
+				method,
+				response.status,
+				response.status < 400 ? "success" : "error",
+			);
+			return response;
+		} catch (error) {
+			logRequest(method, 500, "error", errorNameOf(error));
+			return jsonRpcError(500, -32603, "Internal error");
+		} finally {
+			await server.close().catch(() => undefined);
+		}
+	};
+}

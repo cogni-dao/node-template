@@ -42,6 +42,7 @@
     "@cogni-dao/knowledge-store": "https://github.com/cogni-dao/node-template/releases/download/knowledge-store-v0.37.0/cogni-dao-knowledge-store-0.37.0.tgz",
     "@cogni/langgraph-graphs": "workspace:@cogni-dao/langgraph-graphs@*",
     "@cogni/money-plane": "workspace:@cogni-dao/money-plane@*",
+    "@cogni-dao/node-mcp": "workspace:*",
     "@cogni/node-app": "workspace:*",
     "@cogni/node-contracts": "workspace:*",
     "@cogni/node-core": "workspace:*",
