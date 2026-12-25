@@ -241,6 +241,14 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
       throw new ScheduleAccessDeniedError(scheduleId, callerUserId);
     }
 
+    // Owner activity renews the grant first, so a resumed schedule cannot be
+    // refused for an expired grant before the renewal lands.
+    await this.grantPort.extendGrant(
+      callerUserId,
+      existing.executionGrantId,
+      grantExpiryFromNow()
+    );
+
     const updates: Partial<typeof schedules.$inferInsert> = {
       updatedAt: new Date(),
     };
@@ -258,8 +266,6 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
       updates.enabled = patch.enabled;
     }
     // Owner resume clears a policy pause and starts a clean failure streak.
-    const resumingFromPolicyPause =
-      patch.enabled === true && existing.pausedAt !== null;
     if (patch.enabled === true) {
       updates.pausedAt = null;
       updates.pauseReason = null;
@@ -298,7 +304,7 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
         patch.enabled !== undefined && patch.enabled !== existing.enabled;
       // A policy pause can leave the row paused while Temporal still runs, so an
       // owner resume always reaches Temporal (resumeSchedule is idempotent).
-      if (patch.enabled !== undefined && (enabledChanged || resumingFromPolicyPause)) {
+      if (patch.enabled === true || enabledChanged) {
         if (patch.enabled) {
           await this.scheduleControl.resumeSchedule(scheduleId);
           this.logger.info({ scheduleId }, "Resumed schedule");
@@ -331,13 +337,6 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
       });
       throw error;
     }
-
-    // Owner activity renews the grant: a schedule nobody touches stops at expiry.
-    await this.grantPort.extendGrant(
-      callerUserId,
-      existing.executionGrantId,
-      grantExpiryFromNow()
-    );
 
     this.logger.info({ scheduleId, patch }, "Updated schedule");
 
