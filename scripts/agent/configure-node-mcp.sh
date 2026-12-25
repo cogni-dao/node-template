@@ -6,8 +6,10 @@
 # Purpose: Generate a gitignored, chmod-600 `.mcp.json` pointing Streamable HTTP MCP clients
 #   at this node's `/api/v1/mcp` endpoint (prod, test, or local) plus the shared
 #   `node-template` foundation MCP on forked nodes when `COGNI_NODE_TEMPLATE_API_KEY` is set.
-# Side-effects: Writes `.mcp.json` (mode 0600) in the repository root; never prints secrets
-#   or puts API keys on command argv. Exits 0 with a notice when `.env.cogni` or keys are absent.
+# Side-effects: Writes `.mcp.json` (mode 0600) in the repository root using strictly
+#   target-scoped keys (no cross-environment fallback to prod `COGNI_NODE_API_KEY`);
+#   never prints secrets or puts API keys on command argv. Exits 0 with a notice when
+#   `.env.cogni` or the target key is absent.
 # Links: https://node-template.cognidao.org/knowledge/use-node-mcp-bootstrap,
 #   https://node-template.cognidao.org/knowledge/credential-handling-invariants
 
@@ -17,7 +19,11 @@ TARGET="${COGNI_MCP_TARGET:-prod}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --target)
-      TARGET="${2:-}"
+      if [[ $# -lt 2 ]]; then
+        printf 'warn: configure-node-mcp: --target requires a value (prod|test|local)\n' >&2
+        exit 1
+      fi
+      TARGET="$2"
       shift 2
       ;;
     --target=*)
@@ -26,6 +32,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       printf 'Usage: %s [--target prod|test|local]\n' "$0"
+      printf 'Env: COGNI_MCP_TARGET, COGNI_MCP_URL (https:// or loopback http://), PORT (default 3200)\n'
       exit 0
       ;;
     *)
@@ -69,7 +76,7 @@ if [[ -n "${COGNI_MCP_URL:-}" ]]; then
 else
   case "$TARGET" in
     local)
-      MCP_URL="http://localhost:${PORT:-3000}/api/v1/mcp"
+      MCP_URL="http://localhost:${PORT:-3200}/api/v1/mcp"
       ;;
     test)
       case "$NODE_SLUG" in
@@ -109,20 +116,40 @@ function readEnv(filePath) {
   return map;
 }
 
+function isSafeMcpUrl(raw) {
+  try {
+    const u = new URL(raw);
+    if (u.protocol === "https:") return true;
+    return (
+      u.protocol === "http:" &&
+      (u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "::1")
+    );
+  } catch {
+    return false;
+  }
+}
+
 const env = readEnv(process.env.ENV_FILE);
 const target = process.env.TARGET;
 const slug = process.env.NODE_SLUG || "";
 const mcpUrl = process.env.MCP_URL;
 
-const nodeKey =
-  target === "test"
-    ? env.get("COGNI_CANDIDATE_NODE_API_KEY") || env.get("COGNI_NODE_API_KEY")
-    : target === "local"
-      ? env.get("COGNI_NODE_API_KEY_LOCAL") || env.get("COGNI_NODE_API_KEY")
-      : env.get("COGNI_NODE_API_KEY");
+if (!isSafeMcpUrl(mcpUrl)) {
+  console.error(`warn: configure-node-mcp: refusing non-HTTPS non-loopback URL ${mcpUrl}`);
+  process.exit(1);
+}
 
+// Strict target-scoped keys only: never leak prod COGNI_NODE_API_KEY to test or local.
+const keyName =
+  target === "test"
+    ? "COGNI_CANDIDATE_NODE_API_KEY"
+    : target === "local"
+      ? "COGNI_NODE_API_KEY_LOCAL"
+      : "COGNI_NODE_API_KEY";
+
+const nodeKey = env.get(keyName);
 if (!nodeKey) {
-  console.log(`notice: configure-node-mcp: no key for target=${target} in ${process.env.ENV_FILE}; skipped .mcp.json`);
+  console.log(`notice: configure-node-mcp: ${keyName} not set in ${process.env.ENV_FILE}; skipped .mcp.json`);
   process.exit(0);
 }
 
@@ -148,9 +175,17 @@ if (slug && slug !== "node-template" && templateKey) {
 }
 
 const tmpPath = `.mcp.json.tmp.${process.pid}`;
-fs.writeFileSync(tmpPath, `${JSON.stringify({ mcpServers }, null, 2)}\n`, { mode: 0o600 });
-fs.chmodSync(tmpPath, 0o600);
-fs.renameSync(tmpPath, ".mcp.json");
+try {
+  fs.writeFileSync(tmpPath, `${JSON.stringify({ mcpServers }, null, 2)}\n`, {
+    flag: "wx",
+    mode: 0o600,
+  });
+  fs.chmodSync(tmpPath, 0o600);
+  fs.renameSync(tmpPath, ".mcp.json");
+} catch (err) {
+  try { fs.unlinkSync(tmpPath); } catch {}
+  throw err;
+}
 console.log(
   `configured .mcp.json (target=${target}, url=${mcpUrl}, servers=${Object.keys(mcpServers).join(",")}, mode=0600)`
 );
