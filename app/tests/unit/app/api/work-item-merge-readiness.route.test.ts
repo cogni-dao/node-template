@@ -4,17 +4,21 @@
 /**
  * Module: `@tests/unit/app/api/work-item-merge-readiness.route`
  * Purpose: Contract tests for GET /api/v1/work/items/[id]/merge-readiness through the real
- *   `wrapRouteHandlerWithLogging` + `createAgentToolAuthority.authorizeRoute` seam, plus parity
- *   between `_pre-train-seam.ts` and `packages/work-items/src/merge-readiness.ts`.
+ *   `wrapRouteHandlerWithLogging` + `createAgentToolAuthority.authorizeRoute` seam.
  * Scope: No DB or network I/O; only SQL tag, session lookup, and store ports are stubbed.
  * Invariants: 401 unauth, 403 policy_denied without `work_item:read`, 200 with `work_item:read`,
- *   400 invalid params, 404 missing item, 503 missing artifacts store, 200 ok/unmet, seam parity.
+ *   400 invalid params, 404 missing item, 503 missing artifacts store, 200 ok/unmet.
  * Side-effects: none
  */
 
 import { CORE_TOOL_BUNDLE } from "@cogni/ai-tools";
 import type { SessionUser } from "@cogni/node-shared";
-import type { ScorecardRow, WorkItemArtifact } from "@cogni/work-items";
+import {
+  MERGE_READINESS_CONTRACT_VERSION,
+  MergeReadinessReceiptSchema,
+  type ScorecardRow,
+  type WorkItemArtifact,
+} from "@cogni/work-items";
 import { NextRequest } from "next/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -36,13 +40,6 @@ vi.mock("@/bootstrap/container", () => ({
   getContainer: () => fake.container,
 }));
 
-import { evaluateMergeReadiness } from "../../../../../packages/work-items/src/merge-readiness";
-import {
-  evaluateMergeReadinessFallback,
-  hasPackageMergeReadiness,
-  MERGE_READINESS_CONTRACT_VERSION,
-  MergeReadinessReceiptSchema,
-} from "@/app/api/v1/work/items/[id]/merge-readiness/_pre-train-seam";
 import { GET } from "@/app/api/v1/work/items/[id]/merge-readiness/route";
 
 const NODE_ID = "b927a9dd-6132-4fc9-a51e-e3cee2568e3c";
@@ -67,15 +64,6 @@ const PASS_ROW: ScorecardRow = {
   loki: "🟢",
   trace: "—",
   overall: "🟢 PASS",
-};
-
-const NA_ROW: ScorecardRow = {
-  tweak: "No UI surface",
-  human: "—",
-  ai: "—",
-  loki: "—",
-  trace: "—",
-  overall: "⚪ N/A",
 };
 
 function makeSql(): AgentAuthoritySql {
@@ -371,112 +359,5 @@ describe("GET /api/v1/work/items/[id]/merge-readiness", () => {
       "implementation_review_missing",
       "validation_missing",
     ]);
-  });
-
-  it("pre-train seam matches packages/work-items/src/merge-readiness.ts byte-for-byte across all core branches", () => {
-    // When this flips true after adopting work-items-v0.36.0, delete _pre-train-seam.ts.
-    expect(hasPackageMergeReadiness()).toBe(false);
-
-    const otherPr = "https://github.com/cogni-dao/node-template/pull/809";
-    const oldSha = "b".repeat(40);
-    const scenarios = [
-      // Primary PR happy path
-      {
-        item: passingItem,
-        artifacts: passingArtifacts,
-        facts: {
-          nodeId: NODE_ID,
-          prUrl: PR_URL,
-          headSha: HEAD_SHA,
-          workAuthor: { actor: "author-1", actorKind: "internal" },
-        },
-      },
-      // PR #806/#809 missing triage fields & reviews
-      {
-        item: { ...passingItem, status: "needs_design_review" as const, labels: [], moves: [] },
-        artifacts: [passingArtifacts[0]!],
-        facts: { nodeId: NODE_ID, prUrl: PR_URL, headSha: HEAD_SHA },
-      },
-      // Unlinked PR (no misleading status_not_ready)
-      {
-        item: { ...passingItem, status: "needs_implement" as const, pr: otherPr },
-        artifacts: passingArtifacts,
-        facts: { nodeId: NODE_ID, prUrl: PR_URL, headSha: HEAD_SHA },
-      },
-      // Secondary PR via externalRefs at needs_implement
-      {
-        item: {
-          ...passingItem,
-          status: "needs_implement" as const,
-          pr: otherPr,
-          externalRefs: [{ system: "github", kind: "pr", url: PR_URL }],
-        },
-        artifacts: passingArtifacts,
-        facts: { nodeId: NODE_ID, prUrl: PR_URL, headSha: HEAD_SHA },
-      },
-      // request_changes overrides earlier approve
-      {
-        item: passingItem,
-        artifacts: [
-          ...passingArtifacts,
-          { ...passingArtifacts[2]!, id: "art-5", seq: 5, verdict: "request_changes" },
-        ],
-        facts: { nodeId: NODE_ID, prUrl: PR_URL, headSha: HEAD_SHA },
-      },
-      // Stale SHA on review and validation
-      {
-        item: passingItem,
-        artifacts: [
-          passingArtifacts[0]!,
-          passingArtifacts[1]!,
-          { ...passingArtifacts[2]!, subject: `${PR_URL}@${oldSha}` },
-          { ...passingArtifacts[3]!, subject: `${PR_URL}@${oldSha}` },
-        ],
-        facts: { nodeId: NODE_ID, prUrl: PR_URL, headSha: HEAD_SHA },
-      },
-      // validation_predates_review (seq <= review.seq)
-      {
-        item: passingItem,
-        artifacts: [
-          passingArtifacts[0]!,
-          passingArtifacts[1]!,
-          { ...passingArtifacts[3]!, seq: 3 },
-          { ...passingArtifacts[2]!, seq: 4 },
-        ],
-        facts: { nodeId: NODE_ID, prUrl: PR_URL, headSha: HEAD_SHA },
-      },
-      // Legacy triage verdict 'implement'
-      {
-        item: { ...passingItem, specRefs: [], rankScore: null },
-        artifacts: [
-          { ...passingArtifacts[0]!, verdict: "implement" },
-          passingArtifacts[2]!,
-          passingArtifacts[3]!,
-        ],
-        facts: { nodeId: NODE_ID, prUrl: PR_URL, headSha: HEAD_SHA },
-      },
-      // Shared design inheritance + all N/A validation row
-      {
-        item: { ...passingItem, parentId: "story.0100" },
-        artifacts: [
-          passingArtifacts[0]!,
-          passingArtifacts[2]!,
-          { ...passingArtifacts[3]!, rows: [NA_ROW] },
-        ],
-        facts: {
-          nodeId: NODE_ID,
-          prUrl: PR_URL,
-          headSha: HEAD_SHA,
-          sharedDesign: {
-            specAtomExistsOnMain: true,
-            parentArtifacts: [{ ...passingArtifacts[1]!, itemId: "story.0100" }],
-          },
-        },
-      },
-    ];
-
-    for (const scenario of scenarios) {
-      expect(evaluateMergeReadinessFallback(scenario)).toEqual(evaluateMergeReadiness(scenario));
-    }
   });
 });
