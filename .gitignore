@@ -13,6 +13,8 @@ next-env.d.ts
 .mcp.json
 .mcp.json.tmp.*
 !.mcp.json.example
+.agents/plugins/cogni-node/mcp_config.json
+.agents/plugins/cogni-node/mcp_config.json.tmp.*
 .local-auth
 .DS_Store
 .turbo

@@ -1,0 +1,6 @@
+{
+  "name": "cogni-node",
+  "displayName": "Cogni Node MCP",
+  "version": "1.0.0",
+  "description": "Remote Streamable HTTP MCP server for this Cogni node."
+}
