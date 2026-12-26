@@ -60,6 +60,7 @@ import {
   initializeConfidence,
   isCitationRecomputed,
   recomputeConfidence as recomputeConfidenceByPolicy,
+  resolveContributionConfidence,
 } from "../../domain/confidence-policy.js";
 import type {
   ContributionCitationDiffEntry,
@@ -70,6 +71,7 @@ import type {
   KnowledgeContributionEdit,
   KnowledgeEntryPatch,
   Principal,
+  WrittenRowConfidence,
 } from "../../domain/contribution-schemas.js";
 import {
   KNOWLEDGE_ENTRY_PATCH_FIELDS,
@@ -94,9 +96,11 @@ import type {
 } from "../../port/contribution.port.js";
 import {
   ContributionConflictError,
+  type ContributionAppendResult,
   ContributionNotFoundError,
   ContributionStateError,
   type ContributionTouchedIds,
+  type ContributionWriteResult,
   type CreateEdoDecisionInput,
   type CreateEdoHypothesisInput,
   type CreateEdoOutcomeInput,
@@ -329,6 +333,19 @@ function knowledgePatchColumns(
   columns.push({ column: "source_ref", value: provenance.sourceRef });
   columns.push({ column: "source_node", value: provenance.sourceNode });
   return columns;
+}
+
+/** A row's stored confidence, or null when the row does not exist or holds none. */
+async function readConfidence(
+  conn: ReservedSql | Sql,
+  rowId: string
+): Promise<number | null> {
+  const rows = await conn.unsafe(
+    `SELECT confidence_pct FROM knowledge WHERE id = ${escapeValue(rowId)} LIMIT 1`
+  );
+  const value = (rows[0] as Record<string, unknown> | undefined)
+    ?.confidence_pct;
+  return value == null ? null : Number(value);
 }
 
 /** The deadline-bearing fields of an existing row (patch/update keep them unless replaced). */
@@ -678,7 +695,7 @@ async function applyEdit(input: {
   principal: Principal;
   seq: number;
   edit: KnowledgeContributionEdit;
-}): Promise<void> {
+}): Promise<WrittenRowConfidence | null> {
   const { conn, mainSql, contributionId, principal, seq, edit } = input;
   const ref = sourceRef(contributionId, seq);
   const sourceNode = principal.id;
@@ -709,7 +726,7 @@ async function applyEdit(input: {
     await conn.unsafe(
       `DELETE FROM knowledge WHERE id = ${escapeValue(edit.targetRowId)}`
     );
-    return;
+    return null;
   }
 
   if (edit.op === "uncite") {
@@ -725,7 +742,7 @@ async function applyEdit(input: {
       `DELETE FROM citations WHERE citing_id = ${escapeValue(edit.citingId)} AND cited_id = ${escapeValue(edit.citedId)} AND citation_type = ${escapeValue(edit.citationType)}`
     );
 
-    return;
+    return null;
   }
 
   if (edit.op === "cite") {
@@ -766,7 +783,7 @@ async function applyEdit(input: {
       context: edit.context,
       citedEndpoint: cited,
     });
-    return;
+    return null;
   }
 
   if (edit.op === "patch") {
@@ -801,7 +818,7 @@ async function applyEdit(input: {
         `knowledge row not found: ${edit.targetRowId}`
       );
     }
-    return;
+    return null;
   }
 
   await assertDomainRegistered(conn, edit.entry.domain);
@@ -824,12 +841,6 @@ async function applyEdit(input: {
       value: value === null ? "NULL" : escapeValue(JSON.stringify(value)),
     });
   }
-  const confidencePct = initializeConfidence(
-    {
-      sourceType: "external",
-    },
-    { principalKind: principal.kind }
-  ).confidencePct;
   if (edit.op === "update") {
     await assertKnowledgeRowExists(conn, edit.targetRowId);
     // GOAL_REQUIRES_DEADLINE + persist: an update carries its own evaluateAt /
@@ -842,6 +853,15 @@ async function applyEdit(input: {
       ? new Date(edit.entry.evaluateAt)
       : current.evaluateAt;
     assertResultingEvaluateAt(edit.targetRowId, entryType, evaluateAt);
+    const resolved = resolveContributionConfidence({
+      op: "update",
+      requested: edit.entry.confidencePct,
+      entryType,
+      principalKind: principal.kind,
+      stored: await readConfidence(conn, edit.targetRowId),
+      onMain: await readConfidence(mainSql, edit.targetRowId),
+    });
+    const confidencePct = resolved.confidencePct;
     const resolutionStrategy =
       edit.entry.resolutionStrategy ?? current.resolutionStrategy;
     // Omitted configuration preserves it; explicit null clears it. Domain validation is injected by the node boundary.
@@ -859,7 +879,7 @@ async function applyEdit(input: {
         `knowledge row not found: ${edit.targetRowId}`
       );
     }
-    return;
+    return { rowId: edit.targetRowId, op: "update", ...resolved };
   }
 
   const entryId = edit.entry.id;
@@ -873,6 +893,13 @@ async function applyEdit(input: {
   if (requiresEvaluateAt(entryType) && !evaluateAt) {
     throw new HypothesisMissingEvaluateAtError(entryId, entryType);
   }
+  const resolved = resolveContributionConfidence({
+    op: "insert",
+    requested: edit.entry.confidencePct,
+    entryType,
+    principalKind: principal.kind,
+  });
+  const confidencePct = resolved.confidencePct;
   const useWhenColumn = hasUseWhen ? ", use_when" : "";
   const useWhenValue = hasUseWhen
     ? `, ${edit.entry.useWhen ? escapeValue(edit.entry.useWhen) : "NULL"}`
@@ -882,6 +909,7 @@ async function applyEdit(input: {
   await conn.unsafe(
     `INSERT INTO knowledge (id, domain, entity_id, title, content${useWhenColumn}${metricColumns}, entry_type, confidence_pct, source_type, source_ref, source_node, tags, evaluate_at, resolution_strategy) VALUES (${escapeValue(entryId)}, ${escapeValue(edit.entry.domain)}, ${escapeValue(edit.entry.entityId ?? null)}, ${escapeValue(edit.entry.title)}, ${escapeValue(edit.entry.content)}${useWhenValue}${metricLiterals}, ${escapeValue(entryType)}, ${escapeValue(confidencePct)}, ${escapeValue("external")}, ${escapeValue(ref)}, ${escapeValue(sourceNode)}, ${edit.entry.tags ? escapeValue(edit.entry.tags) : "NULL"}, ${escapeValue(evaluateAt)}, ${escapeValue(edit.entry.resolutionStrategy ?? null)})`
   );
+  return { rowId: entryId, op: "insert", ...resolved };
 }
 
 // ---------------------------------------------------------------------------
@@ -1188,14 +1216,14 @@ export class DoltgresKnowledgeContributionAdapter
     message: string;
     edits?: KnowledgeContributionEdit[];
     idempotencyKey?: string;
-  }): Promise<ContributionRecord> {
+  }): Promise<ContributionWriteResult> {
     const slug = principalSlug(input.principal);
     const sid = shortId();
     const contributionId = `contrib-${slug}-${sid}`;
     const branch = `contrib/${slug}-${sid}`;
     const edits = input.edits ?? [];
 
-    return await this.withBranch<ContributionRecord>(
+    return await this.withBranch<ContributionWriteResult>(
       "contribution.create",
       async (conn, owner) => {
         await conn.unsafe(`SELECT dolt_checkout('main')`);
@@ -1204,15 +1232,19 @@ export class DoltgresKnowledgeContributionAdapter
             `SELECT * FROM knowledge_contributions WHERE principal_id = ${escapeValue(input.principal.id)} AND idempotency_key = ${escapeValue(input.idempotencyKey)} LIMIT 1`
           );
           if (replayRows.length > 0) {
-            return mapRecord(replayRows[0] as Record<string, unknown>);
+            return {
+              ...mapRecord(replayRows[0] as Record<string, unknown>),
+              writtenRows: [],
+            };
           }
         }
         const baseCommit = await owner.beginFreshEdit(branch);
 
         let headCommit: string | null = null;
+        const writtenRows: WrittenRowConfidence[] = [];
         if (edits.length > 0) {
           for (const edit of edits) {
-            await applyEdit({
+            const written = await applyEdit({
               conn,
               mainSql: this.sql,
               contributionId,
@@ -1220,6 +1252,7 @@ export class DoltgresKnowledgeContributionAdapter
               seq: 1,
               edit,
             });
+            if (written) writtenRows.push(written);
           }
           const commitMessage = contributionMessage(slug, input.message);
           owner.transition();
@@ -1252,7 +1285,10 @@ export class DoltgresKnowledgeContributionAdapter
             const rows = await conn.unsafe(
               `SELECT * FROM knowledge_contributions WHERE id = ${escapeValue(contributionId)} LIMIT 1`
             );
-            return mapRecord(rows[0] as Record<string, unknown>);
+            return {
+              ...mapRecord(rows[0] as Record<string, unknown>),
+              writtenRows,
+            };
           }
         );
       }
@@ -1469,9 +1505,9 @@ export class DoltgresKnowledgeContributionAdapter
     principal: Principal;
     message: string;
     edits: KnowledgeContributionEdit[];
-  }): Promise<ContributionCommitRecord> {
+  }): Promise<ContributionAppendResult> {
     return await withContributionAppendLock(input.contributionId, async () => {
-      return await this.withBranch<ContributionCommitRecord>(
+      return await this.withBranch<ContributionAppendResult>(
         "contribution.append_commit",
         async (conn, owner) => {
           // Re-read metadata only after admission and the cross-replica lock.
@@ -1498,8 +1534,9 @@ export class DoltgresKnowledgeContributionAdapter
 
           await owner.beginPersistedEdit(rec);
 
+          const writtenRows: WrittenRowConfidence[] = [];
           for (const edit of input.edits) {
-            await applyEdit({
+            const written = await applyEdit({
               conn,
               mainSql: this.sql,
               contributionId: input.contributionId,
@@ -1507,6 +1544,7 @@ export class DoltgresKnowledgeContributionAdapter
               seq,
               edit,
             });
+            if (written) writtenRows.push(written);
           }
           const commitMessage = contributionMessage(
             principalSlug(input.principal),
@@ -1542,7 +1580,10 @@ export class DoltgresKnowledgeContributionAdapter
               const rows = await conn.unsafe(
                 `SELECT * FROM knowledge_contribution_commits WHERE contribution_id = ${escapeValue(input.contributionId)} AND seq = ${seq} LIMIT 1`
               );
-              return mapCommitRecord(rows[0] as Record<string, unknown>);
+              return {
+                ...mapCommitRecord(rows[0] as Record<string, unknown>),
+                writtenRows,
+              };
             }
           );
         }
