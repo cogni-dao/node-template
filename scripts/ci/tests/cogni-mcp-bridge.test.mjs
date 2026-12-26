@@ -573,10 +573,11 @@ test("install-node-mcp.sh is idempotent, dedups unmarked TOML tables, handles fa
 				2,
 			),
 		);
-		// Include a pre-existing unmarked [mcp_servers.cogni-node] table AND a stray marker
+		// Include a pre-existing unmarked [mcp_servers."cogni-node"] table, stray marker,
+		// [[hooks.SessionStart]] array table, and a commented [mcp_servers.other] header.
 		fs.writeFileSync(
 			path.join(codexHome, "config.toml"),
-			'# BEGIN COGNI CODEX MCP\n[mcp_servers.cogni-node]\ncommand = "old"\n\n[mcp_servers.other]\ncommand = "echo"\nargs = ["hi"]\n',
+			'# BEGIN COGNI CODEX MCP\n[mcp_servers."cogni-node"]\ncommand = "old"\n\n[[hooks.SessionStart]]\nmatcher = "startup"\n\n[mcp_servers.other] # keep me\ncommand = "echo"\nargs = ["hi"]\n',
 		);
 
 		const env = cleanEnv({
@@ -624,7 +625,8 @@ test("install-node-mcp.sh is idempotent, dedups unmarked TOML tables, handles fa
 			(codexToml.match(/\[mcp_servers\.cogni-node\]/g) || []).length,
 			1,
 		);
-		assert.match(codexToml, /\[mcp_servers\.other\]/);
+		assert.match(codexToml, /\[\[hooks\.SessionStart\]\]/);
+		assert.match(codexToml, /\[mcp_servers\.other\] # keep me/);
 		assert.equal(codexToml.includes('command = "old"'), false);
 		assert.equal(
 			fs.existsSync(

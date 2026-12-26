@@ -95,8 +95,14 @@ else
   esac
 fi
 
+if ! command -v node >/dev/null 2>&1; then
+  printf 'warn: configure-node-mcp: node not found; skipped .mcp.json\n' >&2
+  exit 0
+fi
+
 TARGET="$TARGET" NODE_SLUG="$NODE_SLUG" MCP_URL="$MCP_URL" ENV_FILE="$ENV_FILE" node <<'EOF'
 const fs = require("node:fs");
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 
 function readEnv(filePath) {
   const map = new Map();
@@ -121,10 +127,11 @@ function readEnv(filePath) {
 function isSafeMcpUrl(raw) {
   try {
     const u = new URL(raw);
+    if (u.username || u.password) return false;
     if (u.protocol === "https:") return true;
     return (
       u.protocol === "http:" &&
-      (u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "::1")
+      (u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "[::1]")
     );
   } catch {
     return false;
@@ -136,8 +143,20 @@ const target = process.env.TARGET;
 const slug = process.env.NODE_SLUG || "";
 const mcpUrl = process.env.MCP_URL;
 
+if (target === "local") {
+  const rawPort = process.env.PORT || "3200";
+  const portNum = Number(rawPort);
+  if (!/^\d{1,5}$/.test(rawPort) || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    console.error("warn: configure-node-mcp: invalid PORT; refusing to write .mcp.json");
+    process.exit(1);
+  }
+} else if (!process.env.COGNI_MCP_URL && slug && !DNS_LABEL_RE.test(slug)) {
+  console.error("warn: configure-node-mcp: invalid node slug; refusing to write .mcp.json");
+  process.exit(1);
+}
+
 if (!isSafeMcpUrl(mcpUrl)) {
-  console.error(`warn: configure-node-mcp: refusing non-HTTPS non-loopback URL ${mcpUrl}`);
+  console.error("warn: configure-node-mcp: refusing invalid or unsafe MCP URL");
   process.exit(1);
 }
 
