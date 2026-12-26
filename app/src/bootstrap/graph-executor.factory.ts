@@ -22,64 +22,66 @@
 import type { SourceSystem, ToolSourcePort } from "@cogni/ai-core";
 import { declaresSecretArgs } from "@cogni/ai-tools";
 import type {
-  ExecutionContext,
-  GraphFinal,
-  GraphRunRequest,
-  GraphRunResult,
+	ExecutionContext,
+	GraphFinal,
+	GraphRunRequest,
+	GraphRunResult,
 } from "@cogni/graph-execution-core";
 import {
-  BillingEnrichmentGraphExecutorDecorator,
-  type CommitUsageFactFn,
-  NamespaceGraphRouter,
-  ObservabilityGraphExecutorDecorator,
-  PreflightCreditCheckDecorator,
-  UsageCommitDecorator,
+	BillingEnrichmentGraphExecutorDecorator,
+	type CommitUsageFactFn,
+	NamespaceGraphRouter,
+	ObservabilityGraphExecutorDecorator,
+	PreflightCreditCheckDecorator,
+	UsageCommitDecorator,
 } from "@cogni/graph-execution-host";
 import type { UserId } from "@cogni/ids";
 import {
-  LANGGRAPH_CATALOG,
-  loadMcpTools,
-  McpToolSource,
-  parseMcpConfigFromEnv,
+	LANGGRAPH_CATALOG,
+	loadMcpTools,
+	McpToolSource,
+	parseMcpConfigFromEnv,
 } from "@cogni/langgraph-graphs";
 import { createMemoryPersistence } from "@cogni/langgraph-graphs/inproc";
 import { COGNI_SYSTEM_PRINCIPAL_USER_ID } from "@cogni/node-shared";
 import type { WriteRunKind } from "@cogni/work-items";
 import { trace } from "@opentelemetry/api";
 import {
-  type CompletionStreamFn,
-  createLangGraphDevClient,
-  InProcCompletionUnitAdapter,
-  LangGraphDevProvider,
-  LangGraphInProcProvider,
+	type CompletionStreamFn,
+	createLangGraphDevClient,
+	InProcCompletionUnitAdapter,
+	LangGraphDevProvider,
+	LangGraphInProcProvider,
 } from "@/adapters/server";
 import { runInScope } from "@/adapters/server/ai/execution-scope";
-import { NODE_LOCAL_CATALOG } from "@/bootstrap/ai/secret-probe";
 import { resolveNodeSourceContext } from "@/adapters/server/ai/langgraph/inproc.provider";
+import { createAntigravityNoProxyLlmService } from "@/adapters/server/ai/providers";
+import { NODE_LOCAL_CATALOG } from "@/bootstrap/ai/secret-probe";
+import { createSandboxAgentExecutors } from "@/bootstrap/capabilities/sandbox-workspace";
 import type {
-  BillingContext,
-  ConnectionBrokerPort,
-  GraphExecutorPort,
-  LlmService,
-  ModelProviderResolverPort,
-  PreflightCreditCheckFn,
+	BillingContext,
+	ConnectionBrokerPort,
+	GraphExecutorPort,
+	LlmService,
+	ModelProviderResolverPort,
+	PreflightCreditCheckFn,
 } from "@/ports";
 import { getNodeMission } from "@/shared/config/repoSpec.server";
 import { serverEnv } from "@/shared/env";
 import { makeLogger } from "@/shared/observability";
 import {
-  type AiAdapterDeps,
-  getContainer,
-  resolveAiAdapterDeps,
+	type AiAdapterDeps,
+	getContainer,
+	resolveAiAdapterDeps,
 } from "./container";
 
 // Working memory is process-shared; each invocation owns its checkpoint saver.
 let memoryStore:
-  | Promise<Awaited<ReturnType<typeof createMemoryPersistence>>["store"]>
-  | undefined;
+	| Promise<Awaited<ReturnType<typeof createMemoryPersistence>>["store"]>
+	| undefined;
 async function getCogniPersistence() {
-  memoryStore ??= createMemoryPersistence().then(({ store }) => store);
-  return createMemoryPersistence(await memoryStore);
+	memoryStore ??= createMemoryPersistence().then(({ store }) => store);
+	return createMemoryPersistence(await memoryStore);
 }
 
 /**
@@ -100,36 +102,48 @@ async function getCogniPersistence() {
  * @returns GraphExecutorPort implementation with routing only
  */
 export function createGraphExecutor(
-  completionStreamFn: CompletionStreamFn,
-  userId: UserId,
+	completionStreamFn: CompletionStreamFn,
+	userId: UserId,
 ): GraphExecutorPort {
-  const deps = resolveAiAdapterDeps(userId);
+	const deps = resolveAiAdapterDeps(userId);
 
-  // Per MUTUAL_EXCLUSION: choose provider based on LANGGRAPH_DEV_URL env
-  const runtimeEnv = serverEnv();
-  const devUrl =
-    runtimeEnv.DEPLOY_ENVIRONMENT === "local" &&
-    runtimeEnv.COGNI_LOCAL_INPROC === "true"
-      ? undefined
-      : runtimeEnv.LANGGRAPH_DEV_URL;
-  const langGraphProvider = devUrl
-    ? createDevProvider(devUrl)
-    : createInProcProvider(deps, completionStreamFn);
+	// Per MUTUAL_EXCLUSION: choose provider based on LANGGRAPH_DEV_URL env
+	const runtimeEnv = serverEnv();
+	const devUrl =
+		runtimeEnv.DEPLOY_ENVIRONMENT === "local" &&
+		runtimeEnv.COGNI_LOCAL_INPROC === "true"
+			? undefined
+			: runtimeEnv.LANGGRAPH_DEV_URL;
+	const langGraphProvider = devUrl
+		? createDevProvider(devUrl)
+		: createInProcProvider(deps, completionStreamFn);
 
-  // Build namespace → provider map
-  // Both LangGraphInProcProvider and LangGraphDevProvider expose providerId
-  const providerId = (langGraphProvider as LangGraphInProcProvider).providerId;
-  const providers = new Map<string, GraphExecutorPort>([
-    [providerId, langGraphProvider],
-  ]);
+	// Build namespace → provider map
+	// Both LangGraphInProcProvider and LangGraphDevProvider expose providerId
+	const providerId = (langGraphProvider as LangGraphInProcProvider).providerId;
+	const providers = new Map<string, GraphExecutorPort>([
+		[providerId, langGraphProvider],
+	]);
 
-  // Create namespace router with all configured providers
-  const router = new NamespaceGraphRouter(
-    providers,
-    makeLogger({ component: "NamespaceGraphRouter" }),
-  );
+	const container = getContainer();
+	if (container.sandboxExecdClient && container.connectionBroker) {
+		const sandboxExecutors = createSandboxAgentExecutors({
+			env: runtimeEnv,
+			client: container.sandboxExecdClient,
+			broker: container.connectionBroker,
+			authorizer: container.sandboxActorAuthorizer,
+		});
+		providers.set("antigravity", sandboxExecutors.antigravity);
+		providers.set("codex", sandboxExecutors.codex);
+	}
 
-  return router;
+	// Create namespace router with all configured providers
+	const router = new NamespaceGraphRouter(
+		providers,
+		makeLogger({ component: "NamespaceGraphRouter" }),
+	);
+
+	return router;
 }
 
 /**
@@ -143,158 +157,184 @@ export function createGraphExecutor(
  * via AsyncLocalStorage — the resolved LlmService is set on the execution scope.
  */
 export function createScopedGraphExecutor(params: {
-  readonly executor: GraphExecutorPort;
-  readonly billing: BillingContext;
-  readonly preflightCheckFn: PreflightCreditCheckFn;
-  readonly commitByoUsage: CommitUsageFactFn;
-  readonly abortSignal?: AbortSignal;
-  readonly broker?: ConnectionBrokerPort;
-  readonly resolver: ModelProviderResolverPort;
-  readonly actorId: string;
-  /** The run record's kind (`graph_runs.run_kind`), read by the host that started the run; undefined when no record names one. */
-  readonly runKind: WriteRunKind | undefined;
+	readonly executor: GraphExecutorPort;
+	readonly billing: BillingContext;
+	readonly preflightCheckFn: PreflightCreditCheckFn;
+	readonly commitByoUsage: CommitUsageFactFn;
+	readonly abortSignal?: AbortSignal;
+	readonly broker?: ConnectionBrokerPort;
+	readonly resolver: ModelProviderResolverPort;
+	readonly actorId: string;
+	/** The run record's kind (`graph_runs.run_kind`), read by the host that started the run; undefined when no record names one. */
+	readonly runKind: WriteRunKind | undefined;
 }): GraphExecutorPort {
-  const container = getContainer();
+	const container = getContainer();
 
-  const enriched = new BillingEnrichmentGraphExecutorDecorator(
-    params.executor,
-    params.billing,
-  );
+	const enriched = new BillingEnrichmentGraphExecutorDecorator(
+		params.executor,
+		params.billing,
+	);
 
-  // Validate usage_report events; commit BYO receipts directly, defer platform to callback.
-  const billed = new UsageCommitDecorator(
-    enriched,
-    container.log,
-    params.commitByoUsage,
-  );
+	// Validate usage_report events; commit BYO receipts directly, defer platform to callback.
+	const billed = new UsageCommitDecorator(
+		enriched,
+		container.log,
+		params.commitByoUsage,
+	);
 
-  // Wrap with preflight credit check — uses provider resolver for billing policy
-  const preflighted = new PreflightCreditCheckDecorator(
-    billed,
-    params.preflightCheckFn as import("@cogni/graph-execution-host").PreflightCreditCheckFn,
-    params.billing.billingAccountId,
-    params.resolver,
-    container.log,
-  );
+	// Wrap with preflight credit check — uses provider resolver for billing policy
+	const preflighted = new PreflightCreditCheckDecorator(
+		billed,
+		params.preflightCheckFn as import("@cogni/graph-execution-host").PreflightCreditCheckFn,
+		params.billing.billingAccountId,
+		params.resolver,
+		container.log,
+	);
 
-  // Wrap with observability decorator for Langfuse traces (outermost)
-  const observed = new ObservabilityGraphExecutorDecorator(
-    preflighted,
-    container.langfuse,
-    {
-      finalizationTimeoutMs: 15_000,
-      getTraceId: () =>
-        trace.getActiveSpan()?.spanContext().traceId ??
-        "00000000000000000000000000000000",
-      // Per LANGFUSE_NODE_ATTRIBUTION: stamp this node's identity on every trace.
-      nodeId: container.nodeId,
-    },
-    container.log,
-    params.billing.billingAccountId,
-  );
+	// Wrap with observability decorator for Langfuse traces (outermost)
+	const observed = new ObservabilityGraphExecutorDecorator(
+		preflighted,
+		container.langfuse,
+		{
+			finalizationTimeoutMs: 15_000,
+			getTraceId: () =>
+				trace.getActiveSpan()?.spanContext().traceId ??
+				"00000000000000000000000000000000",
+			// Per LANGFUSE_NODE_ATTRIBUTION: stamp this node's identity on every trace.
+			nodeId: container.nodeId,
+		},
+		container.log,
+		params.billing.billingAccountId,
+	);
 
-  return {
-    runGraph(req: GraphRunRequest, ctx?: ExecutionContext): GraphRunResult {
-      // Resolve LlmService from provider BEFORE execution
-      const provider = params.resolver.resolve(req.modelRef.providerKey);
+	return {
+		runGraph(req: GraphRunRequest, ctx?: ExecutionContext): GraphRunResult {
+			// Resolve LlmService from provider BEFORE execution
+			const provider = params.resolver.resolve(req.modelRef.providerKey);
 
-      // Fail fast: connection-required providers must have connectionId + broker
-      if (provider.requiresConnection) {
-        if (!req.modelRef.connectionId) {
-          throw new Error(
-            `Provider "${req.modelRef.providerKey}" requires a connection but modelRef.connectionId is missing. ` +
-              `Ensure the model picker sends connectionId and the status endpoint returns it.`,
-          );
-        }
-        if (!params.broker) {
-          throw new Error(
-            `Provider "${req.modelRef.providerKey}" requires a connection but ConnectionBroker is not configured. ` +
-              `Set CONNECTIONS_ENCRYPTION_KEY to enable BYO-AI.`,
-          );
-        }
-      }
+			// Fail fast: connection-required providers must have connectionId + broker
+			if (provider.requiresConnection) {
+				if (!req.modelRef.connectionId) {
+					throw new Error(
+						`Provider "${req.modelRef.providerKey}" requires a connection but modelRef.connectionId is missing. ` +
+							`Ensure the model picker sends connectionId and the status endpoint returns it.`,
+					);
+				}
+				if (!params.broker) {
+					throw new Error(
+						`Provider "${req.modelRef.providerKey}" requires a connection but ConnectionBroker is not configured. ` +
+							`Set CONNECTIONS_ENCRYPTION_KEY to enable BYO-AI.`,
+					);
+				}
+			}
 
-      if (
-        provider.requiresConnection &&
-        req.modelRef.connectionId &&
-        params.broker
-      ) {
-        // BYO path: resolve credentials async, then run graph with provider's LlmService.
-        const broker = params.broker;
-        const connectionId = req.modelRef.connectionId;
-        let innerResult: GraphRunResult | undefined;
-        let resolveOuterFinal: ((v: GraphFinal) => void) | undefined;
-        const outerFinal = new Promise<GraphFinal>((r) => {
-          resolveOuterFinal = r;
-        });
+			if (
+				req.graphId.startsWith("antigravity:") ||
+				req.graphId.startsWith("codex:")
+			) {
+				const expectedProvider = req.graphId.startsWith("antigravity:")
+					? "antigravity"
+					: "codex";
+				if (req.modelRef.providerKey !== expectedProvider) {
+					throw new Error(
+						`Graph "${req.graphId}" requires providerKey "${expectedProvider}", got "${req.modelRef.providerKey}".`,
+					);
+				}
+				// AUTH_VIA_CAPABILITY_NOT_CONTEXT: never place raw ResolvedConnection on ExecutionScope.
+				// SandboxAgentExecutor resolves credentials directly via ConnectionBrokerPort inside the run.
+				return runGraphWithScope({
+					executor: observed,
+					req,
+					...(ctx ? { ctx } : {}),
+					billing: params.billing,
+					llmService: createAntigravityNoProxyLlmService(),
+					usageSource: provider.usageSource,
+					runKind: params.runKind,
+					...(params.abortSignal ? { abortSignal: params.abortSignal } : {}),
+				});
+			}
 
-        const stream = (async function* () {
-          let llmService: LlmService;
-          try {
-            const connection = await broker.resolve(connectionId, {
-              actorId: params.actorId,
-              tenantId: params.billing.billingAccountId,
-            });
-            llmService = provider.createLlmService(connection);
-          } catch (err) {
-            container.log.error(
-              {
-                connectionId,
-                error: err instanceof Error ? err.message : String(err),
-              },
-              "Connection resolution failed",
-            );
-            yield {
-              type: "error" as const,
-              error:
-                "internal" as import("@cogni/ai-core").AiExecutionErrorCode,
-            };
-            yield { type: "done" as const };
-            // biome-ignore lint/style/noNonNullAssertion: assigned synchronously in Promise constructor
-            resolveOuterFinal!({
-              ok: false,
-              runId: req.runId,
-              requestId: ctx?.requestId ?? req.runId,
-              error:
-                "internal" as import("@cogni/ai-core").AiExecutionErrorCode,
-            });
-            return;
-          }
+			if (
+				provider.requiresConnection &&
+				req.modelRef.connectionId &&
+				params.broker
+			) {
+				// BYO path: resolve credentials async, then run graph with provider's LlmService.
+				const broker = params.broker;
+				const connectionId = req.modelRef.connectionId;
+				let innerResult: GraphRunResult | undefined;
+				let resolveOuterFinal: ((v: GraphFinal) => void) | undefined;
+				const outerFinal = new Promise<GraphFinal>((r) => {
+					resolveOuterFinal = r;
+				});
 
-          innerResult = runGraphWithScope({
-            executor: observed,
-            req,
-            ...(ctx ? { ctx } : {}),
-            billing: params.billing,
-            llmService,
-            usageSource: provider.usageSource,
-            runKind: params.runKind,
-            ...(params.abortSignal ? { abortSignal: params.abortSignal } : {}),
-          });
+				const stream = (async function* () {
+					let llmService: LlmService;
+					try {
+						const connection = await broker.resolve(connectionId, {
+							actorId: params.actorId,
+							tenantId: params.billing.billingAccountId,
+						});
+						llmService = provider.createLlmService(connection);
+					} catch (err) {
+						container.log.error(
+							{
+								connectionId,
+								error: err instanceof Error ? err.message : String(err),
+							},
+							"Connection resolution failed",
+						);
+						yield {
+							type: "error" as const,
+							error:
+								"internal" as import("@cogni/ai-core").AiExecutionErrorCode,
+						};
+						yield { type: "done" as const };
+						// biome-ignore lint/style/noNonNullAssertion: assigned synchronously in Promise constructor
+						resolveOuterFinal!({
+							ok: false,
+							runId: req.runId,
+							requestId: ctx?.requestId ?? req.runId,
+							error:
+								"internal" as import("@cogni/ai-core").AiExecutionErrorCode,
+						});
+						return;
+					}
 
-          yield* innerResult.stream;
-          const f = await innerResult.final;
-          // biome-ignore lint/style/noNonNullAssertion: assigned synchronously in Promise constructor
-          resolveOuterFinal!(f);
-        })();
+					innerResult = runGraphWithScope({
+						executor: observed,
+						req,
+						...(ctx ? { ctx } : {}),
+						billing: params.billing,
+						llmService,
+						usageSource: provider.usageSource,
+						runKind: params.runKind,
+						...(params.abortSignal ? { abortSignal: params.abortSignal } : {}),
+					});
 
-        return { stream, final: outerFinal };
-      }
+					yield* innerResult.stream;
+					const f = await innerResult.final;
+					// biome-ignore lint/style/noNonNullAssertion: assigned synchronously in Promise constructor
+					resolveOuterFinal!(f);
+				})();
 
-      // Standard path: use provider's LlmService (no connection needed)
-      const llmService = provider.createLlmService();
-      return runGraphWithScope({
-        executor: observed,
-        req,
-        ...(ctx ? { ctx } : {}),
-        billing: params.billing,
-        llmService,
-        usageSource: provider.usageSource,
-        runKind: params.runKind,
-        ...(params.abortSignal ? { abortSignal: params.abortSignal } : {}),
-      });
-    },
-  };
+				return { stream, final: outerFinal };
+			}
+
+			// Standard path: use provider's LlmService (no connection needed)
+			const llmService = provider.createLlmService();
+			return runGraphWithScope({
+				executor: observed,
+				req,
+				...(ctx ? { ctx } : {}),
+				billing: params.billing,
+				llmService,
+				usageSource: provider.usageSource,
+				runKind: params.runKind,
+				...(params.abortSignal ? { abortSignal: params.abortSignal } : {}),
+			});
+		},
+	};
 }
 
 /**
@@ -307,34 +347,34 @@ export function createScopedGraphExecutor(params: {
  * and the resolved LlmService.
  */
 export function runGraphWithScope(params: {
-  readonly executor: GraphExecutorPort;
-  readonly req: GraphRunRequest;
-  readonly ctx?: ExecutionContext;
-  readonly billing: BillingContext;
-  readonly llmService: LlmService;
-  readonly usageSource: SourceSystem;
-  /** The run record's kind, host-set. The scope carries it with the request's run id; without it a write carries no `Run:` line. */
-  readonly runKind?: WriteRunKind | undefined;
-  readonly abortSignal?: AbortSignal;
+	readonly executor: GraphExecutorPort;
+	readonly req: GraphRunRequest;
+	readonly ctx?: ExecutionContext;
+	readonly billing: BillingContext;
+	readonly llmService: LlmService;
+	readonly usageSource: SourceSystem;
+	/** The run record's kind, host-set. The scope carries it with the request's run id; without it a write carries no `Run:` line. */
+	readonly runKind?: WriteRunKind | undefined;
+	readonly abortSignal?: AbortSignal;
 }): GraphRunResult {
-  const { executor, req, ctx, billing, llmService, usageSource } = params;
-  return runInScope(
-    {
-      billing,
-      modelRef: req.modelRef,
-      llmService,
-      usageSource,
-      runId: req.runId,
-      ...(params.runKind ? { runKind: params.runKind } : {}),
-      // THREE_IDENTITIES: the authenticated caller is the subject, bearer agents included. The system
-      // principal never acts as a subject; a run with no caller has none.
-      ...(ctx?.actorUserId && ctx.actorUserId !== COGNI_SYSTEM_PRINCIPAL_USER_ID
-        ? { subjectUserId: ctx.actorUserId }
-        : {}),
-      ...(params.abortSignal ? { abortSignal: params.abortSignal } : {}),
-    },
-    () => executor.runGraph(req, ctx),
-  );
+	const { executor, req, ctx, billing, llmService, usageSource } = params;
+	return runInScope(
+		{
+			billing,
+			modelRef: req.modelRef,
+			llmService,
+			usageSource,
+			runId: req.runId,
+			...(params.runKind ? { runKind: params.runKind } : {}),
+			// THREE_IDENTITIES: the authenticated caller is the subject, bearer agents included. The system
+			// principal never acts as a subject; a run with no caller has none.
+			...(ctx?.actorUserId && ctx.actorUserId !== COGNI_SYSTEM_PRINCIPAL_USER_ID
+				? { subjectUserId: ctx.actorUserId }
+				: {}),
+			...(params.abortSignal ? { abortSignal: params.abortSignal } : {}),
+		},
+		() => executor.runGraph(req, ctx),
+	);
 }
 
 // ---------------------------------------------------------------------------
@@ -357,103 +397,103 @@ const mcpLog = makeLogger({ component: "mcp-bootstrap" });
  *   - GRACEFUL_DEGRADATION: Failed connections → null → agents work without MCP tools
  */
 class McpConnectionCache {
-  private state: {
-    source: ToolSourcePort;
-    close: () => Promise<void>;
-    createdAt: number;
-  } | null = null;
-  private connecting: Promise<ToolSourcePort | null> | null = null;
+	private state: {
+		source: ToolSourcePort;
+		close: () => Promise<void>;
+		createdAt: number;
+	} | null = null;
+	private connecting: Promise<ToolSourcePort | null> | null = null;
 
-  constructor(private readonly ttlMs: number = 5 * 60 * 1000) {}
+	constructor(private readonly ttlMs: number = 5 * 60 * 1000) {}
 
-  /**
-   * Get MCP tool source, reconnecting if stale or on first access.
-   * Cache hit returns immediately. Cache miss or TTL expiry triggers reconnect.
-   * Concurrent callers coalesce on a single reconnect attempt.
-   */
-  async getSource(): Promise<ToolSourcePort | null> {
-    // Fast path: cached and within TTL
-    if (this.state && Date.now() - this.state.createdAt < this.ttlMs) {
-      return this.state.source;
-    }
-    // Coalesce concurrent reconnect attempts
-    if (!this.connecting) {
-      this.connecting = this.connect().finally(() => {
-        this.connecting = null;
-      });
-    }
-    return this.connecting;
-  }
+	/**
+	 * Get MCP tool source, reconnecting if stale or on first access.
+	 * Cache hit returns immediately. Cache miss or TTL expiry triggers reconnect.
+	 * Concurrent callers coalesce on a single reconnect attempt.
+	 */
+	async getSource(): Promise<ToolSourcePort | null> {
+		// Fast path: cached and within TTL
+		if (this.state && Date.now() - this.state.createdAt < this.ttlMs) {
+			return this.state.source;
+		}
+		// Coalesce concurrent reconnect attempts
+		if (!this.connecting) {
+			this.connecting = this.connect().finally(() => {
+				this.connecting = null;
+			});
+		}
+		return this.connecting;
+	}
 
-  /**
-   * Invalidate cached connection. Called on connection errors during tool exec.
-   * Next `getSource()` call will reconnect.
-   */
-  invalidate(): void {
-    if (this.state) {
-      const { close } = this.state;
-      this.state = null;
-      // Fire-and-forget close of dead connection
-      close().catch((err) =>
-        mcpLog.warn({ err }, "Error closing stale MCP connection"),
-      );
-    }
-  }
+	/**
+	 * Invalidate cached connection. Called on connection errors during tool exec.
+	 * Next `getSource()` call will reconnect.
+	 */
+	invalidate(): void {
+		if (this.state) {
+			const { close } = this.state;
+			this.state = null;
+			// Fire-and-forget close of dead connection
+			close().catch((err) =>
+				mcpLog.warn({ err }, "Error closing stale MCP connection"),
+			);
+		}
+	}
 
-  /** Graceful shutdown. Call on SIGTERM/SIGINT. */
-  async close(): Promise<void> {
-    if (this.state) {
-      mcpLog.info("Closing MCP server connections");
-      try {
-        await this.state.close();
-      } catch (err) {
-        mcpLog.error({ err }, "Error closing MCP connections");
-      }
-      this.state = null;
-    }
-  }
+	/** Graceful shutdown. Call on SIGTERM/SIGINT. */
+	async close(): Promise<void> {
+		if (this.state) {
+			mcpLog.info("Closing MCP server connections");
+			try {
+				await this.state.close();
+			} catch (err) {
+				mcpLog.error({ err }, "Error closing MCP connections");
+			}
+			this.state = null;
+		}
+	}
 
-  private async connect(): Promise<ToolSourcePort | null> {
-    // Close previous connection if any
-    this.invalidate();
+	private async connect(): Promise<ToolSourcePort | null> {
+		// Close previous connection if any
+		this.invalidate();
 
-    const config = parseMcpConfigFromEnv();
-    const serverNames = Object.keys(config);
-    if (serverNames.length === 0) {
-      mcpLog.warn(
-        "No MCP servers configured — agents with mcpServerIds will have no tools",
-      );
-      return null;
-    }
+		const config = parseMcpConfigFromEnv();
+		const serverNames = Object.keys(config);
+		if (serverNames.length === 0) {
+			mcpLog.warn(
+				"No MCP servers configured — agents with mcpServerIds will have no tools",
+			);
+			return null;
+		}
 
-    mcpLog.info({ servers: serverNames }, "Connecting to MCP servers");
-    try {
-      const result = await loadMcpTools(config);
-      const innerSource = new McpToolSource(result.tools);
+		mcpLog.info({ servers: serverNames }, "Connecting to MCP servers");
+		try {
+			const result = await loadMcpTools(config);
+			const innerSource = new McpToolSource(result.tools);
 
-      // Wrap with error detection — connection errors trigger cache invalidation
-      const source = new ErrorDetectingMcpToolSource(innerSource, () =>
-        this.invalidate(),
-      );
+			// Wrap with error detection — connection errors trigger cache invalidation
+			const source = new ErrorDetectingMcpToolSource(innerSource, () =>
+				this.invalidate(),
+			);
 
-      this.state = {
-        source,
-        close: () => result.close(),
-        createdAt: Date.now(),
-      };
-      mcpLog.info(
-        {
-          toolCount: result.tools.length,
-          toolNames: result.tools.map((t) => t.name),
-        },
-        "MCP tools connected",
-      );
-      return source;
-    } catch (err) {
-      mcpLog.error({ err }, "Failed to connect MCP tools; continuing without");
-      return null;
-    }
-  }
+			this.state = {
+				source,
+				close: () => result.close(),
+				createdAt: Date.now(),
+			};
+			mcpLog.info(
+				{
+					toolCount: result.tools.length,
+					toolNames: result.tools.map((t) => t.name),
+				},
+				"MCP tools connected",
+			);
+			return source;
+		} catch (err) {
+			mcpLog.error({ err }, "Failed to connect MCP tools; continuing without");
+			return null;
+		}
+	}
 }
 
 /**
@@ -464,72 +504,72 @@ class McpConnectionCache {
  * invalidated so the next request gets a fresh connection.
  */
 class ErrorDetectingMcpToolSource implements ToolSourcePort {
-  constructor(
-    private readonly delegate: McpToolSource,
-    private readonly onConnectionError: () => void,
-  ) {}
+	constructor(
+		private readonly delegate: McpToolSource,
+		private readonly onConnectionError: () => void,
+	) {}
 
-  getBoundTool(
-    toolId: string,
-  ): import("@cogni/ai-core").BoundToolRuntime | undefined {
-    const bound = this.delegate.getBoundTool(toolId);
-    if (!bound) return undefined;
+	getBoundTool(
+		toolId: string,
+	): import("@cogni/ai-core").BoundToolRuntime | undefined {
+		const bound = this.delegate.getBoundTool(toolId);
+		if (!bound) return undefined;
 
-    const onErr = this.onConnectionError;
-    return {
-      ...bound,
-      async exec(
-        args: unknown,
-        ctx: import("@cogni/ai-core").ToolInvocationContext,
-        caps: import("@cogni/ai-core").ToolCapabilities,
-      ): Promise<unknown> {
-        try {
-          return await bound.exec(args, ctx, caps);
-        } catch (err) {
-          if (isConnectionError(err)) {
-            mcpLog.warn(
-              { toolId, err },
-              "MCP connection error — invalidating cache for reconnect",
-            );
-            onErr();
-          }
-          throw err;
-        }
-      },
-    };
-  }
+		const onErr = this.onConnectionError;
+		return {
+			...bound,
+			async exec(
+				args: unknown,
+				ctx: import("@cogni/ai-core").ToolInvocationContext,
+				caps: import("@cogni/ai-core").ToolCapabilities,
+			): Promise<unknown> {
+				try {
+					return await bound.exec(args, ctx, caps);
+				} catch (err) {
+					if (isConnectionError(err)) {
+						mcpLog.warn(
+							{ toolId, err },
+							"MCP connection error — invalidating cache for reconnect",
+						);
+						onErr();
+					}
+					throw err;
+				}
+			},
+		};
+	}
 
-  listToolSpecs(): readonly import("@cogni/ai-core").ToolSpec[] {
-    return this.delegate.listToolSpecs();
-  }
+	listToolSpecs(): readonly import("@cogni/ai-core").ToolSpec[] {
+		return this.delegate.listToolSpecs();
+	}
 
-  hasToolId(toolId: string): boolean {
-    return this.delegate.hasToolId(toolId);
-  }
+	hasToolId(toolId: string): boolean {
+		return this.delegate.hasToolId(toolId);
+	}
 }
 
 /** Detect transport-level connection errors (not application errors from MCP tools). */
 function isConnectionError(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  const m = err.message.toLowerCase();
-  return (
-    m.includes("econnrefused") ||
-    m.includes("econnreset") ||
-    m.includes("socket hang up") ||
-    m.includes("fetch failed") ||
-    m.includes("network error") ||
-    m.includes("session not found")
-  );
+	if (!(err instanceof Error)) return false;
+	const m = err.message.toLowerCase();
+	return (
+		m.includes("econnrefused") ||
+		m.includes("econnreset") ||
+		m.includes("socket hang up") ||
+		m.includes("fetch failed") ||
+		m.includes("network error") ||
+		m.includes("session not found")
+	);
 }
 
 /** Module-scoped MCP cache instance */
 let _mcpCache: McpConnectionCache | null = null;
 
 function getMcpCache(): McpConnectionCache {
-  if (!_mcpCache) {
-    _mcpCache = new McpConnectionCache();
-  }
-  return _mcpCache;
+	if (!_mcpCache) {
+		_mcpCache = new McpConnectionCache();
+	}
+	return _mcpCache;
 }
 
 /**
@@ -537,10 +577,10 @@ function getMcpCache(): McpConnectionCache {
  * With HTTP transport, this disconnects the client (no subprocess cleanup needed).
  */
 export async function closeMcpConnections(): Promise<void> {
-  if (_mcpCache) {
-    await _mcpCache.close();
-    _mcpCache = null;
-  }
+	if (_mcpCache) {
+		await _mcpCache.close();
+		_mcpCache = null;
+	}
 }
 
 /**
@@ -549,34 +589,34 @@ export async function closeMcpConnections(): Promise<void> {
  * MCP tools resolved via shared cache with reconnect-on-error.
  */
 function createInProcProvider(
-  deps: AiAdapterDeps,
-  completionStreamFn: CompletionStreamFn,
+	deps: AiAdapterDeps,
+	completionStreamFn: CompletionStreamFn,
 ): GraphExecutorPort {
-  const container = getContainer();
-  const inprocAdapter = new InProcCompletionUnitAdapter(
-    deps,
-    completionStreamFn,
-  );
+	const container = getContainer();
+	const inprocAdapter = new InProcCompletionUnitAdapter(
+		deps,
+		completionStreamFn,
+	);
 
-  const cache = getMcpCache();
-  return new LangGraphInProcProvider(
-    inprocAdapter,
-    container.toolSource,
-    () => cache.getSource(),
-    container.toolBundle,
-    async (required) =>
-      resolveNodeSourceContext(
-        required,
-        container.nodeId,
-        serverEnv().APP_BASE_URL,
-        getNodeMission(),
-        serverEnv().APP_BUILD_SHA,
-        container.knowledgeStorePort,
-      ),
-    getCogniPersistence,
-    container.agentAuthority,
-    NODE_LOCAL_CATALOG,
-  );
+	const cache = getMcpCache();
+	return new LangGraphInProcProvider(
+		inprocAdapter,
+		container.toolSource,
+		() => cache.getSource(),
+		container.toolBundle,
+		async (required) =>
+			resolveNodeSourceContext(
+				required,
+				container.nodeId,
+				serverEnv().APP_BASE_URL,
+				getNodeMission(),
+				serverEnv().APP_BUILD_SHA,
+				container.knowledgeStorePort,
+			),
+		getCogniPersistence,
+		container.agentAuthority,
+		NODE_LOCAL_CATALOG,
+	);
 }
 
 /**
@@ -584,10 +624,10 @@ function createInProcProvider(
  * Per MVP_DEV_ONLY: connects to langgraph dev (port 2024).
  */
 function createDevProvider(apiUrl: string): LangGraphDevProvider {
-  const client = createLangGraphDevClient({ apiUrl });
-  const availableGraphs = Object.keys(LANGGRAPH_CATALOG);
-  const secretToolIds = getContainer()
-    .toolBundle.filter((bt) => declaresSecretArgs(bt.contract))
-    .map((bt) => bt.contract.name);
-  return new LangGraphDevProvider(client, { availableGraphs, secretToolIds });
+	const client = createLangGraphDevClient({ apiUrl });
+	const availableGraphs = Object.keys(LANGGRAPH_CATALOG);
+	const secretToolIds = getContainer()
+		.toolBundle.filter((bt) => declaresSecretArgs(bt.contract))
+		.map((bt) => bt.contract.name);
+	return new LangGraphDevProvider(client, { availableGraphs, secretToolIds });
 }

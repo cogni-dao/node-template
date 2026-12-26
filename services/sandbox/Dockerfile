@@ -57,6 +57,32 @@ RUN apt-get update \
   && corepack enable \
   && corepack prepare pnpm@9.12.2 --activate
 
+# CLI agents (installed as root before dropping to uid 10001; read-only to runs).
+# Codex CLI runs cleanly on Debian glibc; Antigravity CLI requires glibc (fails on Alpine/musl)
+# and is pinned by exact version, build ID, and SHA-512 checksum.
+ARG TARGETARCH
+ARG AGY_VERSION=1.6.4
+ARG AGY_BUILD=4620199824064512
+ARG AGY_SHA512_AMD64=ec5844c3130cd78b9ccdb10ec9bf6f6ec960933b4cc3efe7c23c6a80b4635591d2a4b3cc9d8e25c5afe0b60adddca3452cbea67112bade42f09240ad5e1d3272
+ARG AGY_SHA512_ARM64=4ccca64dd7eb8aafcc0513350f4d7f3b46c71c2a71751eca329a0c492b4c59fe627d9e741786dcba0fb02c70143747392eb1380573ce0629690868afee409265
+ARG CODEX_VERSION=0.116.0
+
+RUN npm install -g "@openai/codex@${CODEX_VERSION}" \
+  && npm cache clean --force \
+  && ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
+  && case "$ARCH" in \
+    amd64) AGY_PATH="linux-x64/cli_linux_x64.tar.gz"; AGY_SHA512="$AGY_SHA512_AMD64" ;; \
+    arm64) AGY_PATH="linux-arm/cli_linux_arm64.tar.gz"; AGY_SHA512="$AGY_SHA512_ARM64" ;; \
+    *) echo "Unsupported arch: $ARCH" >&2; exit 1 ;; \
+  esac \
+  && curl -fsSL "https://storage.googleapis.com/antigravity-public/antigravity-cli/${AGY_VERSION}-${AGY_BUILD}/${AGY_PATH}" -o /tmp/agy.tar.gz \
+  && echo "${AGY_SHA512}  /tmp/agy.tar.gz" | sha512sum -c - \
+  && tar -xzf /tmp/agy.tar.gz -C /tmp antigravity \
+  && install -m 0755 /tmp/antigravity /usr/local/bin/agy \
+  && rm -f /tmp/agy.tar.gz /tmp/antigravity \
+  && codex --version \
+  && agy --version
+
 COPY --from=execd /execd /usr/local/bin/execd
 # Hardening-floor launcher; must stay root-owned and not group/world-writable.
 COPY --from=execd /opt/opensandbox/opensandbox-launcher /opt/opensandbox/opensandbox-launcher
@@ -82,6 +108,7 @@ ENV BUILD_SHA=${BUILD_SHA} \
     HOME=/home/sandbox \
     XDG_CONFIG_HOME=/home/sandbox/.config \
     XDG_DATA_HOME=/home/sandbox/.local/share \
+    AGY_CLI_DISABLE_AUTO_UPDATE=1 \
     PYTHONUNBUFFERED=1 \
     LANG=C.UTF-8
 

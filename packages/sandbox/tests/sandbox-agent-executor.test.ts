@@ -1,0 +1,468 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+import { describe, expect, it, vi } from "vitest";
+import {
+	cancelAntigravityLogin,
+	completeAntigravityLogin,
+	createCliTranslatorState,
+	createSandboxAgentExecutor,
+	createSandboxConcurrencyLimiter,
+	type ExecdStreamChunk,
+	isValidAntigravityAuthorizeUrl,
+	MAINTENANCE_COMMAND,
+	parseAntigravityLine,
+	parseCodexLine,
+	SANDBOX_AGENT_WRAPPER,
+	scrubSecrets,
+	scrubSecretsDeep,
+	startAntigravityLogin,
+	validateAntigravityAuthBundle,
+} from "../src/index";
+
+const RUN_ID = "11111111-1111-4111-8111-111111111111";
+const LOGIN_ID = "22222222-2222-4222-8222-222222222222";
+
+async function* chunksFrom(
+	chunks: readonly ExecdStreamChunk[],
+): AsyncGenerator<ExecdStreamChunk> {
+	for (const chunk of chunks) {
+		yield chunk;
+	}
+}
+
+describe("scrubSecrets / scrubSecretsDeep", () => {
+	it("redacts GitHub, Google OAuth, OpenAI, and JWT tokens recursively", () => {
+		const gh = "ghp_123456789012345678901234567890123456";
+		const google = "ya29.a0AfH6SMC_1234567890123456789012345";
+		const refresh = "1//0gABCDEFGH12345678901234567890";
+		const openai = "sk-proj-1234567890123456789012345";
+		const jwt =
+			"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwMTIzNDU2Nzg5MCJ9.abcdefghijklmnopqrstuvwxyz123456";
+
+		const scrubbed = scrubSecrets(
+			`gh=${gh} g=${google} r=${refresh} o=${openai} j=${jwt}`,
+		);
+		expect(scrubbed).not.toContain(gh);
+		expect(scrubbed).not.toContain(google);
+		expect(scrubbed).not.toContain(refresh);
+		expect(scrubbed).not.toContain(openai);
+		expect(scrubbed).not.toContain(jwt);
+		expect(scrubbed).toContain("[REDACTED_GITHUB_TOKEN]");
+		expect(scrubbed).toContain("[REDACTED_GOOGLE_TOKEN]");
+		expect(scrubbed).toContain("[REDACTED_GOOGLE_REFRESH_TOKEN]");
+		expect(scrubbed).toContain("[REDACTED_OPENAI_TOKEN]");
+		expect(scrubbed).toContain("[REDACTED_JWT]");
+
+		const nested = scrubSecretsDeep({ a: [google], b: { c: openai } });
+		expect(JSON.stringify(nested)).not.toContain(google);
+		expect(JSON.stringify(nested)).not.toContain(openai);
+	});
+});
+
+describe("CLI NDJSON translators", () => {
+	it("translates Antigravity stream-json events and emits strict BYO usage fact", () => {
+		const state = createCliTranslatorState();
+		const ctx = {
+			runId: RUN_ID,
+			attempt: 1,
+			graphId: "antigravity:agent" as const,
+			provider: "antigravity",
+			model: "default",
+		};
+
+		expect(parseAntigravityLine('{"event":"init"}', state, ctx)).toEqual([
+			{ type: "status", status: "Antigravity session active" },
+		]);
+		const toolEvs = parseAntigravityLine(
+			JSON.stringify({
+				event: "step_update",
+				step_update: {
+					step_index: 4,
+					state: "DONE",
+					step_type: "tool",
+					tool_name: "run_command",
+					tool_info: {
+						name: "run_command",
+						parameters: {
+							cmd: "echo ok",
+							token: "ya29.a0AfH6SMC_1234567890123456789012345",
+						},
+						output: "ok",
+					},
+				},
+			}),
+			state,
+			ctx,
+		);
+		expect(toolEvs).toHaveLength(2);
+		expect(toolEvs[0]?.type).toBe("tool_call_start");
+		expect(JSON.stringify(toolEvs[0])).not.toContain("ya29.");
+		expect(toolEvs[1]).toEqual({
+			type: "tool_call_result",
+			toolCallId: "agy-step-4",
+			result: "ok",
+		});
+
+		const resultEvs = parseAntigravityLine(
+			JSON.stringify({
+				event: "result",
+				result: {
+					status: "SUCCESS",
+					response: "Done!",
+					usage: {
+						input_tokens: 100,
+						output_tokens: 25,
+						cache_read_tokens: 40,
+					},
+				},
+			}),
+			state,
+			ctx,
+		);
+		expect(resultEvs).toEqual([
+			{
+				type: "usage_report",
+				fact: {
+					runId: RUN_ID,
+					attempt: 1,
+					usageUnitId: "byo",
+					source: "antigravity",
+					executorType: "sandbox",
+					graphId: "antigravity:agent",
+					provider: "antigravity",
+					model: "default",
+					inputTokens: 100,
+					outputTokens: 25,
+					cacheReadTokens: 40,
+					costUsd: 0,
+				},
+			},
+		]);
+		expect(state.finalText).toBe("Done!");
+	});
+
+	it("translates Codex exec --json events", () => {
+		const state = createCliTranslatorState();
+		const ctx = {
+			runId: RUN_ID,
+			attempt: 1,
+			graphId: "codex:agent" as const,
+			provider: "codex",
+			model: "gpt-5.3-codex",
+		};
+
+		const completed = parseCodexLine(
+			JSON.stringify({
+				type: "item.completed",
+				item: { id: "msg-1", type: "agent_message", text: "Hello from Codex" },
+			}),
+			state,
+			ctx,
+		);
+		expect(completed).toEqual([
+			{ type: "text_delta", delta: "Hello from Codex" },
+		]);
+
+		const turnDone = parseCodexLine(
+			JSON.stringify({
+				type: "turn.completed",
+				usage: { input_tokens: 50, output_tokens: 10, cached_input_tokens: 5 },
+			}),
+			state,
+			ctx,
+		);
+		expect(turnDone[0]).toMatchObject({
+			type: "usage_report",
+			fact: {
+				usageUnitId: "byo",
+				source: "codex",
+				executorType: "sandbox",
+				costUsd: 0,
+			},
+		});
+	});
+});
+
+describe("Antigravity headless login helpers", () => {
+	it("validates authorize URLs and rejects path traversal in bundles", () => {
+		expect(
+			isValidAntigravityAuthorizeUrl(
+				"https://accounts.google.com/o/oauth2/auth?client_id=abc",
+			),
+		).toBe(true);
+		expect(
+			isValidAntigravityAuthorizeUrl("https://evil.example/o/oauth2/auth?x=1"),
+		).toBe(false);
+		expect(
+			validateAntigravityAuthBundle({
+				format: "agy-home-v1",
+				files: { "../escape": Buffer.from("x").toString("base64") },
+			}),
+		).toBeNull();
+		expect(
+			validateAntigravityAuthBundle({
+				format: "agy-home-v1",
+				files: {
+					".gemini/antigravity-cli/token.json":
+						Buffer.from("{}").toString("base64"),
+				},
+			}),
+		).not.toBeNull();
+	});
+
+	it("starts login, handles select_plan, completes bundle capture, and cancels", async () => {
+		const runCommand = vi
+			.fn()
+			.mockResolvedValueOnce({
+				exitCode: 0,
+				output:
+					"AGY_URL:https://accounts.google.com/o/oauth2/auth?client_id=test&state=1\n",
+				truncated: false,
+				errorName: null,
+			})
+			.mockResolvedValueOnce({
+				exitCode: 0,
+				output:
+					"AGY_STATE:select_plan\n1. Google AI Pro\n2. Enterprise Workspace\n",
+				truncated: false,
+				errorName: null,
+			})
+			.mockResolvedValueOnce({
+				exitCode: 0,
+				output: `AGY_STATE:exited:0\nAGY_BUNDLE:${JSON.stringify({
+					format: "agy-home-v1",
+					files: { ".gemini/auth": Buffer.from("ok").toString("base64") },
+				})}\n`,
+				truncated: false,
+				errorName: null,
+			})
+			.mockResolvedValueOnce({
+				exitCode: 0,
+				output: "",
+				truncated: false,
+				errorName: null,
+			});
+
+		const start = await startAntigravityLogin(
+			{ runCommand },
+			{ loginId: LOGIN_ID },
+		);
+		expect(start.authorizeUrl).toContain(
+			"https://accounts.google.com/o/oauth2/auth",
+		);
+
+		const plan = await completeAntigravityLogin(
+			{ runCommand },
+			{ loginId: LOGIN_ID, input: "fake-code" },
+		);
+		expect(plan).toEqual({
+			status: "select_plan",
+			plans: [
+				{ index: "1", label: "Google AI Pro" },
+				{ index: "2", label: "Enterprise Workspace" },
+			],
+		});
+
+		const done = await completeAntigravityLogin(
+			{ runCommand },
+			{ loginId: LOGIN_ID, input: "1" },
+		);
+		expect(done.status).toBe("connected");
+		await cancelAntigravityLogin({ runCommand }, LOGIN_ID);
+		expect(MAINTENANCE_COMMAND).toContain("name 'auth-*' -mmin +15");
+	});
+});
+
+describe("createSandboxAgentExecutor", () => {
+	it("fails closed for unauthorized actors", async () => {
+		const streamCommand = vi.fn();
+		const executor = createSandboxAgentExecutor({
+			engine: "antigravity",
+			client: { streamCommand },
+			authorizeActor: async () => ({ ok: false, reason: "not_in_cohort" }),
+			resolveCredentials: async () => {
+				throw new Error("should not resolve");
+			},
+		});
+		const res = executor.runGraph(
+			{
+				runId: RUN_ID,
+				graphId: "antigravity:agent",
+				messages: [{ role: "user", content: "hi" }],
+				modelRef: { providerKey: "antigravity", modelId: "default" },
+			},
+			{ actorUserId: "user-1" },
+		);
+		const events = [];
+		for await (const ev of res.stream) events.push(ev);
+		const final = await res.final;
+		expect(final.ok).toBe(false);
+		expect(events.map((e) => e.type)).toEqual(["error", "done"]);
+		expect(streamCommand).not.toHaveBeenCalled();
+	});
+
+	it("enforces shared concurrency cap with rate_limit and releases slot on early return", async () => {
+		const limiter = createSandboxConcurrencyLimiter(1);
+		const streamCommand = vi.fn(() =>
+			chunksFrom([
+				{
+					type: "stdout",
+					text: '{"event":"result","result":{"status":"SUCCESS","response":"ok","usage":{"input_tokens":1,"output_tokens":2}}}\n',
+				},
+				{ type: "complete", exitCode: 0, errorName: null },
+			]),
+		);
+
+		const executor = createSandboxAgentExecutor({
+			engine: "antigravity",
+			client: { streamCommand },
+			limiter,
+			authorizeActor: async () => ({ ok: true }),
+			resolveCredentials: async () => ({
+				kind: "antigravity",
+				bundle: {
+					format: "agy-home-v1",
+					files: { ".gemini/t": Buffer.from("t").toString("base64") },
+				},
+			}),
+		});
+
+		const first = executor.runGraph(
+			{
+				runId: RUN_ID,
+				graphId: "antigravity:agent",
+				messages: [{ role: "user", content: "hi" }],
+				modelRef: { providerKey: "antigravity", modelId: "default" },
+			},
+			{ actorUserId: "admin-1" },
+		);
+		const iter = first.stream[Symbol.asyncIterator]();
+		const firstEv = await iter.next();
+		expect(firstEv.value).toEqual({
+			type: "status",
+			status: "Starting Antigravity session…",
+		});
+		expect(limiter.activeCount()).toBe(1);
+
+		const second = executor.runGraph(
+			{
+				runId: "33333333-3333-4333-8333-333333333333",
+				graphId: "antigravity:agent",
+				messages: [{ role: "user", content: "hi" }],
+				modelRef: { providerKey: "antigravity", modelId: "default" },
+			},
+			{ actorUserId: "admin-1" },
+		);
+		const secondEvs = [];
+		for await (const ev of second.stream) secondEvs.push(ev);
+		expect(await second.final).toMatchObject({
+			ok: false,
+			error: "rate_limit",
+		});
+
+		await iter.return?.(undefined);
+		expect(limiter.activeCount()).toBe(0);
+		expect(SANDBOX_AGENT_WRAPPER).toContain(
+			"unset SB_AUTH_B64 SB_PROMPT_B64 SB_AUTH_HOME SB_PROMPT_FILE",
+		);
+		expect(SANDBOX_AGENT_WRAPPER).toContain("trap cleanup EXIT");
+		expect(SANDBOX_AGENT_WRAPPER).not.toMatch(/\bexec\s+(agy|codex)\b/);
+	});
+
+	it("rejects flag-like model IDs and oversized antigravity prompts before spawning", async () => {
+		const streamCommand = vi.fn();
+		const executor = createSandboxAgentExecutor({
+			engine: "antigravity",
+			client: { streamCommand },
+			limiter: createSandboxConcurrencyLimiter(2),
+			authorizeActor: async () => ({ ok: true }),
+			resolveCredentials: async () => ({
+				kind: "antigravity",
+				bundle: {
+					format: "agy-home-v1",
+					files: { ".gemini/t": Buffer.from("t").toString("base64") },
+				},
+			}),
+		});
+
+		const badModel = executor.runGraph(
+			{
+				runId: RUN_ID,
+				graphId: "antigravity:agent",
+				messages: [{ role: "user", content: "hi" }],
+				modelRef: { providerKey: "antigravity", modelId: "--danger" },
+			},
+			{ actorUserId: "admin-1" },
+		);
+		for await (const _ of badModel.stream) {
+			// drain
+		}
+		expect(await badModel.final).toMatchObject({
+			ok: false,
+			error: "invalid_request",
+		});
+
+		const bigPrompt = executor.runGraph(
+			{
+				runId: RUN_ID,
+				graphId: "antigravity:agent",
+				messages: [{ role: "user", content: "x".repeat(105 * 1024) }],
+				modelRef: { providerKey: "antigravity", modelId: "default" },
+			},
+			{ actorUserId: "admin-1" },
+		);
+		for await (const _ of bigPrompt.stream) {
+			// drain
+		}
+		expect(await bigPrompt.final).toMatchObject({
+			ok: false,
+			error: "invalid_request",
+		});
+		expect(streamCommand).not.toHaveBeenCalled();
+	});
+
+	it("maps already_exited:<code> to expired message and cleans up when runCommand throws", async () => {
+		const runCommand = vi
+			.fn()
+			.mockResolvedValueOnce({
+				exitCode: 0,
+				output: "AGY_STATE:already_exited:0\n",
+				truncated: false,
+				errorName: null,
+			})
+			.mockResolvedValueOnce({
+				exitCode: 0,
+				output: "",
+				truncated: false,
+				errorName: null,
+			});
+		const expired = await completeAntigravityLogin(
+			{ runCommand },
+			{ loginId: RUN_ID, input: "code-123" },
+		);
+		expect(expired).toEqual({
+			status: "error",
+			message: "Sign-in session expired. Please start again.",
+		});
+
+		const failingClient = {
+			runCommand: vi
+				.fn()
+				.mockRejectedValueOnce(new Error("boom"))
+				.mockResolvedValueOnce({
+					exitCode: 0,
+					output: "",
+					truncated: false,
+					errorName: null,
+				}),
+		};
+		await expect(
+			completeAntigravityLogin(failingClient, {
+				loginId: RUN_ID,
+				input: "code-123",
+			}),
+		).rejects.toThrow("boom");
+		expect(failingClient.runCommand).toHaveBeenCalledTimes(2);
+	});
+});

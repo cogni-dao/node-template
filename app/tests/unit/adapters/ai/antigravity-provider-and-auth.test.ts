@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+import { aeadEncrypt } from "@cogni/node-shared";
+import { describe, expect, it, vi } from "vitest";
+
+vi.mock("@/shared/config", () => ({
+	getNodeName: () => "node-template",
+}));
+
+import { AntigravityModelProvider } from "@/adapters/server/ai/providers/antigravity.provider";
+import {
+	ConnectionDecryptionError,
+	DrizzleConnectionBrokerAdapter,
+} from "@/adapters/server/connections/drizzle-broker.adapter";
+import { refreshOpenAiCodexToken } from "@/adapters/server/connections/openai-codex-refresh";
+import { createSandboxAgentExecutors } from "@/bootstrap/capabilities/sandbox-workspace";
+import { runGraphWithScope } from "@/bootstrap/graph-executor.factory";
+import {
+	createSandboxActorAuthorizer,
+	parseCodingActorIds,
+} from "@/bootstrap/node-admin-gate";
+
+describe("AntigravityModelProvider", () => {
+	it("fails closed in createLlmService().completionStream() (ToS no raw proxy)", async () => {
+		const provider = new AntigravityModelProvider();
+		const svc = provider.createLlmService();
+		await expect(
+			svc.completionStream({
+				messages: [{ role: "user", content: "hi" }],
+				caller: {
+					billingAccountId: "acct-1",
+					virtualKeyId: "vk-1",
+					requestId: "req-1",
+					traceId: "trace-1",
+				},
+			}),
+		).rejects.toThrow(/Antigravity models cannot run as a LangGraph LLM proxy/);
+		expect(
+			await provider.requiresPlatformCredits({
+				providerKey: "antigravity",
+				modelId: "default",
+			}),
+		).toBe(false);
+		const models = await provider.listModels({ userId: "u1", tenantId: "t1" });
+		expect(models.some((m) => m.ref.modelId === "default")).toBe(true);
+	});
+});
+
+describe("createSandboxActorAuthorizer", () => {
+	it("allows allowlisted actor, node admin, and external sandbox:exec agent; denies unauthorized human and ungranted agent", async () => {
+		const allowlisted = parseCodingActorIds("actor-allow, actor-2");
+		const nodeAdmin = {
+			check: vi.fn(async ({ userId }: { userId: string }) =>
+				userId === "admin-1"
+					? { ok: true as const }
+					: { ok: false as const, errorCode: "authz_denied" as const },
+			),
+		};
+		const agentAuthority = {
+			principalClass: vi.fn(async (userId: string) =>
+				userId.startsWith("ext-") ? ("external" as const) : ("human" as const),
+			),
+			authorizeRoute: vi.fn(async ({ userId }: { userId: string }) =>
+				userId === "ext-granted"
+					? { decision: "allow" as const, basis: "role_grant" as const }
+					: {
+							decision: "deny" as const,
+							code: "policy_denied" as const,
+							reason: "missing_role",
+						},
+			),
+		};
+
+		const authorizer = createSandboxActorAuthorizer({
+			nodeAdmin,
+			agentAuthority: agentAuthority as never,
+			allowlistedActorIds: allowlisted,
+		});
+
+		expect(await authorizer.authorize("actor-allow")).toEqual({ ok: true });
+		expect(await authorizer.authorize("admin-1")).toEqual({ ok: true });
+		expect(await authorizer.authorize("ext-granted")).toEqual({ ok: true });
+		expect((await authorizer.authorize("ext-denied")).ok).toBe(false);
+		expect((await authorizer.authorize("human-stranger")).ok).toBe(false);
+		expect(agentAuthority.authorizeRoute).not.toHaveBeenCalledWith(
+			expect.objectContaining({ userId: "human-stranger" }),
+		);
+	});
+});
+
+describe("refreshOpenAiCodexToken", () => {
+	it("refreshes access token and returns idToken and extracted accountId", async () => {
+		const payload = Buffer.from(
+			JSON.stringify({
+				"https://api.openai.com/auth": { chatgpt_account_id: "acct-xyz" },
+			}),
+		).toString("base64url");
+		const fakeJwt = `hdr.${payload}.sig`;
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+			new Response(
+				JSON.stringify({
+					access_token: fakeJwt,
+					refresh_token: "rt-new",
+					id_token: "id-new",
+					expires_in: 3600,
+				}),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			),
+		);
+		try {
+			const res = await refreshOpenAiCodexToken("rt-old");
+			expect(res.access).toBe(fakeJwt);
+			expect(res.refresh).toBe("rt-new");
+			expect(res.idToken).toBe("id-new");
+			expect(res.accountId).toBe("acct-xyz");
+			expect(res.expires).toBeGreaterThan(Date.now());
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+		} finally {
+			fetchSpy.mockRestore();
+		}
+	});
+});
+
+describe("DrizzleConnectionBrokerAdapter rawBundle and id_token preservation", () => {
+	it("returns validated agy-home-v1 rawBundle and rejects path traversal", async () => {
+		const encKey = Buffer.alloc(32, 7);
+		const makeDb = (encryptedCredentials: Buffer, provider: string) => ({
+			transaction: async (fn: (tx: unknown) => Promise<unknown>) =>
+				fn({
+					execute: async () => undefined,
+					select: () => ({
+						from: () => ({
+							where: () => ({
+								limit: async () => [
+									{
+										id: "conn-1",
+										billingAccountId: "ba-1",
+										provider,
+										credentialType: "oauth2",
+										encryptedCredentials,
+										encryptionKeyId: "v1",
+										scopes: ["flexible-api"],
+									},
+								],
+							}),
+						}),
+					}),
+					update: () => ({
+						set: () => ({
+							where: async () => undefined,
+						}),
+					}),
+				}),
+		});
+
+		const validBlob = aeadEncrypt(
+			JSON.stringify({
+				agy_home_bundle: {
+					format: "agy-home-v1",
+					files: { ".gemini/auth.json": Buffer.from("{}").toString("base64") },
+				},
+			}),
+			{
+				billing_account_id: "ba-1",
+				connection_id: "conn-1",
+				provider: "google-antigravity",
+			},
+			encKey,
+		);
+
+		const broker = new DrizzleConnectionBrokerAdapter({
+			db: makeDb(validBlob, "google-antigravity") as never,
+			encryptionKey: encKey,
+			encryptionKeyId: "v1",
+			log: {
+				info: vi.fn(),
+				warn: vi.fn(),
+				error: vi.fn(),
+				child: function () {
+					return this;
+				},
+			} as never,
+		});
+		const resolved = await broker.resolve("conn-1", {
+			actorId: "u-1",
+			tenantId: "ba-1",
+		});
+		expect(resolved.credentials.rawBundle?.format).toBe("agy-home-v1");
+		expect(resolved.credentials.accessToken).toBe("");
+
+		const badBlob = aeadEncrypt(
+			JSON.stringify({
+				agy_home_bundle: {
+					format: "agy-home-v1",
+					files: { "../bad": Buffer.from("x").toString("base64") },
+				},
+			}),
+			{
+				billing_account_id: "ba-1",
+				connection_id: "conn-1",
+				provider: "google-antigravity",
+			},
+			encKey,
+		);
+		const badBroker = new DrizzleConnectionBrokerAdapter({
+			db: makeDb(badBlob, "google-antigravity") as never,
+			encryptionKey: encKey,
+			encryptionKeyId: "v1",
+			log: {
+				info: vi.fn(),
+				warn: vi.fn(),
+				error: vi.fn(),
+				child: function () {
+					return this;
+				},
+			} as never,
+		});
+		await expect(
+			badBroker.resolve("conn-1", { actorId: "u-1", tenantId: "ba-1" }),
+		).rejects.toBeInstanceOf(ConnectionDecryptionError);
+	});
+
+	it("preserves id_token when refreshFn omits it", async () => {
+		const encKey = Buffer.alloc(32, 9);
+		let updatedPayload: Buffer | undefined;
+		const initial = aeadEncrypt(
+			JSON.stringify({
+				access_token: "old-access",
+				refresh_token: "old-refresh",
+				id_token: "keep-me-id-token",
+				account_id: "acct-1",
+				expires_at: new Date(Date.now() - 60_000).toISOString(),
+			}),
+			{
+				billing_account_id: "ba-1",
+				connection_id: "conn-2",
+				provider: "openai-chatgpt",
+			},
+			encKey,
+		);
+		const fakeDb = {
+			transaction: async (fn: (tx: unknown) => Promise<unknown>) =>
+				fn({
+					execute: async () => undefined,
+					select: () => ({
+						from: () => ({
+							where: () => ({
+								limit: async () => [
+									{
+										id: "conn-2",
+										billingAccountId: "ba-1",
+										provider: "openai-chatgpt",
+										credentialType: "oauth2",
+										encryptedCredentials: initial,
+										encryptionKeyId: "v1",
+										scopes: ["openid"],
+									},
+								],
+							}),
+						}),
+					}),
+					update: () => ({
+						set: (vals: { encryptedCredentials?: Buffer }) => ({
+							where: async () => {
+								if (vals.encryptedCredentials) {
+									updatedPayload = vals.encryptedCredentials;
+								}
+							},
+						}),
+					}),
+				}),
+		};
+		const broker = new DrizzleConnectionBrokerAdapter({
+			db: fakeDb as never,
+			encryptionKey: encKey,
+			encryptionKeyId: "v1",
+			log: {
+				info: vi.fn(),
+				warn: vi.fn(),
+				error: vi.fn(),
+				child: function () {
+					return this;
+				},
+			} as never,
+			refreshFns: {
+				"openai-chatgpt": async () => ({
+					access: "new-access",
+					refresh: "new-refresh",
+					expires: Date.now() + 3600_000,
+				}),
+			},
+		});
+		const resolved = await broker.resolve("conn-2", {
+			actorId: "u-1",
+			tenantId: "ba-1",
+		});
+		expect(resolved.credentials.accessToken).toBe("new-access");
+		expect(resolved.credentials.idToken).toBe("keep-me-id-token");
+		expect(resolved.credentials.accountId).toBe("acct-1");
+		expect(updatedPayload).toBeDefined();
+	});
+});
+
+describe("createSandboxAgentExecutors ALS capture", () => {
+	it("captures billing tenantId and abortSignal synchronously when stream is iterated outside runInScope", async () => {
+		const abortController = new AbortController();
+		let seenSignal: AbortSignal | undefined;
+		const streamCommand = vi.fn(async function* (
+			_req: unknown,
+			signal?: AbortSignal,
+		) {
+			seenSignal = signal;
+			yield {
+				type: "stdout" as const,
+				text: '{"event":"result","result":{"status":"SUCCESS","response":"ok","usage":{"input_tokens":1,"output_tokens":2}}}\n',
+			};
+			yield { type: "complete" as const, exitCode: 0, errorName: null };
+		});
+		const brokerResolve = vi.fn(async () => ({
+			provider: "google-antigravity" as const,
+			credentials: {
+				accessToken: "",
+				rawBundle: {
+					format: "agy-home-v1" as const,
+					files: { ".gemini/t": Buffer.from("t").toString("base64") },
+				},
+			},
+		}));
+		const executors = createSandboxAgentExecutors({
+			env: {} as never,
+			client: { streamCommand } as never,
+			broker: { resolve: brokerResolve } as never,
+			authorizer: { authorize: async () => ({ ok: true as const }) },
+		});
+
+		// Note: runGraphWithScope returns an unstarted async generator; iterating it below
+		// executes completely outside runInScope(), matching /api/internal/graphs/[graphId]/runs.
+		const result = runGraphWithScope({
+			executor: executors.antigravity,
+			req: {
+				runId: "11111111-1111-4111-8111-111111111111",
+				graphId: "antigravity:agent",
+				messages: [{ role: "user", content: "hello" }],
+				modelRef: {
+					providerKey: "antigravity",
+					modelId: "default",
+					connectionId: "22222222-2222-4222-8222-222222222222",
+				},
+			},
+			ctx: { actorUserId: "u-als" } as never,
+			billing: {
+				billingAccountId: "ba-als",
+				virtualKeyId: "vk-als",
+				requestId: "req-als",
+				traceId: "trace-als",
+			} as never,
+			llmService: new AntigravityModelProvider().createLlmService(),
+			usageSource: "antigravity" as never,
+			abortSignal: abortController.signal,
+		});
+
+		const events = [];
+		for await (const ev of result.stream) events.push(ev);
+		const final = await result.final;
+
+		expect(final).toMatchObject({ ok: true });
+		expect(brokerResolve).toHaveBeenCalledWith(
+			"22222222-2222-4222-8222-222222222222",
+			{ actorId: "u-als", tenantId: "ba-als" },
+		);
+		expect(seenSignal).toBe(abortController.signal);
+	});
+});

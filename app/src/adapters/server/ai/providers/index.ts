@@ -9,6 +9,11 @@
  * @internal
  */
 
+export {
+	ANTIGRAVITY_MODELS,
+	AntigravityModelProvider,
+	createAntigravityNoProxyLlmService,
+} from "./antigravity.provider";
 export { CodexModelProvider } from "./codex.provider";
 export { OpenAiCompatibleModelProvider } from "./openai-compatible.provider";
 export { PlatformModelProvider } from "./platform.provider";
