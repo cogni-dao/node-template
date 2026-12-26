@@ -29,12 +29,35 @@ export type RenderBundleInput = Omit<
 	"toolingInvariants" | "watchGate" | "legacyDirectives"
 >;
 
-const AGENT_CONTRACT_PATTERN =
-	/<agent-contract(?:\s[^>]*)?>[\s\S]*\S[\s\S]*<\/agent-contract>/;
+const AGENT_CONTRACT_OPEN = "<agent-contract";
+const AGENT_CONTRACT_CLOSE = "</agent-contract>";
 
 /** True when `markdown` contains a non-empty paired `<agent-contract>...</agent-contract>` block. */
 export function hasAgentContract(markdown: string): boolean {
-	return AGENT_CONTRACT_PATTERN.test(markdown);
+	let cursor = 0;
+	while (cursor < markdown.length) {
+		const openStart = markdown.indexOf(AGENT_CONTRACT_OPEN, cursor);
+		if (openStart === -1) return false;
+		const afterName = openStart + AGENT_CONTRACT_OPEN.length;
+		const nextChar = markdown[afterName];
+		if (
+			nextChar !== ">" &&
+			nextChar !== " " &&
+			nextChar !== "\t" &&
+			nextChar !== "\n" &&
+			nextChar !== "\r"
+		) {
+			cursor = afterName;
+			continue;
+		}
+		const openEnd = markdown.indexOf(">", afterName);
+		if (openEnd === -1) return false;
+		const closeStart = markdown.indexOf(AGENT_CONTRACT_CLOSE, openEnd + 1);
+		if (closeStart === -1) return false;
+		if (/\S/.test(markdown.slice(openEnd + 1, closeStart))) return true;
+		cursor = closeStart + AGENT_CONTRACT_CLOSE.length;
+	}
+	return false;
 }
 
 /**

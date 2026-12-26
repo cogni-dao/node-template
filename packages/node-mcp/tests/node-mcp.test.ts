@@ -847,6 +847,22 @@ describe("vNext bootstrap, normalization, attribution, toolset, 405, listChanged
 			false,
 		);
 		expect(
+			hasAgentContract(
+				"<agent-contract>   </agent-contract>\nhello world\n</agent-contract>",
+			),
+		).toBe(false);
+		expect(
+			hasAgentContract(
+				"<agent-contract>  </agent-contract>\n<agent-contract>rule</agent-contract>",
+			),
+		).toBe(true);
+		expect(hasAgentContract("<agent-contract-extra>x</agent-contract>")).toBe(
+			false,
+		);
+		const startedAt = performance.now();
+		expect(hasAgentContract("<agent-contract>".repeat(500) + "a")).toBe(false);
+		expect(performance.now() - startedAt).toBeLessThan(100);
+		expect(
 			(
 				projectCognitionEnvelope({
 					contractPresent: false,
@@ -1010,6 +1026,7 @@ describe("vNext bootstrap, normalization, attribution, toolset, 405, listChanged
 			"?toolset=",
 			"?toolset=bogus",
 			"?toolset=read&toolset=full",
+			"?toolset=read&toolset=read",
 		]) {
 			const badRes = await handler(
 				new Request(`https://node.internal/api/v1/mcp${queryString}`, {
@@ -1030,6 +1047,50 @@ describe("vNext bootstrap, normalization, attribution, toolset, 405, listChanged
 			expect(badRes.status, queryString).toBe(400);
 			expect(badRes.headers.get("x-request-id")).toBe("req-bad-toolset");
 		}
+
+		const fullRes = await handler(
+			new Request("https://node.internal/api/v1/mcp?toolset=full", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					accept: "application/json",
+				},
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: 1,
+					method: "tools/list",
+					params: {},
+				}),
+			}),
+			{ caller, reqId: "req-full" },
+		);
+		expect(fullRes.status).toBe(200);
+		expect((await fullRes.json()).result.tools).toHaveLength(16);
+
+		const blockedWriteRes = await handler(
+			new Request("https://node.internal/api/v1/mcp?toolset=read", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					accept: "application/json",
+				},
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: 2,
+					method: "tools/call",
+					params: {
+						name: "work_item_create",
+						arguments: { type: "task", title: "blocked" },
+					},
+				}),
+			}),
+			{ caller, reqId: "req-read-block" },
+		);
+		const blockedWriteBody = await blockedWriteRes.json();
+		expect(
+			Boolean(blockedWriteBody.error) ||
+				Boolean(blockedWriteBody.result?.isError),
+		).toBe(true);
 	});
 
 	it("branches defaultAction on conflict codes and gate_unmet missing values without a catch-all 409 artifact hint", async () => {
@@ -1114,11 +1175,21 @@ describe("vNext bootstrap, normalization, attribution, toolset, 405, listChanged
 
 	it("webmcp skips unregisterTool for names whose registration threw or rejected", async () => {
 		const unregistered: string[] = [];
+		let rejectLate!: (err: Error) => void;
+		let resolveEarly!: (value: undefined) => void;
 		const modelContext: ModelContextLike = {
 			registerTool: (tool) => {
 				if (tool.name === "node_whoami") throw new Error("already owned");
 				if (tool.name === "goal_list")
 					return Promise.reject(new Error("denied"));
+				if (tool.name === "skill_list")
+					return new Promise<undefined>((_res, rej) => {
+						rejectLate = rej;
+					});
+				if (tool.name === "work_item_list")
+					return new Promise<undefined>((res) => {
+						resolveEarly = res;
+					});
 				return undefined;
 			},
 			unregisterTool: (name) => {
@@ -1129,11 +1200,17 @@ describe("vNext bootstrap, normalization, attribution, toolset, 405, listChanged
 			modelContext,
 			fetch: vi.fn() as unknown as typeof fetch,
 		});
+		resolveEarly(undefined);
 		await Promise.resolve();
 		await Promise.resolve();
 		cleanup();
+		rejectLate(new Error("late failure"));
+		await Promise.resolve();
+		await Promise.resolve();
 		expect(unregistered).not.toContain("node_whoami");
 		expect(unregistered).not.toContain("goal_list");
+		expect(unregistered).not.toContain("skill_list");
+		expect(unregistered).toContain("work_item_list");
 		expect(unregistered).toContain("knowledge_read");
 	});
 });

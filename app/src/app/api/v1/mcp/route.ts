@@ -24,7 +24,7 @@ import { nodeMcpPorts } from "./_ports";
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-const VALID_REQUEST_ID = /^[a-zA-Z0-9._-]{1,128}$/;
+const VALID_REQUEST_ID = /^[a-zA-Z0-9_-]{1,64}$/;
 
 function methodNotAllowedResponse(request: Request): NextResponse {
 	const incoming = request.headers.get("x-request-id");

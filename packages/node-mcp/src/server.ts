@@ -364,51 +364,49 @@ export function createNodeMcpHandler<TAttribution>(
 			}
 		}
 
+		if (!isJsonContentType(request.headers.get("content-type"))) {
+			logRequest("unknown", 415, "unsupported_media_type");
+			return jsonRpcError(
+				415,
+				-32000,
+				"Unsupported Media Type: Content-Type must be application/json",
+				reqId,
+			);
+		}
+		let body: Awaited<ReturnType<typeof readRequestBody>>;
+		try {
+			body = await readRequestBody(request, DEFAULT_MAX_REQUEST_BODY_SIZE);
+		} catch (error) {
+			const aborted = request.signal.aborted;
+			const status = aborted ? 499 : 400;
+			logRequest(
+				"unknown",
+				status,
+				aborted ? "client_aborted" : "stream_error",
+				errorNameOf(error),
+			);
+			return jsonRpcError(
+				status,
+				-32700,
+				aborted ? "Request aborted" : "Error reading request body",
+				reqId,
+			);
+		}
+		if (body.tooLarge) {
+			logRequest("unknown", 413, "payload_too_large");
+			return jsonRpcError(
+				413,
+				-32000,
+				`Payload Too Large: Request body exceeds ${DEFAULT_MAX_REQUEST_BODY_SIZE} bytes`,
+				reqId,
+			);
+		}
 		let parsedBody: unknown;
-		if (request.method === "POST") {
-			if (!isJsonContentType(request.headers.get("content-type"))) {
-				logRequest("unknown", 415, "unsupported_media_type");
-				return jsonRpcError(
-					415,
-					-32000,
-					"Unsupported Media Type: Content-Type must be application/json",
-					reqId,
-				);
-			}
-			let body: Awaited<ReturnType<typeof readRequestBody>>;
-			try {
-				body = await readRequestBody(request, DEFAULT_MAX_REQUEST_BODY_SIZE);
-			} catch (error) {
-				const aborted = request.signal.aborted;
-				const status = aborted ? 499 : 400;
-				logRequest(
-					"unknown",
-					status,
-					aborted ? "client_aborted" : "stream_error",
-					errorNameOf(error),
-				);
-				return jsonRpcError(
-					status,
-					-32700,
-					aborted ? "Request aborted" : "Error reading request body",
-					reqId,
-				);
-			}
-			if (body.tooLarge) {
-				logRequest("unknown", 413, "payload_too_large");
-				return jsonRpcError(
-					413,
-					-32000,
-					`Payload Too Large: Request body exceeds ${DEFAULT_MAX_REQUEST_BODY_SIZE} bytes`,
-					reqId,
-				);
-			}
-			try {
-				parsedBody = JSON.parse(body.text);
-			} catch {
-				logRequest("unknown", 400, "parse_error");
-				return jsonRpcError(400, -32700, "Parse error: Invalid JSON", reqId);
-			}
+		try {
+			parsedBody = JSON.parse(body.text);
+		} catch {
+			logRequest("unknown", 400, "parse_error");
+			return jsonRpcError(400, -32700, "Parse error: Invalid JSON", reqId);
 		}
 		const method = methodOf(parsedBody);
 		const callContext: NodeMcpCallContext = { caller, request };

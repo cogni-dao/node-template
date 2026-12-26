@@ -181,7 +181,7 @@ export const GET = wrapRouteHandlerWithLogging(
 			{
 				node,
 				name,
-				skills: skillsIndex.length,
+				skills: governingIndex.filter((r) => r.entryType === "skill").length,
 				governing: governingIndex.length,
 				markdownBytes: Buffer.byteLength(markdown),
 				contractPresent,

@@ -67,12 +67,36 @@ export const COGNITION_EXCLUDED_FIELDS = [
 	"governingIndex",
 ] as const;
 
-const AGENT_CONTRACT_PATTERN =
-	/<agent-contract(?:\s[^>]*)?>[\s\S]*\S[\s\S]*<\/agent-contract>/;
+const AGENT_CONTRACT_OPEN = "<agent-contract";
+const AGENT_CONTRACT_CLOSE = "</agent-contract>";
 
 /** True when `markdown` contains a non-empty paired `<agent-contract>...</agent-contract>` block. */
 export function hasAgentContract(markdown: unknown): boolean {
-	return typeof markdown === "string" && AGENT_CONTRACT_PATTERN.test(markdown);
+	if (typeof markdown !== "string") return false;
+	let cursor = 0;
+	while (cursor < markdown.length) {
+		const openStart = markdown.indexOf(AGENT_CONTRACT_OPEN, cursor);
+		if (openStart === -1) return false;
+		const afterName = openStart + AGENT_CONTRACT_OPEN.length;
+		const nextChar = markdown[afterName];
+		if (
+			nextChar !== ">" &&
+			nextChar !== " " &&
+			nextChar !== "\t" &&
+			nextChar !== "\n" &&
+			nextChar !== "\r"
+		) {
+			cursor = afterName;
+			continue;
+		}
+		const openEnd = markdown.indexOf(">", afterName);
+		if (openEnd === -1) return false;
+		const closeStart = markdown.indexOf(AGENT_CONTRACT_CLOSE, openEnd + 1);
+		if (closeStart === -1) return false;
+		if (/\S/.test(markdown.slice(openEnd + 1, closeStart))) return true;
+		cursor = closeStart + AGENT_CONTRACT_CLOSE.length;
+	}
+	return false;
 }
 
 /** Strip an exact lowercase `knowledge:` prefix (work-item `specRefs` format). */
@@ -589,11 +613,11 @@ export const MCP_TOOL_DESCRIPTIONS: Readonly<Record<NodeMcpToolName, string>> =
 		knowledge_search:
 			"Case-insensitive title/body search in one domain. Returns ids and routing fields (no bodies), limit 1-20 (default 20), hasMore (no total/cursor). Then call knowledge_read(id).",
 		knowledge_read:
-			"One knowledge atom with its full body and depth-1 citations. Counts as a read.",
+			"One knowledge atom (accepts `id` or `knowledge:<atom-id>`) with its full body and depth-1 citations. Counts as a read.",
 		skill_list:
 			"Every skill atom on this node: id, domain, useWhen. Then call skill_read(id).",
 		skill_read:
-			"One skill atom with its full body. Refuses an id that is not a skill.",
+			"One skill atom (accepts `id` or `knowledge:<atom-id>`) with its full body. Refuses an id that is not a skill.",
 		work_item_list:
 			"One page of work-item summaries with full filters. Pass `pageInfo.endCursor` (or `nextCursor`) as `cursor` for the next page.",
 		work_item_read:

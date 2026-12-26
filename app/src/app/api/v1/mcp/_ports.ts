@@ -111,15 +111,21 @@ async function readThroughRoute(
 	args: Record<string, unknown>,
 	request: Request,
 ): Promise<NodeMcpToolResult> {
-	const normalizedArgs =
-		(name === "knowledge_read" || name === "skill_read") &&
-		typeof args.id === "string"
-			? { ...args, id: normalizeKnowledgeId(args.id) }
-			: args;
-	const url = new URL(MCP_READ_ROUTES[name](normalizedArgs), request.url);
-	const headers = innerHeaders(request, "accept");
+	const isKnowledgeRead = name === "knowledge_read" || name === "skill_read";
 	const id =
-		typeof normalizedArgs.id === "string" ? normalizedArgs.id : undefined;
+		typeof args.id === "string"
+			? isKnowledgeRead
+				? normalizeKnowledgeId(args.id)
+				: args.id
+			: undefined;
+	const routePath =
+		name === "knowledge_read"
+			? `/api/v1/knowledge/${encodeURIComponent(id ?? "")}?include=links`
+			: name === "skill_read"
+				? `/api/v1/knowledge/${encodeURIComponent(id ?? "")}`
+				: MCP_READ_ROUTES[name](args);
+	const url = new URL(routePath, request.url);
+	const headers = innerHeaders(request, "accept");
 	const response = await READ_ROUTE_HANDLERS[name](
 		new NextRequest(url, { method: "GET", headers, signal: request.signal }),
 		id === undefined ? undefined : { params: Promise.resolve({ id }) },
@@ -219,15 +225,7 @@ export function nodeMcpPorts(
 			skill_read: async (args, { request }) => {
 				const normalizedId =
 					typeof args.id === "string" ? normalizeKnowledgeId(args.id) : args.id;
-				const normalizedArgs =
-					typeof normalizedId === "string"
-						? { ...args, id: normalizedId }
-						: args;
-				const result = await readThroughRoute(
-					"skill_read",
-					normalizedArgs,
-					request,
-				);
+				const result = await readThroughRoute("skill_read", args, request);
 				return result.status === 200 && !isSkillEntry(result.body)
 					? {
 							status: 404,

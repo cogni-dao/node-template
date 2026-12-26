@@ -240,6 +240,41 @@ describe("proxy — API route protection", () => {
 		expect(mockGetToken).not.toHaveBeenCalled();
 	});
 
+	it("allows unauthenticated GET and DELETE on /api/v1/mcp for 405, while keeping POST, PUT, and siblings protected (task.0306)", async () => {
+		mockGetToken.mockResolvedValue(null);
+
+		for (const method of ["GET", "DELETE"] as const) {
+			const res = await proxy(
+				new NextRequest(new URL("/api/v1/mcp", "http://localhost:3000"), {
+					method,
+				}),
+			);
+			expect(res.status, method).toBe(200);
+		}
+		expect(mockGetToken).not.toHaveBeenCalled();
+
+		for (const [method, path] of [
+			["POST", "/api/v1/mcp"],
+			["PUT", "/api/v1/mcp"],
+			["GET", "/api/v1/mcp/other"],
+		] as const) {
+			const res = await proxy(
+				new NextRequest(new URL(path, "http://localhost:3000"), { method }),
+			);
+			expect(res.status, `${method} ${path}`).toBe(401);
+		}
+
+		const bearerPost = await proxy(
+			new NextRequest(new URL("/api/v1/mcp", "http://localhost:3000"), {
+				method: "POST",
+				headers: {
+					authorization: "Bearer cogni_ag_sk_v1_test.payload.signature",
+				},
+			}),
+		);
+		expect(bearerPost.status).toBe(200);
+	});
+
 	it("allows a well-formed revocable bearer through the perimeter, and rejects an unknown bearer prefix (task.0070)", async () => {
 		mockGetToken.mockResolvedValue(null);
 
@@ -253,20 +288,28 @@ describe("proxy — API route protection", () => {
 		expect(mockGetToken).not.toHaveBeenCalled();
 
 		const v3 = await proxy(
-			makeAgentRequest("/api/v1/agent/credentials/rotate", "Bearer cogni_ag_sk_v3_abc"),
+			makeAgentRequest(
+				"/api/v1/agent/credentials/rotate",
+				"Bearer cogni_ag_sk_v3_abc",
+			),
 		);
 		expect(v3.status).toBe(401);
 	});
 
 	it("lets a compact-JWT service assertion through the perimeter to the handler, and still rejects a one-segment unknown bearer (story.0038)", async () => {
 		mockGetToken.mockResolvedValue(null);
-		const jwt = "Bearer eyJhbGciOiJFZERTQSJ9.eyJpc3MiOiJodHRwczovL3guaW8ifQ.c2lnbmF0dXJl";
+		const jwt =
+			"Bearer eyJhbGciOiJFZERTQSJ9.eyJpc3MiOiJodHRwczovL3guaW8ifQ.c2lnbmF0dXJl";
 
-		const assertion = await proxy(makeAgentRequest("/api/v1/knowledge/index", jwt));
+		const assertion = await proxy(
+			makeAgentRequest("/api/v1/knowledge/index", jwt),
+		);
 		expect(assertion.status).toBe(200);
 		expect(mockGetToken).not.toHaveBeenCalled();
 
-		const unknown = await proxy(makeAgentRequest("/api/v1/knowledge/index", "Bearer notajwt"));
+		const unknown = await proxy(
+			makeAgentRequest("/api/v1/knowledge/index", "Bearer notajwt"),
+		);
 		expect(unknown.status).toBe(401);
 	});
 
@@ -294,7 +337,9 @@ describe("proxy — API route protection", () => {
 			expect.anything(),
 		);
 		// The denial event never carries the token.
-		expect(JSON.stringify(mockLoggerInfo.mock.calls)).not.toContain(good.slice(-10));
+		expect(JSON.stringify(mockLoggerInfo.mock.calls)).not.toContain(
+			good.slice(-10),
+		);
 	});
 
 	it("rejects unauthenticated on /api/v1/*", async () => {

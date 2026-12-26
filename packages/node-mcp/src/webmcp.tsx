@@ -135,7 +135,6 @@ export function registerNodeWebMcpTools(
 				signal: controller.signal,
 			});
 			if (handle instanceof Promise) {
-				ownedNames.add(name);
 				handle
 					.then((resolved) => {
 						if (controller.signal.aborted) {
@@ -148,10 +147,11 @@ export function registerNodeWebMcpTools(
 							}
 							return;
 						}
+						ownedNames.add(name);
 						handles.push(resolved);
 					})
 					.catch(() => {
-						ownedNames.delete(name);
+						// Registration rejected; name was never added to ownedNames.
 					});
 			} else {
 				ownedNames.add(name);
