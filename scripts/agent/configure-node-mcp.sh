@@ -3,17 +3,15 @@
 # SPDX-FileCopyrightText: 2026 Cogni-DAO
 #
 # Module: scripts/agent/configure-node-mcp.sh
-# Purpose: Generate gitignored, chmod-600 MCP configs pointing Streamable HTTP clients
-#   at this node's `/api/v1/mcp` endpoint (prod, test, or local) plus the shared
-#   `node-template` foundation MCP on forked nodes when `COGNI_NODE_TEMPLATE_API_KEY` is set:
-#   `.mcp.json` (Claude Code / Cursor, with `"type": "http"`) and
-#   `.agents/plugins/cogni-node/mcp_config.json` (Antigravity workspace plugin, `url` +
-#   `headers` without `"type"`).
-# Side-effects: Writes `.mcp.json` and `.agents/plugins/cogni-node/mcp_config.json`
-#   (mode 0600) in the repository root using strictly target-scoped literal keys (no
-#   cross-environment fallback to prod `COGNI_NODE_API_KEY`, since Antigravity plugin
-#   configs do not expand OS env vars); never prints secrets or puts API keys on command
-#   argv. Exits 0 with a notice when `.env.cogni` or the target key is absent.
+# Purpose: Opt-in generator for gitignored, chmod-600 `.mcp.json` pointing Streamable HTTP
+#   clients (e.g. Cursor or explicit `--target test|local` overrides) at this node's
+#   `/api/v1/mcp` endpoint plus the shared `node-template` foundation MCP on forked nodes
+#   when `COGNI_NODE_TEMPLATE_API_KEY` is set. For default multi-harness Conductor setup
+#   (Antigravity, Codex, Claude Code), use `scripts/agent/install-node-mcp.sh` instead.
+# Side-effects: Writes `.mcp.json` (mode 0600) in the repository root using strictly
+#   target-scoped literal keys (no cross-environment fallback to prod `COGNI_NODE_API_KEY`);
+#   never prints secrets or puts API keys on command argv. Exits 0 with a notice when
+#   `.env.cogni` or the target key is absent.
 # Links: https://node-template.cognidao.org/knowledge/use-node-mcp-bootstrap,
 #   https://node-template.cognidao.org/knowledge/credential-handling-invariants
 
@@ -97,8 +95,14 @@ else
   esac
 fi
 
+if ! command -v node >/dev/null 2>&1; then
+  printf 'warn: configure-node-mcp: node not found; skipped .mcp.json\n' >&2
+  exit 0
+fi
+
 TARGET="$TARGET" NODE_SLUG="$NODE_SLUG" MCP_URL="$MCP_URL" ENV_FILE="$ENV_FILE" node <<'EOF'
 const fs = require("node:fs");
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 
 function readEnv(filePath) {
   const map = new Map();
@@ -123,10 +127,11 @@ function readEnv(filePath) {
 function isSafeMcpUrl(raw) {
   try {
     const u = new URL(raw);
+    if (u.username || u.password) return false;
     if (u.protocol === "https:") return true;
     return (
       u.protocol === "http:" &&
-      (u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "::1")
+      (u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "[::1]")
     );
   } catch {
     return false;
@@ -138,8 +143,20 @@ const target = process.env.TARGET;
 const slug = process.env.NODE_SLUG || "";
 const mcpUrl = process.env.MCP_URL;
 
+if (target === "local") {
+  const rawPort = process.env.PORT || "3200";
+  const portNum = Number(rawPort);
+  if (!/^\d{1,5}$/.test(rawPort) || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    console.error("warn: configure-node-mcp: invalid PORT; refusing to write .mcp.json");
+    process.exit(1);
+  }
+} else if (!process.env.COGNI_MCP_URL && slug && !DNS_LABEL_RE.test(slug)) {
+  console.error("warn: configure-node-mcp: invalid node slug; refusing to write .mcp.json");
+  process.exit(1);
+}
+
 if (!isSafeMcpUrl(mcpUrl)) {
-  console.error(`warn: configure-node-mcp: refusing non-HTTPS non-loopback URL ${mcpUrl}`);
+  console.error("warn: configure-node-mcp: refusing invalid or unsafe MCP URL");
   process.exit(1);
 }
 
@@ -196,18 +213,9 @@ function writeJsonAtomic(filePath, data) {
   }
 }
 
-const agyServers = Object.fromEntries(
-  Object.entries(mcpServers).map(([name, cfg]) => {
-    const { type: _type, ...rest } = cfg;
-    return [name, rest];
-  })
-);
-const agyPath = ".agents/plugins/cogni-node/mcp_config.json";
-
 writeJsonAtomic(".mcp.json", { mcpServers });
-writeJsonAtomic(agyPath, { mcpServers: agyServers });
 
 console.log(
-  `configured .mcp.json and ${agyPath} (target=${target}, url=${mcpUrl}, servers=${Object.keys(mcpServers).join(",")}, mode=0600)`
+  `configured .mcp.json (target=${target}, url=${mcpUrl}, servers=${Object.keys(mcpServers).join(",")}, mode=0600)`
 );
 EOF
