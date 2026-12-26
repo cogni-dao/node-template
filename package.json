@@ -68,6 +68,6 @@
 		"yaml": "^2.8.3"
 	},
 	"dependencies": {
-		"@cogni-dao/knowledge-store": "https://github.com/cogni-dao/node-template/releases/download/knowledge-store-v0.40.0/cogni-dao-knowledge-store-0.40.0.tgz"
+		"@cogni-dao/knowledge-store": "https://github.com/cogni-dao/node-template/releases/download/knowledge-store-v0.41.0/cogni-dao-knowledge-store-0.41.0.tgz"
 	}
 }
