@@ -21,7 +21,7 @@ metadata:
     cogni.dev/ephemeral-storage: 16Gi
 containers:
   sandbox:
-    image: ghcr.io/cogni-dao/node-template-sandbox@sha256:2be482af45e49673b7fc42973cf8408d7497750593ef5153d4919092a1b4834e
+    image: ghcr.io/cogni-dao/node-template-sandbox@sha256:fbd2965ff67639d16e7aaad8dde0cdb18cafef161e013557f7653a7a232caeae
     resources:
       requests:
         cpu: "4"

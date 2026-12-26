@@ -1278,7 +1278,7 @@ export function ProfileView({
 						</Button>
 					</div>
 				) : !antigravityLoaded ? (
-					<span className="text-muted-foreground text-sm">Checking…</span>
+					<span className="text-muted-foreground text-sm">Loading…</span>
 				) : antigravityAvailable && !antigravityExpanded ? (
 					<Button
 						variant="outline"
