@@ -1,30 +1,25 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
-// SPDX-FileCopyrightText: 2025 Cogni-DAO
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /**
  * Module: `@app/(app)/knowledge/_components/htmlShell`
  * Purpose: Build the sandboxed iframe `srcDoc` shell for `entryType=html` knowledge entries.
- *   Ships both `:root` (light) and `.dark` token blocks so authored content matches the
- *   parent operator app in either mode. Caller passes the parent's resolved theme.
+ *   Mirrors `packages/knowledge-base-ui/src/html-shell.ts` while `app/package.json` still
+ *   pins `@cogni/knowledge-base-ui` `0.41.0`; switch to delegating to the package export
+ *   in the next release-train adoption PR (`story.0117`).
  * Scope: Pure string builders — no I/O, no React.
- * Invariants:
- *   - LIGHT_TOKEN_BLOCK / DARK_TOKEN_BLOCK are snapshots of
- *     `packages/ui-theme/theme.css` + `tailwind.css` (brand) `:root { … }` / `.dark { … }`.
- *     Drift = visual regressions. Bump in the same commit per spec TOKEN_BLOCK_PAIRED.
- *     Status colours keep the `--color-success/-warning/-danger` names here: authored html atoms read them.
- *   - UTILITY_CSS is ≤15 classes per spec UTILITY_LIB_IS_CAPPED.
- *   - Shell never references external `<link>` or `<script>` per spec SHELL_IS_INLINE.
  * Links: https://node-template.cognidao.org/knowledge/knowledge-human-visuals
  * @internal
  */
 
-// SOURCE: packages/ui-theme/theme.css + tailwind.css (brand) `:root { ... }` (light mode).
-// Mirror here when the source block changes.
+export type RenderTheme = "light" | "dark";
+
 const LIGHT_TOKEN_BLOCK = `:root {
   --background: 210 40% 96.1%;
   --foreground: 222 47% 11%;
   --card: 0 0% 100%;
   --card-foreground: 222 47% 11%;
+  --surface-well: 210 40% 98%;
   --popover: 0 0% 100%;
   --popover-foreground: 222 47% 11%;
   --primary: 217 91% 45%;
@@ -32,61 +27,76 @@ const LIGHT_TOKEN_BLOCK = `:root {
   --secondary: 210 40% 96.1%;
   --secondary-foreground: 222 47% 11%;
   --muted: 214 32% 91.4%;
-  --muted-foreground: 215 19% 31%;
+  --muted-foreground: 215 19% 35%;
   --accent: 212 39% 93.5%;
   --accent-foreground: 222 47% 11%;
   --destructive: 0 74% 39%;
-  --border: 213 23% 80%;
+  --border: 214 25% 84%;
   --input: 216 15% 55%;
   --ring: 217 91% 45%;
-  --chart-1: 220 70% 50%;
-  --chart-2: 160 60% 45%;
-  --chart-3: 30 80% 55%;
-  --chart-4: 280 65% 60%;
-  --chart-5: 340 75% 55%;
+  --chart-1: 217 80% 46%;
+  --chart-2: 160 68% 32%;
+  --chart-3: 26 90% 30%;
+  --chart-4: 263 65% 50%;
+  --chart-5: 345 75% 46%;
+  --success: 142 72% 23.5%;
+  --warning: 26 90% 30%;
+  --danger: 0 74% 39%;
+  --info: 217 91% 38%;
   --color-success: 142 72% 23.5%;
   --color-warning: 26 90% 30%;
   --color-danger: 0 74% 39%;
-  --radius: 0.5rem;
+  --color-info: 217 91% 38%;
+  --radius: 0.75rem;
   --font-sans: "Manrope", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
 }`;
 
-// SOURCE: packages/ui-theme/theme.css + tailwind.css (brand) `.dark { ... }`.
-// Applied when the parent app's resolved theme is "dark".
 const DARK_TOKEN_BLOCK = `.dark {
   --background: 240 10% 3.9%;
   --foreground: 220 9% 93.5%;
-  --card: 240 6% 7.1%;
+  --card: 224 22% 9.5%;
   --card-foreground: 220 9% 93.5%;
+  --surface-well: 226 30% 6.8%;
   --popover: 240 6% 7.1%;
   --popover-foreground: 220 9% 93.5%;
   --primary: 217 91% 65%;
   --primary-foreground: 240 10% 3.9%;
-  --secondary: 225 6% 13.7%;
+  --secondary: 222 22% 14%;
   --secondary-foreground: 220 9% 93.5%;
-  --muted: 220 6% 10%;
-  --muted-foreground: 216 7% 71%;
-  --accent: 225 6% 13.7%;
+  --muted: 222 22% 12%;
+  --muted-foreground: 215 16% 66%;
+  --accent: 222 22% 16%;
   --accent-foreground: 220 9% 93.5%;
-  --destructive: 0 84% 60%;
-  --border: 220 6% 18.4%;
-  --input: 212 8% 38%;
+  --destructive: 0 91% 71%;
+  --border: 220 18% 18%;
+  --input: 215 16% 32%;
   --ring: 217 91% 65%;
-  --color-success: 142 71% 45%;
-  --color-warning: 43 74% 66%;
-  --color-danger: 0 84% 60%;
+  --chart-1: 213 94% 68%;
+  --chart-2: 158 64% 52%;
+  --chart-3: 43 96% 56%;
+  --chart-4: 263 85% 74%;
+  --chart-5: 350 89% 70%;
+  --success: 158 64% 52%;
+  --warning: 43 96% 56%;
+  --danger: 0 91% 71%;
+  --info: 213 94% 68%;
+  --color-success: 158 64% 52%;
+  --color-warning: 43 96% 56%;
+  --color-danger: 0 91% 71%;
+  --color-info: 213 94% 68%;
 }`;
 
 const BASE_CSS = `*, *::before, *::after { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; min-height: 100%; }
 html, body { background: hsl(var(--background)); }
 body {
-  padding: 32px;
+  padding: 20px 22px;
   color: hsl(var(--foreground));
   font-family: var(--font-sans);
   font-size: 14px;
   line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
 }
 h1, h2, h3, h4 { margin: 0 0 12px; font-weight: 600; letter-spacing: -0.01em; }
 h1 { font-size: 22px; }
@@ -100,9 +110,8 @@ svg { max-width: 100%; height: auto; display: block; }
 table { border-collapse: collapse; width: 100%; font-size: 13px; }
 th, td { padding: 6px 10px; text-align: left; border-bottom: 1px solid hsl(var(--border)); }
 th { color: hsl(var(--muted-foreground)); font-weight: 500; text-transform: uppercase; letter-spacing: 0.05em; font-size: 11px; }
-code { font-family: var(--font-mono); font-size: 0.9em; padding: 1px 4px; border-radius: 4px; background: hsl(var(--muted)); }`;
+code { font-family: var(--font-mono); font-size: 0.92em; padding: 1px 5px; border-radius: 4px; background: hsl(var(--muted)); color: hsl(var(--foreground)); }`;
 
-// ≤15 utility classes. New ones require a spec amendment per UTILITY_LIB_IS_CAPPED.
 const UTILITY_CSS = `.cogni-card {
   background: hsl(var(--card));
   color: hsl(var(--card-foreground));
@@ -138,24 +147,42 @@ const UTILITY_CSS = `.cogni-card {
 .cogni-pill {
   display: inline-flex;
   align-items: center;
-  padding: 2px 10px;
+  gap: 6px;
+  padding: 4px 10px;
   border-radius: 999px;
   font-size: 11px;
-  font-weight: 500;
+  font-weight: 600;
+  border: 1px solid hsl(var(--border));
   background: hsl(var(--muted));
   color: hsl(var(--muted-foreground));
   white-space: nowrap;
 }
+.cogni-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  display: inline-block;
+  background: currentColor;
+  flex-shrink: 0;
+}
 .cogni-pill-success {
-  background: hsl(var(--color-success) / 0.18);
+  background: hsl(var(--color-success) / 0.13);
+  border-color: hsl(var(--color-success) / 0.32);
   color: hsl(var(--color-success));
 }
+.cogni-pill-info {
+  background: hsl(var(--color-info) / 0.13);
+  border-color: hsl(var(--color-info) / 0.32);
+  color: hsl(var(--color-info));
+}
 .cogni-pill-warning {
-  background: hsl(var(--color-warning) / 0.22);
+  background: hsl(var(--color-warning) / 0.13);
+  border-color: hsl(var(--color-warning) / 0.34);
   color: hsl(var(--color-warning));
 }
 .cogni-pill-destructive {
-  background: hsl(var(--destructive) / 0.18);
+  background: hsl(var(--destructive) / 0.13);
+  border-color: hsl(var(--destructive) / 0.32);
   color: hsl(var(--destructive));
 }
 .cogni-mono { font-family: var(--font-mono); }
@@ -188,37 +215,208 @@ const UTILITY_CSS = `.cogni-card {
   stroke: hsl(var(--muted-foreground));
   stroke-width: 2;
   fill: none;
+}
+.cogni-shell {
+  max-width: 1080px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.cogni-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.cogni-header h1 {
+  margin: 0;
+  font-size: 21px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: hsl(var(--foreground));
+}
+.cogni-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.cogni-callout {
+  --cogni-tone: var(--destructive);
+  display: grid;
+  grid-template-columns: minmax(260px, 340px) 1fr;
+  align-items: center;
+  gap: 16px;
+  background: hsl(var(--cogni-tone) / 0.06);
+  border: 1px solid hsl(var(--cogni-tone) / 0.32);
+  border-left: 4px solid hsl(var(--cogni-tone));
+  border-radius: var(--radius);
+  padding: 12px 16px;
+}
+.cogni-callout h2 {
+  font-size: 14px;
+  font-weight: 700;
+  color: hsl(var(--cogni-tone));
+  margin: 0 0 4px;
+}
+.cogni-callout p {
+  font-size: 12.5px;
+  color: hsl(var(--muted-foreground));
+  line-height: 1.45;
+  margin: 0;
+}
+.cogni-callout strong { color: hsl(var(--foreground)); }
+.cogni-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.cogni-card-accent {
+  --cogni-tone: var(--primary);
+  background: hsl(var(--card));
+  color: hsl(var(--card-foreground));
+  border: 1px solid hsl(var(--border));
+  border-top: 3px solid hsl(var(--cogni-tone));
+  border-radius: var(--radius);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.cogni-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.cogni-card-title {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: hsl(var(--foreground));
+}
+.cogni-card-sub {
+  font-size: 11px;
+  color: hsl(var(--muted-foreground));
+  font-family: var(--font-mono);
+  margin-top: 2px;
+}
+.cogni-chart-well {
+  background: hsl(var(--surface-well));
+  border: 1px solid hsl(var(--border));
+  border-radius: calc(var(--radius) - 4px);
+  padding: 6px;
+}
+.cogni-chart-well svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+.cogni-points {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  color: hsl(var(--muted-foreground));
+}
+.cogni-points li {
+  display: flex;
+  gap: 7px;
+  align-items: flex-start;
+}
+.cogni-points strong { color: hsl(var(--foreground)); }
+.cogni-icon {
+  --cogni-tone: var(--foreground);
+  font-weight: 700;
+  flex-shrink: 0;
+  color: hsl(var(--cogni-tone));
+}
+.cogni-flow-bar {
+  background: hsl(var(--card));
+  border: 1px solid hsl(var(--border));
+  border-radius: calc(var(--radius) - 2px);
+  padding: 10px 14px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.cogni-flow-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: hsl(var(--muted-foreground));
+}
+.cogni-flow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: hsl(var(--foreground));
+}
+.cogni-step {
+  padding: 4px 10px;
+  border-radius: 7px;
+  background: hsl(var(--muted));
+  border: 1px solid hsl(var(--border));
+}
+.cogni-step-active {
+  background: hsl(var(--color-success) / 0.13);
+  border-color: hsl(var(--color-success) / 0.35);
+  color: hsl(var(--color-success));
+}
+.cogni-arrow {
+  color: hsl(var(--muted-foreground));
+  font-weight: 700;
+}
+.cogni-footer {
+  font-size: 10.5px;
+  color: hsl(var(--muted-foreground));
+  font-family: var(--font-mono);
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+@media (max-width: 760px) {
+  .cogni-grid-3,
+  .cogni-callout {
+    grid-template-columns: 1fr;
+  }
 }`;
 
 const SHELL_STYLE = `${LIGHT_TOKEN_BLOCK}\n${DARK_TOKEN_BLOCK}\n${BASE_CSS}\n${UTILITY_CSS}`;
 
 function escapeHtml(s: string): string {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+	return s
+		.replace(/&/g, "&amp;")
+		.replace(/</g, "&lt;")
+		.replace(/>/g, "&gt;")
+		.replace(/"/g, "&quot;");
 }
-
-export type RenderTheme = "light" | "dark";
 
 /**
  * Wrap author content in the shell. If the content already declares its own
  * `<!doctype>` or `<html>`, it's treated as a full document and rendered verbatim
  * (backward compat with hand-authored artifacts that pre-date this spec).
- * Otherwise the content is treated as a body fragment and inserted into the shell;
- * the chosen theme controls which token block is active via the `<html class>`.
  */
 export function buildHtmlShell(
-  content: string,
-  title: string,
-  theme: RenderTheme = "dark"
+	content: string,
+	title: string,
+	theme: RenderTheme = "dark",
 ): string {
-  const looksLikeFullDoc = /^\s*<!doctype|^\s*<html/i.test(content);
-  if (looksLikeFullDoc) return content;
+	const looksLikeFullDoc = /^\s*<!doctype|^\s*<html/i.test(content);
+	if (looksLikeFullDoc) return content;
 
-  const htmlClass = theme === "dark" ? ' class="dark"' : "";
-  return `<!doctype html>
+	const htmlClass = theme === "dark" ? ' class="dark"' : "";
+	return `<!doctype html>
 <html lang="en"${htmlClass}>
 <head>
 <meta charset="UTF-8" />
