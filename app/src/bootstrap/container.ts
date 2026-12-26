@@ -1061,7 +1061,6 @@ function createContainer(): Container {
 			// ONE_ADMIN_CHECK: who may merge or close is decided by `agentAuthority.adminCheck` alone, for a session and a bearer alike,
 			// so the kind-based gate is open and the admin check below is the gate.
 			canMergeKnowledge: () => true,
-			rateLimit: { maxOpenPerPrincipal: 10 },
 			// v0 write-pipeline: shape gate only on the contribution path.
 			// Provenance is stamped by the adapter (`source_type='external'`,
 			// `source_ref='contribution:<id>:<seq>'`), so the provenance gate is
