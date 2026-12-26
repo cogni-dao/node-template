@@ -29,8 +29,12 @@ export function KnowledgeEntryView({ id }: { readonly id: string }) {
 		retry: false,
 	});
 
+	const isHtml = query.data?.entryType === "html";
+
 	return (
-		<div className="mx-auto flex w-full max-w-3xl flex-col gap-4 p-5 md:p-6">
+		<div
+			className={`mx-auto flex w-full flex-col gap-4 p-5 md:p-6 ${isHtml ? "max-w-6xl" : "max-w-3xl"}`}
+		>
 			<Link
 				href="/knowledge"
 				className="inline-flex w-fit items-center gap-1.5 text-muted-foreground text-xs hover:text-foreground"
