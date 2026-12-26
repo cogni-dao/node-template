@@ -83,6 +83,7 @@ describe("createPrFactsPort", () => {
 	it.each([
 		["not a pull request URL", "https://github.com/cogni-dao/node-template/issues/3"],
 		["an inbox URL", "https://node.example/knowledge/inbox/contrib-x"],
+		["a contribution page URL", "https://node.example/knowledge/contributions/contrib-x"],
 	])("throws for %s", async (_label, url) => {
 		const port = createPrFactsPort({ getPr: vi.fn() } as never);
 		await expect(port.read(url, SIGNAL)).rejects.toThrow();

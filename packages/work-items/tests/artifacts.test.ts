@@ -185,7 +185,7 @@ describe("recordWorkItemArtifact: the write contract", () => {
     kind: "design_review",
     subject: `knowledge:contrib-derek-1@${COMMIT}`,
     verdict: "approve",
-    url: "https://node-template.cognidao.org/knowledge/inbox/contrib-derek-1",
+    url: "https://node-template.cognidao.org/knowledge/contributions/contrib-derek-1",
   };
 
   it("201: stores the artifact with the authenticated principal as author, never one from the body", async () => {
@@ -435,7 +435,7 @@ describe("recordWorkItemArtifact: subjects and authorship", () => {
       kind: "design_review",
       subject: `knowledge:contrib-derek-1@${COMMIT}`,
       verdict: "approve",
-      url: "https://node-template.cognidao.org/knowledge/inbox/contrib-derek-1",
+      url: "https://node-template.cognidao.org/knowledge/contributions/contrib-derek-1",
     };
     expect((await recordWorkItemArtifact(w.deps, "task.0028", { actor: "contrib-derek-1-author" }, designReview)).status).toBe(201);
     expect(w.stored.map((row) => row.attribution.actor)).toEqual(["linker-1", "linker-1", "reviewer-1", "contrib-derek-1-author"]);
