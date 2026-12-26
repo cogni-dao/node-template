@@ -116,10 +116,6 @@ if [ -f "$PGID_FILE" ]; then
   fi
 fi
 
-PREV_OFFSET=0
-if [ -f "$OFFSET_FILE" ]; then
-  PREV_OFFSET="$(cat "$OFFSET_FILE" 2>/dev/null || echo 0)"
-fi
 CUR_LEN="$(wc -c < "$OUT" | tr -d ' ')"
 echo "$CUR_LEN" > "$OFFSET_FILE"
 
@@ -128,7 +124,10 @@ import base64, os
 data = base64.b64decode(os.environ["AGY_INPUT_B64"]).replace(b"\\r", b"").replace(b"\\n", b"") + b"\\n"
 fd = os.open(os.environ["AGY_FIFO"], os.O_WRONLY)
 try:
-    os.write(fd, data)
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        view = view[written:]
 finally:
     os.close(fd)
 ' 2>/dev/null || { echo "AGY_STATE:write_failed"; exit 0; }
@@ -337,18 +336,24 @@ export async function completeAntigravityLogin(
 	}
 
 	const inputB64 = Buffer.from(sanitized, "utf8").toString("base64");
-	const result = await client.runCommand({
-		command: EXCHANGE_LOGIN_SCRIPT,
-		timeoutMs: 45_000,
-		envs: {
-			AGY_LOGIN_ID: params.loginId,
-			AGY_INPUT_B64: inputB64,
-			AGY_FIFO: `/workspace/auth-${params.loginId}/in.fifo`,
-			AGY_HOME: `/workspace/auth-${params.loginId}/home`,
-			AGY_MAX_FILE: String(AGY_MAX_AUTH_FILE_BYTES),
-			AGY_MAX_TOTAL: String(AGY_MAX_AUTH_TOTAL_BYTES),
-		},
-	});
+	let result: { exitCode: number; output: string };
+	try {
+		result = await client.runCommand({
+			command: EXCHANGE_LOGIN_SCRIPT,
+			timeoutMs: 45_000,
+			envs: {
+				AGY_LOGIN_ID: params.loginId,
+				AGY_INPUT_B64: inputB64,
+				AGY_FIFO: `/workspace/auth-${params.loginId}/in.fifo`,
+				AGY_HOME: `/workspace/auth-${params.loginId}/home`,
+				AGY_MAX_FILE: String(AGY_MAX_AUTH_FILE_BYTES),
+				AGY_MAX_TOTAL: String(AGY_MAX_AUTH_TOTAL_BYTES),
+			},
+		});
+	} catch (err) {
+		await cancelAntigravityLogin(client, params.loginId).catch(() => {});
+		throw err;
+	}
 
 	const stateMatch = /^AGY_STATE:(\S+)$/m.exec(result.output);
 	const state = stateMatch?.[1] ?? "unknown";
@@ -398,7 +403,7 @@ export async function completeAntigravityLogin(
 	}
 
 	await cancelAntigravityLogin(client, params.loginId).catch(() => {});
-	if (state === "missing" || state === "already_exited") {
+	if (state === "missing" || state.startsWith("already_exited:")) {
 		return {
 			status: "error",
 			message: "Sign-in session expired. Please start again.",

@@ -212,7 +212,10 @@ export function parseAntigravityLine(
 
 		if (stepType === "tool") {
 			const toolInfo = asRecord(step.tool_info);
-			const toolCallId = `agy-step-${stepIndex}`;
+			const toolCallId =
+				typeof step.id === "string" && step.id.length > 0
+					? `agy-step-${step.id}`
+					: `agy-step-${stepIndex}`;
 			const toolName =
 				typeof step.tool_name === "string" && step.tool_name.length > 0
 					? step.tool_name

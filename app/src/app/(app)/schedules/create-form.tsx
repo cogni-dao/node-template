@@ -152,6 +152,11 @@ export function CreateScheduleForm({
 									providerKey: "codex",
 									modelId: CHATGPT_MODELS[0].id,
 								});
+							} else if (
+								modelRef?.providerKey === "antigravity" ||
+								modelRef?.providerKey === "codex"
+							) {
+								setModelRef(models.data?.defaultRef ?? null);
 							}
 						}}
 					>
@@ -183,6 +188,7 @@ export function CreateScheduleForm({
 						value={selectedModel?.modelId ?? ""}
 						onValueChange={setModelRef}
 						disabled={models.isLoading || !models.data?.models.length}
+						selectedConnectionId={selectedModel?.connectionId}
 						allowedProviders={allowedProviders}
 					/>
 					{needsConnection && (

@@ -36,6 +36,9 @@ import { scrubSecrets } from "./sandbox-shell";
 
 const UUID_RE =
 	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+/** Keep argv `-p "$PROMPT"` well below Linux 128 KiB MAX_ARG_STRLEN. */
+const AGY_MAX_PROMPT_BYTES = 100 * 1024;
 
 export interface SandboxAgentDescriptor {
 	readonly agentId: `${string}:${string}`;
@@ -138,6 +141,7 @@ export interface SandboxAgentAuditEvent {
 	readonly reason?: string;
 	readonly exitCode?: number;
 	readonly durationMs?: number;
+	readonly error?: string;
 }
 
 export interface SandboxConcurrencyLimiter {
@@ -405,6 +409,7 @@ export function createSandboxAgentExecutor(config: SandboxAgentExecutorConfig) {
 						| "internal"
 						| "provider_unavailable",
 					exitCode?: number,
+					errorDetail?: string,
 				): SandboxAiEvent[] => {
 					resolved = true;
 					config.onEvent?.({
@@ -415,6 +420,7 @@ export function createSandboxAgentExecutor(config: SandboxAgentExecutorConfig) {
 						actorUserId,
 						reason: code,
 						...(exitCode !== undefined ? { exitCode } : {}),
+						...(errorDetail ? { error: errorDetail } : {}),
 						durationMs: Date.now() - startedAt,
 					});
 					resolveFinal({
@@ -468,6 +474,25 @@ export function createSandboxAgentExecutor(config: SandboxAgentExecutorConfig) {
 						? await config.callEnv().catch(() => ({}))
 						: {};
 					const prompt = formatMessagesAsPrompt(req.messages);
+					if (!MODEL_ID_RE.test(req.modelRef.modelId)) {
+						yield* finishError(
+							"invalid_request",
+							undefined,
+							"invalid_model_id",
+						);
+						return;
+					}
+					if (
+						config.engine === "antigravity" &&
+						Buffer.byteLength(prompt, "utf8") > AGY_MAX_PROMPT_BYTES
+					) {
+						yield* finishError(
+							"invalid_request",
+							undefined,
+							"prompt_exceeds_argv_limit",
+						);
+						return;
+					}
 					const seconds = Math.max(1, Math.ceil(timeoutMs / 1000));
 					const translatorCtx = {
 						runId: req.runId,
@@ -581,8 +606,14 @@ export function createSandboxAgentExecutor(config: SandboxAgentExecutorConfig) {
 					const isAbort = err instanceof Error && err.name === "AbortError";
 					const isTimeout =
 						err instanceof Error && err.message.includes("exceeded");
+					const safeDetail =
+						err instanceof Error
+							? scrubSecrets(err.message).slice(0, 240)
+							: "unknown";
 					yield* finishError(
 						isAbort ? "aborted" : isTimeout ? "timeout" : "internal",
+						undefined,
+						safeDetail,
 					);
 				} finally {
 					limiter.release();

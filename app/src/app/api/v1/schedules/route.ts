@@ -14,15 +14,18 @@
  * @public
  */
 
-import { toUserId } from "@cogni/ids";
+import { withTenantScope } from "@cogni/db-client";
+import { connections } from "@cogni/db-schema";
+import { toUserId, userActor } from "@cogni/ids";
 import {
 	ScheduleResponseSchema,
 	schedulesCreateOperation,
 	schedulesListOperation,
 } from "@cogni/node-contracts";
+import { and, eq, isNull } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/app/_lib/auth/session";
-import { getContainer } from "@/bootstrap/container";
+import { getContainer, resolveAppDb } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import {
 	InvalidCronExpressionError,
@@ -167,15 +170,46 @@ export const POST = wrapRouteHandlerWithLogging(
 				const rawModelRef = input.input.modelRef as
 					| { providerKey?: unknown; connectionId?: unknown }
 					| undefined;
+				const expectedDbProvider =
+					expectedProvider === "antigravity"
+						? "google-antigravity"
+						: "openai-chatgpt";
 				if (
 					!rawModelRef ||
 					rawModelRef.providerKey !== expectedProvider ||
 					typeof rawModelRef.connectionId !== "string" ||
-					rawModelRef.connectionId.length === 0
+					!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+						rawModelRef.connectionId,
+					)
 				) {
 					return NextResponse.json(
 						{
 							error: `Agent "${input.graphId}" requires a connected "${expectedProvider}" model and connectionId.`,
+						},
+						{ status: 400 },
+					);
+				}
+				const db = resolveAppDb();
+				const connRows = await withTenantScope(
+					db,
+					userActor(toUserId(sessionUser.id)),
+					(tx) =>
+						tx
+							.select({ provider: connections.provider })
+							.from(connections)
+							.where(
+								and(
+									eq(connections.id, rawModelRef.connectionId as string),
+									eq(connections.billingAccountId, account.id),
+									isNull(connections.revokedAt),
+								),
+							)
+							.limit(1),
+				);
+				if (connRows[0]?.provider !== expectedDbProvider) {
+					return NextResponse.json(
+						{
+							error: `Connection is missing, revoked, or does not match "${expectedProvider}".`,
 						},
 						{ status: 400 },
 					);

@@ -100,6 +100,9 @@ export function ChatComposerExtras({
 	const availableGraphs = agentsQuery.data ?? FALLBACK_GRAPHS;
 	const allowedProviders = allowedProvidersForGraph(selectedGraph);
 	const [localModel, setLocalModel] = useState(selectedModel);
+	const [selectedConnectionId, setSelectedConnectionId] = useState<
+		string | undefined
+	>(undefined);
 
 	// Initialize from localStorage on mount, validate against API models
 	useEffect(() => {
@@ -124,6 +127,7 @@ export function ChatComposerExtras({
 
 	const handleModelChange = (ref: ModelRef) => {
 		setLocalModel(ref.modelId);
+		setSelectedConnectionId(ref.connectionId);
 		setPreferredModelId(ref.modelId);
 		onModelChange(ref);
 	};
@@ -142,6 +146,18 @@ export function ChatComposerExtras({
 				providerKey: "codex",
 				modelId: CHATGPT_MODELS[0].id,
 			});
+		} else if (graphId.startsWith("langgraph:")) {
+			const activeModel = modelsQuery.data?.models.find(
+				(m) => m.ref.modelId === localModel,
+			);
+			if (activeModel?.ref.providerKey === "antigravity") {
+				const fallback =
+					modelsQuery.data?.defaultRef ??
+					modelsQuery.data?.models.find(
+						(m) => m.ref.providerKey !== "antigravity",
+					)?.ref;
+				if (fallback) handleModelChange(fallback);
+			}
 		}
 	};
 
@@ -153,6 +169,7 @@ export function ChatComposerExtras({
 				onValueChange={handleModelChange}
 				disabled={modelsQuery.isLoading || modelsQuery.isError}
 				balance={balance}
+				selectedConnectionId={selectedConnectionId}
 				allowedProviders={allowedProviders}
 			/>
 			<GraphPicker

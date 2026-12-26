@@ -21,7 +21,11 @@ import { withTenantScope } from "@cogni/db-client";
 import { connections } from "@cogni/db-schema";
 import { type UserId, userActor } from "@cogni/ids";
 import { aeadEncrypt, EVENT_NAMES } from "@cogni/node-shared";
-import { AGY_MAX_INPUT_BYTES, completeAntigravityLogin } from "@cogni/sandbox";
+import {
+	AGY_MAX_INPUT_BYTES,
+	completeAntigravityLogin,
+	scrubSecrets,
+} from "@cogni/sandbox";
 import { and, eq, isNull } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/app/_lib/auth/session";
@@ -49,7 +53,12 @@ export const POST = wrapRouteHandlerWithLogging(
 		if (originErr) return originErr;
 
 		const container = getContainer();
-		if (!container.sandboxExecdClient || !container.connectionBroker) {
+		const encKeyHex = serverEnv().CONNECTIONS_ENCRYPTION_KEY;
+		if (
+			!container.sandboxExecdClient ||
+			!container.connectionBroker ||
+			!encKeyHex
+		) {
 			return NextResponse.json(
 				{ error: "Antigravity sign-in is not configured on this node" },
 				{ status: 503 },
@@ -135,13 +144,6 @@ export const POST = wrapRouteHandlerWithLogging(
 				return NextResponse.json({ error: result.message }, { status: 400 });
 			}
 
-			const encKeyHex = serverEnv().CONNECTIONS_ENCRYPTION_KEY;
-			if (!encKeyHex) {
-				return NextResponse.json(
-					{ error: "Server configuration error" },
-					{ status: 500 },
-				);
-			}
 			const encKey = Buffer.from(encKeyHex, "hex");
 			const accountService = container.accountsForUser(
 				sessionUser.id as UserId,
@@ -215,7 +217,7 @@ export const POST = wrapRouteHandlerWithLogging(
 				{
 					event: EVENT_NAMES.BYO_AUTH_ANTIGRAVITY_EXCHANGE,
 					outcome: "error",
-					error: cause,
+					error: scrubSecrets(cause ?? "unknown").slice(0, 240),
 				},
 				EVENT_NAMES.BYO_AUTH_ANTIGRAVITY_EXCHANGE,
 			);

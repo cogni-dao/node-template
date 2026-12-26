@@ -369,4 +369,100 @@ describe("createSandboxAgentExecutor", () => {
 		expect(SANDBOX_AGENT_WRAPPER).toContain("trap cleanup EXIT");
 		expect(SANDBOX_AGENT_WRAPPER).not.toMatch(/\bexec\s+(agy|codex)\b/);
 	});
+
+	it("rejects flag-like model IDs and oversized antigravity prompts before spawning", async () => {
+		const streamCommand = vi.fn();
+		const executor = createSandboxAgentExecutor({
+			engine: "antigravity",
+			client: { streamCommand },
+			limiter: createSandboxConcurrencyLimiter(2),
+			authorizeActor: async () => ({ ok: true }),
+			resolveCredentials: async () => ({
+				kind: "antigravity",
+				bundle: {
+					format: "agy-home-v1",
+					files: { ".gemini/t": Buffer.from("t").toString("base64") },
+				},
+			}),
+		});
+
+		const badModel = executor.runGraph(
+			{
+				runId: RUN_ID,
+				graphId: "antigravity:agent",
+				messages: [{ role: "user", content: "hi" }],
+				modelRef: { providerKey: "antigravity", modelId: "--danger" },
+			},
+			{ actorUserId: "admin-1" },
+		);
+		for await (const _ of badModel.stream) {
+			// drain
+		}
+		expect(await badModel.final).toMatchObject({
+			ok: false,
+			error: "invalid_request",
+		});
+
+		const bigPrompt = executor.runGraph(
+			{
+				runId: RUN_ID,
+				graphId: "antigravity:agent",
+				messages: [{ role: "user", content: "x".repeat(105 * 1024) }],
+				modelRef: { providerKey: "antigravity", modelId: "default" },
+			},
+			{ actorUserId: "admin-1" },
+		);
+		for await (const _ of bigPrompt.stream) {
+			// drain
+		}
+		expect(await bigPrompt.final).toMatchObject({
+			ok: false,
+			error: "invalid_request",
+		});
+		expect(streamCommand).not.toHaveBeenCalled();
+	});
+
+	it("maps already_exited:<code> to expired message and cleans up when runCommand throws", async () => {
+		const runCommand = vi
+			.fn()
+			.mockResolvedValueOnce({
+				exitCode: 0,
+				output: "AGY_STATE:already_exited:0\n",
+				truncated: false,
+				errorName: null,
+			})
+			.mockResolvedValueOnce({
+				exitCode: 0,
+				output: "",
+				truncated: false,
+				errorName: null,
+			});
+		const expired = await completeAntigravityLogin(
+			{ runCommand },
+			{ loginId: RUN_ID, input: "code-123" },
+		);
+		expect(expired).toEqual({
+			status: "error",
+			message: "Sign-in session expired. Please start again.",
+		});
+
+		const failingClient = {
+			runCommand: vi
+				.fn()
+				.mockRejectedValueOnce(new Error("boom"))
+				.mockResolvedValueOnce({
+					exitCode: 0,
+					output: "",
+					truncated: false,
+					errorName: null,
+				}),
+		};
+		await expect(
+			completeAntigravityLogin(failingClient, {
+				loginId: RUN_ID,
+				input: "code-123",
+			}),
+		).rejects.toThrow("boom");
+		expect(failingClient.runCommand).toHaveBeenCalledTimes(2);
+	});
 });

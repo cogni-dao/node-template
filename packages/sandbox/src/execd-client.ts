@@ -269,6 +269,7 @@ export class ExecdSandboxClient {
 				}
 			} finally {
 				reader.cancel().catch(() => {});
+				if (!completed) controller.abort();
 			}
 
 			if (!completed) {

@@ -15,6 +15,7 @@ import { withTenantScope } from "@cogni/db-client";
 import { connections } from "@cogni/db-schema";
 import { type UserId, userActor } from "@cogni/ids";
 import { EVENT_NAMES } from "@cogni/node-shared";
+import { scrubSecrets } from "@cogni/sandbox";
 import { and, eq, isNull } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/app/_lib/auth/session";
@@ -81,7 +82,7 @@ export const POST = wrapRouteHandlerWithLogging(
 				{
 					event: EVENT_NAMES.BYO_AUTH_ANTIGRAVITY_DISCONNECT,
 					outcome: "error",
-					error: cause,
+					error: scrubSecrets(cause ?? "unknown").slice(0, 240),
 				},
 				EVENT_NAMES.BYO_AUTH_ANTIGRAVITY_DISCONNECT,
 			);

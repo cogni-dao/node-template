@@ -16,7 +16,7 @@
 
 import { randomUUID } from "node:crypto";
 import { EVENT_NAMES } from "@cogni/node-shared";
-import { startAntigravityLogin } from "@cogni/sandbox";
+import { scrubSecrets, startAntigravityLogin } from "@cogni/sandbox";
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { getContainer } from "@/bootstrap/container";
@@ -92,7 +92,10 @@ export const POST = wrapRouteHandlerWithLogging(
 				{
 					event: EVENT_NAMES.BYO_AUTH_ANTIGRAVITY_AUTHORIZE,
 					outcome: "error",
-					error: err instanceof Error ? err.message : "unknown",
+					error:
+						err instanceof Error
+							? scrubSecrets(err.message).slice(0, 240)
+							: "unknown",
 					durationMs: performance.now() - startedAt,
 				},
 				EVENT_NAMES.BYO_AUTH_ANTIGRAVITY_AUTHORIZE,

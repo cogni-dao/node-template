@@ -1234,7 +1234,7 @@ export function ProfileView({
 					antigravityConnected
 						? "Your Google Antigravity account is linked."
 						: !antigravityLoaded
-							? "Checking sandbox sign-in availability…"
+							? "Loading sandbox sign-in availability…"
 							: antigravityAvailable
 								? "Connect your Google Antigravity account to run headless CLI sessions."
 								: "Sandbox access is required to connect Antigravity."

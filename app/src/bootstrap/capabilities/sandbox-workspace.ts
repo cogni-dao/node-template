@@ -148,6 +148,7 @@ export function createSandboxAgentExecutors(params: {
 		reason?: string;
 		exitCode?: number;
 		durationMs?: number;
+		error?: string;
 	}) => {
 		const { event: auditKind, ...auditRest } = audit;
 		const eventName =
@@ -156,93 +157,97 @@ export function createSandboxAgentExecutors(params: {
 				: auditKind === "denied"
 					? EVENT_NAMES.SANDBOX_AGENT_RUN_DENIED
 					: EVENT_NAMES.SANDBOX_AGENT_RUN_COMPLETED;
-		const level = auditKind === "denied" ? "warn" : "info";
+		const level =
+			auditKind === "denied" ? "warn" : auditRest.error ? "error" : "info";
 		agentLogger[level](
 			{ event: eventName, outcome: auditKind, ...auditRest },
 			eventName,
 		);
 	};
 
-	const antigravity = createSandboxAgentExecutor({
-		engine: "antigravity",
-		client: params.client,
-		limiter: sharedSandboxAgentLimiter,
-		authorizeActor: (actorUserId) => params.authorizer.authorize(actorUserId),
-		getAbortSignal: () => getExecutionScope().abortSignal,
-		callEnv,
-		onEvent,
-		resolveCredentials: async ({ req, actorUserId }) => {
-			const connectionId = req.modelRef.connectionId;
-			if (!connectionId) {
-				throw new Error("Antigravity connectionId is required");
-			}
-			const tenantId = getExecutionScope().billing.billingAccountId;
-			const conn = await params.broker.resolve(connectionId, {
-				actorId: actorUserId,
-				tenantId,
-			});
-			if (
-				conn.provider !== "google-antigravity" ||
-				!conn.credentials.rawBundle
-			) {
-				throw new Error(
-					"Resolved connection is not a valid google-antigravity credential",
-				);
-			}
-			if (conn.credentials.rawBundle.format !== "agy-home-v1") {
-				throw new Error("Unsupported Antigravity credential bundle format");
-			}
-			return {
-				kind: "antigravity",
-				bundle: {
-					format: "agy-home-v1",
-					files: conn.credentials.rawBundle.files,
-				},
-			};
-		},
-	});
-
-	const codex = createSandboxAgentExecutor({
-		engine: "codex",
-		client: params.client,
-		limiter: sharedSandboxAgentLimiter,
-		authorizeActor: (actorUserId) => params.authorizer.authorize(actorUserId),
-		getAbortSignal: () => getExecutionScope().abortSignal,
-		callEnv,
-		onEvent,
-		resolveCredentials: async ({ req, actorUserId }) => {
-			const connectionId = req.modelRef.connectionId;
-			if (!connectionId) {
-				throw new Error("Codex connectionId is required");
-			}
-			const tenantId = getExecutionScope().billing.billingAccountId;
-			const conn = await params.broker.resolve(connectionId, {
-				actorId: actorUserId,
-				tenantId,
-			});
-			if (conn.provider !== "openai-chatgpt" || !conn.credentials.accessToken) {
-				throw new Error(
-					"Resolved connection is not a valid openai-chatgpt credential",
-				);
-			}
-			return {
-				kind: "codex",
-				accessToken: conn.credentials.accessToken,
-				...(conn.credentials.refreshToken
-					? { refreshToken: conn.credentials.refreshToken }
-					: {}),
-				...(conn.credentials.idToken
-					? { idToken: conn.credentials.idToken }
-					: {}),
-				...(conn.credentials.accountId
-					? { accountId: conn.credentials.accountId }
-					: {}),
-			};
-		},
-	});
+	const wrapScopedExecutor = (
+		engine: "antigravity" | "codex",
+	): GraphExecutorPort => {
+		const port: GraphExecutorPort = {
+			runGraph(req, ctx) {
+				// Capture AsyncLocalStorage synchronously inside runInScope(); Node.js resolves ALS
+				// inside an unstarted async generator from the external `.next()` call site.
+				const scope = getExecutionScope();
+				const tenantId = scope.billing.billingAccountId;
+				const abortSignal = scope.abortSignal;
+				const inner = createSandboxAgentExecutor({
+					engine,
+					client: params.client,
+					limiter: sharedSandboxAgentLimiter,
+					authorizeActor: (actorUserId) =>
+						params.authorizer.authorize(actorUserId),
+					getAbortSignal: () => abortSignal,
+					callEnv,
+					onEvent,
+					resolveCredentials: async ({ req: innerReq, actorUserId }) => {
+						const connectionId = innerReq.modelRef.connectionId;
+						if (!connectionId) {
+							throw new Error(
+								`${engine === "antigravity" ? "Antigravity" : "Codex"} connectionId is required`,
+							);
+						}
+						const conn = await params.broker.resolve(connectionId, {
+							actorId: actorUserId,
+							tenantId,
+						});
+						if (engine === "antigravity") {
+							if (
+								conn.provider !== "google-antigravity" ||
+								!conn.credentials.rawBundle
+							) {
+								throw new Error(
+									"Resolved connection is not a valid google-antigravity credential",
+								);
+							}
+							if (conn.credentials.rawBundle.format !== "agy-home-v1") {
+								throw new Error(
+									"Unsupported Antigravity credential bundle format",
+								);
+							}
+							return {
+								kind: "antigravity",
+								bundle: {
+									format: "agy-home-v1",
+									files: conn.credentials.rawBundle.files,
+								},
+							};
+						}
+						if (
+							conn.provider !== "openai-chatgpt" ||
+							!conn.credentials.accessToken
+						) {
+							throw new Error(
+								"Resolved connection is not a valid openai-chatgpt credential",
+							);
+						}
+						return {
+							kind: "codex",
+							accessToken: conn.credentials.accessToken,
+							...(conn.credentials.refreshToken
+								? { refreshToken: conn.credentials.refreshToken }
+								: {}),
+							...(conn.credentials.idToken
+								? { idToken: conn.credentials.idToken }
+								: {}),
+							...(conn.credentials.accountId
+								? { accountId: conn.credentials.accountId }
+								: {}),
+						};
+					},
+				});
+				return (inner as unknown as GraphExecutorPort).runGraph(req, ctx);
+			},
+		};
+		return port;
+	};
 
 	return {
-		antigravity: antigravity as unknown as GraphExecutorPort,
-		codex: codex as unknown as GraphExecutorPort,
+		antigravity: wrapScopedExecutor("antigravity"),
+		codex: wrapScopedExecutor("codex"),
 	};
 }

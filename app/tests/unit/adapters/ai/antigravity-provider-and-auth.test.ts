@@ -3,12 +3,19 @@
 
 import { aeadEncrypt } from "@cogni/node-shared";
 import { describe, expect, it, vi } from "vitest";
+
+vi.mock("@/shared/config", () => ({
+	getNodeName: () => "node-template",
+}));
+
 import { AntigravityModelProvider } from "@/adapters/server/ai/providers/antigravity.provider";
 import {
 	ConnectionDecryptionError,
 	DrizzleConnectionBrokerAdapter,
 } from "@/adapters/server/connections/drizzle-broker.adapter";
 import { refreshOpenAiCodexToken } from "@/adapters/server/connections/openai-codex-refresh";
+import { createSandboxAgentExecutors } from "@/bootstrap/capabilities/sandbox-workspace";
+import { runGraphWithScope } from "@/bootstrap/graph-executor.factory";
 import {
 	createSandboxActorAuthorizer,
 	parseCodingActorIds,
@@ -292,5 +299,76 @@ describe("DrizzleConnectionBrokerAdapter rawBundle and id_token preservation", (
 		expect(resolved.credentials.idToken).toBe("keep-me-id-token");
 		expect(resolved.credentials.accountId).toBe("acct-1");
 		expect(updatedPayload).toBeDefined();
+	});
+});
+
+describe("createSandboxAgentExecutors ALS capture", () => {
+	it("captures billing tenantId and abortSignal synchronously when stream is iterated outside runInScope", async () => {
+		const abortController = new AbortController();
+		let seenSignal: AbortSignal | undefined;
+		const streamCommand = vi.fn(async function* (
+			_req: unknown,
+			signal?: AbortSignal,
+		) {
+			seenSignal = signal;
+			yield {
+				type: "stdout" as const,
+				text: '{"event":"result","result":{"status":"SUCCESS","response":"ok","usage":{"input_tokens":1,"output_tokens":2}}}\n',
+			};
+			yield { type: "complete" as const, exitCode: 0, errorName: null };
+		});
+		const brokerResolve = vi.fn(async () => ({
+			provider: "google-antigravity" as const,
+			credentials: {
+				accessToken: "",
+				rawBundle: {
+					format: "agy-home-v1" as const,
+					files: { ".gemini/t": Buffer.from("t").toString("base64") },
+				},
+			},
+		}));
+		const executors = createSandboxAgentExecutors({
+			env: {} as never,
+			client: { streamCommand } as never,
+			broker: { resolve: brokerResolve } as never,
+			authorizer: { authorize: async () => ({ ok: true as const }) },
+		});
+
+		// Note: runGraphWithScope returns an unstarted async generator; iterating it below
+		// executes completely outside runInScope(), matching /api/internal/graphs/[graphId]/runs.
+		const result = runGraphWithScope({
+			executor: executors.antigravity,
+			req: {
+				runId: "11111111-1111-4111-8111-111111111111",
+				graphId: "antigravity:agent",
+				messages: [{ role: "user", content: "hello" }],
+				modelRef: {
+					providerKey: "antigravity",
+					modelId: "default",
+					connectionId: "22222222-2222-4222-8222-222222222222",
+				},
+			},
+			ctx: { actorUserId: "u-als" } as never,
+			billing: {
+				billingAccountId: "ba-als",
+				virtualKeyId: "vk-als",
+				requestId: "req-als",
+				traceId: "trace-als",
+			} as never,
+			llmService: new AntigravityModelProvider().createLlmService(),
+			usageSource: "antigravity" as never,
+			abortSignal: abortController.signal,
+		});
+
+		const events = [];
+		for await (const ev of result.stream) events.push(ev);
+		const final = await result.final;
+
+		expect(final).toMatchObject({ ok: true });
+		expect(brokerResolve).toHaveBeenCalledWith(
+			"22222222-2222-4222-8222-222222222222",
+			{ actorId: "u-als", tenantId: "ba-als" },
+		);
+		expect(seenSignal).toBe(abortController.signal);
 	});
 });

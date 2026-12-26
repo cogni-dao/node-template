@@ -18,7 +18,7 @@ import type { ModelRef } from "@cogni/ai-core";
 import type { Model } from "@cogni/node-contracts";
 import { cn } from "@cogni/node-ui-kit/util/cn";
 import { Check, ChevronDown } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { GoogleIcon } from "@/components";
 import {
 	Dialog,
@@ -89,6 +89,8 @@ export interface ModelPickerProps {
 	onValueChange: (ref: ModelRef) => void;
 	disabled?: boolean;
 	balance?: number;
+	/** Currently selected connectionId from the parent modelRef (avoids redundant hydration updates). */
+	selectedConnectionId?: string | undefined;
 	/** Optional restriction of selectable backends for the active agent namespace. */
 	allowedProviders?: readonly LlmBackend[];
 }
@@ -99,6 +101,7 @@ export function ModelPicker({
 	onValueChange,
 	disabled,
 	balance = 0,
+	selectedConnectionId,
 	allowedProviders,
 }: Readonly<ModelPickerProps>) {
 	const [open, setOpen] = useState(false);
@@ -169,28 +172,40 @@ export function ModelPicker({
 			.catch(() => {});
 	}, []);
 
-	// When connectionId arrives and the active model is ChatGPT, patch the
-	// modelRef so the missing connectionId is filled in (page-reload scenario).
-	// biome-ignore lint/correctness/useExhaustiveDependencies: only fire when connectionId resolves, not on every value/onValueChange change
-	useEffect(() => {
-		if (connectionId && CHATGPT_MODELS.some((m) => m.id === value)) {
-			onValueChange({ providerKey: "codex", modelId: value, connectionId });
-		}
-	}, [connectionId]);
+	const onValueChangeRef = useRef(onValueChange);
+	onValueChangeRef.current = onValueChange;
 
-	// biome-ignore lint/correctness/useExhaustiveDependencies: only fire when antigravityConnectionId resolves
+	// Hydrate missing connectionId when status resolves, models load, or agent switching
+	// changes value to a ChatGPT/Antigravity model without a connectionId.
+	useEffect(() => {
+		if (
+			connectionId &&
+			selectedConnectionId !== connectionId &&
+			CHATGPT_MODELS.some((m) => m.id === value)
+		) {
+			onValueChangeRef.current({
+				providerKey: "codex",
+				modelId: value,
+				connectionId,
+			});
+		}
+	}, [connectionId, value, selectedConnectionId]);
+
 	useEffect(() => {
 		if (
 			antigravityConnectionId &&
-			antigravityModels.some((m) => m.ref.modelId === value)
+			selectedConnectionId !== antigravityConnectionId &&
+			models.some(
+				(m) => m.ref.providerKey === "antigravity" && m.ref.modelId === value,
+			)
 		) {
-			onValueChange({
+			onValueChangeRef.current({
 				providerKey: "antigravity",
 				modelId: value,
 				connectionId: antigravityConnectionId,
 			});
 		}
-	}, [antigravityConnectionId]);
+	}, [antigravityConnectionId, value, selectedConnectionId, models]);
 
 	// Track last-used model per backend so switching back restores selection
 	const [lastOpenRouterModel, setLastOpenRouterModel] = useState(value);
