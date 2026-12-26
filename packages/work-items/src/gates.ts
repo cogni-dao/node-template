@@ -105,7 +105,9 @@ export type Deliverable =
   | { readonly kind: "inbox"; readonly contribution: string };
 
 const PR_URL = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/([0-9]+)$/;
-const INBOX_URL = /^https?:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?\/knowledge\/inbox\/(contrib-[a-z0-9-]{1,200})$/;
+/** A contribution page: `/knowledge/contributions/{id}`, or the old `/knowledge/inbox/{id}` that stored items and published links keep. Never drop the old form. */
+const INBOX_URL =
+  /^https?:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?\/knowledge\/(?:contributions|inbox)\/(contrib-[a-z0-9-]{1,200})$/;
 
 /** One `owner/repo` of a repository pin. */
 export const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
