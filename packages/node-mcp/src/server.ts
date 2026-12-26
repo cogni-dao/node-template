@@ -86,6 +86,7 @@ function defaultAction(
 	tool: string,
 	status: number,
 	code: string,
+	missing?: string,
 ): string | undefined {
 	if (status === 404) {
 		if (tool === "knowledge_read" || tool === "skill_read") {
@@ -99,11 +100,35 @@ function defaultAction(
 			return "List valid work item ids with work_item_list.";
 		}
 	}
-	if (
-		code === "gate_unmet" ||
-		(status === 409 && tool === "work_item_update")
-	) {
-		return "Record the required stage exit artifact with work_item_artifact_record before advancing status.";
+	if (code === "revision_conflict") {
+		return "Re-read the item with work_item_read, reconcile, and retry with the new expectedRevision.";
+	}
+	if (code === "work_item_write_outcome_unknown") {
+		return "Write outcome is unknown; inspect the item with work_item_read before deciding whether to retry. Never replay blindly.";
+	}
+	if (code === "work_item_exists") {
+		return "Item id already exists; read or update the existing work item instead of creating a duplicate.";
+	}
+	if (code === "gate_unmet") {
+		switch (missing) {
+			case "terminal":
+				return "Item is in a terminal status (done or cancelled); file a new item instead.";
+			case "path":
+				return "Move back to needs_triage first to change the item's path.";
+			case "design_link":
+				return "Attach a typed `knowledge:<atom-id>` entry in set.specRefs before leaving needs_design_review.";
+			case "scores":
+			case "goal_label":
+			case "moves_or_gap":
+				return "Fill all six triage scores, a `goal:` label, and `moves` or a measurement gap in the triage artifact note.";
+			case "pr":
+			case "pr_merged":
+			case "inbox_merged":
+			case "children":
+				return `Satisfy the required '${missing}' gate condition before advancing status.`;
+			default:
+				return "Record the required stage exit artifact with work_item_artifact_record before advancing status.";
+		}
 	}
 	if (status === 400 || status === 422)
 		return "Fix the invalid fields in issues and retry.";
@@ -124,10 +149,11 @@ function normalizeToolError(
 		typeof base.retryable === "boolean"
 			? base.retryable
 			: result.status === 429 || result.status === 503 || result.status >= 500;
+	const missing = typeof base.missing === "string" ? base.missing : undefined;
 	const action =
 		typeof base.action === "string" && base.action.trim().length > 0
 			? base.action
-			: defaultAction(tool, result.status, code);
+			: defaultAction(tool, result.status, code, missing);
 	return {
 		...base,
 		status: result.status,
@@ -156,7 +182,13 @@ function originOf(value: string): string | null {
 	}
 }
 
-function jsonRpcError(status: number, code: number, message: string): Response {
+function jsonRpcError(
+	status: number,
+	code: number,
+	message: string,
+	reqId: string,
+	extraHeaders?: Record<string, string>,
+): Response {
 	return new Response(
 		JSON.stringify({ jsonrpc: "2.0", error: { code, message }, id: null }),
 		{
@@ -164,9 +196,21 @@ function jsonRpcError(status: number, code: number, message: string): Response {
 			headers: {
 				"content-type": "application/json",
 				"cache-control": "no-store",
+				"x-request-id": reqId,
+				...extraHeaders,
 			},
 		},
 	);
+}
+
+function withRequestId(response: Response, reqId: string): Response {
+	const headers = new Headers(response.headers);
+	headers.set("x-request-id", reqId);
+	return new Response(response.body, {
+		status: response.status,
+		statusText: response.statusText,
+		headers,
+	});
 }
 
 const ALLOWED_LOG_METHODS = new Set([
@@ -238,7 +282,7 @@ export function createNodeMcpHandler<TAttribution>(
 			);
 		coreNames.add(tool.name);
 	}
-	extraTools.sort((a, b) => a.name.localeCompare(b.name));
+	extraTools.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 	const allowedOrigins = new Set(
 		(deps.allowedOrigins ?? [])
 			.map(originOf)
@@ -278,7 +322,45 @@ export function createNodeMcpHandler<TAttribution>(
 				(given !== requestOrigin && !allowedOrigins.has(given))
 			) {
 				logRequest("unknown", 403, "origin_denied");
-				return jsonRpcError(403, -32000, "Forbidden: Origin not allowed");
+				return jsonRpcError(
+					403,
+					-32000,
+					"Forbidden: Origin not allowed",
+					reqId,
+				);
+			}
+		}
+
+		if (request.method !== "POST") {
+			logRequest("unknown", 405, "method_not_allowed");
+			return jsonRpcError(405, -32000, "Method Not Allowed: use POST", reqId, {
+				allow: "POST",
+			});
+		}
+
+		const toolsetValues = new URL(request.url).searchParams.getAll("toolset");
+		let readOnlyToolset = false;
+		if (toolsetValues.length > 1) {
+			logRequest("unknown", 400, "invalid_toolset");
+			return jsonRpcError(
+				400,
+				-32000,
+				"Invalid query: toolset must not be repeated",
+				reqId,
+			);
+		}
+		if (toolsetValues.length === 1) {
+			const toolset = toolsetValues[0];
+			if (toolset === "read") {
+				readOnlyToolset = true;
+			} else if (toolset !== "full") {
+				logRequest("unknown", 400, "invalid_toolset");
+				return jsonRpcError(
+					400,
+					-32000,
+					"Invalid query: toolset must be 'full' or 'read'",
+					reqId,
+				);
 			}
 		}
 
@@ -290,6 +372,7 @@ export function createNodeMcpHandler<TAttribution>(
 					415,
 					-32000,
 					"Unsupported Media Type: Content-Type must be application/json",
+					reqId,
 				);
 			}
 			let body: Awaited<ReturnType<typeof readRequestBody>>;
@@ -308,6 +391,7 @@ export function createNodeMcpHandler<TAttribution>(
 					status,
 					-32700,
 					aborted ? "Request aborted" : "Error reading request body",
+					reqId,
 				);
 			}
 			if (body.tooLarge) {
@@ -316,13 +400,14 @@ export function createNodeMcpHandler<TAttribution>(
 					413,
 					-32000,
 					`Payload Too Large: Request body exceeds ${DEFAULT_MAX_REQUEST_BODY_SIZE} bytes`,
+					reqId,
 				);
 			}
 			try {
 				parsedBody = JSON.parse(body.text);
 			} catch {
 				logRequest("unknown", 400, "parse_error");
-				return jsonRpcError(400, -32700, "Parse error: Invalid JSON");
+				return jsonRpcError(400, -32700, "Parse error: Invalid JSON", reqId);
 			}
 		}
 		const method = methodOf(parsedBody);
@@ -331,7 +416,9 @@ export function createNodeMcpHandler<TAttribution>(
 		const runTool = async (
 			tool: string,
 			authority: string | undefined,
-			run: (attribution: TAttribution) => Promise<NodeMcpToolResult>,
+			run: (
+				attribution: TAttribution | undefined,
+			) => Promise<NodeMcpToolResult>,
 		): Promise<ToolResult> => {
 			const toolStartedAt = performance.now();
 			const logTool = (
@@ -390,7 +477,11 @@ export function createNodeMcpHandler<TAttribution>(
 						});
 					}
 				}
-				const result = await run(deps.routeAttribution(caller.userId));
+				const attribution =
+					authority !== undefined
+						? deps.routeAttribution(caller.userId)
+						: undefined;
+				const result = await run(attribution);
 				const errorCode = errorCodeOf(result);
 				logTool(errorCode ? "error" : "success", result.status, errorCode);
 				return toToolResult(tool, result);
@@ -408,7 +499,7 @@ export function createNodeMcpHandler<TAttribution>(
 		};
 
 		const server = new McpServer(deps.serverInfo, {
-			capabilities: { tools: {} },
+			capabilities: { tools: { listChanged: false } },
 			instructions,
 		});
 		for (const name of CORE_MCP_READ_TOOL_NAMES) {
@@ -424,23 +515,29 @@ export function createNodeMcpHandler<TAttribution>(
 					runTool(name, undefined, () => deps.reads[name](args, callContext)),
 			);
 		}
-		for (const name of CORE_MCP_WRITE_TOOL_NAMES) {
-			server.registerTool(
-				name,
-				{
-					title: MCP_TOOL_TITLES[name],
-					description: MCP_TOOL_DESCRIPTIONS[name],
-					inputSchema: MCP_TOOL_INPUT_SCHEMAS[name],
-					annotations: MCP_TOOL_ANNOTATIONS[name],
-				},
-				async (args: Record<string, unknown>) =>
-					runTool(name, MCP_WRITE_TOOL_AUTHORITY[name], (attribution) =>
-						deps.writes[name](args, { ...callContext, attribution }),
-					),
-			);
+		if (!readOnlyToolset) {
+			for (const name of CORE_MCP_WRITE_TOOL_NAMES) {
+				server.registerTool(
+					name,
+					{
+						title: MCP_TOOL_TITLES[name],
+						description: MCP_TOOL_DESCRIPTIONS[name],
+						inputSchema: MCP_TOOL_INPUT_SCHEMAS[name],
+						annotations: MCP_TOOL_ANNOTATIONS[name],
+					},
+					async (args: Record<string, unknown>) =>
+						runTool(name, MCP_WRITE_TOOL_AUTHORITY[name], (attribution) =>
+							deps.writes[name](args, {
+								...callContext,
+								attribution: attribution as TAttribution,
+							}),
+						),
+				);
+			}
 		}
 		for (const tool of extraTools) {
 			const readOnly = tool.authority === undefined;
+			if (readOnlyToolset && !readOnly) continue;
 			server.registerTool(
 				tool.name,
 				{
@@ -456,7 +553,12 @@ export function createNodeMcpHandler<TAttribution>(
 					},
 				},
 				async (args: Record<string, unknown>) =>
-					runTool(tool.name, tool.authority, () => tool.run(args, callContext)),
+					runTool(tool.name, tool.authority, (attribution) =>
+						tool.run(
+							args,
+							readOnly ? callContext : { ...callContext, attribution },
+						),
+					),
 			);
 		}
 
@@ -475,10 +577,10 @@ export function createNodeMcpHandler<TAttribution>(
 				response.status,
 				response.status < 400 ? "success" : "error",
 			);
-			return response;
+			return withRequestId(response, reqId);
 		} catch (error) {
 			logRequest(method, 500, "error", errorNameOf(error));
-			return jsonRpcError(500, -32603, "Internal error");
+			return jsonRpcError(500, -32603, "Internal error", reqId);
 		} finally {
 			await server.close().catch(() => undefined);
 		}

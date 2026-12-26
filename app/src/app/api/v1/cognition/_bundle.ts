@@ -18,8 +18,8 @@
  */
 
 import {
-	type RenderBundleInput as SharedRenderBundleInput,
 	renderBundleMarkdown as renderSharedBundleMarkdown,
+	type RenderBundleInput as SharedRenderBundleInput,
 } from "@cogni/knowledge-base/cognition-bundle";
 
 export type { OrientationEntry } from "@cogni/knowledge-base/cognition-bundle";
@@ -28,6 +28,14 @@ export type RenderBundleInput = Omit<
 	SharedRenderBundleInput,
 	"toolingInvariants" | "watchGate" | "legacyDirectives"
 >;
+
+const AGENT_CONTRACT_PATTERN =
+	/<agent-contract(?:\s[^>]*)?>[\s\S]*\S[\s\S]*<\/agent-contract>/;
+
+/** True when `markdown` contains a non-empty paired `<agent-contract>...</agent-contract>` block. */
+export function hasAgentContract(markdown: string): boolean {
+	return AGENT_CONTRACT_PATTERN.test(markdown);
+}
 
 /**
  * Render the kickstart bundle as GFM markdown. A SessionStart hook echoes this

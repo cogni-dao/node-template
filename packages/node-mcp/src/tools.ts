@@ -67,24 +67,42 @@ export const COGNITION_EXCLUDED_FIELDS = [
 	"governingIndex",
 ] as const;
 
+const AGENT_CONTRACT_PATTERN =
+	/<agent-contract(?:\s[^>]*)?>[\s\S]*\S[\s\S]*<\/agent-contract>/;
+
+/** True when `markdown` contains a non-empty paired `<agent-contract>...</agent-contract>` block. */
+export function hasAgentContract(markdown: unknown): boolean {
+	return typeof markdown === "string" && AGENT_CONTRACT_PATTERN.test(markdown);
+}
+
+/** Strip an exact lowercase `knowledge:` prefix (work-item `specRefs` format). */
+export function normalizeKnowledgeId(raw: string): string {
+	return raw.startsWith("knowledge:") ? raw.slice("knowledge:".length) : raw;
+}
+
 /**
  * STABLE_CONTEXT_ENVELOPE: pass through every key of `/api/v1/cognition` except `COGNITION_EXCLUDED_FIELDS`.
- * Unknown additive fields ride through automatically.
+ * Ensures `contractPresent` is always an explicit boolean; unknown additive fields ride through automatically.
  */
 export function projectCognitionEnvelope(body: unknown): unknown {
 	if (typeof body !== "object" || body === null || Array.isArray(body))
 		return body;
 	const excluded = new Set<string>(COGNITION_EXCLUDED_FIELDS);
+	const source = body as Record<string, unknown>;
 	const out: Record<string, unknown> = {};
-	for (const [key, value] of Object.entries(body as Record<string, unknown>)) {
+	for (const [key, value] of Object.entries(source)) {
 		if (!excluded.has(key)) out[key] = value;
 	}
+	out.contractPresent =
+		typeof source.contractPresent === "boolean"
+			? source.contractPresent
+			: hasAgentContract(source.markdown);
 	return out;
 }
 
 /** Concise, stable server instructions returned from `initialize`. */
 export const NODE_MCP_INSTRUCTIONS = [
-	"Session start: call node_cognition_read once for mission, agent contract, goals, and domains.",
+	"Session start: if <agent-contract> was not already injected by a session hook, call node_cognition_read once for mission, agent contract, goals, and domains; skip it when <agent-contract> is already in context.",
 	"Knowledge: call knowledge_index(domain) or knowledge_search(domain, query) before knowledge_read(id); never guess atom ids.",
 	"Work items: page with work_item_list + cursor, then read details with work_item_read(id, include, artifact). Record stage exit artifacts (work_item_artifact_record) before advancing status (work_item_update).",
 	"Writes & auth: on policy_denied, call node_whoami to inspect grants. Knowledge writes open a branch inbox (knowledge_contribution_create); a human merges.",
@@ -183,6 +201,21 @@ const id = z
 	.min(1)
 	.refine((v) => v !== "." && v !== "..", "id must not be a dot segment")
 	.describe("Exact id, e.g. `knowledge-syntropy-protocol` or `task.0289`.");
+// Use `.refine()` (never `.transform()`) so `z.toJSONSchema()` works in `./webmcp`.
+const knowledgeId = z
+	.string()
+	.min(1)
+	.refine(
+		(v) => !/^knowledge:/i.test(v) || v.startsWith("knowledge:"),
+		"use exact lowercase `knowledge:` prefix",
+	)
+	.refine((v) => {
+		const normalized = normalizeKnowledgeId(v);
+		return normalized.length > 0 && normalized !== "." && normalized !== "..";
+	}, "id must not be empty or a dot segment")
+	.describe(
+		"Exact atom id or `knowledge:<atom-id>` specRef (lowercase prefix only).",
+	);
 const limit = z
 	.number()
 	.int()
@@ -359,9 +392,9 @@ export const MCP_TOOL_INPUT_SCHEMAS = {
 				"Maximum results (1-20, default 20). The node rejects values above 20.",
 			),
 	}),
-	knowledge_read: z.object({ id }),
+	knowledge_read: z.object({ id: knowledgeId }),
 	skill_list: z.object({}),
-	skill_read: z.object({ id }),
+	skill_read: z.object({ id: knowledgeId }),
 	work_item_list: z.object({
 		sortBy: WorkItemSortFieldEnum.optional(),
 		sortDirection: z.enum(["asc", "desc"]).optional(),
@@ -550,7 +583,7 @@ export const MCP_TOOL_DESCRIPTIONS: Readonly<Record<NodeMcpToolName, string>> =
 		node_whoami:
 			"Who you are on this node: user id, kind, grants. Call first when a write is refused.",
 		node_cognition_read:
-			"Session cognition bundle: orientation, contract, goals, domains, markdown (omits duplicate skillsIndex/governingIndex arrays). Call once at session start; use knowledge_index or skill_list for index rows.",
+			"Session cognition bundle: orientation, contract, goals, domains, markdown, and contractPresent (omits duplicate skillsIndex/governingIndex arrays). Call once at session start only when <agent-contract> was not already injected by a session hook; use knowledge_index or skill_list for index rows.",
 		knowledge_index:
 			"Route to knowledge: id, domain, entryType, useWhen (no bodies). Pass `domain` for fast lookup; avoid unscoped `q` across all domains. Then call knowledge_read(id).",
 		knowledge_search:
@@ -622,10 +655,10 @@ export const MCP_READ_ROUTES = {
 	knowledge_index: (args: Record<string, unknown>) =>
 		`/api/v1/knowledge/index${query(args, ["domain", "q", "limit"])}`,
 	knowledge_read: (args: Record<string, unknown>) =>
-		`/api/v1/knowledge/${segment(args.id)}?include=links`,
+		`/api/v1/knowledge/${segment(normalizeKnowledgeId(String(args.id ?? "")))}?include=links`,
 	skill_list: () => "/api/v1/cognition",
 	skill_read: (args: Record<string, unknown>) =>
-		`/api/v1/knowledge/${segment(args.id)}`,
+		`/api/v1/knowledge/${segment(normalizeKnowledgeId(String(args.id ?? "")))}`,
 	work_item_list: (args: Record<string, unknown>) =>
 		`/api/v1/work/summaries${query(args, WORK_SUMMARY_QUERY_KEYS)}`,
 	work_item_read: (args: Record<string, unknown>) =>

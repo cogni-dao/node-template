@@ -65,7 +65,7 @@ export type NodeMcpWritePort<TAttribution> = (
  * A node-specific tool beyond the core allowlist (P2 `mcpTools` slot). A banned or colliding name is refused at handler build.
  * A tool that writes names the agent-grants capability `authorizeRoute` decides; a read-only tool names none.
  */
-export interface NodeMcpExtraTool {
+export interface NodeMcpExtraTool<TAttribution = unknown> {
 	readonly name: string;
 	readonly title?: string;
 	readonly description: string;
@@ -75,7 +75,7 @@ export interface NodeMcpExtraTool {
 	readonly authority?: string;
 	run(
 		args: Record<string, unknown>,
-		ctx: NodeMcpCallContext,
+		ctx: NodeMcpCallContext & { readonly attribution?: TAttribution },
 	): Promise<NodeMcpToolResult>;
 }
 
@@ -99,7 +99,7 @@ export interface NodeMcpDeps<TAttribution = unknown> {
 	readonly log: NodeMcpLogger;
 	/** ORIGIN_CHECK: origins accepted besides the request URL's own (the node's public origin behind a proxy). */
 	readonly allowedOrigins?: readonly string[];
-	readonly extraTools?: readonly NodeMcpExtraTool[];
+	readonly extraTools?: readonly NodeMcpExtraTool<TAttribution>[];
 }
 
 /** One request's identity for the handler. */

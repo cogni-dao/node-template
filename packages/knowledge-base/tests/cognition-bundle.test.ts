@@ -91,6 +91,43 @@ describe("renderBundleMarkdown byte goldens", () => {
       "`GET https://fixture-node.cognidao.org/api/v1/metrics/goals?history=none`"
     );
   });
+
+  it("counts skills and governing rows separately when governingIndex is provided", () => {
+    expect(
+      renderBundleMarkdown({
+        ...base,
+        governingIndex: [
+          { id: "s1", domain: "meta", entryType: "skill", useWhen: "a" },
+          { id: "g1", domain: "meta", entryType: "guide", useWhen: "b" },
+        ],
+      })
+    ).toContain("· 1 skill · 2 governing · 3 domains ·");
+
+    expect(
+      renderBundleMarkdown({
+        ...base,
+        governingIndex: [
+          { id: "s1", domain: "meta", entryType: "skill", useWhen: "a" },
+          { id: "s2", domain: "meta", entryType: "skill", useWhen: "b" },
+        ],
+      })
+    ).toContain("· 2 skills · 3 domains ·");
+
+    expect(
+      renderBundleMarkdown({
+        ...base,
+        governingIndex: [],
+      })
+    ).toContain("· 0 skills · 3 domains ·");
+  });
+
+  it("falls back to skillsIndex.length when governingIndex is absent", () => {
+    const withoutGoverning: RenderBundleInput = { ...base };
+    delete withoutGoverning.governingIndex;
+    expect(renderBundleMarkdown(withoutGoverning)).toContain(
+      "· 2 skills · 3 domains ·"
+    );
+  });
 });
 
 describe("NO_COGNITION_IN_PACKAGE", () => {

@@ -14,6 +14,7 @@
  * @public
  */
 
+import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
@@ -22,6 +23,38 @@ import { nodeMcpPorts } from "./_ports";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
+
+const VALID_REQUEST_ID = /^[a-zA-Z0-9._-]{1,128}$/;
+
+function methodNotAllowedResponse(request: Request): NextResponse {
+	const incoming = request.headers.get("x-request-id");
+	const reqId =
+		incoming && VALID_REQUEST_ID.test(incoming) ? incoming : randomUUID();
+	return NextResponse.json(
+		{
+			jsonrpc: "2.0",
+			error: { code: -32000, message: "Method Not Allowed: use POST" },
+			id: null,
+		},
+		{
+			status: 405,
+			headers: {
+				allow: "POST",
+				"cache-control": "no-store",
+				"x-request-id": reqId,
+			},
+		},
+	);
+}
+
+/** Standalone 405 outside auth wrapper so unauthenticated GET/DELETE also return 405 + Allow: POST. */
+export async function GET(request: Request): Promise<NextResponse> {
+	return methodNotAllowedResponse(request);
+}
+
+export async function DELETE(request: Request): Promise<NextResponse> {
+	return methodNotAllowedResponse(request);
+}
 
 export const POST = wrapRouteHandlerWithLogging(
 	{
@@ -40,9 +73,11 @@ export const POST = wrapRouteHandlerWithLogging(
 			},
 			reqId: ctx.reqId,
 		});
+		const headers = new Headers(response.headers);
+		headers.set("x-request-id", ctx.reqId);
 		return new NextResponse(response.body, {
 			status: response.status,
-			headers: response.headers,
+			headers,
 		});
 	},
 );
