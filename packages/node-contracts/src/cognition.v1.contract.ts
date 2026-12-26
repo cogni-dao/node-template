@@ -84,6 +84,8 @@ export const CognitionBundleResponseSchema = z.object({
 	 * stdout (Claude Code + Codex both inject SessionStart stdout into context).
 	 */
 	markdown: z.string(),
+	/** Explicit marker reporting whether `<agent-contract>...</agent-contract>` is present in `markdown`. */
+	contractPresent: z.boolean().optional(),
 });
 export type CognitionBundleResponse = z.infer<
 	typeof CognitionBundleResponseSchema

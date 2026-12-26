@@ -1,6 +1,6 @@
 # fixture-node — Cogni Session Cognition
 
-> Hold the golden bundle steady. · 2 skills · 3 domains · loaded 2026-06-16 19:31
+> Hold the golden bundle steady. · 0 skills · 1 governing · 3 domains · loaded 2026-06-16 19:31
 >
 > Delivered at session start from https://fixture-node.cognidao.org/api/v1/cognition — replaces git-synced AGENTS.md sprawl. (node `4ff8eac1-4eba-4ed0-931b-b1fe4f64713d` · build `f52036b33ffecdf5244662e673a0d6d174c50150`)
 

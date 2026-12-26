@@ -31,10 +31,6 @@
  */
 
 import {
-	CognitionBundleResponseSchema,
-	type CognitionDomainPointer,
-} from "@cogni/node-contracts";
-import {
 	COGNITION_CACHE_CONTROL,
 	type CognitionReadResult,
 	CognitionUnavailableError,
@@ -44,13 +40,21 @@ import {
 	type GoalsSection,
 	readCognitionSnapshot,
 } from "@cogni/knowledge-store";
+import {
+	CognitionBundleResponseSchema,
+	type CognitionDomainPointer,
+} from "@cogni/node-contracts";
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import { getNodeMission, getNodeName } from "@/shared/config";
 import { serverEnv } from "@/shared/env";
-import { type OrientationEntry, renderBundleMarkdown } from "./_bundle";
+import {
+	hasAgentContract,
+	type OrientationEntry,
+	renderBundleMarkdown,
+} from "./_bundle";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -171,14 +175,16 @@ export const GET = wrapRouteHandlerWithLogging(
 			orientation,
 			goals,
 		});
+		const contractPresent = hasAgentContract(markdown);
 
 		ctx.log.info(
 			{
 				node,
 				name,
-				skills: skillsIndex.length,
+				skills: governingIndex.filter((r) => r.entryType === "skill").length,
 				governing: governingIndex.length,
 				markdownBytes: Buffer.byteLength(markdown),
+				contractPresent,
 				domains: domainPointers.length,
 				orientation: orientation?.id ?? null,
 				goalsStatus: goals.status,
@@ -207,6 +213,7 @@ export const GET = wrapRouteHandlerWithLogging(
 				domainPointers,
 				recallProtocol,
 				markdown,
+				contractPresent,
 			}),
 		);
 		response.headers.set(

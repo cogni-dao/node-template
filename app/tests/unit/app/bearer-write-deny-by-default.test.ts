@@ -63,6 +63,7 @@ const UNWRAPPED_WRITES: Readonly<Record<string, string>> = {
   "v1/auth/openai-compatible/connect/route.ts#POST": "getServerSessionUser(): a signed-in cookie session only",
   "v1/auth/openai-compatible/disconnect/route.ts#POST": "getServerSessionUser(): a signed-in cookie session only",
   "v1/deploy/qualification/route.ts#POST": "the operator-signed HS256 qualification JWT (HKDF of AUTH_SECRET, iss, aud, nodeId, env, sourceSha, 60 s lifetime), verified before the body is read; never a bearer key or a session",
+  "v1/mcp/route.ts#DELETE": "stateless MCP (task.0306): always returns 405 + Allow: POST + x-request-id; reads nothing and writes nothing",
 };
 
 type Kind = "wrapped" | "credential" | "helper" | "unwrapped";

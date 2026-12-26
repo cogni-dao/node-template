@@ -142,6 +142,7 @@ export function renderBundleMarkdown(input: RenderBundleInput): string {
     orientation,
     goals,
     skillsIndex,
+    governingIndex,
     domainPointers,
     toolingInvariants = [],
     watchGate = "",
@@ -149,9 +150,19 @@ export function renderBundleMarkdown(input: RenderBundleInput): string {
   } = input;
   // "2026-06-16 14:20" — human date, not an ISO wall of digits.
   const loadedAt = generatedAt.replace("T", " ").slice(0, 16);
+  const skillCount =
+    governingIndex !== undefined
+      ? governingIndex.filter((r) => r.entryType === "skill").length
+      : skillsIndex.length;
+  const governingCount =
+    governingIndex !== undefined ? governingIndex.length : skillCount;
+  const skillsLabel = `${skillCount} ${skillCount === 1 ? "skill" : "skills"}`;
+  const governingLabel =
+    governingCount > skillCount ? `${governingCount} governing` : null;
   const subtitle = [
     mission,
-    `${skillsIndex.length} skills`,
+    skillsLabel,
+    governingLabel,
     `${domainPointers.length} domains`,
     `loaded ${loadedAt}`,
   ]

@@ -11,19 +11,19 @@
  * @public
  */
 
+import { createHash } from "node:crypto";
 import {
 	GOALS_BOOTSTRAP_INSTRUCTION,
 	GOVERNING_ENTRY_TYPES,
 	resolveGoals,
 } from "@cogni/knowledge-store";
-import { describe, expect, it, vi } from "vitest";
-import { createHash } from "node:crypto";
 import { FakeKnowledgeStoreAdapter } from "@cogni/knowledge-store/adapters/fake";
-import {
-	governingFixture,
-	GOVERNING_FIXTURE_DOMAIN,
-} from "../../../../../packages/knowledge-store/tests/fixtures/governing-index.js";
+import { describe, expect, it, vi } from "vitest";
 import { renderBundleMarkdown } from "@/app/api/v1/cognition/_bundle";
+import {
+	GOVERNING_FIXTURE_DOMAIN,
+	governingFixture,
+} from "../../../../../packages/knowledge-store/tests/fixtures/governing-index.js";
 
 const baseInput = {
 	node: "4ff8eac1-4eba-4ed0-931b-b1fe4f64713d",
@@ -68,7 +68,7 @@ describe("renderBundleMarkdown", () => {
 		expect(heading).toBe("# operator — Cogni Session Cognition");
 		expect(blank).toBe("");
 		expect(subtitle).toBe(
-			"> Coordinate code, deploys, and validation for Cogni nodes. · 1 skills · 1 domains · loaded 2026-06-16 19:31",
+			"> Coordinate code, deploys, and validation for Cogni nodes. · 0 skills · 1 governing · 1 domains · loaded 2026-06-16 19:31",
 		);
 		expect(spacer).toBe(">");
 		expect(delivered).toContain("node `4ff8eac1-4eba-4ed0-931b-b1fe4f64713d`");
@@ -235,7 +235,9 @@ describe("static platform discovery beside node-owned cognition (task.5309)", ()
 			"langfuse-eval-expert",
 		])
 			expect(markdown).toContain(`\`${id}\``);
-		expect(markdown).toContain("GET https://cognidao.org/api/v1/knowledge/{id}");
+		expect(markdown).toContain(
+			"GET https://cognidao.org/api/v1/knowledge/{id}",
+		);
 		for (const shelf of [
 			"use-access",
 			"use-ship",
@@ -369,11 +371,7 @@ it("follows the served oversized same-cognition index beyond 1,000 newer rows wi
 		).toBe(false);
 		expect(first.skillsIndex).toHaveLength(expected.length);
 		expect(first.skillsIndex[0]).toHaveProperty("title");
-		for (const mandatory of [
-			orientation,
-			goal.content,
-			"Node-owned mission",
-		]) {
+		for (const mandatory of [orientation, goal.content, "Node-owned mission"]) {
 			for (const served of [first, followed]) {
 				const start = served.markdown.indexOf(mandatory);
 				expect(start).toBeGreaterThanOrEqual(0);
@@ -485,6 +483,7 @@ it("serves rule text only from the hub orientation: a sentinel orientation leave
 	);
 	const body = await response.json();
 	expect(body.markdown).toContain("SENTINEL ORIENTATION ONLY");
+	expect(body.contractPresent).toBe(false);
 	expect(body.markdown).not.toContain("## Tooling invariants");
 	expect(body.markdown).not.toContain("<watch-gate");
 	for (const directive of [
@@ -499,8 +498,37 @@ it("serves rule text only from the hub orientation: a sentinel orientation leave
 	expect(body.recallProtocol).not.toContain("Refine in place over writing new");
 });
 
+it("sets contractPresent true only when a non-empty paired agent-contract block is present", async () => {
+	const { GET } = await import("@/app/api/v1/cognition/route");
+	const handler = GET as unknown as (...args: unknown[]) => Promise<Response>;
+	composition.port = {
+		currentCommit: async () => "rev-contract",
+		listDomainsFull: async () => [],
+		listGoverningIndex: async () => [],
+		getKnowledge: async (id: string) =>
+			id === "fresh-node-agent-orientation"
+				? {
+						id,
+						content:
+							"<agent-contract>\n1. Ground decisions.\n</agent-contract>",
+					}
+				: null,
+		listActiveGoals: async () => [],
+	};
+	const response = await handler(
+		{ log: { info: vi.fn(), warn: vi.fn() } },
+		new Request("https://fresh-node.cognidao.org/api/v1/cognition"),
+		{ id: "own-agent" },
+	);
+	const body = await response.json();
+	expect(body.contractPresent).toBe(true);
+});
+
 describe("cognition route budgets and revalidation (bug.0018)", () => {
-	const call = async (headers: HeadersInit = {}, user: unknown = { id: "agent" }) => {
+	const call = async (
+		headers: HeadersInit = {},
+		user: unknown = { id: "agent" },
+	) => {
 		const { GET } = await import("@/app/api/v1/cognition/route");
 		const handler = GET as unknown as (...args: unknown[]) => Promise<Response>;
 		return handler(
@@ -558,4 +586,3 @@ describe("cognition route budgets and revalidation (bug.0018)", () => {
 		});
 	});
 });
-
