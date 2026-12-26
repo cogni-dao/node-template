@@ -144,13 +144,11 @@ export interface KnowledgeContributionPort {
   createEdoOutcome(input: CreateEdoOutcomeInput): Promise<ContributionRecord>;
 
   /**
-   * COMPOUNDING_VIA_ONE_OPEN_CONTRIBUTION_PER_PRINCIPAL.
-   * Returns the principal's single open contribution, or null. Used by the
-   * service to decide append-to-existing vs open-new on EDO writes. The
-   * invariant: one bearer principal has at most one open contribution at a
-   * time, so a hypothesize -> decide -> record-outcome chain by the same
-   * agent compounds onto one branch (one human merge gates the whole loop)
-   * instead of sprawling into N parallel branches.
+   * Returns an existing open contribution for the principal, or null. Used by
+   * the service to decide append-to-existing vs open-new on EDO writes so a
+   * hypothesize -> decide -> record-outcome chain compounds onto one branch
+   * when an open contribution exists. Does not cap open contributions
+   * (NO_OPEN_CONTRIBUTION_CAP, bug.0061).
    */
   findOpenForPrincipal(principalId: string): Promise<ContributionRecord | null>;
 
@@ -276,6 +274,11 @@ export class ContributionStateError extends Error {
   }
 }
 
+/**
+ * @deprecated `createContributionService` no longer enforces a per-principal
+ * open-contribution cap or throws this error (bug.0061). Retained for source
+ * compatibility with route error-mappers during pin-only fleet adoption.
+ */
 export class ContributionQuotaError extends Error {
   constructor(message: string) {
     super(message);
