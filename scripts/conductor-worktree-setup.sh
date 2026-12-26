@@ -272,7 +272,6 @@ ensure_auth_root_cogni_env
 # canonical checkout are immediately reflected in active Conductor worktrees.
 link_from_auth_root ".env.cogni"
 link_from_auth_root ".local-auth"
-bash scripts/agent/configure-node-mcp.sh --target "${COGNI_MCP_TARGET:-prod}" || warn "skipped .mcp.json generation"
 warm_cognition_cache
 
 refresh_workspace_base_ref
@@ -285,6 +284,7 @@ refresh_auth_root_main
 if [[ "${CONDUCTOR_IS_LOCAL:-1}" == "1" ]]; then
   bash scripts/agent/install-codex-cognition-hook.sh
   bash scripts/agent/install-agy-cognition-hook.sh
+  bash scripts/agent/install-node-mcp.sh
 fi
 
 pnpm install --offline --frozen-lockfile || pnpm install --frozen-lockfile

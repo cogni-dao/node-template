@@ -3,17 +3,15 @@
 # SPDX-FileCopyrightText: 2026 Cogni-DAO
 #
 # Module: scripts/agent/configure-node-mcp.sh
-# Purpose: Generate gitignored, chmod-600 MCP configs pointing Streamable HTTP clients
-#   at this node's `/api/v1/mcp` endpoint (prod, test, or local) plus the shared
-#   `node-template` foundation MCP on forked nodes when `COGNI_NODE_TEMPLATE_API_KEY` is set:
-#   `.mcp.json` (Claude Code / Cursor, with `"type": "http"`) and
-#   `.agents/plugins/cogni-node/mcp_config.json` (Antigravity workspace plugin, `url` +
-#   `headers` without `"type"`).
-# Side-effects: Writes `.mcp.json` and `.agents/plugins/cogni-node/mcp_config.json`
-#   (mode 0600) in the repository root using strictly target-scoped literal keys (no
-#   cross-environment fallback to prod `COGNI_NODE_API_KEY`, since Antigravity plugin
-#   configs do not expand OS env vars); never prints secrets or puts API keys on command
-#   argv. Exits 0 with a notice when `.env.cogni` or the target key is absent.
+# Purpose: Opt-in generator for gitignored, chmod-600 `.mcp.json` pointing Streamable HTTP
+#   clients (e.g. Cursor or explicit `--target test|local` overrides) at this node's
+#   `/api/v1/mcp` endpoint plus the shared `node-template` foundation MCP on forked nodes
+#   when `COGNI_NODE_TEMPLATE_API_KEY` is set. For default multi-harness Conductor setup
+#   (Antigravity, Codex, Claude Code), use `scripts/agent/install-node-mcp.sh` instead.
+# Side-effects: Writes `.mcp.json` (mode 0600) in the repository root using strictly
+#   target-scoped literal keys (no cross-environment fallback to prod `COGNI_NODE_API_KEY`);
+#   never prints secrets or puts API keys on command argv. Exits 0 with a notice when
+#   `.env.cogni` or the target key is absent.
 # Links: https://node-template.cognidao.org/knowledge/use-node-mcp-bootstrap,
 #   https://node-template.cognidao.org/knowledge/credential-handling-invariants
 
@@ -196,18 +194,9 @@ function writeJsonAtomic(filePath, data) {
   }
 }
 
-const agyServers = Object.fromEntries(
-  Object.entries(mcpServers).map(([name, cfg]) => {
-    const { type: _type, ...rest } = cfg;
-    return [name, rest];
-  })
-);
-const agyPath = ".agents/plugins/cogni-node/mcp_config.json";
-
 writeJsonAtomic(".mcp.json", { mcpServers });
-writeJsonAtomic(agyPath, { mcpServers: agyServers });
 
 console.log(
-  `configured .mcp.json and ${agyPath} (target=${target}, url=${mcpUrl}, servers=${Object.keys(mcpServers).join(",")}, mode=0600)`
+  `configured .mcp.json (target=${target}, url=${mcpUrl}, servers=${Object.keys(mcpServers).join(",")}, mode=0600)`
 );
 EOF
