@@ -3,9 +3,11 @@
 
 /**
  * Shared sandboxed-iframe `srcDoc` shell builder for `entryType=html` knowledge entries.
- * Ships paired `:root` (light) and `.dark` token blocks aligned with `@cogni/ui-theme/theme.css`,
- * distinct `--background` / `--card` / `--surface-well` elevation, and theme-tokenized
- * data-graph explainer utilities (`ONE_RENDERER_FOR_ALL_NODES`, `SHELL_IS_INLINE`).
+ * Ships paired `:root` (light) and `.dark` token blocks aligned with role names in
+ * `@cogni/ui-theme/theme.css`, intentionally diverging on `--chart-*`, `--radius: 0.75rem`,
+ * dark `--card: 224 22% 9.5%`, and dark `--destructive: 0 91% 71%`. `--surface-well`,
+ * `--info`, and `--color-info` are shell-local additions; `--color-*` store raw HSL triplets
+ * for alpha syntax without nested `var()` (`ONE_RENDERER_FOR_ALL_NODES`, `SHELL_IS_INLINE`).
  * Nodes override brand variables through `HtmlShellOptions`, never by forking the shell.
  */
 
@@ -34,23 +36,23 @@ export const LIGHT_TOKEN_BLOCK = `:root {
   --muted-foreground: 215 19% 35%;
   --accent: 212 39% 93.5%;
   --accent-foreground: 222 47% 11%;
-  --destructive: 0 74% 42%;
+  --destructive: 0 74% 39%;
   --border: 214 25% 84%;
   --input: 216 15% 55%;
   --ring: 217 91% 45%;
   --chart-1: 217 80% 46%;
   --chart-2: 160 68% 32%;
-  --chart-3: 32 90% 38%;
+  --chart-3: 26 90% 30%;
   --chart-4: 263 65% 50%;
   --chart-5: 345 75% 46%;
-  --success: 152 68% 28%;
-  --warning: 32 90% 36%;
-  --danger: 0 74% 42%;
-  --info: 217 80% 46%;
-  --color-success: 152 68% 28%;
-  --color-warning: 32 90% 36%;
-  --color-danger: 0 74% 42%;
-  --color-info: 217 80% 46%;
+  --success: 142 72% 23.5%;
+  --warning: 26 90% 30%;
+  --danger: 0 74% 39%;
+  --info: 217 91% 38%;
+  --color-success: 142 72% 23.5%;
+  --color-warning: 26 90% 30%;
+  --color-danger: 0 74% 39%;
+  --color-info: 217 91% 38%;
   --radius: 0.75rem;
   --font-sans: "Manrope", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
