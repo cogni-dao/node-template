@@ -42,11 +42,13 @@ import {
   toTocParityGateErrors,
 } from "../domain/toc-citation-parity.js";
 import {
+  type ContributionAppendResult,
   ContributionConflictError,
   ContributionForbiddenError,
   ContributionNotFoundError,
   ContributionQuotaError,
   ContributionStateError,
+  type ContributionWriteResult,
   type CreateEdoDecisionInput,
   type CreateEdoHypothesisInput,
   type CreateEdoOutcomeInput,
@@ -136,7 +138,7 @@ export interface ContributionService {
   create(args: {
     principal: Principal;
     body: CreateBody;
-  }): Promise<ContributionRecord>;
+  }): Promise<ContributionWriteResult>;
   /**
    * Open a contrib branch and apply a hypothesis atomic batch on it.
    * Mirrors `create()`: idempotency replay + open-quota check, then forwards
@@ -161,7 +163,7 @@ export interface ContributionService {
     principal: Principal;
     contributionId: string;
     body: AppendCommitBody;
-  }): Promise<ContributionCommitRecord>;
+  }): Promise<ContributionAppendResult>;
   list(args: {
     principal: Principal;
     query: ListQuery;
