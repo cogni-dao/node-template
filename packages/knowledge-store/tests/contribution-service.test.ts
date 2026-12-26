@@ -111,6 +111,11 @@ class FakeContributionPort implements KnowledgeContributionPort {
   lastEdoHypothesis: CreateEdoHypothesisInput | null = null;
   lastEdoDecision: CreateEdoDecisionInput | null = null;
   lastEdoOutcome: CreateEdoOutcomeInput | null = null;
+  listCalls: Array<{
+    state: ContributionRecord["state"] | "all";
+    principalId?: string;
+    limit: number;
+  }> = [];
 
   async create(
     input: Parameters<KnowledgeContributionPort["create"]>[0]
@@ -335,6 +340,7 @@ class FakeContributionPort implements KnowledgeContributionPort {
     principalId?: string;
     limit: number;
   }): Promise<ContributionRecord[]> {
+    this.listCalls.push(input);
     return this.records
       .filter((record) => input.state === "all" || record.state === input.state)
       .filter(
@@ -882,18 +888,55 @@ describe("createContributionService", () => {
     expect(port.mainEntryIds.size).toBe(0);
   });
 
-  it("EDO open-quota gates NEW contributions but does not block compounding", async () => {
-    // Quota only applies when there is NO existing open contribution to
-    // append onto. Once compounding kicks in, the chain shares one slot.
+  it("creates contributions with 12+ open inboxes and ignores deprecated rateLimit (NO_OPEN_CONTRIBUTION_CAP, bug.0061)", async () => {
+    const seeded = () =>
+      Array.from({ length: 12 }, (_, i) =>
+        contribution({
+          contributionId: `contrib-agent-1-open-${i + 1}`,
+          branch: `contrib/agent-1-open-${i + 1}`,
+          principalId: agent.id,
+          state: "open",
+        })
+      );
+
+    const portOmitted = new FakeContributionPort();
+    portOmitted.records = seeded();
+    const serviceOmitted = createContributionService({
+      port: portOmitted,
+      canMergeKnowledge: () => false,
+      nodeAdmin: noAdminAuthority,
+    });
+    const createdOmitted = await serviceOmitted.create({
+      principal: agent,
+      body: { message: "thirteenth open inbox" },
+    });
+    expect(createdOmitted.principalId).toBe(agent.id);
+    expect(portOmitted.listCalls.some((c) => c.state === "open")).toBe(false);
+
+    const portLegacy = new FakeContributionPort();
+    portLegacy.records = seeded();
+    const serviceLegacy = createContributionService({
+      port: portLegacy,
+      canMergeKnowledge: () => false,
+      rateLimit: { maxOpenPerPrincipal: 10 },
+      nodeAdmin: noAdminAuthority,
+    });
+    const createdLegacy = await serviceLegacy.create({
+      principal: agent,
+      body: { message: "thirteenth with legacy rateLimit" },
+    });
+    expect(createdLegacy.principalId).toBe(agent.id);
+    expect(portLegacy.listCalls.some((c) => c.state === "open")).toBe(false);
+  });
+
+  it("EDO compounding and new branches work without rateLimit or with legacy zero cap (bug.0061)", async () => {
     const port = new FakeContributionPort();
     const service = createContributionService({
       port,
       canMergeKnowledge: () => false,
-      rateLimit: { maxOpenPerPrincipal: 1 },
       nodeAdmin: noAdminAuthority,
     });
 
-    // First hypothesize opens a contribution (no quota hit — count was 0).
     const first = await service.createEdoHypothesisContribution({
       principal: agent,
       body: {
@@ -909,7 +952,6 @@ describe("createContributionService", () => {
     });
     expect(first.commitCount).toBe(1);
 
-    // Second hypothesize for the SAME principal compounds — quota irrelevant.
     const second = await service.createEdoHypothesisContribution({
       principal: agent,
       body: {
@@ -926,6 +968,30 @@ describe("createContributionService", () => {
     expect(second.contributionId).toBe(first.contributionId);
     expect(second.commitCount).toBe(2);
     expect(port.records.length).toBe(1);
+    expect(port.listCalls.some((c) => c.state === "open")).toBe(false);
+
+    const portLegacy = new FakeContributionPort();
+    const serviceLegacy = createContributionService({
+      port: portLegacy,
+      canMergeKnowledge: () => false,
+      rateLimit: { maxOpenPerPrincipal: 0 },
+      nodeAdmin: noAdminAuthority,
+    });
+    const legacyFirst = await serviceLegacy.createEdoHypothesisContribution({
+      principal: agent,
+      body: {
+        message: "legacy zero cap",
+        entry: {
+          id: "h-q-3",
+          domain: "meta",
+          title: "legacy",
+          content: "...",
+          evaluateAt: new Date("2026-06-03T00:00:00Z"),
+        },
+      },
+    });
+    expect(legacyFirst.commitCount).toBe(1);
+    expect(portLegacy.listCalls.some((c) => c.state === "open")).toBe(false);
   });
 
   it("EDO contribution methods replay on idempotency key", async () => {

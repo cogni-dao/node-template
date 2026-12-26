@@ -4,8 +4,8 @@
 /**
  * Module: `@cogni/knowledge-store/service/contribution-service`
  * Purpose: Framework-agnostic typed handlers for the knowledge contribution flow.
- * Scope: Pure business logic — quotas, idempotency lookup, role gating, confidence cap. Does not contain HTTP, env, or lifecycle code; per-node `route.ts` files adapt these to Next.
- * Invariants: ONE_ADMIN_CHECK (any credential); MERGE_IS_NODE_ADMIN (bug.0044: merge, and close of another's inbox, need the node-admin authority); APPEND_AUTHORITY_IS_THE_DOOR (bug.0019: append is gated by authorize() at the route, never by author equality); CONTRIBUTION_OWNER_CAN_CLOSE.
+ * Scope: Pure business logic — idempotency lookup, role gating, confidence cap. Does not contain HTTP, env, or lifecycle code; per-node `route.ts` files adapt these to Next.
+ * Invariants: ONE_ADMIN_CHECK (any credential); MERGE_IS_NODE_ADMIN (bug.0044: merge, and close of another's inbox, need the node-admin authority); APPEND_AUTHORITY_IS_THE_DOOR (bug.0019: append is gated by authorize() at the route, never by author equality); CONTRIBUTION_OWNER_CAN_CLOSE; NO_OPEN_CONTRIBUTION_CAP (bug.0061: no per-principal open-contribution limit or pre-create open-count query).
  * Side-effects: none (delegates I/O to KnowledgeContributionPort)
  * Links: https://node-template.cognidao.org/knowledge/knowledge-contribution-flow
  * @public
@@ -46,7 +46,6 @@ import {
   ContributionConflictError,
   ContributionForbiddenError,
   ContributionNotFoundError,
-  ContributionQuotaError,
   ContributionStateError,
   type ContributionWriteResult,
   type CreateEdoDecisionInput,
@@ -69,7 +68,7 @@ export interface AppendCommitBody {
 /**
  * Body shape for the EDO atomic-batch service methods. Mirrors the existing
  * `CreateBody` shape (message + idempotencyKey) so handlers can use the same
- * routing/quota pattern; the entry/payload-specific fields come from the
+ * routing pattern; the entry/payload-specific fields come from the
  * route's Zod-validated request body.
  */
 export type CreateEdoHypothesisBody = Omit<
@@ -88,7 +87,11 @@ export interface ListQuery {
 export interface ContributionServiceDeps {
   port: KnowledgeContributionPort;
   canMergeKnowledge: (p: Principal) => boolean;
-  rateLimit: { maxOpenPerPrincipal: number };
+  /**
+   * @deprecated Open-inbox quota enforcement was removed (bug.0061).
+   * Accepted and ignored so existing node containers lift the cap on pin-only train adoption.
+   */
+  rateLimit?: { maxOpenPerPrincipal?: number };
   /**
    * Write-pipeline gates run against every insert/update edit before it is
    * forwarded to the port. Throws `KnowledgeGateError` on failure; the HTTP
@@ -141,8 +144,8 @@ export interface ContributionService {
   }): Promise<ContributionWriteResult>;
   /**
    * Open a contrib branch and apply a hypothesis atomic batch on it.
-   * Mirrors `create()`: idempotency replay + open-quota check, then forwards
-   * to the port's `createEdoHypothesis`. Used by the bearer-auth path of
+   * Mirrors `create()`: idempotency replay, then forwards to the port's
+   * `createEdoHypothesis` (or appends to an existing open contribution). Used by the bearer-auth path of
    * `POST /api/v1/edo/hypothesize` to satisfy EDO_BEARER_VIA_CONTRIB_BRANCH.
    */
   createEdoHypothesisContribution(args: {
@@ -286,19 +289,6 @@ export function createContributionService(
     return prior.find((r) => r.idempotencyKey === idempotencyKey) ?? null;
   }
 
-  async function enforceOpenQuota(principal: Principal): Promise<void> {
-    const open = await deps.port.list({
-      state: "open",
-      principalId: principal.id,
-      limit: 100,
-    });
-    if (open.length >= deps.rateLimit.maxOpenPerPrincipal) {
-      throw new ContributionQuotaError(
-        `max open contributions per principal = ${deps.rateLimit.maxOpenPerPrincipal}`
-      );
-    }
-  }
-
   async function requireNodeAdmin(
     actor: NodeAdminActor,
     action: string
@@ -403,7 +393,6 @@ export function createContributionService(
     async create({ principal, body }) {
       const replayed = await idempotencyReplay(principal, body.idempotencyKey);
       if (replayed) return replayed;
-      await enforceOpenQuota(principal);
       const gated = await gateEdits(body.edits);
       await preflightBatchTocParity("main", gated);
       return deps.port.create({
@@ -428,8 +417,7 @@ export function createContributionService(
       // already has an open contribution, append the EDO batch onto its
       // branch so a hypothesize -> decide -> record-outcome chain compounds
       // into one reviewable unit instead of sprawling into N contributions.
-      // Only when no open contribution exists do we enforce the open-quota
-      // and create a new branch.
+      // When no open contribution exists, open a new branch with no cap check.
       const existing = await deps.port.findOpenForPrincipal(principal.id);
       if (existing) {
         return deps.port.appendEdoHypothesis({
@@ -438,7 +426,6 @@ export function createContributionService(
           ...body,
         });
       }
-      await enforceOpenQuota(principal);
       return deps.port.createEdoHypothesis({ principal, ...body });
     },
 
@@ -460,7 +447,6 @@ export function createContributionService(
           ...body,
         });
       }
-      await enforceOpenQuota(principal);
       return deps.port.createEdoDecision({ principal, ...body });
     },
 
@@ -482,7 +468,6 @@ export function createContributionService(
           ...body,
         });
       }
-      await enforceOpenQuota(principal);
       return deps.port.createEdoOutcome({ principal, ...body });
     },
 
