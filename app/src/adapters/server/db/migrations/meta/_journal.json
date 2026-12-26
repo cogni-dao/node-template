@@ -372,6 +372,13 @@
       "when": 1795798204699,
       "tag": "0052_payment_attempt_creator",
       "breakpoints": true
+    },
+    {
+      "idx": 53,
+      "version": "7",
+      "when": 1798268743112,
+      "tag": "0053_add_google_antigravity_provider",
+      "breakpoints": true
     }
   ]
 }

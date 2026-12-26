@@ -18,14 +18,14 @@ metadata:
   name: sandbox
   annotations:
     cogni.dev/exclusive: "false"
-    cogni.dev/ephemeral-storage: 10Gi
+    cogni.dev/ephemeral-storage: 16Gi
 containers:
   sandbox:
     image: ghcr.io/cogni-dao/node-template-sandbox@sha256:2be482af45e49673b7fc42973cf8408d7497750593ef5153d4919092a1b4834e
     resources:
       requests:
-        cpu: "2"
-        memory: 4096Mi
+        cpu: "4"
+        memory: 8192Mi
     variables:
       GIT_AUTHOR_NAME: node-template AI
       GIT_AUTHOR_EMAIL: node-template@ai.cognidao.org

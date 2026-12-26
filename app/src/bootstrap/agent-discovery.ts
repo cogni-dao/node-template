@@ -18,13 +18,16 @@
 import { LANGGRAPH_CATALOG } from "@cogni/langgraph-graphs";
 import { createNodeCatalog } from "@cogni/langgraph-graphs/inproc";
 import {
-  type AgentCatalogProvider,
-  AggregatingAgentCatalog,
-  LangGraphDevAgentCatalogProvider,
-  LangGraphInProcAgentCatalogProvider,
+	type AgentCatalogProvider,
+	AggregatingAgentCatalog,
+	LangGraphDevAgentCatalogProvider,
+	LangGraphInProcAgentCatalogProvider,
+	SandboxAgentCatalogProvider,
 } from "@/adapters/server";
 import { NODE_LOCAL_CATALOG } from "@/bootstrap/ai/secret-probe";
+import { resolveSandboxWorkspaceOrigin } from "@/bootstrap/capabilities/sandbox-workspace";
 import type { AgentDescriptor } from "@/ports";
+import { getNodeName } from "@/shared/config";
 import { serverEnv } from "@/shared/env";
 
 /**
@@ -40,19 +43,27 @@ import { serverEnv } from "@/shared/env";
  * @returns Aggregator that can list agents
  */
 export function createAgentCatalog(): {
-  listAgents(): readonly AgentDescriptor[];
+	listAgents(): readonly AgentDescriptor[];
 } {
-  // Per MUTUAL_EXCLUSION: choose provider based on LANGGRAPH_DEV_URL env
-  const env = serverEnv();
-  const providers: AgentCatalogProvider[] = env.LANGGRAPH_DEV_URL
-    ? [new LangGraphDevAgentCatalogProvider()]
-    : [
-        new LangGraphInProcAgentCatalogProvider(
-          createNodeCatalog(LANGGRAPH_CATALOG, { add: NODE_LOCAL_CATALOG }),
-        ),
-      ];
+	// Per MUTUAL_EXCLUSION: choose provider based on LANGGRAPH_DEV_URL env
+	const env = serverEnv();
+	const providers: AgentCatalogProvider[] = env.LANGGRAPH_DEV_URL
+		? [new LangGraphDevAgentCatalogProvider()]
+		: [
+				new LangGraphInProcAgentCatalogProvider(
+					createNodeCatalog(LANGGRAPH_CATALOG, { add: NODE_LOCAL_CATALOG }),
+				),
+			];
 
-  return new AggregatingAgentCatalog(providers);
+	if (
+		env.SANDBOX_EXECD_TOKEN &&
+		env.CONNECTIONS_ENCRYPTION_KEY &&
+		resolveSandboxWorkspaceOrigin(env, getNodeName())
+	) {
+		providers.push(new SandboxAgentCatalogProvider());
+	}
+
+	return new AggregatingAgentCatalog(providers);
 }
 
 /**
@@ -64,9 +75,9 @@ export function createAgentCatalog(): {
  * @returns Array of agent descriptors sorted by name
  */
 export function listAgentsForApi(): readonly AgentDescriptor[] {
-  const catalog = createAgentCatalog();
-  const agents = catalog.listAgents();
+	const catalog = createAgentCatalog();
+	const agents = catalog.listAgents();
 
-  // Sort by name for stable UI rendering
-  return [...agents].sort((a, b) => a.name.localeCompare(b.name));
+	// Sort by name for stable UI rendering
+	return [...agents].sort((a, b) => a.name.localeCompare(b.name));
 }

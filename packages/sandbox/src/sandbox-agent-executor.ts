@@ -1,0 +1,603 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * Module: `@cogni-dao/sandbox/sandbox-agent-executor`
+ * Purpose: Standardized GraphExecutorPort-compatible runner for unmodified `agy` and `codex` CLI
+ *   sessions inside the node's OpenSandbox container.
+ * Scope: Enforces shared concurrency cap (default 6), actor gate, per-run credential hydration
+ *   outside `repo/`, `unset SB_AUTH_B64 SB_PROMPT_B64` before spawning child CLI, `trap EXIT` wipe,
+ *   and live NDJSON event streaming. Zero runtime dependencies on app or `@cogni/ai-core`.
+ * Invariants:
+ *   - IMMEDIATE_STATUS: emits a `status` event before broker resolution/clone/CLI startup (<20s deadline).
+ *   - NO_SHELL_INTERPOLATION: prompt, model, auth bundle, and runId travel via env vars only.
+ *   - NO_EXEC_OVER_TRAP: child CLI runs under the wrapper shell (never `exec` replacing it) so `trap EXIT` runs.
+ *   - SLOT_ALWAYS_RELEASED: concurrency slot releases in `finally` on exit, error, abort, or early `return()`.
+ * Side-effects: IO (execd streaming command, injected broker/push-token callbacks, audit callback)
+ * Links: https://node-template.cognidao.org/knowledge/sandbox-cli-agent-sessions
+ * @public
+ */
+
+import {
+	type AntigravityAuthBundle,
+	validateAntigravityAuthBundle,
+} from "./antigravity-auth";
+import {
+	type CliEngine,
+	createCliTranslatorState,
+	ensureFallbackUsageFact,
+	parseAntigravityLine,
+	parseCodexLine,
+	type SandboxAiEvent,
+	type SandboxUsageTotals,
+} from "./cli-translators";
+import type { ExecdSandboxClient } from "./execd-client";
+import { scrubSecrets } from "./sandbox-shell";
+
+const UUID_RE =
+	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export interface SandboxAgentDescriptor {
+	readonly agentId: `${string}:${string}`;
+	readonly graphId: `${string}:${string}`;
+	readonly name: string;
+	readonly description: string;
+	readonly provider: CliEngine;
+	readonly capabilities: readonly string[];
+}
+
+export const SANDBOX_AGENT_DESCRIPTORS: readonly SandboxAgentDescriptor[] = [
+	{
+		agentId: "antigravity:agent",
+		graphId: "antigravity:agent",
+		name: "Antigravity",
+		description:
+			"Google Antigravity coding agent in the node sandbox (uses your Antigravity OAuth account)",
+		provider: "antigravity",
+		capabilities: ["streaming", "tools"],
+	},
+	{
+		agentId: "codex:agent",
+		graphId: "codex:agent",
+		name: "Codex",
+		description:
+			"OpenAI Codex coding agent in the node sandbox (uses your ChatGPT subscription)",
+		provider: "codex",
+		capabilities: ["streaming", "tools"],
+	},
+];
+
+export interface SandboxGraphMessage {
+	readonly role: "user" | "assistant" | "system" | "tool";
+	readonly content: string;
+}
+
+export interface SandboxGraphRunRequest {
+	readonly runId: string;
+	readonly graphId: `${string}:${string}`;
+	readonly messages: readonly SandboxGraphMessage[];
+	readonly modelRef: {
+		readonly providerKey: string;
+		readonly modelId: string;
+		readonly connectionId?: string;
+	};
+}
+
+export interface SandboxExecutionContext {
+	readonly actorUserId?: string;
+	readonly requestId?: string;
+}
+
+export type SandboxGraphFinal =
+	| {
+			readonly ok: true;
+			readonly runId: string;
+			readonly requestId: string;
+			readonly usage: SandboxUsageTotals;
+			readonly finishReason: "stop";
+	  }
+	| {
+			readonly ok: false;
+			readonly runId: string;
+			readonly requestId: string;
+			readonly error:
+				| "invalid_request"
+				| "not_found"
+				| "timeout"
+				| "aborted"
+				| "rate_limit"
+				| "internal"
+				| "insufficient_credits"
+				| "provider_unavailable";
+	  };
+
+export interface SandboxGraphRunResult {
+	readonly stream: AsyncIterable<SandboxAiEvent>;
+	readonly final: Promise<SandboxGraphFinal>;
+}
+
+export type SandboxAgentCredentials =
+	| {
+			readonly kind: "antigravity";
+			readonly bundle: AntigravityAuthBundle;
+	  }
+	| {
+			readonly kind: "codex";
+			readonly accessToken: string;
+			readonly refreshToken?: string;
+			readonly idToken?: string;
+			readonly accountId?: string;
+	  };
+
+export interface SandboxAgentAuditEvent {
+	readonly event: "started" | "completed" | "denied";
+	readonly engine: CliEngine;
+	readonly runId: string;
+	readonly graphId: string;
+	readonly actorUserId?: string;
+	readonly reason?: string;
+	readonly exitCode?: number;
+	readonly durationMs?: number;
+}
+
+export interface SandboxConcurrencyLimiter {
+	acquire(): boolean;
+	release(): void;
+	activeCount(): number;
+}
+
+/** Shared process-local concurrency limiter across Antigravity and Codex CLI sessions. */
+export function createSandboxConcurrencyLimiter(
+	maxConcurrent = 6,
+): SandboxConcurrencyLimiter {
+	let active = 0;
+	return {
+		acquire(): boolean {
+			if (active >= maxConcurrent) return false;
+			active += 1;
+			return true;
+		},
+		release(): void {
+			if (active > 0) active -= 1;
+		},
+		activeCount(): number {
+			return active;
+		},
+	};
+}
+
+/** Fixed shell wrapper; prompt/auth/model travel only in env vars, and SB_AUTH_B64/SB_PROMPT_B64 are unset before spawning CLI. */
+export const SANDBOX_AGENT_WRAPPER = `set -m
+RUN_DIR="/workspace/$SB_RUN_ID"
+AUTH_HOME="$RUN_DIR/.auth-home"
+PROMPT_FILE="$AUTH_HOME/.prompt.txt"
+p=""
+cleanup() {
+  if [ -n "$p" ]; then
+    kill -KILL -- "-$p" 2>/dev/null || true
+  fi
+  rm -rf "$AUTH_HOME"
+}
+trap cleanup EXIT
+
+mkdir -p "$RUN_DIR" && cd "$RUN_DIR" && touch .last || exit 125
+rm -rf "$AUTH_HOME"
+mkdir -p "$AUTH_HOME"
+chmod 0700 "$AUTH_HOME"
+
+if [ -n "$GH_REPO" ] && [ ! -d repo/.git ]; then
+  rm -rf repo.tmp
+  git clone -q --depth 50 --single-branch --no-tags -- "https://github.com/$GH_REPO" repo.tmp >/dev/null 2>&1 \\
+    && mv repo.tmp repo && echo "[sandbox] checked out $GH_REPO into repo/" >&2 || true
+fi
+[ -d repo/.git ] && cd repo
+
+export SB_AUTH_HOME="$AUTH_HOME"
+export SB_PROMPT_FILE="$PROMPT_FILE"
+python3 -c '
+import base64, json, os
+auth_home = os.environ["SB_AUTH_HOME"]
+engine = os.environ["SB_ENGINE"]
+payload = json.loads(base64.b64decode(os.environ["SB_AUTH_B64"]).decode("utf-8"))
+if engine == "antigravity":
+    files = payload.get("files") or {}
+    for rel, b64 in files.items():
+        if not rel or rel.startswith("/") or ".." in rel.split("/") or "\\\\" in rel:
+            raise SystemExit("invalid_auth_path")
+        target = os.path.join(auth_home, rel)
+        os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+        with open(target, "wb") as fh:
+            fh.write(base64.b64decode(b64))
+        os.chmod(target, 0o600)
+elif engine == "codex":
+    codex_dir = os.path.join(auth_home, ".codex")
+    os.makedirs(codex_dir, mode=0o700, exist_ok=True)
+    target = os.path.join(codex_dir, "auth.json")
+    with open(target, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh)
+    os.chmod(target, 0o600)
+else:
+    raise SystemExit("invalid_engine")
+with open(os.environ["SB_PROMPT_FILE"], "wb") as pf:
+    pf.write(base64.b64decode(os.environ["SB_PROMPT_B64"]))
+os.chmod(os.environ["SB_PROMPT_FILE"], 0o600)
+' || exit 126
+
+unset SB_AUTH_B64 SB_PROMPT_B64 SB_AUTH_HOME SB_PROMPT_FILE
+
+if [ "$SB_ENGINE" = "antigravity" ]; then
+  PROMPT="$(cat "$PROMPT_FILE")"
+  if [ -n "$SB_MODEL" ] && [ "$SB_MODEL" != "default" ]; then
+    HOME="$AUTH_HOME" XDG_CONFIG_HOME="$AUTH_HOME/.config" XDG_DATA_HOME="$AUTH_HOME/.local/share" XDG_CACHE_HOME="$AUTH_HOME/.cache" \\
+      DBUS_SESSION_BUS_ADDRESS="" AGY_CLI_DISABLE_AUTO_UPDATE=1 \\
+      timeout -s KILL "$SB_SECS" agy -p "$PROMPT" --model "$SB_MODEL" --output-format stream-json --no-server --dangerously-skip-permissions &
+  else
+    HOME="$AUTH_HOME" XDG_CONFIG_HOME="$AUTH_HOME/.config" XDG_DATA_HOME="$AUTH_HOME/.local/share" XDG_CACHE_HOME="$AUTH_HOME/.cache" \\
+      DBUS_SESSION_BUS_ADDRESS="" AGY_CLI_DISABLE_AUTO_UPDATE=1 \\
+      timeout -s KILL "$SB_SECS" agy -p "$PROMPT" --output-format stream-json --no-server --dangerously-skip-permissions &
+  fi
+  p=$!
+elif [ "$SB_ENGINE" = "codex" ]; then
+  HOME="$AUTH_HOME" CODEX_HOME="$AUTH_HOME/.codex" \\
+    timeout -s KILL "$SB_SECS" codex exec --json --skip-git-repo-check --sandbox workspace-write --config 'approval_policy="never"' --config 'sandbox_workspace_write.network_access=true' --model "$SB_MODEL" < "$PROMPT_FILE" &
+  p=$!
+else
+  exit 127
+fi
+
+wait "$p"
+rc=$?
+p=""
+exit $rc`;
+
+function formatMessagesAsPrompt(
+	messages: readonly SandboxGraphMessage[],
+): string {
+	if (messages.length === 1 && messages[0]?.role === "user") {
+		return messages[0].content;
+	}
+	return messages
+		.map((msg) => {
+			const label =
+				msg.role === "system"
+					? "System"
+					: msg.role === "assistant"
+						? "Assistant"
+						: msg.role === "tool"
+							? "Tool"
+							: "User";
+			return `[${label}]\n${msg.content}`;
+		})
+		.join("\n\n");
+}
+
+function expectedGraphId(engine: CliEngine): `${string}:${string}` {
+	return engine === "antigravity" ? "antigravity:agent" : "codex:agent";
+}
+
+export interface SandboxAgentExecutorConfig {
+	readonly engine: CliEngine;
+	readonly client: Pick<ExecdSandboxClient, "streamCommand">;
+	readonly authorizeActor: (
+		actorUserId: string,
+	) => Promise<
+		{ readonly ok: true } | { readonly ok: false; readonly reason: string }
+	>;
+	readonly resolveCredentials: (params: {
+		readonly req: SandboxGraphRunRequest;
+		readonly actorUserId: string;
+	}) => Promise<SandboxAgentCredentials>;
+	readonly callEnv?: () => Promise<Readonly<Record<string, string>>>;
+	readonly getAbortSignal?: () => AbortSignal | undefined;
+	readonly limiter?: SandboxConcurrencyLimiter;
+	/** Default 14 minutes — leaves margin inside the 15-minute Temporal and route budget. */
+	readonly timeoutMs?: number;
+	readonly onEvent?: (event: SandboxAgentAuditEvent) => void;
+}
+
+export function createSandboxAgentExecutor(config: SandboxAgentExecutorConfig) {
+	const limiter = config.limiter ?? createSandboxConcurrencyLimiter(6);
+	const timeoutMs = config.timeoutMs ?? 14 * 60_000;
+	const targetGraphId = expectedGraphId(config.engine);
+
+	return {
+		providerId: config.engine,
+		listAvailableGraphs(): readonly string[] {
+			return [targetGraphId];
+		},
+		runGraph(
+			req: SandboxGraphRunRequest,
+			ctx?: SandboxExecutionContext,
+		): SandboxGraphRunResult {
+			const requestId = ctx?.requestId ?? req.runId;
+			let resolveFinal!: (value: SandboxGraphFinal) => void;
+			const final = new Promise<SandboxGraphFinal>((resolve) => {
+				resolveFinal = resolve;
+			});
+
+			const stream = (async function* (): AsyncGenerator<SandboxAiEvent> {
+				const startedAt = Date.now();
+				const actorUserId = ctx?.actorUserId;
+
+				if (
+					!UUID_RE.test(req.runId) ||
+					req.graphId !== targetGraphId ||
+					!actorUserId
+				) {
+					config.onEvent?.({
+						event: "denied",
+						engine: config.engine,
+						runId: req.runId,
+						graphId: req.graphId,
+						...(actorUserId ? { actorUserId } : {}),
+						reason: "invalid_request",
+					});
+					yield { type: "error", error: "invalid_request" };
+					yield { type: "done" };
+					resolveFinal({
+						ok: false,
+						runId: req.runId,
+						requestId,
+						error: "invalid_request",
+					});
+					return;
+				}
+
+				const authz = await config.authorizeActor(actorUserId).catch(() => ({
+					ok: false as const,
+					reason: "authorizer_error",
+				}));
+				if (!authz.ok) {
+					config.onEvent?.({
+						event: "denied",
+						engine: config.engine,
+						runId: req.runId,
+						graphId: req.graphId,
+						actorUserId,
+						reason: authz.reason,
+					});
+					yield {
+						type: "error",
+						error: "invalid_request",
+						message: "Sandbox CLI access denied",
+					};
+					yield { type: "done" };
+					resolveFinal({
+						ok: false,
+						runId: req.runId,
+						requestId,
+						error: "invalid_request",
+					});
+					return;
+				}
+
+				if (!limiter.acquire()) {
+					config.onEvent?.({
+						event: "denied",
+						engine: config.engine,
+						runId: req.runId,
+						graphId: req.graphId,
+						actorUserId,
+						reason: "concurrency_limit",
+					});
+					yield {
+						type: "error",
+						error: "rate_limit",
+						message: "Maximum concurrent sandbox sessions reached",
+					};
+					yield { type: "done" };
+					resolveFinal({
+						ok: false,
+						runId: req.runId,
+						requestId,
+						error: "rate_limit",
+					});
+					return;
+				}
+
+				let resolved = false;
+				const finishError = (
+					code:
+						| "invalid_request"
+						| "timeout"
+						| "aborted"
+						| "rate_limit"
+						| "internal"
+						| "provider_unavailable",
+					exitCode?: number,
+				): SandboxAiEvent[] => {
+					resolved = true;
+					config.onEvent?.({
+						event: "completed",
+						engine: config.engine,
+						runId: req.runId,
+						graphId: req.graphId,
+						actorUserId,
+						reason: code,
+						...(exitCode !== undefined ? { exitCode } : {}),
+						durationMs: Date.now() - startedAt,
+					});
+					resolveFinal({
+						ok: false,
+						runId: req.runId,
+						requestId,
+						error: code,
+					});
+					return [{ type: "error", error: code }, { type: "done" }];
+				};
+
+				try {
+					// Emit immediate status before broker resolution / clone / CLI start (<20s FIRST_EVENT_DEADLINE_MS).
+					yield {
+						type: "status",
+						status:
+							config.engine === "antigravity"
+								? "Starting Antigravity session…"
+								: "Starting Codex session…",
+					};
+
+					const creds = await config.resolveCredentials({ req, actorUserId });
+					if (creds.kind !== config.engine) {
+						yield* finishError("invalid_request");
+						return;
+					}
+
+					let authPayload: Record<string, unknown>;
+					if (creds.kind === "antigravity") {
+						const valid = validateAntigravityAuthBundle(creds.bundle);
+						if (!valid) {
+							yield* finishError("invalid_request");
+							return;
+						}
+						authPayload = { format: valid.format, files: valid.files };
+					} else {
+						authPayload = {
+							auth_mode: "chatgpt",
+							OPENAI_API_KEY: null,
+							tokens: {
+								id_token: creds.idToken ?? "",
+								access_token: creds.accessToken,
+								refresh_token: creds.refreshToken ?? "",
+								account_id: creds.accountId ?? "",
+							},
+							last_refresh: new Date().toISOString(),
+						};
+					}
+
+					const extraEnv = config.callEnv
+						? await config.callEnv().catch(() => ({}))
+						: {};
+					const prompt = formatMessagesAsPrompt(req.messages);
+					const seconds = Math.max(1, Math.ceil(timeoutMs / 1000));
+					const translatorCtx = {
+						runId: req.runId,
+						attempt: 1,
+						graphId: req.graphId,
+						provider: req.modelRef.providerKey,
+						model: req.modelRef.modelId,
+					};
+					const state = createCliTranslatorState();
+					const parseLine =
+						config.engine === "antigravity"
+							? parseAntigravityLine
+							: parseCodexLine;
+
+					config.onEvent?.({
+						event: "started",
+						engine: config.engine,
+						runId: req.runId,
+						graphId: req.graphId,
+						actorUserId,
+					});
+
+					let stdoutPending = "";
+					let exitCode = 0;
+
+					for await (const chunk of config.client.streamCommand(
+						{
+							command: SANDBOX_AGENT_WRAPPER,
+							timeoutMs: seconds * 1000 + 15_000,
+							envs: {
+								...extraEnv,
+								SB_RUN_ID: req.runId,
+								SB_ENGINE: config.engine,
+								SB_MODEL: req.modelRef.modelId,
+								SB_SECS: String(seconds),
+								SB_PROMPT_B64: Buffer.from(prompt, "utf8").toString("base64"),
+								SB_AUTH_B64: Buffer.from(
+									JSON.stringify(authPayload),
+									"utf8",
+								).toString("base64"),
+							},
+						},
+						config.getAbortSignal?.(),
+					)) {
+						if (chunk.type === "stdout") {
+							stdoutPending += chunk.text;
+							const lines = stdoutPending.split("\n");
+							stdoutPending = lines.pop() ?? "";
+							for (const line of lines) {
+								for (const ev of parseLine(line, state, translatorCtx)) {
+									yield ev;
+								}
+							}
+						} else if (chunk.type === "stderr") {
+							const safeErr = scrubSecrets(chunk.text).trim();
+							if (safeErr.startsWith("[sandbox]")) {
+								yield { type: "status", status: safeErr.slice(0, 200) };
+							}
+						} else if (chunk.type === "complete") {
+							exitCode = chunk.exitCode;
+						}
+					}
+
+					if (stdoutPending.trim().length > 0) {
+						for (const ev of parseLine(stdoutPending, state, translatorCtx)) {
+							yield ev;
+						}
+					}
+
+					if (exitCode !== 0 || state.fatalError) {
+						const elapsedMs = Date.now() - startedAt;
+						const code =
+							exitCode === 137 && elapsedMs >= seconds * 1000
+								? "timeout"
+								: "provider_unavailable";
+						yield* finishError(code, exitCode);
+						return;
+					}
+
+					const fallbackFact = ensureFallbackUsageFact(
+						translatorCtx,
+						config.engine,
+						state,
+					);
+					if (fallbackFact) {
+						yield { type: "usage_report", fact: fallbackFact };
+					}
+
+					const finalContent = state.finalText ?? state.accumulatedText;
+					const usage = state.usage ?? { promptTokens: 0, completionTokens: 0 };
+					yield { type: "assistant_final", content: finalContent };
+					yield { type: "done", usage, finishReason: "stop" };
+					resolved = true;
+					config.onEvent?.({
+						event: "completed",
+						engine: config.engine,
+						runId: req.runId,
+						graphId: req.graphId,
+						actorUserId,
+						exitCode: 0,
+						durationMs: Date.now() - startedAt,
+					});
+					resolveFinal({
+						ok: true,
+						runId: req.runId,
+						requestId,
+						usage,
+						finishReason: "stop",
+					});
+				} catch (err) {
+					const isAbort = err instanceof Error && err.name === "AbortError";
+					const isTimeout =
+						err instanceof Error && err.message.includes("exceeded");
+					yield* finishError(
+						isAbort ? "aborted" : isTimeout ? "timeout" : "internal",
+					);
+				} finally {
+					limiter.release();
+					if (!resolved) {
+						resolveFinal({
+							ok: false,
+							runId: req.runId,
+							requestId,
+							error: "aborted",
+						});
+					}
+				}
+			})();
+
+			return { stream, final };
+		},
+	};
+}

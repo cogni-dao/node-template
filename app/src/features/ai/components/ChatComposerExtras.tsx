@@ -15,110 +15,152 @@
 "use client";
 
 import type { GraphId, ModelRef } from "@cogni/ai-core";
+import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import {
-  type GraphOption,
-  GraphPicker,
+	type GraphOption,
+	GraphPicker,
 } from "@/features/ai/components/GraphPicker";
 import {
-  CHATGPT_MODELS,
-  ModelPicker,
+	CHATGPT_MODELS,
+	type LlmBackend,
+	ModelPicker,
 } from "@/features/ai/components/ModelPicker";
 import { useModels } from "@/features/ai/hooks/useModels";
 import {
-  setPreferredModelId,
-  validatePreferredModel,
+	setPreferredModelId,
+	validatePreferredModel,
 } from "@/features/ai/preferences/model-preference";
 
-/**
- * TODO: P1 - Replace hardcoded graphs with API fetch from /api/v1/ai/agents
- * Per CATALOG_STATIC_IN_P0: graphs are static, no runtime discovery yet.
- * See AGENT_DISCOVERY.md Phase 2 checklist.
- */
-const AVAILABLE_GRAPHS: readonly GraphOption[] = [
-  {
-    graphId: "langgraph:cogni" satisfies GraphId,
-    name: "Cogni",
-    description:
-      "Node operator — reads goals and work, manages authorized recurring jobs",
-  },
-  {
-    graphId: "langgraph:work-prioritizer" satisfies GraphId,
-    name: "Work Prioritizer",
-    description: "Triages open work: scores, goal links, status routes and cancels, or changes nothing",
-  },
+const FALLBACK_GRAPHS: readonly GraphOption[] = [
+	{
+		graphId: "langgraph:cogni" satisfies GraphId,
+		name: "Cogni",
+		description:
+			"Node operator — reads goals and work, manages authorized recurring jobs",
+	},
+	{
+		graphId: "langgraph:work-prioritizer" satisfies GraphId,
+		name: "Work Prioritizer",
+		description:
+			"Triages open work: scores, goal links, status routes and cancels, or changes nothing",
+	},
 ];
+
+function allowedProvidersForGraph(graphId: GraphId): readonly LlmBackend[] {
+	if (graphId.startsWith("antigravity:")) return ["antigravity"];
+	if (graphId.startsWith("codex:")) return ["chatgpt"];
+	return ["openrouter", "chatgpt", "local"];
+}
 
 /** Default graph ID - exported for page initialization */
 export const DEFAULT_GRAPH_ID: GraphId = "langgraph:cogni";
 
 export interface ChatComposerExtrasProps {
-  selectedModel: string;
-  onModelChange: (ref: ModelRef) => void;
-  defaultModelId: string;
-  balance?: number;
-  selectedGraph?: GraphId;
-  onGraphChange?: (graphId: GraphId) => void;
+	selectedModel: string;
+	onModelChange: (ref: ModelRef) => void;
+	defaultModelId: string;
+	balance?: number;
+	selectedGraph?: GraphId;
+	onGraphChange?: (graphId: GraphId) => void;
 }
 
 export function ChatComposerExtras({
-  selectedModel,
-  onModelChange,
-  defaultModelId,
-  balance = 0,
-  selectedGraph = DEFAULT_GRAPH_ID,
-  onGraphChange,
+	selectedModel,
+	onModelChange,
+	defaultModelId,
+	balance = 0,
+	selectedGraph = DEFAULT_GRAPH_ID,
+	onGraphChange,
 }: Readonly<ChatComposerExtrasProps>) {
-  const modelsQuery = useModels();
-  const [localModel, setLocalModel] = useState(selectedModel);
+	const modelsQuery = useModels();
+	const agentsQuery = useQuery({
+		queryKey: ["agents"],
+		staleTime: 60_000,
+		queryFn: async (): Promise<readonly GraphOption[]> => {
+			const res = await fetch("/api/v1/ai/agents");
+			if (!res.ok) return FALLBACK_GRAPHS;
+			const data = (await res.json()) as {
+				agents?: Array<{
+					graphId: string;
+					name: string;
+					description: string | null;
+				}>;
+			};
+			if (!Array.isArray(data.agents) || data.agents.length === 0) {
+				return FALLBACK_GRAPHS;
+			}
+			return data.agents.map((a) => ({
+				graphId: a.graphId as GraphId,
+				name: a.name,
+				description: a.description ?? "",
+			}));
+		},
+	});
+	const availableGraphs = agentsQuery.data ?? FALLBACK_GRAPHS;
+	const allowedProviders = allowedProvidersForGraph(selectedGraph);
+	const [localModel, setLocalModel] = useState(selectedModel);
 
-  // Initialize from localStorage on mount, validate against API models
-  useEffect(() => {
-    if (modelsQuery.data) {
-      // Valid model IDs = OpenRouter models + ChatGPT subscription models
-      const modelIds = [
-        ...modelsQuery.data.models.map((m) => m.ref.modelId),
-        ...CHATGPT_MODELS.map((m) => m.id),
-      ];
-      const validated = validatePreferredModel(modelIds, defaultModelId);
-      if (validated !== localModel) {
-        setLocalModel(validated);
-        // Find the matching ref from API models (defaults to platform provider)
-        const matchedModel = modelsQuery.data.models.find(
-          (m) => m.ref.modelId === validated
-        );
-        onModelChange(
-          matchedModel?.ref ?? { providerKey: "platform", modelId: validated }
-        );
-      }
-    }
-  }, [modelsQuery.data, defaultModelId, localModel, onModelChange]);
+	// Initialize from localStorage on mount, validate against API models
+	useEffect(() => {
+		if (modelsQuery.data) {
+			// Valid model IDs = API models (platform, antigravity, local) + ChatGPT subscription models
+			const modelIds = [
+				...modelsQuery.data.models.map((m) => m.ref.modelId),
+				...CHATGPT_MODELS.map((m) => m.id),
+			];
+			const validated = validatePreferredModel(modelIds, defaultModelId);
+			if (validated !== localModel) {
+				setLocalModel(validated);
+				const matchedModel = modelsQuery.data.models.find(
+					(m) => m.ref.modelId === validated,
+				);
+				onModelChange(
+					matchedModel?.ref ?? { providerKey: "platform", modelId: validated },
+				);
+			}
+		}
+	}, [modelsQuery.data, defaultModelId, localModel, onModelChange]);
 
-  const handleModelChange = (ref: ModelRef) => {
-    setLocalModel(ref.modelId);
-    setPreferredModelId(ref.modelId);
-    onModelChange(ref);
-  };
+	const handleModelChange = (ref: ModelRef) => {
+		setLocalModel(ref.modelId);
+		setPreferredModelId(ref.modelId);
+		onModelChange(ref);
+	};
 
-  const handleGraphChange = (graphId: GraphId) => {
-    onGraphChange?.(graphId);
-  };
+	const handleGraphChange = (graphId: GraphId) => {
+		onGraphChange?.(graphId);
+		if (graphId.startsWith("antigravity:")) {
+			const agModel = modelsQuery.data?.models.find(
+				(m) => m.ref.providerKey === "antigravity",
+			);
+			if (agModel) {
+				handleModelChange(agModel.ref);
+			}
+		} else if (graphId.startsWith("codex:")) {
+			handleModelChange({
+				providerKey: "codex",
+				modelId: CHATGPT_MODELS[0].id,
+			});
+		}
+	};
 
-  return (
-    <div className="flex items-center gap-1">
-      <ModelPicker
-        models={modelsQuery.data?.models ?? []}
-        value={localModel}
-        onValueChange={handleModelChange}
-        disabled={modelsQuery.isLoading || modelsQuery.isError}
-        balance={balance}
-      />
-      <GraphPicker
-        graphs={AVAILABLE_GRAPHS}
-        value={selectedGraph}
-        onValueChange={handleGraphChange}
-        disabled={!onGraphChange}
-      />
-    </div>
-  );
+	return (
+		<div className="flex items-center gap-1">
+			<ModelPicker
+				models={modelsQuery.data?.models ?? []}
+				value={localModel}
+				onValueChange={handleModelChange}
+				disabled={modelsQuery.isLoading || modelsQuery.isError}
+				balance={balance}
+				allowedProviders={allowedProviders}
+			/>
+			<GraphPicker
+				graphs={availableGraphs}
+				value={selectedGraph}
+				onValueChange={handleGraphChange}
+				disabled={!onGraphChange}
+			/>
+		</div>
+	);
 }

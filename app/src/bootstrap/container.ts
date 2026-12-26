@@ -13,11 +13,6 @@
  */
 
 import type { ToolSourcePort } from "@cogni/ai-core";
-import {
-	CitePairRecorder,
-	KnowledgeReadCounter as PostgresKnowledgeReadCounter,
-	type UsageLogEvent,
-} from "@cogni-dao/metrics/usage";
 import type {
 	EdoCapability,
 	KnowledgeCapability,
@@ -25,9 +20,12 @@ import type {
 	RepoCapability,
 	WebSearchCapability,
 } from "@cogni/ai-tools";
-import { type CatalogBoundTool, withoutRemoteNodeArgument } from "@cogni/ai-tools";
-import { addOnly } from "@cogni/extension-kit";
+import {
+	type CatalogBoundTool,
+	withoutRemoteNodeArgument,
+} from "@cogni/ai-tools";
 import type { AttributionStore } from "@cogni/attribution-ledger";
+import type { EpochPresentationStore } from "@cogni/attribution-ledger/http";
 import {
 	createDefaultRegistries,
 	type DefaultRegistries,
@@ -37,11 +35,11 @@ import {
 	type RunFinalizeEpochDeps,
 	runFinalizeEpoch,
 } from "@cogni/attribution-ledger/pipeline";
-import type { EpochPresentationStore } from "@cogni/attribution-ledger/http";
 import {
 	DrizzleAttributionAdapter,
 	DrizzleClaimantWalletResolver,
 } from "@cogni/db-client";
+import { addOnly } from "@cogni/extension-kit";
 import type { FinancialLedgerPort } from "@cogni/financial-ledger";
 import { createTigerBeetleAdapter } from "@cogni/financial-ledger/adapters";
 import type { UserId } from "@cogni/ids";
@@ -59,8 +57,8 @@ import {
 } from "@cogni/knowledge-store";
 import {
 	buildDoltgresClient,
-	createDoltgresInboxStates,
 	createDoltgresEntryResolver,
+	createDoltgresInboxStates,
 	createDoltgresPusher,
 	DoltBranchSessionRunner,
 	DoltgresEdoResolverAdapter,
@@ -81,6 +79,7 @@ import {
 } from "@cogni/node-streams";
 import { numberToPpm } from "@cogni/operator-wallet";
 import { PrivyOperatorWalletAdapter } from "@cogni/operator-wallet/adapters/privy";
+import type { ExecdSandboxClient } from "@cogni/sandbox";
 import type { ScheduleControlPort } from "@cogni/scheduler-core";
 import {
 	createWorkItemWriters,
@@ -93,6 +92,11 @@ import { PostgresWorkItemLeaseAdapter } from "@cogni/work-items/adapters/postgre
 import { MarkdownWorkItemAdapter } from "@cogni/work-items/markdown";
 import type { GoalsProgress, MetricService } from "@cogni-dao/metrics";
 import { KpiBindingsSchema } from "@cogni-dao/metrics/contracts";
+import {
+	CitePairRecorder,
+	KnowledgeReadCounter as PostgresKnowledgeReadCounter,
+	type UsageLogEvent,
+} from "@cogni-dao/metrics/usage";
 import {
 	Client as TemporalClient,
 	Connection as TemporalConnection,
@@ -139,13 +143,15 @@ import {
 	findExecutionScope,
 	getExecutionScope,
 } from "@/adapters/server/ai/execution-scope";
-import { withReadCounting } from "@/adapters/server/knowledge-usage/counting-knowledge-capability";
 import {
+	AntigravityModelProvider,
 	CodexModelProvider,
 	OpenAiCompatibleModelProvider,
 	PlatformModelProvider,
 } from "@/adapters/server/ai/providers";
+import { refreshOpenAiCodexToken } from "@/adapters/server/connections/openai-codex-refresh";
 import { getServiceDb } from "@/adapters/server/db/drizzle.service-client";
+import { withReadCounting } from "@/adapters/server/knowledge-usage/counting-knowledge-capability";
 import { ServiceDrizzlePaymentAttemptRepository } from "@/adapters/server/payments/drizzle-payment-attempt.adapter";
 import { SplitTreasurySettlementAdapter } from "@/adapters/server/treasury/split-treasury-settlement.adapter";
 import {
@@ -164,14 +170,14 @@ import {
 	createToolBindings,
 	type ToolBindingDeps,
 } from "@/bootstrap/ai/tool-bindings";
-import { getCurrentTraceId } from "@/bootstrap/otel";
-import { buildOrgIdentity } from "@/bootstrap/org-identity";
-import { createServiceAuth, type ServiceAuth } from "@/bootstrap/service-auth";
-import { createServiceLinks, type ServiceLinks } from "@/bootstrap/service-links";
-import { loadServiceLinksConfig } from "@/bootstrap/service-links-config";
 import { composeToolBundle } from "@/bootstrap/ai/tool-bundle";
 import { createBoundToolSource } from "@/bootstrap/ai/tool-source.factory";
-import { nodeExtensions } from "@/node-extensions";
+import {
+	type AntigravityLoginStore,
+	createAntigravityLoginStore,
+} from "@/bootstrap/antigravity-login-store";
+import { createAccountCreditsCapability } from "@/bootstrap/capabilities/account-credits";
+import { createCitationLinksPort } from "@/bootstrap/capabilities/citation-links";
 import { createGoalMetricTools } from "@/bootstrap/capabilities/goal-metric-tools";
 import {
 	createGoalMetrics,
@@ -182,13 +188,14 @@ import {
 	derivePrometheusQueryUrl,
 } from "@/bootstrap/capabilities/metrics";
 import { createRepoCapability } from "@/bootstrap/capabilities/repo";
-import { createAccountCreditsCapability } from "@/bootstrap/capabilities/account-credits";
-import { createSandboxShellCapability } from "@/bootstrap/capabilities/sandbox-workspace";
+import {
+	createSandboxExecdClient,
+	createSandboxShellCapability,
+} from "@/bootstrap/capabilities/sandbox-workspace";
 import { createScheduleCapability } from "@/bootstrap/capabilities/schedule";
 import { createGithubReadVcsCapability } from "@/bootstrap/capabilities/vcs";
 import { createWebSearchCapability } from "@/bootstrap/capabilities/web-search";
 import { createWorkItemCapability } from "@/bootstrap/capabilities/work-item";
-import { createCitationLinksPort } from "@/bootstrap/capabilities/citation-links";
 import { createMoveMetricPorts } from "@/bootstrap/capabilities/work-item-moves";
 import {
 	createPrFactsPort,
@@ -200,15 +207,27 @@ import { localReadinessPreflight } from "@/bootstrap/local-readiness-preflight";
 import {
 	createAdminCheckNodeAdminAuthority,
 	createApproversNodeAdminAuthority,
+	createSandboxActorAuthorizer,
+	parseCodingActorIds,
+	type SandboxActorAuthorizer,
 } from "@/bootstrap/node-admin-gate";
 import { createNodeAdminPort } from "@/bootstrap/node-admin-port";
-import { runAttribution } from "@/bootstrap/run-attribution";
+import { buildOrgIdentity } from "@/bootstrap/org-identity";
+import { getCurrentTraceId } from "@/bootstrap/otel";
 import { startProcessHealthPublisher } from "@/bootstrap/publishers";
+import { runAttribution } from "@/bootstrap/run-attribution";
+import { createServiceAuth, type ServiceAuth } from "@/bootstrap/service-auth";
+import {
+	createServiceLinks,
+	type ServiceLinks,
+} from "@/bootstrap/service-links";
+import { loadServiceLinksConfig } from "@/bootstrap/service-links-config";
 import {
 	startGovernanceSyncOnBoot,
 	startMetricsSyncOnBoot,
 } from "@/bootstrap/startup-reconcile";
 import { createStreamRedisClient } from "@/bootstrap/stream-redis-client";
+import { nodeExtensions } from "@/node-extensions";
 import type {
 	AccountService,
 	AiTelemetryPort,
@@ -216,6 +235,7 @@ import type {
 	ConnectionBrokerPort,
 	DataSourceRegistration,
 	GovernanceStatusPort,
+	KnowledgeReadCounter,
 	LangfusePort,
 	LlmService,
 	MetricsQueryPort,
@@ -231,7 +251,6 @@ import type {
 	ThreadPersistencePort,
 	TreasuryReadPort,
 	TreasurySettlementPort,
-	KnowledgeReadCounter,
 } from "@/ports";
 import type {
 	ExecutionGrantUserPort,
@@ -376,6 +395,12 @@ export interface Container {
 	treasurySettlement: TreasurySettlementPort | undefined;
 	/** Connection broker — undefined when CONNECTIONS_ENCRYPTION_KEY not set */
 	connectionBroker: ConnectionBrokerPort | undefined;
+	/** Execd sandbox client — undefined when SANDBOX_EXECD_TOKEN or sandbox origin is unset */
+	sandboxExecdClient: ExecdSandboxClient | undefined;
+	/** v0 shared-sandbox cohort authorizer (COGNI_CODING_ACTOR_IDS + nodeAdmin + external sandbox:exec) */
+	sandboxActorAuthorizer: SandboxActorAuthorizer;
+	/** Narrow ephemeral Redis store for headless Antigravity login state and locks */
+	antigravityLoginStore: AntigravityLoginStore;
 	/** Model catalog — aggregates all providers for model listing */
 	modelCatalog: ModelCatalogPort;
 	/** Provider resolver — resolves providerKey to ModelProviderPort for runtime dispatch */
@@ -736,8 +761,12 @@ function createContainer(): Container {
 	const serviceDb = getServiceDb();
 	// story.0061: the shared usage writers log through this node's registered events.
 	const usageLog = log.child({ component: "KnowledgeUsage" });
-	const logUsage = ({ event, ...fields }: UsageLogEvent) => logEvent(usageLog, event, fields);
-	const knowledgeReadCounter = new PostgresKnowledgeReadCounter(serviceDb.$client, logUsage);
+	const logUsage = ({ event, ...fields }: UsageLogEvent) =>
+		logEvent(usageLog, event, fields);
+	const knowledgeReadCounter = new PostgresKnowledgeReadCounter(
+		serviceDb.$client,
+		logUsage,
+	);
 	const flushReadCounts = () => {
 		void knowledgeReadCounter.flush();
 	};
@@ -911,7 +940,9 @@ function createContainer(): Container {
 				prFacts: createPrFactsPort(githubReadVcs),
 				inboxes: createDoltgresInboxStates(doltClient),
 				...(prRepos.repos.length ? { prRepos: prRepos.repos } : {}),
-				...(env.APP_BASE_URL ? { hubOrigin: new URL(env.APP_BASE_URL).origin } : {}),
+				...(env.APP_BASE_URL
+					? { hubOrigin: new URL(env.APP_BASE_URL).origin }
+					: {}),
 			}),
 			new PostgresWorkItemLeaseAdapter(serviceDb.$client, { logger: log }),
 		);
@@ -922,14 +953,21 @@ function createContainer(): Container {
 			(userId) => agentAuthority.principalClass(userId),
 			(error) =>
 				log.warn(
-					{ event: EVENT_NAMES.WORK_ITEMS_HISTORY_ACTOR_KIND_UNAVAILABLE, errorName: (error as Error | undefined)?.name },
+					{
+						event: EVENT_NAMES.WORK_ITEMS_HISTORY_ACTOR_KIND_UNAVAILABLE,
+						errorName: (error as Error | undefined)?.name,
+					},
 					EVENT_NAMES.WORK_ITEMS_HISTORY_ACTOR_KIND_UNAVAILABLE,
 				),
 			// A read inside a graph run (core__work_item_read) carries its runId, so a tool read correlates with its run.
 			(counts) => {
 				const runId = findExecutionScope()?.runId;
 				log.info(
-					{ event: EVENT_NAMES.WORK_ITEMS_HISTORY_ACTOR_KINDS, ...counts, ...(runId ? { runId } : {}) },
+					{
+						event: EVENT_NAMES.WORK_ITEMS_HISTORY_ACTOR_KINDS,
+						...counts,
+						...(runId ? { runId } : {}),
+					},
 					EVENT_NAMES.WORK_ITEMS_HISTORY_ACTOR_KINDS,
 				);
 			},
@@ -1013,10 +1051,14 @@ function createContainer(): Container {
 			};
 
 		// After the listActiveGoals reassignment, so the spread keeps it (story.0061).
-		knowledgeCapability = withReadCounting(knowledgeCapability, knowledgeReadCounter, () => {
-			const scope = findExecutionScope();
-			return scope ? { principalId: scope.principalId } : undefined;
-		});
+		knowledgeCapability = withReadCounting(
+			knowledgeCapability,
+			knowledgeReadCounter,
+			() => {
+				const scope = findExecutionScope();
+				return scope ? { principalId: scope.principalId } : undefined;
+			},
+		);
 
 		const edoResolver = new DoltgresEdoResolverAdapter({
 			sql: doltClient,
@@ -1279,14 +1321,20 @@ function createContainer(): Container {
 			encryptionKey: keyBuf,
 			encryptionKeyId: "v1",
 			log,
+			refreshFns: {
+				"openai-chatgpt": refreshOpenAiCodexToken,
+			},
 		});
 	})();
+
+	const sandboxExecdClient = createSandboxExecdClient(env) ?? undefined;
 
 	// Redis client for run event streaming (ephemeral stream plane)
 	// Per REDIS_IS_STREAM_PLANE: only transient data, no durable state
 	const redisClient = createStreamRedisClient(env.REDIS_URL);
 	const runStream = new RedisRunStreamAdapter(redisClient);
 	const nodeStream = new RedisNodeStreamAdapter(redisClient);
+	const antigravityLoginStore = createAntigravityLoginStore(redisClient);
 
 	// Process health publisher (node-local metrics only — external sources use Temporal)
 	const publisherAbort = new AbortController();
@@ -1319,7 +1367,10 @@ function createContainer(): Container {
 		nodeId,
 		signer: () => serviceAuth.getSigner(),
 		// The fleet directory is this node's `.cogni/service-links.yaml` targets: only those origins (with their node ids) may connect.
-		directory: serviceLinksConfig.targets.map((t) => ({ origin: t.origin, nodeId: t.nodeId })),
+		directory: serviceLinksConfig.targets.map((t) => ({
+			origin: t.origin,
+			nodeId: t.nodeId,
+		})),
 		...(orgIdentity ? { orgIdentity } : {}),
 		nodeAdmin: adminRoster,
 		log,
@@ -1334,6 +1385,15 @@ function createContainer(): Container {
 					financialLedger,
 				).getOrCreateBillingAccountForUser({ userId })
 			).id,
+	});
+
+	const nodeAdmin = createAdminCheckNodeAdminAuthority(
+		() => agentAuthority.adminCheck,
+	);
+	const sandboxActorAuthorizer = createSandboxActorAuthorizer({
+		nodeAdmin,
+		agentAuthority,
+		allowlistedActorIds: parseCodingActorIds(env.COGNI_CODING_ACTOR_IDS),
 	});
 
 	return {
@@ -1368,8 +1428,11 @@ function createContainer(): Container {
 		toolSource,
 		toolBundle,
 		knowledgeContributionService,
-		nodeAdmin: createAdminCheckNodeAdminAuthority(() => agentAuthority.adminCheck),
+		nodeAdmin,
 		agentAuthority,
+		sandboxExecdClient,
+		sandboxActorAuthorizer,
+		antigravityLoginStore,
 		serviceAuth,
 		serviceLinks,
 		nodeAdminPort: createNodeAdminPort(agentAuthority),
@@ -1415,6 +1478,7 @@ function createContainer(): Container {
 			// parseMcpConfigFromEnv is synchronous (reads file + env vars).
 			const codexMcpConfig = mcpServersToCodexConfig(parseMcpConfigFromEnv());
 			const codexProvider = new CodexModelProvider(codexMcpConfig);
+			const antigravityProvider = new AntigravityModelProvider();
 			const openAiCompatibleProvider = new OpenAiCompatibleModelProvider(
 				connectionBroker,
 				resolveAppDb,
@@ -1422,6 +1486,7 @@ function createContainer(): Container {
 			const providers = [
 				platformProvider,
 				codexProvider,
+				antigravityProvider,
 				openAiCompatibleProvider,
 			];
 			return {

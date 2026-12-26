@@ -15,14 +15,14 @@
 // Scheduling adapters - re-exported from @cogni/db-client package
 // Split by trust boundary: User (appDb, RLS enforced), Worker (serviceDb, BYPASSRLS)
 export {
-  DrizzleExecutionGrantUserAdapter,
-  DrizzleExecutionGrantWorkerAdapter,
-  DrizzleExecutionRequestAdapter,
-  DrizzleGraphRunAdapter,
-  DrizzleScheduleRunReader,
-  DrizzleScheduleUserAdapter,
-  DrizzleScheduleWorkerAdapter,
-  type LoggerLike,
+	DrizzleExecutionGrantUserAdapter,
+	DrizzleExecutionGrantWorkerAdapter,
+	DrizzleExecutionRequestAdapter,
+	DrizzleGraphRunAdapter,
+	DrizzleScheduleRunReader,
+	DrizzleScheduleUserAdapter,
+	DrizzleScheduleWorkerAdapter,
+	type LoggerLike,
 } from "@cogni/db-client";
 export type { EvmOnchainClient } from "@/shared/web3/onchain/evm-onchain-client.interface";
 export { UserDrizzleAccountService } from "./accounts/drizzle.adapter";
@@ -32,77 +32,81 @@ export { AggregatingAgentCatalog } from "./ai/aggregating-agent-catalog";
 export type { ExecutionScope } from "./ai/execution-scope";
 // Execution scope (ALS) — per-run billing + actor context for tools
 export {
-  getExecutionScope,
-  runInScope,
-  scopeUserId,
+	getExecutionScope,
+	runInScope,
+	scopeUserId,
 } from "./ai/execution-scope";
 export {
-  type CompletionStreamFn,
-  type CompletionStreamParams,
-  type CompletionStreamResult,
-  type CompletionUnitParams,
-  type CompletionUnitResult,
-  InProcCompletionUnitAdapter,
-  type InProcCompletionUnitDeps,
+	type CompletionStreamFn,
+	type CompletionStreamParams,
+	type CompletionStreamResult,
+	type CompletionUnitParams,
+	type CompletionUnitResult,
+	InProcCompletionUnitAdapter,
+	type InProcCompletionUnitDeps,
 } from "./ai/inproc-completion-unit.adapter";
 // LangGraph providers
 export {
-  type CompletionUnitAdapter,
-  // Dev server providers (langgraph dev, port 2024)
-  createLangGraphDevClient,
-  // Discovery-only provider (no execution deps)
-  LANGGRAPH_INPROC_AGENT_CATALOG_PROVIDER_ID,
-  // Execution provider (requires CompletionUnitAdapter)
-  LANGGRAPH_PROVIDER_ID,
-  type LangGraphCatalog,
-  type LangGraphCatalogEntry,
-  LangGraphDevAgentCatalogProvider,
-  type LangGraphDevClientConfig,
-  LangGraphDevProvider,
-  type LangGraphDevProviderConfig,
-  LangGraphInProcAgentCatalogProvider,
-  LangGraphInProcProvider,
+	type CompletionUnitAdapter,
+	// Dev server providers (langgraph dev, port 2024)
+	createLangGraphDevClient,
+	// Discovery-only provider (no execution deps)
+	LANGGRAPH_INPROC_AGENT_CATALOG_PROVIDER_ID,
+	// Execution provider (requires CompletionUnitAdapter)
+	LANGGRAPH_PROVIDER_ID,
+	type LangGraphCatalog,
+	type LangGraphCatalogEntry,
+	LangGraphDevAgentCatalogProvider,
+	type LangGraphDevClientConfig,
+	LangGraphDevProvider,
+	type LangGraphDevProviderConfig,
+	LangGraphInProcAgentCatalogProvider,
+	LangGraphInProcProvider,
 } from "./ai/langgraph";
 export { LiteLlmAdapter } from "./ai/litellm.adapter";
 export { RedisRunStreamAdapter } from "./ai/redis-run-stream.adapter";
 export {
-  TavilyWebSearchAdapter,
-  type TavilyWebSearchConfig,
+	SANDBOX_AGENT_CATALOG_PROVIDER_ID,
+	SandboxAgentCatalogProvider,
+} from "./ai/sandbox-agent-catalog.provider";
+export {
+	TavilyWebSearchAdapter,
+	type TavilyWebSearchConfig,
 } from "./ai/tavily-web-search.adapter";
 export {
-  DrizzleThreadPersistenceAdapter,
-  MAX_THREAD_MESSAGES,
+	DrizzleThreadPersistenceAdapter,
+	MAX_THREAD_MESSAGES,
 } from "./ai/thread-persistence.adapter";
 export { DrizzleAiTelemetryAdapter } from "./ai-telemetry/drizzle.adapter";
 export {
-  type CreateTraceWithIOParams,
-  LangfuseAdapter,
-  type LangfuseAdapterConfig,
-  type LangfuseSpanHandle,
+	type CreateTraceWithIOParams,
+	LangfuseAdapter,
+	type LangfuseAdapterConfig,
+	type LangfuseSpanHandle,
 } from "./ai-telemetry/langfuse.adapter";
 // Connection broker adapter
 export {
-  ConnectionDecryptionError,
-  ConnectionNotFoundError,
-  DrizzleConnectionBrokerAdapter,
-  type DrizzleConnectionBrokerConfig,
-  type TokenRefreshFn,
+	ConnectionDecryptionError,
+	ConnectionNotFoundError,
+	DrizzleConnectionBrokerAdapter,
+	type DrizzleConnectionBrokerConfig,
+	type TokenRefreshFn,
 } from "./connections/drizzle-broker.adapter";
 export { type Database, getAppDb } from "./db/client";
 export { DrizzleGovernanceStatusAdapter } from "./governance/drizzle-governance-status.adapter";
 export {
-  ALCHEMY_ADAPTER_VERSION,
-  AlchemyWebhookNormalizer,
+	ALCHEMY_ADAPTER_VERSION,
+	AlchemyWebhookNormalizer,
 } from "./ingestion/alchemy-webhook";
 export {
-  GITHUB_ADAPTER_VERSION,
-  GitHubWebhookNormalizer,
+	GITHUB_ADAPTER_VERSION,
+	GitHubWebhookNormalizer,
 } from "./ingestion/github-webhook";
 export {
-  type MimirAdapterConfig,
-  MimirMetricsAdapter,
-  TemplateQueryError,
-  type TemplateQueryErrorCode,
+	type MimirAdapterConfig,
+	MimirMetricsAdapter,
+	TemplateQueryError,
+	type TemplateQueryErrorCode,
 } from "./metrics/mimir.adapter";
 export { ViemEvmOnchainClient } from "./onchain/viem-evm-onchain-client.adapter";
 export { ViemTreasuryAdapter } from "./onchain/viem-treasury.adapter";
@@ -110,16 +114,16 @@ export { UserDrizzlePaymentAttemptRepository } from "./payments/drizzle-payment-
 export { EvmRpcOnChainVerifierAdapter } from "./payments/evm-rpc-onchain-verifier.adapter";
 export { PonderOnChainVerifierAdapter } from "./payments/ponder-onchain-verifier.adapter";
 export {
-  GitLsFilesAdapter,
-  type GitLsFilesAdapterConfig,
-  RepoPathError,
-  RipgrepAdapter,
-  type RipgrepAdapterConfig,
+	GitLsFilesAdapter,
+	type GitLsFilesAdapterConfig,
+	RepoPathError,
+	RipgrepAdapter,
+	type RipgrepAdapterConfig,
 } from "./repo";
 // Temporal adapters - schedule control
 export {
-  TemporalScheduleControlAdapter,
-  type TemporalScheduleControlConfig,
+	TemporalScheduleControlAdapter,
+	type TemporalScheduleControlConfig,
 } from "./temporal";
 export { SystemClock } from "./time/system.adapter";
 // NOTE: PrivyOperatorWalletAdapter lives in @cogni/operator-wallet/adapters/privy.
