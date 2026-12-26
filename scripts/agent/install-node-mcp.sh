@@ -11,7 +11,7 @@
 #     ${COGNI_HOME:-$HOME/.cogni}/bin/cogni-mcp-bridge.mjs (mode 0755).
 #   - Reconciles `cogni-node` in:
 #       * ${GEMINI_HOME:-$HOME/.gemini}/config/mcp_config.json (Antigravity)
-#       * ${CODEX_HOME:-$HOME/.codex}/config.toml (Codex marked block)
+#       * ${CODEX_HOME:-$HOME/.codex}/config.toml (Codex marked block, deduping unmarked tables)
 #       * ${CLAUDE_CONFIG_PATH:-$HOME/.claude.json} (Claude Code)
 #   - Removes stale ${GEMINI_HOME:-$HOME/.gemini}/antigravity-cli/mcp/cogni-node_cogni-node
 #     and workspace .agents/plugins/cogni-node/mcp_config.json when present.
@@ -25,6 +25,11 @@ BRIDGE_SRC="$SCRIPT_DIR/cogni-mcp-bridge.mjs"
 if [[ ! -f "$BRIDGE_SRC" ]]; then
   printf 'error: install-node-mcp: missing bridge source %s\n' "$BRIDGE_SRC" >&2
   exit 1
+fi
+
+if ! command -v node >/dev/null 2>&1; then
+  printf 'warn: install-node-mcp: node not found; skipped MCP bridge install\n' >&2
+  exit 0
 fi
 
 COGNI_HOME_DIR="${COGNI_HOME:-$HOME/.cogni}"
@@ -42,11 +47,13 @@ CLAUDE_CONFIG="${CLAUDE_CONFIG_PATH:-$HOME/.claude.json}"
 
 mkdir -p "$BRIDGE_DIR" "$GEMINI_HOME_DIR/config" "$CODEX_HOME_DIR"
 
-# 1. Atomic bridge install (0755)
+# 1. Atomic bridge install (0755) with cleanup trap
 TMP_BRIDGE="$BRIDGE_PATH.tmp.$$"
+trap 'rm -f "$TMP_BRIDGE"' EXIT
 cp "$BRIDGE_SRC" "$TMP_BRIDGE"
 chmod 755 "$TMP_BRIDGE"
 mv -f "$TMP_BRIDGE" "$BRIDGE_PATH"
+trap - EXIT
 
 # 2. Reconcile Antigravity, Codex, and Claude Code configs atomically
 node - "$BRIDGE_PATH" "$AGY_CONFIG" "$CODEX_CONFIG" "$CLAUDE_CONFIG" <<'NODE'
@@ -57,10 +64,11 @@ const [bridgePath, agyConfigPath, codexConfigPath, claudeConfigPath] = process.a
 
 function writeFileAtomic(filePath, content, mode) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const targetMode = mode === undefined ? 0o600 : mode;
   const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
   try {
-    fs.writeFileSync(tmp, content, mode === undefined ? undefined : { mode });
-    if (mode !== undefined) fs.chmodSync(tmp, mode);
+    fs.writeFileSync(tmp, content, { flag: "wx", mode: targetMode });
+    fs.chmodSync(tmp, targetMode);
     fs.renameSync(tmp, filePath);
   } catch (err) {
     try {
@@ -84,6 +92,26 @@ function existingMode(filePath) {
   } catch {
     return undefined;
   }
+}
+
+function stripCogninodeToml(raw) {
+  let out = raw.replace(/\n?# BEGIN COGNI CODEX MCP[\s\S]*?# END COGNI CODEX MCP\n?/g, "\n");
+  out = out.replace(/^# (?:BEGIN|END) COGNI CODEX MCP\s*$/gm, "");
+  // Remove any pre-existing unmarked [mcp_servers.cogni-node] (and subtables) to prevent duplicate TOML headers.
+  const lines = out.split(/\r?\n/);
+  const kept = [];
+  let skipping = false;
+  for (const line of lines) {
+    const header = line.match(/^\s*\[([^\]]+)\]\s*$/);
+    if (header) {
+      const tableName = header[1].trim();
+      skipping =
+        tableName === "mcp_servers.cogni-node" ||
+        tableName.startsWith("mcp_servers.cogni-node.");
+    }
+    if (!skipping) kept.push(line);
+  }
+  return kept.join("\n").replace(/\n{3,}/g, "\n\n").trimEnd();
 }
 
 // Antigravity: mcpServers["cogni-node"] = { command: "node", args: [bridgePath] }
@@ -111,12 +139,11 @@ writeFileAtomic(
 );
 
 // Codex: marked block # BEGIN COGNI CODEX MCP ... # END COGNI CODEX MCP
-let toml = fs.existsSync(codexConfigPath) ? fs.readFileSync(codexConfigPath, "utf8") : "";
-toml = toml.replace(/\n?# BEGIN COGNI CODEX MCP[\s\S]*?# END COGNI CODEX MCP\n?/g, "\n");
+const existingToml = fs.existsSync(codexConfigPath) ? fs.readFileSync(codexConfigPath, "utf8") : "";
+const cleanedToml = stripCogninodeToml(existingToml);
 const escapedPath = bridgePath.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
 const block = `# BEGIN COGNI CODEX MCP\n[mcp_servers.cogni-node]\ncommand = "node"\nargs = ["${escapedPath}"]\n# END COGNI CODEX MCP\n`;
-const trimmed = toml.trimEnd();
-const nextToml = trimmed ? `${trimmed}\n\n${block}` : block;
+const nextToml = cleanedToml ? `${cleanedToml}\n\n${block}` : block;
 writeFileAtomic(codexConfigPath, nextToml, existingMode(codexConfigPath));
 NODE
 
@@ -132,9 +159,7 @@ if [[ -f "$STALE_WS_PLUGIN" ]]; then
 fi
 
 # 4. Best-effort metadata cache warm (non-fatal if offline or hub down)
-if command -v node >/dev/null 2>&1; then
-  node "$BRIDGE_PATH" --warm || true
-fi
+node "$BRIDGE_PATH" --warm || true
 
 cat <<EOF
 Installed Cogni universal MCP bridge:

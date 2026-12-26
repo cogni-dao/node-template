@@ -22,6 +22,7 @@ const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const REFRESH_STALE_MS = 5 * 60 * 1000;
 const REFRESH_TIMEOUT_MS = 8_000;
 const LIVE_TIMEOUT_MS = 30_000;
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 
 process.stdout.on("error", (err) => {
 	if (err && err.code === "EPIPE") process.exit(0);
@@ -108,12 +109,13 @@ function readEnvValue(filePath, keyName) {
 function isSafeMcpUrl(raw) {
 	try {
 		const u = new URL(raw);
+		if (u.username || u.password) return false;
 		if (u.protocol === "https:") return true;
 		return (
 			u.protocol === "http:" &&
 			(u.hostname === "localhost" ||
 				u.hostname === "127.0.0.1" ||
-				u.hostname === "::1")
+				u.hostname === "[::1]")
 		);
 	} catch {
 		return false;
@@ -121,24 +123,31 @@ function isSafeMcpUrl(raw) {
 }
 
 function deriveMcpUrl(slug, target) {
+	let candidate = null;
 	if (process.env.COGNI_MCP_URL) {
-		return isSafeMcpUrl(process.env.COGNI_MCP_URL)
-			? process.env.COGNI_MCP_URL
-			: null;
-	}
-	if (target === "local") {
-		return `http://localhost:${process.env.PORT || "3200"}/api/v1/mcp`;
-	}
-	if (target === "test") {
-		if (!slug || slug === "operator" || slug === "cogni-template") {
-			return "https://test.cognidao.org/api/v1/mcp";
+		candidate = process.env.COGNI_MCP_URL;
+	} else if (target === "local") {
+		const rawPort = process.env.PORT || "3200";
+		if (!/^\d{1,5}$/.test(rawPort)) return null;
+		const portNum = Number(rawPort);
+		if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535)
+			return null;
+		candidate = `http://localhost:${portNum}/api/v1/mcp`;
+	} else {
+		if (slug && !DNS_LABEL_RE.test(slug)) return null;
+		if (target === "test") {
+			candidate =
+				!slug || slug === "operator" || slug === "cogni-template"
+					? "https://test.cognidao.org/api/v1/mcp"
+					: `https://${slug}-test.cognidao.org/api/v1/mcp`;
+		} else {
+			candidate =
+				!slug || slug === "operator" || slug === "cogni-template"
+					? "https://cognidao.org/api/v1/mcp"
+					: `https://${slug}.cognidao.org/api/v1/mcp`;
 		}
-		return `https://${slug}-test.cognidao.org/api/v1/mcp`;
 	}
-	if (!slug || slug === "operator" || slug === "cogni-template") {
-		return "https://cognidao.org/api/v1/mcp";
-	}
-	return `https://${slug}.cognidao.org/api/v1/mcp`;
+	return isSafeMcpUrl(candidate) ? candidate : null;
 }
 
 function resolveKey(repoRoot, target) {
@@ -194,8 +203,10 @@ function readCache(mcpUrl) {
 }
 
 function writeCacheAtomic(mcpUrl, patch) {
+	let tmp = null;
 	try {
 		fs.mkdirSync(CACHE_DIR, { recursive: true, mode: 0o700 });
+		fs.chmodSync(CACHE_DIR, 0o700);
 		const p = cachePathFor(mcpUrl);
 		let existing = {};
 		try {
@@ -210,11 +221,20 @@ function writeCacheAtomic(mcpUrl, patch) {
 			toolsListResult:
 				patch.toolsListResult ?? existing.toolsListResult ?? null,
 		};
-		const tmp = `${p}.tmp.${process.pid}.${Date.now()}`;
-		fs.writeFileSync(tmp, `${JSON.stringify(next)}\n`, { mode: 0o600 });
+		tmp = `${p}.tmp.${process.pid}.${Date.now()}`;
+		fs.writeFileSync(tmp, `${JSON.stringify(next)}\n`, {
+			flag: "wx",
+			mode: 0o600,
+		});
 		fs.chmodSync(tmp, 0o600);
 		fs.renameSync(tmp, p);
-	} catch {}
+	} catch {
+		if (tmp) {
+			try {
+				fs.unlinkSync(tmp);
+			} catch {}
+		}
+	}
 }
 
 function invalidateCache(mcpUrl) {
@@ -267,6 +287,7 @@ function handleInert(msg) {
 async function postUpstream(cfg, rawLine, timeoutMs = LIVE_TIMEOUT_MS) {
 	const res = await fetch(cfg.mcpUrl, {
 		method: "POST",
+		redirect: "error",
 		headers: {
 			Authorization: `Bearer ${cfg.key}`,
 			"content-type": "application/json",
@@ -357,7 +378,7 @@ if (fs.existsSync(repoSpecPath)) {
 	const { keyName, key } = resolveKey(repoRoot, target);
 	if (!mcpUrl) {
 		process.stderr.write(
-			"cogni-mcp-bridge: refusing unsafe COGNI_MCP_URL; running inert\n",
+			"cogni-mcp-bridge: refusing invalid or unsafe derived MCP URL; running inert\n",
 		);
 	} else if (!key) {
 		process.stderr.write(
@@ -491,7 +512,9 @@ rl.on("line", (line) => {
 });
 rl.on("close", () => {
 	stdinClosed = true;
-	writeQueue.finally(() => {
-		if (stdinClosed) process.exit(0);
-	});
+	writeQueue
+		.then(() => refreshInFlight || undefined)
+		.finally(() => {
+			if (stdinClosed) process.exit(0);
+		});
 });

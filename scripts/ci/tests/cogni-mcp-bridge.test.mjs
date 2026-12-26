@@ -37,11 +37,28 @@ function writeRepoFixture(dir, slug = "demo") {
 	);
 }
 
+function cleanEnv(overrides = {}) {
+	const env = { ...process.env };
+	for (const k of [
+		"CONDUCTOR_WORKSPACE_PATH",
+		"CONDUCTOR_ROOT_PATH",
+		"COGNI_MCP_TARGET",
+		"COGNI_MCP_URL",
+		"COGNI_NODE_API_KEY",
+		"COGNI_CANDIDATE_NODE_API_KEY",
+		"COGNI_NODE_API_KEY_LOCAL",
+		"PORT",
+	]) {
+		delete env[k];
+	}
+	return { ...env, ...overrides };
+}
+
 function runBridgeWarm({ cwd, env }) {
 	return new Promise((resolve, reject) => {
 		const child = spawn(process.execPath, [BRIDGE_SCRIPT, "--warm"], {
 			cwd,
-			env: { ...process.env, ...env },
+			env: cleanEnv(env),
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 		let stdout = "";
@@ -61,7 +78,7 @@ function sendRpcLines(lines, { cwd, env }) {
 	return new Promise((resolve, reject) => {
 		const child = spawn(process.execPath, [BRIDGE_SCRIPT], {
 			cwd,
-			env: { ...process.env, ...env },
+			env: cleanEnv(env),
 			stdio: ["pipe", "pipe", "pipe"],
 		});
 		let stdout = "";
@@ -87,7 +104,7 @@ function sendRpcLines(lines, { cwd, env }) {
 	});
 }
 
-async function startMockMcpServer(handler) {
+async function startMockMcpServer(handler, host = "127.0.0.1") {
 	const requests = [];
 	const server = http.createServer(async (req, res) => {
 		let body = "";
@@ -96,10 +113,12 @@ async function startMockMcpServer(handler) {
 		requests.push({ auth: req.headers.authorization || "", body: parsed });
 		await handler(parsed, req, res);
 	});
-	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+	await new Promise((resolve) => server.listen(0, host, resolve));
 	const { port } = server.address();
+	const formattedHost = host.includes(":") ? `[${host}]` : host;
 	return {
-		url: `http://127.0.0.1:${port}/api/v1/mcp`,
+		url: `http://${formattedHost}:${port}/api/v1/mcp`,
+		port,
 		requests,
 		close: () => new Promise((resolve) => server.close(resolve)),
 	};
@@ -148,11 +167,80 @@ test("inert mode outside Cogni repo returns 0 tools with no network", async () =
 	}
 });
 
-test("live proxy forwards Bearer auth, caches non-secret metadata, and invalidates on -32601", async () => {
+test("rejects malicious slug, invalid PORT, embedded credentials, and non-HTTPS remote URLs", async () => {
+	const tmp = mkTempDir("cogni-mcp-sec-");
+	const cogniHome = mkTempDir("cogni-home-sec-");
+	try {
+		// Malicious slug
+		writeRepoFixture(tmp, "evil.example/#");
+		fs.writeFileSync(
+			path.join(tmp, ".env.cogni"),
+			"COGNI_NODE_API_KEY=secret-1\n",
+			{
+				mode: 0o600,
+			},
+		);
+		const badSlug = await sendRpcLines(
+			[{ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }],
+			{ cwd: tmp, env: { COGNI_HOME: cogniHome } },
+		);
+		assert.deepEqual(badSlug.messages[0].result.tools, []);
+		assert.match(badSlug.stderr, /refusing invalid or unsafe/);
+
+		// Invalid PORT
+		writeRepoFixture(tmp, "demo");
+		fs.writeFileSync(
+			path.join(tmp, ".env.cogni"),
+			"COGNI_NODE_API_KEY_LOCAL=secret-2\n",
+			{
+				mode: 0o600,
+			},
+		);
+		const badPort = await sendRpcLines(
+			[{ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }],
+			{
+				cwd: tmp,
+				env: {
+					COGNI_HOME: cogniHome,
+					COGNI_MCP_TARGET: "local",
+					PORT: "3200@evil",
+				},
+			},
+		);
+		assert.deepEqual(badPort.messages[0].result.tools, []);
+		assert.match(badPort.stderr, /refusing invalid or unsafe/);
+
+		// Embedded URL credentials and plain HTTP remote URL
+		for (const url of [
+			"https://user:pass@example.com/api/v1/mcp",
+			"http://example.com/api/v1/mcp",
+		]) {
+			const res = await sendRpcLines(
+				[{ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }],
+				{
+					cwd: tmp,
+					env: {
+						COGNI_HOME: cogniHome,
+						COGNI_MCP_URL: url,
+						COGNI_NODE_API_KEY: "k",
+					},
+				},
+			);
+			assert.deepEqual(res.messages[0].result.tools, []);
+		}
+	} finally {
+		fs.rmSync(tmp, { recursive: true, force: true });
+		fs.rmSync(cogniHome, { recursive: true, force: true });
+	}
+});
+
+test("live proxy forwards Bearer auth, supports SSE, SWR stale refresh, caches non-secret metadata, and invalidates on -32601", async () => {
 	const tmp = mkTempDir("cogni-mcp-live-");
 	const cogniHome = mkTempDir("cogni-home-live-");
 	const secretKey = "test-secret-key-do-not-cache-9911";
 	let returnMethodNotFound = false;
+	let serverVersion = "1.0.0";
+	let useSse = false;
 
 	const mock = await startMockMcpServer((msg, req, res) => {
 		if (req.headers.authorization !== `Bearer ${secretKey}`) {
@@ -160,8 +248,8 @@ test("live proxy forwards Bearer auth, caches non-secret metadata, and invalidat
 			res.end(JSON.stringify({ error: "unauthorized" }));
 			return;
 		}
-		res.writeHead(200, { "content-type": "application/json" });
 		if (msg.method === "initialize") {
+			res.writeHead(200, { "content-type": "application/json" });
 			res.end(
 				JSON.stringify({
 					jsonrpc: "2.0",
@@ -169,11 +257,12 @@ test("live proxy forwards Bearer auth, caches non-secret metadata, and invalidat
 					result: {
 						protocolVersion: "2025-11-25",
 						capabilities: { tools: {} },
-						serverInfo: { name: "mock-hub", version: "1.0.0" },
+						serverInfo: { name: "mock-hub", version: serverVersion },
 					},
 				}),
 			);
 		} else if (msg.method === "tools/list") {
+			res.writeHead(200, { "content-type": "application/json" });
 			res.end(
 				JSON.stringify({
 					jsonrpc: "2.0",
@@ -184,22 +273,25 @@ test("live proxy forwards Bearer auth, caches non-secret metadata, and invalidat
 				}),
 			);
 		} else if (msg.method === "tools/call") {
-			if (returnMethodNotFound) {
-				res.end(
-					JSON.stringify({
+			const payload = returnMethodNotFound
+				? {
 						jsonrpc: "2.0",
 						id: msg.id,
 						error: { code: -32601, message: "Tool not found" },
-					}),
-				);
-			} else {
-				res.end(
-					JSON.stringify({
+					}
+				: {
 						jsonrpc: "2.0",
 						id: msg.id,
 						result: { content: [{ type: "text", text: "ok-live" }] },
-					}),
+					};
+			if (useSse) {
+				res.writeHead(200, { "content-type": "text/event-stream" });
+				res.end(
+					`event: message\ndata: ${JSON.stringify(payload)}\n\ndata: [DONE]\n\n`,
 				);
+			} else {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify(payload));
 			}
 		}
 	});
@@ -214,7 +306,6 @@ test("live proxy forwards Bearer auth, caches non-secret metadata, and invalidat
 			},
 		);
 
-		// --warm populates cache with 0600 perms and zero secrets
 		const warmRes = await runBridgeWarm({
 			cwd: tmp,
 			env: { COGNI_HOME: cogniHome, COGNI_MCP_URL: mock.url },
@@ -226,11 +317,12 @@ test("live proxy forwards Bearer auth, caches non-secret metadata, and invalidat
 		const cacheFiles = fs.readdirSync(cacheDir);
 		assert.equal(cacheFiles.length, 1);
 		const cacheFile = path.join(cacheDir, cacheFiles[0]);
+		assert.equal(fs.statSync(cacheDir).mode & 0o777, 0o700);
 		assert.equal(fs.statSync(cacheFile).mode & 0o777, 0o600);
 		assert.equal(fs.readFileSync(cacheFile, "utf8").includes(secretKey), false);
 
-		// Subsequent session serves initialize + tools/list from cache (0 new HTTP hits for those)
-		// and executes tools/call live.
+		// Cache hit for initialize + tools/list; live SSE for tools/call
+		useSse = true;
 		const countBefore = mock.requests.length;
 		const hit = await sendRpcLines(
 			[
@@ -263,7 +355,28 @@ test("live proxy forwards Bearer auth, caches non-secret metadata, and invalidat
 		assert.equal(mock.requests.length - countBefore, 1);
 		assert.equal(mock.requests.at(-1).body.method, "tools/call");
 
+		// Stale cache triggers background SWR refresh awaited before exit
+		const stale = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+		stale.cachedAt = Date.now() - 10 * 60 * 1000;
+		fs.writeFileSync(cacheFile, JSON.stringify(stale), { mode: 0o600 });
+		serverVersion = "2.0.0";
+		const swr = await sendRpcLines(
+			[
+				{
+					jsonrpc: "2.0",
+					id: 5,
+					method: "initialize",
+					params: { protocolVersion: "2025-11-25" },
+				},
+			],
+			{ cwd: tmp, env: { COGNI_HOME: cogniHome, COGNI_MCP_URL: mock.url } },
+		);
+		assert.equal(swr.messages[0].result.serverInfo.version, "1.0.0");
+		const refreshed = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+		assert.equal(refreshed.initializeResult.serverInfo.version, "2.0.0");
+
 		// -32601 invalidates cache
+		useSse = false;
 		returnMethodNotFound = true;
 		const inv = await sendRpcLines(
 			[
@@ -311,25 +424,43 @@ test("live proxy forwards Bearer auth, caches non-secret metadata, and invalidat
 	}
 });
 
-test("CONDUCTOR_WORKSPACE_PATH override resolves git-common-dir .env.cogni when cwd=/", async () => {
+test("IPv6 loopback [::1] URL is allowed and CONDUCTOR_WORKSPACE_PATH resolves git-common-dir .env.cogni when cwd=/", async () => {
 	const mainRepo = mkTempDir("cogni-mcp-main-");
 	const wtDir = path.join(mkTempDir("cogni-mcp-wt-"), "wt");
 	const cogniHome = mkTempDir("cogni-home-wt-");
 	const secretKey = "wt-common-key-4422";
 
-	const mock = await startMockMcpServer((msg, req, res) => {
-		assert.equal(req.headers.authorization, `Bearer ${secretKey}`);
-		res.writeHead(200, { "content-type": "application/json" });
-		res.end(
-			JSON.stringify({
-				jsonrpc: "2.0",
-				id: msg.id,
-				result: {
-					tools: [{ name: "node_whoami", inputSchema: { type: "object" } }],
-				},
-			}),
-		);
-	});
+	let mock;
+	try {
+		mock = await startMockMcpServer((msg, req, res) => {
+			assert.equal(req.headers.authorization, `Bearer ${secretKey}`);
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: msg.id,
+					result: {
+						tools: [{ name: "node_whoami", inputSchema: { type: "object" } }],
+					},
+				}),
+			);
+		}, "::1");
+	} catch {
+		// Skip only IPv6 bind if host kernel disables ::1
+		mock = await startMockMcpServer((msg, req, res) => {
+			assert.equal(req.headers.authorization, `Bearer ${secretKey}`);
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: msg.id,
+					result: {
+						tools: [{ name: "node_whoami", inputSchema: { type: "object" } }],
+					},
+				}),
+			);
+		}, "127.0.0.1");
+	}
 
 	try {
 		execFileSync("git", ["init", "-q", mainRepo]);
@@ -393,7 +524,7 @@ test("CONDUCTOR_WORKSPACE_PATH override resolves git-common-dir .env.cogni when 
 	}
 });
 
-test("install-node-mcp.sh is idempotent, preserves unrelated entries, and cleans legacy plugin files", () => {
+test("install-node-mcp.sh is idempotent, dedups unmarked TOML tables, handles failed --warm, and cleans legacy plugin files", () => {
 	const tmp = mkTempDir("cogni-install-");
 	const cogniHome = path.join(tmp, ".cogni");
 	const geminiHome = path.join(tmp, ".gemini");
@@ -417,6 +548,14 @@ test("install-node-mcp.sh is idempotent, preserves unrelated entries, and cleans
 			path.join(fakeRepo, ".agents/plugins/cogni-node/mcp_config.json"),
 			"{}",
 		);
+		writeRepoFixture(fakeRepo, "demo");
+		fs.writeFileSync(
+			path.join(fakeRepo, ".env.cogni"),
+			"COGNI_NODE_API_KEY=dummy\n",
+			{
+				mode: 0o600,
+			},
+		);
 
 		fs.writeFileSync(
 			path.join(geminiHome, "config/mcp_config.json"),
@@ -434,20 +573,21 @@ test("install-node-mcp.sh is idempotent, preserves unrelated entries, and cleans
 				2,
 			),
 		);
+		// Include a pre-existing unmarked [mcp_servers.cogni-node] table AND a stray marker
 		fs.writeFileSync(
 			path.join(codexHome, "config.toml"),
-			'[mcp_servers.other]\ncommand = "echo"\nargs = ["hi"]\n',
+			'# BEGIN COGNI CODEX MCP\n[mcp_servers.cogni-node]\ncommand = "old"\n\n[mcp_servers.other]\ncommand = "echo"\nargs = ["hi"]\n',
 		);
 
-		const env = {
-			...process.env,
+		const env = cleanEnv({
 			COGNI_HOME: cogniHome,
 			GEMINI_HOME: geminiHome,
 			CODEX_HOME: codexHome,
 			CLAUDE_CONFIG_PATH: claudeConfig,
-		};
+			COGNI_MCP_URL: "http://127.0.0.1:1/unreachable",
+		});
 
-		// Run twice to verify idempotency
+		// Run twice; non-fatal --warm failure must still exit 0
 		execFileSync("bash", [INSTALL_SCRIPT], { cwd: fakeRepo, env });
 		execFileSync("bash", [INSTALL_SCRIPT], { cwd: fakeRepo, env });
 
@@ -480,8 +620,12 @@ test("install-node-mcp.sh is idempotent, preserves unrelated entries, and cleans
 			"utf8",
 		);
 		assert.equal((codexToml.match(/# BEGIN COGNI CODEX MCP/g) || []).length, 1);
+		assert.equal(
+			(codexToml.match(/\[mcp_servers\.cogni-node\]/g) || []).length,
+			1,
+		);
 		assert.match(codexToml, /\[mcp_servers\.other\]/);
-		assert.match(codexToml, /\[mcp_servers\.cogni-node\]/);
+		assert.equal(codexToml.includes('command = "old"'), false);
 		assert.equal(
 			fs.existsSync(
 				path.join(geminiHome, "antigravity-cli/mcp/cogni-node_cogni-node"),
