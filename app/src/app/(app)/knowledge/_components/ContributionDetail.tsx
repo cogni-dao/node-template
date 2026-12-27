@@ -128,7 +128,7 @@ export function ContributionDetail({
 									{item.commitCount} commit{item.commitCount === 1 ? "" : "s"}
 								</span>
 							</div>
-							<SheetTitle className="text-lg leading-snug">
+							<SheetTitle className="break-words text-lg leading-snug">
 								{item.message}
 							</SheetTitle>
 							<div className="flex items-center gap-1.5">
@@ -160,7 +160,12 @@ export function ContributionDetail({
 									</AlertTitle>
 									<AlertDescription className="flex flex-col items-start gap-2">
 										<span>{actionError.message}</span>
-										<CopyForAiButton item={item} reason={actionError.message} />
+										{actionError.kind === "merge" && (
+											<CopyForAiButton
+												item={item}
+												reason={actionError.message}
+											/>
+										)}
 									</AlertDescription>
 								</Alert>
 							)}

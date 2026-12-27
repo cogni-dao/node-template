@@ -321,7 +321,7 @@ export async function handleAppendCommit(
       { status: 400 }
     );
 
-  for (const edit of parsed.data.edits ?? []) {
+  for (const edit of parsed.data.edits) {
     if (edit.op !== "insert" && edit.op !== "update") continue;
     const entry = edit.entry;
     if (entry.metricSpec != null) {

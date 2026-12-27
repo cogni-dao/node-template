@@ -127,7 +127,7 @@ export function ContributionView({ id }: { readonly id: string }) {
 								{query.data.state}
 							</span>
 						</div>
-						<h1 className="font-semibold text-xl leading-snug tracking-tight md:text-2xl">
+						<h1 className="break-words font-semibold text-xl leading-snug tracking-tight md:text-2xl">
 							{query.data.message}
 						</h1>
 						<div className="flex items-center gap-1.5">
@@ -163,10 +163,12 @@ export function ContributionView({ id }: { readonly id: string }) {
 							</AlertTitle>
 							<AlertDescription className="flex flex-col items-start gap-2">
 								<span>{actionError.message}</span>
-								<CopyForAiButton
-									item={query.data}
-									reason={actionError.message}
-								/>
+								{actionError.kind === "merge" && (
+									<CopyForAiButton
+										item={query.data}
+										reason={actionError.message}
+									/>
+								)}
 							</AlertDescription>
 						</Alert>
 					)}

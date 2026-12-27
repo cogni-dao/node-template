@@ -199,6 +199,8 @@ export function KnowledgeDashboardView({
     inboxState === "open"
       ? (contributionsQuery.data?.contributions.length ?? 0)
       : 0;
+  const openCountLoaded =
+    inboxState === "open" && contributionsQuery.data !== undefined;
 
   const tabRefs = useRef(new Map<ViewMode, HTMLButtonElement>());
   const onTabKeyDown = useCallback((e: KeyboardEvent<HTMLDivElement>) => {
@@ -327,7 +329,7 @@ export function KnowledgeDashboardView({
             <ModeButton
               {...tabProps("inbox")}
               label="Inbox"
-              {...(!contributionsQuery.data
+              {...(mode !== "inbox" || (inboxState === "open" && !openCountLoaded)
                 ? {
                     badge: "—",
                     badgeLabel: "Inbox not loaded; open Inbox to load",
@@ -631,8 +633,9 @@ function InboxPanel({
         onMerge,
         onReject: (r) => onSelectedChange(r),
         busyId,
-        mergeErrorId: actionError?.id ?? null,
-        mergeErrorReason: actionError?.reason ?? null,
+        mergeErrorId: actionError?.kind === "merge" ? actionError.id : null,
+        mergeErrorReason:
+          actionError?.kind === "merge" ? actionError.reason : null,
       }),
     [onMerge, onSelectedChange, busyId, actionError]
   );
@@ -671,10 +674,8 @@ function InboxPanel({
   return (
     <>
       <div className="flex flex-wrap items-center gap-2">
-        <fieldset
-          aria-label="Filter contributions by state"
-          className="inline-flex flex-wrap items-center rounded-md border border-border/60 bg-muted/40 p-0.5"
-        >
+        <fieldset className="inline-flex flex-wrap items-center rounded-md border border-border/60 bg-muted/40 p-0.5">
+          <legend className="sr-only">Filter contributions by state</legend>
           {INBOX_STATES.map((state) => (
             <button
               key={state}
