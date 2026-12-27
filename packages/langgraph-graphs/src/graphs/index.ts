@@ -14,6 +14,13 @@
  * @public
  */
 
+// Alignment checklist validator
+export {
+	assertCatalogAlignment,
+	type CatalogAlignmentFinding,
+	type CatalogAlignmentResult,
+	validateCatalogEntryAlignment,
+} from "./alignment-checklist";
 // Cogni coordinator harness
 export {
 	type AgentProfile,
@@ -21,6 +28,7 @@ export {
 	createCogniGraph,
 	createCogniProgram,
 } from "./cogni/graph";
+export { SWARM_IDENTITY_CORE } from "./cogni/prompts";
 export { COGNI_TOOL_IDS } from "./cogni/tools";
 // Shared graph types
 export type {
@@ -30,6 +38,11 @@ export type {
 	MessageGraphInput,
 	MessageGraphOutput,
 } from "./types";
+// Work Closeout (shared harness; closes items whose merged pull request is live, story.0035)
+export {
+	createWorkCloseoutGraph,
+	WORK_CLOSEOUT_GRAPH_NAME,
+} from "./work-closeout/graph";
 // Work Prioritizer (every node, shared harness on the work-prioritizer slot, story.5108 / story.5101)
 export {
 	createWorkPrioritizerGraph,
@@ -37,8 +50,3 @@ export {
 	type MissionLoopTelemetry,
 	WORK_PRIORITIZER_GRAPH_NAME,
 } from "./work-prioritizer/graph";
-// Work Closeout (shared harness; closes items whose merged pull request is live, story.0035)
-export {
-	createWorkCloseoutGraph,
-	WORK_CLOSEOUT_GRAPH_NAME,
-} from "./work-closeout/graph";
