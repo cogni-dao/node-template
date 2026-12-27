@@ -35,6 +35,7 @@ import {
 	type NodeMcpReadPort,
 	type NodeMcpToolResult,
 	narrowToSkills,
+	normalizeKnowledgeId,
 	projectCognitionEnvelope,
 	type RouteBackedReadToolName,
 } from "@cogni-dao/node-mcp";
@@ -110,9 +111,21 @@ async function readThroughRoute(
 	args: Record<string, unknown>,
 	request: Request,
 ): Promise<NodeMcpToolResult> {
-	const url = new URL(MCP_READ_ROUTES[name](args), request.url);
+	const isKnowledgeRead = name === "knowledge_read" || name === "skill_read";
+	const id =
+		typeof args.id === "string"
+			? isKnowledgeRead
+				? normalizeKnowledgeId(args.id)
+				: args.id
+			: undefined;
+	const routePath =
+		name === "knowledge_read"
+			? `/api/v1/knowledge/${encodeURIComponent(id ?? "")}?include=links`
+			: name === "skill_read"
+				? `/api/v1/knowledge/${encodeURIComponent(id ?? "")}`
+				: MCP_READ_ROUTES[name](args);
+	const url = new URL(routePath, request.url);
 	const headers = innerHeaders(request, "accept");
-	const id = typeof args.id === "string" ? args.id : undefined;
 	const response = await READ_ROUTE_HANDLERS[name](
 		new NextRequest(url, { method: "GET", headers, signal: request.signal }),
 		id === undefined ? undefined : { params: Promise.resolve({ id }) },
@@ -210,13 +223,15 @@ export function nodeMcpPorts(
 					: result;
 			},
 			skill_read: async (args, { request }) => {
+				const normalizedId =
+					typeof args.id === "string" ? normalizeKnowledgeId(args.id) : args.id;
 				const result = await readThroughRoute("skill_read", args, request);
 				return result.status === 200 && !isSkillEntry(result.body)
 					? {
 							status: 404,
 							body: {
 								error: "not_a_skill",
-								id: args.id,
+								id: normalizedId,
 								action: "List skills with skill_list.",
 							},
 						}
@@ -238,7 +253,21 @@ export function nodeMcpPorts(
 					mapNodeError: workItemErrors,
 				});
 				ctx.log.info(result.event, result.event.event);
-				return { status: result.status, body: result.body };
+				const eventErrorCode =
+					"errorCode" in result.event &&
+					typeof result.event.errorCode === "string"
+						? result.event.errorCode
+						: undefined;
+				const body =
+					result.status === 409 &&
+					eventErrorCode === "work_item_exists" &&
+					typeof result.body === "object" &&
+					result.body !== null &&
+					!Array.isArray(result.body) &&
+					!("errorCode" in result.body)
+						? { ...result.body, errorCode: "work_item_exists" }
+						: result.body;
+				return { status: result.status, body };
 			},
 			work_item_update: async ({ id, ...patch }, { attribution }) => {
 				const result = await handleWorkItemPatch(String(id ?? ""), {

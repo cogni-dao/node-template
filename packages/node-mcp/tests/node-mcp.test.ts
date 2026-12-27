@@ -30,7 +30,9 @@ import {
 	CORE_MCP_TOOL_NAMES,
 	CORE_MCP_WRITE_TOOL_NAMES,
 	createNodeMcpHandler,
+	hasAgentContract,
 	MCP_READ_ROUTES,
+	MCP_TOOL_DESCRIPTIONS,
 	MCP_TOOL_INPUT_SCHEMAS,
 	MCP_WRITE_TOOL_AUTHORITY,
 	NODE_MCP_EVENTS,
@@ -39,6 +41,7 @@ import {
 	type NodeMcpDeps,
 	type NodeMcpExtraTool,
 	type NodeMcpToolResult,
+	normalizeKnowledgeId,
 	projectCognitionEnvelope,
 	WEBMCP_TOOL_NAMES,
 } from "../src/index";
@@ -823,5 +826,391 @@ describe("falsifier 11: bounded slug errorCode and self-correcting error envelop
 		expect(
 			MCP_TOOL_INPUT_SCHEMAS.knowledge_read.safeParse({ id: "." }).success,
 		).toBe(false);
+	});
+});
+
+describe("vNext bootstrap, normalization, attribution, toolset, 405, listChanged, defaultAction, and webmcp cleanup (task.0306)", () => {
+	it("conditions NODE_MCP_INSTRUCTIONS and node_cognition_read description on missing <agent-contract>", () => {
+		expect(NODE_MCP_INSTRUCTIONS).toMatch(/<agent-contract>.*not already/i);
+		expect(NODE_MCP_INSTRUCTIONS).toMatch(/skip it/i);
+		expect(MCP_TOOL_DESCRIPTIONS.node_cognition_read).toMatch(
+			/<agent-contract>.*not already/i,
+		);
+	});
+
+	it("preserves boolean contractPresent and computes paired-tag fallback in projectCognitionEnvelope", () => {
+		expect(hasAgentContract("<agent-contract>rule</agent-contract>")).toBe(
+			true,
+		);
+		expect(hasAgentContract("mentions <agent-contract> literally")).toBe(false);
+		expect(hasAgentContract("<agent-contract>   </agent-contract>")).toBe(
+			false,
+		);
+		expect(
+			hasAgentContract(
+				"<agent-contract>   </agent-contract>\nhello world\n</agent-contract>",
+			),
+		).toBe(false);
+		expect(
+			hasAgentContract(
+				"<agent-contract>  </agent-contract>\n<agent-contract>rule</agent-contract>",
+			),
+		).toBe(true);
+		expect(hasAgentContract("<agent-contract-extra>x</agent-contract>")).toBe(
+			false,
+		);
+		const startedAt = performance.now();
+		expect(hasAgentContract("<agent-contract>".repeat(500) + "a")).toBe(false);
+		expect(performance.now() - startedAt).toBeLessThan(100);
+		expect(
+			(
+				projectCognitionEnvelope({
+					contractPresent: false,
+					markdown: "<agent-contract>rule</agent-contract>",
+					skillsIndex: [],
+				}) as Record<string, unknown>
+			).contractPresent,
+		).toBe(false);
+		expect(
+			(
+				projectCognitionEnvelope({
+					markdown: "<agent-contract>\n1. Obey.\n</agent-contract>",
+					governingIndex: [],
+				}) as Record<string, unknown>
+			).contractPresent,
+		).toBe(true);
+		expect(
+			(
+				projectCognitionEnvelope({
+					markdown: "no contract here",
+				}) as Record<string, unknown>
+			).contractPresent,
+		).toBe(false);
+	});
+
+	it("validates and normalizes lowercase knowledge: prefix only on knowledge_read/skill_read (not work_item_read)", () => {
+		expect(normalizeKnowledgeId("knowledge:node-mcp-design")).toBe(
+			"node-mcp-design",
+		);
+		expect(normalizeKnowledgeId("node-mcp-design")).toBe("node-mcp-design");
+		for (const tool of ["knowledge_read", "skill_read"] as const) {
+			expect(
+				MCP_TOOL_INPUT_SCHEMAS[tool].safeParse({
+					id: "knowledge:node-mcp-design",
+				}).success,
+			).toBe(true);
+			for (const bad of [
+				"knowledge:",
+				"knowledge:.",
+				"knowledge:..",
+				"KNOWLEDGE:node-mcp-design",
+				"Knowledge:node-mcp-design",
+			]) {
+				expect(
+					MCP_TOOL_INPUT_SCHEMAS[tool].safeParse({ id: bad }).success,
+					`${tool} should reject ${bad}`,
+				).toBe(false);
+			}
+		}
+		expect(
+			MCP_READ_ROUTES.knowledge_read({ id: "knowledge:node-mcp-design" }),
+		).toBe("/api/v1/knowledge/node-mcp-design?include=links");
+		expect(MCP_READ_ROUTES.skill_read({ id: "knowledge:my-skill" })).toBe(
+			"/api/v1/knowledge/my-skill",
+		);
+		expect(
+			MCP_READ_ROUTES.work_item_read({ id: "knowledge:not-stripped" }),
+		).toBe("/api/v1/work/items/knowledge%3Anot-stripped");
+	});
+
+	it("sorts extraTools by code-unit order and passes attribution only to write extraTools", async () => {
+		const seenWriteCtx: Array<unknown> = [];
+		const seenReadCtx: Array<unknown> = [];
+		const extra: NodeMcpExtraTool<Attribution>[] = [
+			{
+				name: "a_read",
+				description: "read",
+				inputSchema: z.object({}),
+				run: async (_args, ctx) => {
+					seenReadCtx.push(ctx);
+					return { status: 200, body: { ok: true } };
+				},
+			},
+			{
+				name: "Z_write",
+				description: "write",
+				inputSchema: z.object({}),
+				authority: "custom.write",
+				run: async (_args, ctx) => {
+					seenWriteCtx.push(ctx);
+					return { status: 200, body: { ok: true } };
+				},
+			},
+		];
+		const { handler, routeAttribution } = harness({ decision: "allow" }, extra);
+		const listed = await rpc(handler, "tools/list");
+		const names = listed.body.result.tools.map((t: { name: string }) => t.name);
+		expect(names.slice(-2)).toEqual(["Z_write", "a_read"]);
+
+		await callTool(handler, "a_read", {});
+		expect(routeAttribution).not.toHaveBeenCalled();
+		expect("attribution" in (seenReadCtx[0] as Record<string, unknown>)).toBe(
+			false,
+		);
+
+		await callTool(handler, "Z_write", {});
+		expect(routeAttribution).toHaveBeenCalledWith(caller.userId);
+		expect(
+			(seenWriteCtx[0] as { attribution?: Attribution }).attribution,
+		).toEqual({ actorUserId: caller.userId, requester: null, runId: null });
+	});
+
+	it("returns 405 + Allow: POST + x-request-id on GET/DELETE, listChanged: false, and enforces ?toolset=", async () => {
+		const extra: NodeMcpExtraTool<Attribution>[] = [
+			{
+				name: "poly_read",
+				description: "read",
+				inputSchema: z.object({}),
+				run: async () => ({ status: 200, body: {} }),
+			},
+			{
+				name: "poly_write",
+				description: "write",
+				inputSchema: z.object({}),
+				authority: "poly.write",
+				run: async () => ({ status: 200, body: {} }),
+			},
+		];
+		const { handler } = harness({ decision: "allow" }, extra);
+		for (const method of ["GET", "DELETE"] as const) {
+			const res = await handler(
+				new Request("https://node.internal/api/v1/mcp", { method }),
+				{ caller, reqId: `req-${method}` },
+			);
+			expect(res.status).toBe(405);
+			expect(res.headers.get("allow")).toBe("POST");
+			expect(res.headers.get("x-request-id")).toBe(`req-${method}`);
+		}
+
+		const init = await rpc(handler, "initialize", {
+			protocolVersion: "2025-06-18",
+			capabilities: {},
+			clientInfo: { name: "test", version: "0" },
+		});
+		expect(init.body.result.capabilities.tools.listChanged).toBe(false);
+
+		const readRes = await handler(
+			new Request("https://node.internal/api/v1/mcp?toolset=read", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					accept: "application/json",
+				},
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: 1,
+					method: "tools/list",
+					params: {},
+				}),
+			}),
+			{ caller, reqId: "req-read" },
+		);
+		expect(readRes.status).toBe(200);
+		expect(readRes.headers.get("x-request-id")).toBe("req-read");
+		const readNames = (await readRes.json()).result.tools.map(
+			(t: { name: string }) => t.name,
+		);
+		expect(readNames).toEqual([...CORE_MCP_READ_TOOL_NAMES, "poly_read"]);
+
+		for (const queryString of [
+			"?toolset=",
+			"?toolset=bogus",
+			"?toolset=read&toolset=full",
+			"?toolset=read&toolset=read",
+		]) {
+			const badRes = await handler(
+				new Request(`https://node.internal/api/v1/mcp${queryString}`, {
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						accept: "application/json",
+					},
+					body: JSON.stringify({
+						jsonrpc: "2.0",
+						id: 1,
+						method: "tools/list",
+						params: {},
+					}),
+				}),
+				{ caller, reqId: "req-bad-toolset" },
+			);
+			expect(badRes.status, queryString).toBe(400);
+			expect(badRes.headers.get("x-request-id")).toBe("req-bad-toolset");
+		}
+
+		const fullRes = await handler(
+			new Request("https://node.internal/api/v1/mcp?toolset=full", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					accept: "application/json",
+				},
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: 1,
+					method: "tools/list",
+					params: {},
+				}),
+			}),
+			{ caller, reqId: "req-full" },
+		);
+		expect(fullRes.status).toBe(200);
+		expect((await fullRes.json()).result.tools).toHaveLength(16);
+
+		const blockedWriteRes = await handler(
+			new Request("https://node.internal/api/v1/mcp?toolset=read", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					accept: "application/json",
+				},
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: 2,
+					method: "tools/call",
+					params: {
+						name: "work_item_create",
+						arguments: { type: "task", title: "blocked" },
+					},
+				}),
+			}),
+			{ caller, reqId: "req-read-block" },
+		);
+		const blockedWriteBody = await blockedWriteRes.json();
+		expect(
+			Boolean(blockedWriteBody.error) ||
+				Boolean(blockedWriteBody.result?.isError),
+		).toBe(true);
+	});
+
+	it("branches defaultAction on conflict codes and gate_unmet missing values without a catch-all 409 artifact hint", async () => {
+		const { handler, writes } = harness();
+		const runErr = async (
+			tool: "work_item_update" | "work_item_create",
+			body: Record<string, unknown>,
+		) => {
+			vi.mocked(writes[tool]).mockResolvedValueOnce({ status: 409, body });
+			const res = await callTool(
+				handler,
+				tool,
+				tool === "work_item_update"
+					? { id: "task.1", reason: "test", set: {} }
+					: { type: "task", title: "x" },
+			);
+			return res.body.result.structuredContent as { action?: string };
+		};
+
+		expect(
+			(await runErr("work_item_update", { error: "revision_conflict" })).action,
+		).toMatch(/expectedRevision/i);
+		expect(
+			(
+				await runErr("work_item_update", {
+					error: "work_item_write_outcome_unknown",
+				})
+			).action,
+		).toMatch(/never replay/i);
+		expect(
+			(
+				await runErr("work_item_create", {
+					error: "already exists",
+					errorCode: "work_item_exists",
+				})
+			).action,
+		).toMatch(/already exists/i);
+		expect(
+			(
+				await runErr("work_item_update", {
+					error: "gate_unmet",
+					missing: "terminal",
+				})
+			).action,
+		).toMatch(/terminal/i);
+		expect(
+			(
+				await runErr("work_item_update", {
+					error: "gate_unmet",
+					missing: "path",
+				})
+			).action,
+		).toMatch(/needs_triage/i);
+		expect(
+			(
+				await runErr("work_item_update", {
+					error: "gate_unmet",
+					missing: "design_link",
+				})
+			).action,
+		).toMatch(/specRefs/i);
+		expect(
+			(
+				await runErr("work_item_update", {
+					error: "gate_unmet",
+					missing: "scores",
+				})
+			).action,
+		).toMatch(/triage/i);
+		expect(
+			(
+				await runErr("work_item_update", {
+					error: "gate_unmet",
+					missing: "pr_merged",
+				})
+			).action,
+		).toMatch(/pr_merged/i);
+		expect(
+			(await runErr("work_item_update", { error: "generic_conflict" })).action,
+		).toBeUndefined();
+	});
+
+	it("webmcp skips unregisterTool for names whose registration threw or rejected", async () => {
+		const unregistered: string[] = [];
+		let rejectLate!: (err: Error) => void;
+		let resolveEarly!: (value: undefined) => void;
+		const modelContext: ModelContextLike = {
+			registerTool: (tool) => {
+				if (tool.name === "node_whoami") throw new Error("already owned");
+				if (tool.name === "goal_list")
+					return Promise.reject(new Error("denied"));
+				if (tool.name === "skill_list")
+					return new Promise<undefined>((_res, rej) => {
+						rejectLate = rej;
+					});
+				if (tool.name === "work_item_list")
+					return new Promise<undefined>((res) => {
+						resolveEarly = res;
+					});
+				return undefined;
+			},
+			unregisterTool: (name) => {
+				unregistered.push(name);
+			},
+		};
+		const cleanup = registerNodeWebMcpTools({
+			modelContext,
+			fetch: vi.fn() as unknown as typeof fetch,
+		});
+		resolveEarly(undefined);
+		await Promise.resolve();
+		await Promise.resolve();
+		cleanup();
+		rejectLate(new Error("late failure"));
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(unregistered).not.toContain("node_whoami");
+		expect(unregistered).not.toContain("goal_list");
+		expect(unregistered).not.toContain("skill_list");
+		expect(unregistered).toContain("work_item_list");
+		expect(unregistered).toContain("knowledge_read");
 	});
 });

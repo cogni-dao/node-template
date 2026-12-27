@@ -120,6 +120,7 @@ export function registerNodeWebMcpTools(
 	const fetcher = options.fetch ?? globalThis.fetch.bind(globalThis);
 	const controller = new AbortController();
 	const handles: unknown[] = [];
+	const ownedNames = new Set<WebMcpToolName>();
 
 	for (const name of WEBMCP_TOOL_NAMES) {
 		const tool: WebMcpTool = {
@@ -146,10 +147,14 @@ export function registerNodeWebMcpTools(
 							}
 							return;
 						}
+						ownedNames.add(name);
 						handles.push(resolved);
 					})
-					.catch(() => undefined);
+					.catch(() => {
+						// Registration rejected; name was never added to ownedNames.
+					});
 			} else {
+				ownedNames.add(name);
 				handles.push(handle);
 			}
 		} catch {
@@ -169,7 +174,7 @@ export function registerNodeWebMcpTools(
 			}
 		}
 		if (typeof modelContext.unregisterTool === "function") {
-			for (const name of WEBMCP_TOOL_NAMES) {
+			for (const name of ownedNames) {
 				try {
 					const result = modelContext.unregisterTool(name);
 					if (result instanceof Promise) result.catch(() => undefined);

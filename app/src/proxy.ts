@@ -56,7 +56,7 @@ const AGENT_BEARER_PREFIXES = [
 	`Bearer ${REVOCABLE_KEY_PREFIX}`,
 ];
 
-function isPublicApiRoute(pathname: string): boolean {
+function isPublicApiRoute(pathname: string, method: string): boolean {
 	// Agent register is the one bootstrap seam left open: register → key →
 	// everything else (cognition included) requires that principal.
 	//
@@ -74,7 +74,10 @@ function isPublicApiRoute(pathname: string): boolean {
 		pathname === "/api/v1/identity/bindings/import/start" ||
 		// Release qualification (task.0278): the operator's service JWT is verified in the route, over a bearer that can
 		// exceed the perimeter's service-assertion shape on a canary with many services.
-		pathname === "/api/v1/deploy/qualification"
+		pathname === "/api/v1/deploy/qualification" ||
+		// Stateless MCP (task.0306): route.ts answers GET/DELETE with 405 + Allow: POST + x-request-id
+		// without touching any store or session; POST remains auth-protected.
+		(pathname === "/api/v1/mcp" && (method === "GET" || method === "DELETE"))
 	);
 }
 
@@ -163,7 +166,7 @@ function logPerimeterDenial(
 
 export async function proxy(req: NextRequest): Promise<NextResponse> {
 	const { pathname } = req.nextUrl;
-	const isPublicApi = isPublicApiRoute(pathname);
+	const isPublicApi = isPublicApiRoute(pathname, req.method);
 	const isAgentBearerRequest = isAgentApiRoute(pathname) && hasAgentBearer(req);
 
 	// Allow public namespace without authentication
