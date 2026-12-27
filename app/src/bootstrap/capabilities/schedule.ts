@@ -200,6 +200,10 @@ export function createScheduleCapability(
 				.parse(input.input._meta);
 			let modelRef = getExecutionScope().modelRef;
 			let billingAccountId: string | undefined;
+			const resolveBillingAccountId = async () => {
+				billingAccountId ??= await getOrCreateBillingAccountId(userId);
+				return billingAccountId;
+			};
 			if (isSandboxAgent) {
 				const sandboxDeps = deps.getSandboxDeps?.();
 				if (!sandboxDeps) {
@@ -207,12 +211,11 @@ export function createScheduleCapability(
 						"ScheduleCapability: sandbox CLI agents are not configured on this node",
 					);
 				}
-				billingAccountId = await getOrCreateBillingAccountId(userId);
 				// Never fall back to getExecutionScope().modelRef for sandbox CLI agents.
 				modelRef = await validateAndResolveSandboxScheduleModelRef(
 					{
 						userId,
-						billingAccountId,
+						getBillingAccountId: resolveBillingAccountId,
 						graphId: input.graphId,
 						requestedModelRef: (input.input as Record<string, unknown>)
 							.modelRef,
@@ -256,8 +259,7 @@ export function createScheduleCapability(
 					}
 					return toScheduleInfo(same);
 				}
-				const resolvedBillingAccountId =
-					billingAccountId ?? (await getOrCreateBillingAccountId(userId));
+				const resolvedBillingAccountId = await resolveBillingAccountId();
 				const spec = await scheduleManager.createSchedule(
 					userId,
 					resolvedBillingAccountId,

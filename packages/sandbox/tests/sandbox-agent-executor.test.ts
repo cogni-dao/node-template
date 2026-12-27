@@ -472,6 +472,12 @@ describe("createSandboxAgentExecutor", () => {
 		expect(scrubSecrets(`Bearer ${fakeMcp}`)).toBe(
 			"Bearer [REDACTED_SANDBOX_MCP_TOKEN]",
 		);
+		expect(scrubSecrets(`TOKEN=${fakeMcp}-`)).toBe(
+			"TOKEN=[REDACTED_SANDBOX_MCP_TOKEN]",
+		);
+		expect(scrubSecrets(`x_${fakeMcp}.`)).toBe(
+			"x_[REDACTED_SANDBOX_MCP_TOKEN]",
+		);
 
 		expect(SANDBOX_AGENT_WRAPPER).toContain(".gemini");
 		expect(SANDBOX_AGENT_WRAPPER).toContain("mcp_config.json");
@@ -533,5 +539,54 @@ describe("createSandboxAgentExecutor", () => {
 			"https://node-template-test.cognidao.org/api/v1/mcp",
 		);
 		expect(call.envs.SB_MCP_TOKEN).toBe(fakeMcp);
+	});
+
+	it("invokes onWarn without failing the run when system prompt or MCP config resolution throws", async () => {
+		const warnings: Array<{ phase: string; runId: string; error: string }> = [];
+		const streamCommand = vi.fn(() =>
+			chunksFrom([
+				{
+					type: "stdout",
+					text: '{"event":"result","result":{"status":"SUCCESS","response":"ok","usage":{"input_tokens":1,"output_tokens":1}}}\n',
+				},
+				{ type: "complete", exitCode: 0, errorName: null },
+			]),
+		);
+		const executor = createSandboxAgentExecutor({
+			engine: "antigravity",
+			client: { streamCommand },
+			authorizeActor: async () => ({ ok: true }),
+			resolveCredentials: async () => ({
+				kind: "antigravity",
+				bundle: {
+					format: "agy-home-v1",
+					files: { ".gemini/t": Buffer.from("t").toString("base64") },
+				},
+			}),
+			resolveSystemPrompt: async () => {
+				throw new TypeError("prompt_fail_secret_should_not_appear");
+			},
+			resolveMcpConfig: async () => {
+				throw new RangeError("mcp_fail_secret_should_not_appear");
+			},
+			onWarn: (info) => warnings.push(info),
+		});
+		const res = executor.runGraph(
+			{
+				runId: RUN_ID,
+				graphId: "antigravity:agent",
+				messages: [{ role: "user", content: "status" }],
+				modelRef: { providerKey: "antigravity", modelId: "default" },
+			},
+			{ actorUserId: "admin-1" },
+		);
+		for await (const _ev of res.stream) {
+			// drain
+		}
+		expect((await res.final).ok).toBe(true);
+		expect(warnings).toEqual([
+			{ phase: "system_prompt", runId: RUN_ID, error: "TypeError" },
+			{ phase: "mcp_config", runId: RUN_ID, error: "RangeError" },
+		]);
 	});
 });

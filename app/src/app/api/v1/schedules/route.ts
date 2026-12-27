@@ -135,13 +135,20 @@ export const POST = wrapRouteHandlerWithLogging(
 
 			const container = getContainer();
 
-			// Get billing account for user
-			const accountService = container.accountsForUser(
-				toUserId(sessionUser.id),
-			);
-			const account = await accountService.getOrCreateBillingAccountForUser({
-				userId: sessionUser.id,
-			});
+			// Resolve billing account lazily so sandbox 503/403/400 rejections never create a row.
+			let billingAccountId: string | undefined;
+			const resolveBillingAccountId = async () => {
+				if (!billingAccountId) {
+					const accountService = container.accountsForUser(
+						toUserId(sessionUser.id),
+					);
+					const account = await accountService.getOrCreateBillingAccountForUser(
+						{ userId: sessionUser.id },
+					);
+					billingAccountId = account.id;
+				}
+				return billingAccountId;
+			};
 
 			// Credit gating removed from schedule creation — handled at execution time
 			// via PreflightCreditCheckDecorator (same path as chat). Single authority.
@@ -154,7 +161,7 @@ export const POST = wrapRouteHandlerWithLogging(
 						await validateAndResolveSandboxScheduleModelRef(
 							{
 								userId: sessionUser.id,
-								billingAccountId: account.id,
+								getBillingAccountId: resolveBillingAccountId,
 								graphId: input.graphId,
 								requestedModelRef: input.input.modelRef,
 								allowAutoResolve: false,
@@ -182,7 +189,7 @@ export const POST = wrapRouteHandlerWithLogging(
 			// Create schedule
 			const schedule = await container.scheduleManager.createSchedule(
 				toUserId(sessionUser.id),
-				account.id,
+				await resolveBillingAccountId(),
 				{
 					nodeId: getNodeId(),
 					graphId: input.graphId,

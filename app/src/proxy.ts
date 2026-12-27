@@ -7,7 +7,7 @@
  * Scope: Root-level proxy. Enforces session auth on /api/v1/* routes and page-level routing (redirect unauthenticated users away from app routes, redirect authenticated users from landing to /chat). Does not handle public infrastructure endpoints (e.g., /api/metrics, /api/health).
  * Invariants: /api/v1/public/* accessible without auth; /api/v1/* with cogni_ag_sk_v1_ bearer
  *   passes through (route handler validates token); a revocable-key bearer passes only when its shape and checksum hold (else 401 here,
- *   before any database read); other /api/v1/* require session.
+ *   before any database read); `cogni_sb_mcp_v1_` bearer passes through ONLY for `POST /api/v1/mcp` (rejected on all other routes/methods); other /api/v1/* require session.
  *   Single authority for auth routing — no client-side redirect logic.
  * Side-effects: none
  * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/security-auth.md
@@ -55,6 +55,18 @@ const AGENT_BEARER_PREFIXES = [
 	"Bearer cogni_ag_sk_v1_",
 	`Bearer ${REVOCABLE_KEY_PREFIX}`,
 ];
+
+// Kept as a pure string constant so proxy.ts never pulls Node crypto/async_hooks from sandbox-mcp-token.
+const SANDBOX_MCP_BEARER_PREFIX = "Bearer cogni_sb_mcp_v1_";
+
+function isSandboxMcpBearerRequest(
+	req: NextRequest,
+	pathname: string,
+): boolean {
+	if (pathname !== "/api/v1/mcp" || req.method !== "POST") return false;
+	const authorization = req.headers.get("authorization");
+	return Boolean(authorization?.startsWith(SANDBOX_MCP_BEARER_PREFIX));
+}
 
 function isPublicApiRoute(pathname: string, method: string): boolean {
 	// Agent register is the one bootstrap seam left open: register → key →
@@ -167,7 +179,9 @@ function logPerimeterDenial(
 export async function proxy(req: NextRequest): Promise<NextResponse> {
 	const { pathname } = req.nextUrl;
 	const isPublicApi = isPublicApiRoute(pathname, req.method);
-	const isAgentBearerRequest = isAgentApiRoute(pathname) && hasAgentBearer(req);
+	const isAgentBearerRequest =
+		(isAgentApiRoute(pathname) && hasAgentBearer(req)) ||
+		isSandboxMcpBearerRequest(req, pathname);
 
 	// Allow public namespace without authentication
 	if (isPublicApi) {

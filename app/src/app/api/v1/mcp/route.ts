@@ -28,10 +28,13 @@ import { getSessionUser } from "@/app/_lib/auth/session";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import { createNodeMcpServer } from "@/mcp/server";
+import { makeLogger } from "@/shared/observability";
 import { nodeMcpPorts } from "./_ports";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
+
+const mcpLogger = makeLogger({ component: "McpRoute" });
 
 const VALID_REQUEST_ID = /^[a-zA-Z0-9_-]{1,64}$/;
 
@@ -62,7 +65,14 @@ async function getMcpSessionUser(): Promise<SessionUser | null> {
 				via: "bearer",
 			};
 		}
-	} catch {
+	} catch (err) {
+		mcpLogger.warn(
+			{
+				event: "mcp.sandbox_auth_error",
+				error: err instanceof Error ? err.name : "unknown",
+			},
+			"mcp.sandbox_auth_error",
+		);
 		return null;
 	}
 	return getSessionUser();
@@ -108,10 +118,13 @@ export const POST = wrapRouteHandlerWithLogging(
 	},
 	async (ctx, request, sessionUser) => {
 		const bearer = extractBearer(request.headers.get("authorization"));
-		const sandboxPayload =
-			bearer && isSandboxMcpToken(bearer)
-				? verifySandboxMcpToken(bearer)
-				: null;
+		const isSandboxBearer = Boolean(bearer && isSandboxMcpToken(bearer));
+		const sandboxPayload = isSandboxBearer
+			? verifySandboxMcpToken(bearer as string)
+			: null;
+		if (isSandboxBearer && !sandboxPayload) {
+			return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+		}
 
 		const dispatch = async () => {
 			const handle = createNodeMcpServer(
@@ -149,7 +162,14 @@ export const POST = wrapRouteHandlerWithLogging(
 			} else if (principalClass === "human") {
 				actingPrincipalId = await authority.resolvePrincipal(NODE_AI_PRINCIPAL);
 			}
-		} catch {
+		} catch (err) {
+			ctx.log.warn(
+				{
+					event: "mcp.sandbox_principal_lookup_failed",
+					error: err instanceof Error ? err.name : "unknown",
+				},
+				"mcp.sandbox_principal_lookup_failed",
+			);
 			principalClass = "unavailable";
 			actingPrincipalId = null;
 		}

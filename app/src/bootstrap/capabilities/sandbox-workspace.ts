@@ -217,6 +217,16 @@ export function createSandboxAgentExecutors(params: {
 					getAbortSignal: () => abortSignal,
 					callEnv,
 					onEvent,
+					onWarn: ({ phase, runId, error }) =>
+						agentLogger.warn(
+							{
+								event: "sandbox.agent.bootstrap_warn",
+								phase,
+								runId,
+								error,
+							},
+							"sandbox.agent.bootstrap_warn",
+						),
 					resolveSystemPrompt: async () => {
 						const sourceContext = params.nodeId
 							? await resolveNodeSourceContext(
@@ -226,7 +236,16 @@ export function createSandboxAgentExecutors(params: {
 									params.mission ?? null,
 									params.env.APP_BUILD_SHA,
 									params.knowledgeStorePort,
-								).catch(() => undefined)
+								).catch((err: unknown) => {
+									agentLogger.warn(
+										{
+											event: "sandbox.agent.source_context_warn",
+											error: err instanceof Error ? err.name : "unknown",
+										},
+										"sandbox.agent.source_context_warn",
+									);
+									return undefined;
+								})
 							: undefined;
 						const governingSection = renderGoverningIndexSection(
 							sourceContext?.governingIndex,

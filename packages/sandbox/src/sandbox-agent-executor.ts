@@ -361,6 +361,11 @@ export interface SandboxAgentExecutorConfig {
 	/** Default 14 minutes — leaves margin inside the 15-minute Temporal and route budget. */
 	readonly timeoutMs?: number;
 	readonly onEvent?: (event: SandboxAgentAuditEvent) => void;
+	readonly onWarn?: (info: {
+		readonly phase: "system_prompt" | "mcp_config" | "call_env";
+		readonly runId: string;
+		readonly error: string;
+	}) => void;
 }
 
 export function createSandboxAgentExecutor(config: SandboxAgentExecutorConfig) {
@@ -535,7 +540,14 @@ export function createSandboxAgentExecutor(config: SandboxAgentExecutorConfig) {
 					}
 
 					const extraEnv = config.callEnv
-						? await config.callEnv().catch(() => ({}))
+						? await config.callEnv().catch((err: unknown) => {
+								config.onWarn?.({
+									phase: "call_env",
+									runId: req.runId,
+									error: err instanceof Error ? err.name : "unknown",
+								});
+								return {};
+							})
 						: {};
 					const prompt = formatMessagesAsPrompt(req.messages);
 					if (!MODEL_ID_RE.test(req.modelRef.modelId)) {
@@ -562,7 +574,14 @@ export function createSandboxAgentExecutor(config: SandboxAgentExecutorConfig) {
 						config.resolveSystemPrompt
 							? config
 									.resolveSystemPrompt({ req, actorUserId })
-									.catch(() => undefined)
+									.catch((err: unknown) => {
+										config.onWarn?.({
+											phase: "system_prompt",
+											runId: req.runId,
+											error: err instanceof Error ? err.name : "unknown",
+										});
+										return undefined;
+									})
 							: Promise.resolve(undefined),
 						config.resolveMcpConfig
 							? config
@@ -571,7 +590,14 @@ export function createSandboxAgentExecutor(config: SandboxAgentExecutorConfig) {
 										actorUserId,
 										timeoutSeconds: seconds,
 									})
-									.catch(() => undefined)
+									.catch((err: unknown) => {
+										config.onWarn?.({
+											phase: "mcp_config",
+											runId: req.runId,
+											error: err instanceof Error ? err.name : "unknown",
+										});
+										return undefined;
+									})
 							: Promise.resolve(undefined),
 					]);
 					const translatorCtx = {

@@ -6,8 +6,11 @@
  * Purpose: Bind `@cogni-dao/node-mcp` to this node: the agent-grants door, direct-caller attribution, the request logger and the public origin.
  * Scope: Node binding only. The read and write ports come from the `/api/v1/mcp` route (`_ports.ts`), which owns the delegation to existing routes and handlers.
  * Invariants:
- *   - SAME_AUTHORITY_PLANE: `authorizeRoute` is the container's `agentAuthority.authorizeRoute`, the one door every route and tool uses.
- *   - DIRECT_CALLER_ATTRIBUTION: `routeAttribution` from `@cogni/work-items`; no requester, no run id.
+ *   - SAME_AUTHORITY_PLANE: direct callers use `agentAuthority.authorizeRoute`; sandbox CLI callers use
+ *     dual-lock `authorize()` for `toolBundle` writes and `authorizeRoute({ via: "session" })` for `routeOnly`
+ *     `knowledge.contribute` (after guarding `actingPrincipalId !== null`) for humans, own `agent_roles` for
+ *     external agents, and fail-closed denial for system/unclassified principals.
+ *   - DIRECT_CALLER_ATTRIBUTION: `routeAttribution` for direct callers; `runAttribution` for sandbox CLI callers.
  *   - ORIGIN_CHECK: `APP_BASE_URL` is the one origin accepted besides the request URL's own.
  * Side-effects: none at import; the returned handler does IO through the container and the ports.
  * Links: https://node-template.cognidao.org/knowledge/node-mcp-design
@@ -35,6 +38,10 @@ import { nodeExtensions } from "@/node-extensions";
 import { getNodeName } from "@/shared/config";
 import { serverEnv } from "@/shared/env";
 import type { RequestContext } from "@/shared/observability";
+
+const ROUTE_ONLY_CAPABILITIES = composeAgentRoutes(
+	nodeExtensions.routes,
+).routeOnlyCapabilities;
 
 export type NodeMcpPorts = Pick<
 	NodeMcpDeps<WriteAttribution>,
@@ -66,8 +73,14 @@ export function createNodeMcpServer(
 						return agentAuthority.authorizeRoute({ ...input, via: "bearer" });
 					}
 					if (sandboxSession.principalClass === "human") {
-						const routeOnly = composeAgentRoutes(nodeExtensions.routes)
-							.routeOnlyCapabilities[input.toolId];
+						if (!sandboxSession.actingPrincipalId) {
+							return {
+								decision: "deny",
+								code: "policy_denied",
+								reason: "no_principal",
+							};
+						}
+						const routeOnly = ROUTE_ONLY_CAPABILITIES[input.toolId];
 						if (routeOnly) {
 							return agentAuthority.authorizeRoute({
 								...input,
@@ -84,13 +97,6 @@ export function createNodeMcpServer(
 								reason: "no_requires",
 							};
 						}
-						if (!sandboxSession.actingPrincipalId) {
-							return {
-								decision: "deny",
-								code: "policy_denied",
-								reason: "no_principal",
-							};
-						}
 						const principalId = sandboxSession.actingPrincipalId;
 						let decision: AuthzDecision;
 						try {
@@ -101,7 +107,14 @@ export function createNodeMcpServer(
 									requires,
 								}),
 							);
-						} catch {
+						} catch (err) {
+							log.warn(
+								{
+									event: "mcp.sandbox_authz_store_error",
+									error: err instanceof Error ? err.name : "unknown",
+								},
+								"mcp.sandbox_authz_store_error",
+							);
 							decision = {
 								decision: "deny",
 								code: "authz_unavailable",

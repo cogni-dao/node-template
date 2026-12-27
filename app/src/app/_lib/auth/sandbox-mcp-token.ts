@@ -93,6 +93,9 @@ export function issueSandboxMcpToken(input: {
 	if (!input.userId) {
 		throw new Error("Sandbox MCP userId is required");
 	}
+	if (!Number.isFinite(input.ttlSeconds)) {
+		throw new Error("Sandbox MCP ttlSeconds must be finite");
+	}
 	const now = Math.floor(Date.now() / 1000);
 	const clampedTtl = Math.min(
 		MAX_TTL_SECONDS,
@@ -142,6 +145,10 @@ export function verifySandboxMcpToken(
 			!UUID_RE.test(parsed.runId) ||
 			typeof parsed.iat !== "number" ||
 			typeof parsed.exp !== "number" ||
+			!Number.isFinite(parsed.iat) ||
+			!Number.isFinite(parsed.exp) ||
+			parsed.exp <= parsed.iat ||
+			parsed.iat > now + 60 ||
 			parsed.exp <= now ||
 			parsed.exp - parsed.iat > MAX_TTL_SECONDS
 		) {

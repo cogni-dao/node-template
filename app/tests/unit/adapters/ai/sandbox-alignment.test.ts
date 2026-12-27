@@ -123,6 +123,7 @@ import {
 	verifySandboxMcpToken,
 } from "@/app/_lib/auth/sandbox-mcp-token";
 import {
+	isSandboxAgentGraphId,
 	SandboxScheduleError,
 	validateAndResolveSandboxScheduleModelRef,
 } from "@/bootstrap/capabilities/sandbox-schedule";
@@ -215,6 +216,36 @@ describe("sandbox-mcp-token and ROUTE_PINNED_SANDBOX_MCP", () => {
 				ttlSeconds: 120,
 			}),
 		).toThrow();
+		expect(() =>
+			issueSandboxMcpToken({
+				userId: "user-1",
+				graphId: "antigravity:agent",
+				runId,
+				ttlSeconds: Number.NaN,
+			}),
+		).toThrow();
+		expect(() =>
+			issueSandboxMcpToken({
+				userId: "user-1",
+				graphId: "antigravity:agent",
+				runId,
+				ttlSeconds: Number.POSITIVE_INFINITY,
+			}),
+		).toThrow();
+
+		const shortToken = issueSandboxMcpToken({
+			userId: "user-1",
+			graphId: "antigravity:agent",
+			runId,
+			ttlSeconds: 60,
+		});
+		vi.useFakeTimers();
+		try {
+			vi.advanceTimersByTime(61_000);
+			expect(verifySandboxMcpToken(shortToken)).toBeNull();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("rejects cogni_sb_mcp_v1_ in resolveRequestIdentity() outside sandboxMcpSessionStore", async () => {
@@ -372,6 +403,74 @@ describe("createNodeMcpServer sandbox RBAC and runAttribution", () => {
 		expect(body.result?.isError).toBe(true);
 	});
 
+	it("guards human knowledge_contribution_create on actingPrincipalId and uses authorizeRoute(via: session)", async () => {
+		const callContribute = async (actingPrincipalId: string | null) => {
+			const handler = sandboxMcpSessionStore.run(
+				{
+					user: {
+						id: "caller-1",
+						walletAddress: null,
+						displayName: null,
+						avatarColor: null,
+						via: "bearer",
+					},
+					graphId: "antigravity:agent",
+					runId: randomUUID(),
+					principalClass: "human",
+					actingPrincipalId,
+				},
+				() =>
+					createNodeMcpServer(
+						{
+							reads: {} as never,
+							writes: {
+								knowledge_contribution_create: async () => ({
+									status: 201,
+									body: { id: "contrib-1" },
+								}),
+							} as never,
+						},
+						noopLog as never,
+					),
+			);
+			const req = new Request(
+				"https://node-template-test.cognidao.org/api/v1/mcp",
+				{
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						accept: "application/json, text/event-stream",
+					},
+					body: JSON.stringify({
+						jsonrpc: "2.0",
+						id: 1,
+						method: "tools/call",
+						params: {
+							name: "knowledge_contribution_create",
+							arguments: { message: "Add design note", edits: [] },
+						},
+					}),
+				},
+			);
+			const res = await handler(req, {
+				caller: { userId: "caller-1", via: "bearer" },
+				reqId: "req-2",
+			});
+			return res.json();
+		};
+
+		const denied = await callContribute(null);
+		expect(denied.result?.isError).toBe(true);
+		expect(mockAuthorizeRoute).not.toHaveBeenCalled();
+
+		mockAuthorizeRoute.mockResolvedValue({ decision: "allow", basis: "role" });
+		const allowed = await callContribute("node-ai-uuid");
+		expect(allowed.result?.isError).not.toBe(true);
+		expect(mockAuthorizeRoute).toHaveBeenCalledWith(
+			expect.objectContaining({ via: "session" }),
+		);
+	});
+
 	it("denies system principals fail-closed", async () => {
 		const { body } = await callWorkItemUpdate({
 			principalClass: "system",
@@ -389,13 +488,36 @@ describe("sandbox-schedule and core__schedule_manage parity", () => {
 		vi.clearAllMocks();
 	});
 
-	it("rejects non-cohort actors (403) and disconnected users (400)", async () => {
+	it("rejects non-cohort actors (403), invalid graph/ref/connectionId (400), and disconnected users (400) without creating billing accounts", async () => {
 		const userId = randomUUID();
+		const getBillingAccountId = vi.fn(async () => "ba-1");
+
+		expect(isSandboxAgentGraphId("antigravity:agent")).toBe(true);
+		expect(isSandboxAgentGraphId("codex:agent")).toBe(true);
+		expect(isSandboxAgentGraphId("antigravity:bogus")).toBe(false);
+		expect(isSandboxAgentGraphId("codex:typo")).toBe(false);
+
 		await expect(
 			validateAndResolveSandboxScheduleModelRef(
 				{
 					userId,
-					billingAccountId: "ba-1",
+					getBillingAccountId,
+					graphId: "antigravity:agent",
+					allowAutoResolve: true,
+				},
+				{
+					sandboxConfigured: false,
+					authorizer: { authorize: async () => ({ ok: true }) },
+					db: {},
+				},
+			),
+		).rejects.toMatchObject({ status: 503 });
+
+		await expect(
+			validateAndResolveSandboxScheduleModelRef(
+				{
+					userId,
+					getBillingAccountId,
 					graphId: "antigravity:agent",
 					allowAutoResolve: true,
 				},
@@ -409,12 +531,51 @@ describe("sandbox-schedule and core__schedule_manage parity", () => {
 			),
 		).rejects.toMatchObject({ status: 403 });
 
+		await expect(
+			validateAndResolveSandboxScheduleModelRef(
+				{
+					userId,
+					getBillingAccountId,
+					graphId: "antigravity:agent",
+					requestedModelRef: null,
+					allowAutoResolve: true,
+				},
+				{
+					sandboxConfigured: true,
+					authorizer: { authorize: async () => ({ ok: true }) },
+					db: {},
+				},
+			),
+		).rejects.toMatchObject({ status: 400 });
+
+		await expect(
+			validateAndResolveSandboxScheduleModelRef(
+				{
+					userId,
+					getBillingAccountId,
+					graphId: "antigravity:agent",
+					requestedModelRef: {
+						providerKey: "antigravity",
+						connectionId: "not-a-uuid",
+					},
+					allowAutoResolve: true,
+				},
+				{
+					sandboxConfigured: true,
+					authorizer: { authorize: async () => ({ ok: true }) },
+					db: {},
+				},
+			),
+		).rejects.toMatchObject({ status: 400 });
+
+		expect(getBillingAccountId).not.toHaveBeenCalled();
+
 		mockWithTenantRows.mockResolvedValue([]);
 		await expect(
 			validateAndResolveSandboxScheduleModelRef(
 				{
 					userId,
-					billingAccountId: "ba-1",
+					getBillingAccountId,
 					graphId: "antigravity:agent",
 					allowAutoResolve: true,
 				},
@@ -425,6 +586,7 @@ describe("sandbox-schedule and core__schedule_manage parity", () => {
 				},
 			),
 		).rejects.toBeInstanceOf(SandboxScheduleError);
+		expect(getBillingAccountId).toHaveBeenCalledTimes(1);
 	});
 
 	it("auto-resolves active connection for core__schedule_manage without falling back to platform modelRef", async () => {

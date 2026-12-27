@@ -39,7 +39,7 @@ export class SandboxScheduleError extends Error {
 }
 
 export function isSandboxAgentGraphId(graphId: string): boolean {
-	return graphId.startsWith("antigravity:") || graphId.startsWith("codex:");
+	return graphId === "antigravity:agent" || graphId === "codex:agent";
 }
 
 function expectedProvidersForGraph(graphId: string): {
@@ -70,7 +70,7 @@ export interface ValidateSandboxScheduleDeps {
 export async function validateAndResolveSandboxScheduleModelRef(
 	params: {
 		readonly userId: string;
-		readonly billingAccountId: string;
+		readonly getBillingAccountId: () => Promise<string>;
 		readonly graphId: string;
 		readonly requestedModelRef?: unknown;
 		/** When true, omit/mismatched requestedModelRef is auto-resolved from the user's active connection. */
@@ -90,7 +90,7 @@ export async function validateAndResolveSandboxScheduleModelRef(
 	}
 
 	const expected = expectedProvidersForGraph(params.graphId);
-	const rawRef = params.requestedModelRef as
+	let rawRef:
 		| {
 				providerKey?: unknown;
 				modelId?: unknown;
@@ -98,19 +98,19 @@ export async function validateAndResolveSandboxScheduleModelRef(
 		  }
 		| undefined;
 
-	const hasExplicitMatchingRef =
-		rawRef &&
-		rawRef.providerKey === expected.providerKey &&
-		typeof rawRef.connectionId === "string" &&
-		UUID_RE.test(rawRef.connectionId);
-
-	if (rawRef !== undefined && !hasExplicitMatchingRef) {
-		if (!params.allowAutoResolve) {
-			throw new SandboxScheduleError(
-				400,
-				`Agent "${params.graphId}" requires a connected "${expected.providerKey}" model and connectionId.`,
-			);
+	if (params.requestedModelRef !== undefined) {
+		if (
+			params.requestedModelRef === null ||
+			typeof params.requestedModelRef !== "object" ||
+			Array.isArray(params.requestedModelRef)
+		) {
+			throw new SandboxScheduleError(400, "modelRef must be an object");
 		}
+		rawRef = params.requestedModelRef as {
+			providerKey?: unknown;
+			modelId?: unknown;
+			connectionId?: unknown;
+		};
 		if (
 			rawRef.providerKey !== undefined &&
 			rawRef.providerKey !== expected.providerKey
@@ -120,12 +120,33 @@ export async function validateAndResolveSandboxScheduleModelRef(
 				`Agent "${params.graphId}" requires providerKey "${expected.providerKey}", got "${String(rawRef.providerKey)}".`,
 			);
 		}
+		if (
+			rawRef.connectionId !== undefined &&
+			(typeof rawRef.connectionId !== "string" ||
+				!UUID_RE.test(rawRef.connectionId))
+		) {
+			throw new SandboxScheduleError(400, "Invalid connectionId format");
+		}
 	}
 
+	const hasExplicitConnectionId = typeof rawRef?.connectionId === "string";
+	if (
+		!params.allowAutoResolve &&
+		(!rawRef ||
+			rawRef.providerKey !== expected.providerKey ||
+			!hasExplicitConnectionId)
+	) {
+		throw new SandboxScheduleError(
+			400,
+			`Agent "${params.graphId}" requires a connected "${expected.providerKey}" model and connectionId.`,
+		);
+	}
+
+	const billingAccountId = await params.getBillingAccountId();
 	const db = deps.db as Parameters<typeof withTenantScope>[0];
 
-	if (hasExplicitMatchingRef) {
-		const connectionId = rawRef.connectionId as string;
+	if (hasExplicitConnectionId) {
+		const connectionId = rawRef?.connectionId as string;
 		const rows = await withTenantScope(
 			db,
 			userActor(toUserId(params.userId)),
@@ -136,7 +157,7 @@ export async function validateAndResolveSandboxScheduleModelRef(
 					.where(
 						and(
 							eq(connections.id, connectionId),
-							eq(connections.billingAccountId, params.billingAccountId),
+							eq(connections.billingAccountId, billingAccountId),
 							isNull(connections.revokedAt),
 						),
 					)
@@ -149,7 +170,7 @@ export async function validateAndResolveSandboxScheduleModelRef(
 			);
 		}
 		const modelId =
-			typeof rawRef.modelId === "string" && rawRef.modelId.trim().length > 0
+			typeof rawRef?.modelId === "string" && rawRef.modelId.trim().length > 0
 				? rawRef.modelId.trim()
 				: expected.defaultModelId;
 		return {
@@ -157,13 +178,6 @@ export async function validateAndResolveSandboxScheduleModelRef(
 			modelId,
 			connectionId,
 		};
-	}
-
-	if (!params.allowAutoResolve) {
-		throw new SandboxScheduleError(
-			400,
-			`Agent "${params.graphId}" requires a connected "${expected.providerKey}" model and connectionId.`,
-		);
 	}
 
 	// Auto-resolve caller's active unrevoked connection (never fall back to platform modelRef).
@@ -176,7 +190,7 @@ export async function validateAndResolveSandboxScheduleModelRef(
 				.from(connections)
 				.where(
 					and(
-						eq(connections.billingAccountId, params.billingAccountId),
+						eq(connections.billingAccountId, billingAccountId),
 						eq(connections.provider, expected.dbProvider),
 						isNull(connections.revokedAt),
 					),

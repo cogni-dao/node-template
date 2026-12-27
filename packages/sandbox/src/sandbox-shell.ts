@@ -59,7 +59,8 @@ const GOOGLE_REFRESH_TOKEN = /\b1\/\/[A-Za-z0-9._-]{20,}\b/g;
 const OPENAI_TOKEN = /\bsk-[A-Za-z0-9_-]{20,}\b/g;
 const JWT_TOKEN =
 	/\beyJ[A-Za-z0-9_-]{20,}\.eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b/g;
-const SANDBOX_MCP_TOKEN = /\bcogni_sb_mcp_v1_[A-Za-z0-9_.-]{20,}\b/g;
+const SANDBOX_MCP_TOKEN =
+	/(?<![A-Za-z0-9])cogni_sb_mcp_v1_[A-Za-z0-9_.-]{20,}(?![A-Za-z0-9_.-])/g;
 
 /** Replaces known token shapes with redacted markers. */
 export function scrubSecrets(text: string): string {
