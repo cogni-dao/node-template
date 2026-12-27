@@ -162,8 +162,16 @@ describe("ContributionDiff citations", () => {
     // Its card header, plus the one link row that cites it.
     expect(screen.getAllByText("agent-development")).toHaveLength(2);
     expect(screen.getAllByText(/confidence 40% → 55%/)).toHaveLength(2);
-    // A confidence-only row shows no body and no "modified" badge.
-    expect(screen.queryByText("Unchanged body")).toBeNull();
+    // A confidence-only row shows no body and no "modified" badge; the modified
+    // `tagged-entry` card defaults to unified diff showing its before/after lines.
+    const articles = screen.getAllByRole("article");
+    const confidenceOnlyCard = articles.find((el) =>
+      within(el).queryByRole("link", { name: "agent-development" }),
+    );
+    expect(confidenceOnlyCard).toBeTruthy();
+    expect(
+      within(confidenceOnlyCard as HTMLElement).queryByText("Unchanged body"),
+    ).toBeNull();
     expect(screen.getAllByText("modified")).toHaveLength(1);
     expect(screen.getByText("Changed: tags")).toBeTruthy();
     // The citing entry has its own card holding its link.
@@ -171,6 +179,45 @@ describe("ContributionDiff citations", () => {
     expect(
       screen.getByRole("link", { name: "link + frontend-development extends agent-development" })
     ).toBeTruthy();
+  });
+
+  it("renders parity banner issues forwarded from the diff endpoint", async () => {
+    respond({
+      contributionId: "c-parity",
+      branch: "contrib/c-parity",
+      entries: [],
+      citations: [
+        {
+          changeType: "added",
+          citingId: "a-entry",
+          citedId: "b-entry",
+          citationType: "supports",
+          context: null,
+        },
+      ],
+      parity: {
+        ok: false,
+        checkedEntries: 1,
+        sameHubLinks: 1,
+        missingCitations: 1,
+        missingTargets: 0,
+        unlinkedCitations: 0,
+        issues: [
+          {
+            entryId: "a-entry",
+            targetId: "c-entry",
+            code: "missing_citation",
+            severity: "error",
+            inTable: false,
+            introducedByDiff: true,
+            message: "Link to c-entry lacks citation edge",
+          },
+        ],
+      },
+    });
+    render(<ContributionDiff contributionId="c-parity" />);
+    await screen.findByText(/new citation parity error introduced by this diff/);
+    expect(screen.getByText(/c-entry/)).toBeTruthy();
   });
 
   it("says no changes only when neither rows nor edges changed", async () => {

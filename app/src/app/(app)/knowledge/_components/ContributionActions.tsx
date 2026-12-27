@@ -21,7 +21,7 @@ interface ContributionActionsProps {
   readonly busy: boolean;
   readonly rejectBusy: boolean;
   readonly onMerge: (item: ContributionRecord) => void;
-  readonly onReject: (item: ContributionRecord, reason: string) => void;
+  readonly onReject: (item: ContributionRecord, reason: string) => Promise<void> | void;
 }
 
 const REASON_MAX = 512;
@@ -68,9 +68,13 @@ export function ContributionActions({
           variant="ghost"
           className="h-8 gap-1.5 text-destructive hover:bg-destructive/10 hover:text-destructive"
           disabled={disabled || trimmedReason === ""}
-          onClick={() => {
-            onReject(item, trimmedReason);
-            setRejectReason("");
+          onClick={async () => {
+            try {
+              await onReject(item, trimmedReason);
+              setRejectReason("");
+            } catch {
+              // Keep the typed reason so the reviewer can retry after an error.
+            }
           }}
         >
           <X className="size-3.5" />
