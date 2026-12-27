@@ -78,7 +78,7 @@ const PASSING_INPUT: AlignmentAuditInput = {
 	},
 	sandboxCli: {
 		executorPresent: true,
-		executorContent: `System envelope: ${SWARM_IDENTITY_CORE_MARKER}. Push back when evidence conflicts. alignment telemetry enabled.`,
+		executorContent: `System envelope: ${SWARM_IDENTITY_CORE_MARKER}. Push back when evidence conflicts. agent_alignment telemetry enabled.`,
 		shellContent: "MAX_COMMAND_BYTES=16384; function scrubSecrets() {}",
 		hasSandboxPackage: true,
 		bootstrapsCognition: true,
@@ -297,5 +297,80 @@ describe("agent-alignment-scorecard", () => {
 		expect(content).toContain(
 			"Never leave known stale hub guidance unaddressed",
 		);
+	});
+
+	it("tightens sandbox P4, external P5/P8/P10, langgraph P7, UTF-8 byte counting, and markdown escaping", () => {
+		const bareEvidence = evaluateAgentAlignment({
+			...PASSING_INPUT,
+			sandboxCli: {
+				...PASSING_INPUT.sandboxCli,
+				executorContent: "Collect evidence before running commands.",
+			},
+		});
+		const sb = bareEvidence.planes.find((p) => p.plane === "sandbox-cli");
+		expect(sb?.dimensions.find((d) => d.id === "P4")?.score).toBe(1);
+
+		const multiByteAgents = "é".repeat(1100); // 1100 chars, 2200 UTF-8 bytes
+		const partialExt = evaluateAgentAlignment({
+			...PASSING_INPUT,
+			external: {
+				...PASSING_INPUT.external,
+				agentsMd: multiByteAgents,
+				hasInlineCommandBloat: false,
+				sessionLoader: null,
+				packages: {
+					knowledgeBase: false,
+					langgraphGraphs: false,
+					sandbox: false,
+				},
+				hasAuditScript: true,
+				orientationContent: "<agent-contract>rules</agent-contract>",
+				orientationSource: "live",
+			},
+			langgraph: {
+				...PASSING_INPUT.langgraph,
+				hasCogniBasePreflight: false,
+			},
+			sandboxCli: {
+				...PASSING_INPUT.sandboxCli,
+				executorPresent: false,
+				executorContent: null,
+			},
+		});
+		const ext = partialExt.planes.find((p) => p.plane === "external");
+		const lg = partialExt.planes.find((p) => p.plane === "langgraph");
+		const sbAbsent = partialExt.planes.find((p) => p.plane === "sandbox-cli");
+		const extP5 = ext?.dimensions.find((d) => d.id === "P5");
+		expect(extP5?.score).toBe(1);
+		expect(extP5?.evidence).toContain("2200 B");
+		expect(extP5?.evidence).not.toContain("inline bloat");
+		expect(ext?.dimensions.find((d) => d.id === "P8")?.score).toBe(1);
+		const extP10 = ext?.dimensions.find((d) => d.id === "P10");
+		expect(extP10?.score).toBe(1);
+		expect(extP10?.evidence).not.toContain("live orientation required for 2");
+		expect(lg?.dimensions.find((d) => d.id === "P7")?.evidence).not.toContain(
+			"without base cogni preflight=false",
+		);
+		expect(
+			sbAbsent?.dimensions.find((d) => d.id === "P8")?.evidence,
+		).not.toContain("isolates run IDs");
+
+		const escapedMd = renderAlignmentScorecardMarkdown({
+			...partialExt,
+			node: "bad|node\nname",
+			gaps: ["[external] P1: a|b\nc"],
+			criticalFailures: [
+				{
+					plane: "external",
+					principleId: "P2",
+					title: "Hierarchy|Check",
+					evidence: "line1\nline2 | pipe",
+				},
+			],
+		});
+		expect(escapedMd).toContain("bad\\|node name");
+		expect(escapedMd).toContain("Hierarchy\\|Check");
+		expect(escapedMd).toContain("line1 line2 \\| pipe");
+		expect(escapedMd).toContain("[external] P1: a\\|b c");
 	});
 });

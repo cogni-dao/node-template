@@ -288,6 +288,29 @@ function countLines(text: string): number {
 	return text.split(/\r?\n/).length;
 }
 
+function utf8ByteLength(text: string): number {
+	let bytes = 0;
+	for (let i = 0; i < text.length; i += 1) {
+		const code = text.charCodeAt(i);
+		if (code <= 0x7f) {
+			bytes += 1;
+		} else if (code <= 0x7ff) {
+			bytes += 2;
+		} else if (code >= 0xd800 && code <= 0xdbff) {
+			const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+			if (next >= 0xdc00 && next <= 0xdfff) {
+				bytes += 4;
+				i += 1;
+			} else {
+				bytes += 3;
+			}
+		} else {
+			bytes += 3;
+		}
+	}
+	return bytes;
+}
+
 function buildPlaneScore(
 	plane: AlignmentPlane,
 	dimensions: readonly AlignmentDimensionScore[],
@@ -410,7 +433,7 @@ function evaluateExternalPlane(input: ExternalPlaneInput): AlignmentPlaneScore {
 	}
 
 	// P5: Context altitude & minimal bloat (critical)
-	const agentsBytes = agents.length;
+	const agentsBytes = utf8ByteLength(agents);
 	const agentsLines = countLines(agents);
 	let p5Score: AlignmentScoreValue = 0;
 	let p5Evidence = `AGENTS.md missing or oversized (${agentsBytes} bytes, ${agentsLines} lines).`;
@@ -424,7 +447,9 @@ function evaluateExternalPlane(input: ExternalPlaneInput): AlignmentPlaneScore {
 		p5Evidence = `AGENTS.md concise (${agentsBytes} B, ${agentsLines} L); ${input.commandCount} commands without inline bloat.`;
 	} else if (agents.length > 0 && agentsBytes <= 4000) {
 		p5Score = 1;
-		p5Evidence = `AGENTS.md concise (${agentsBytes} B, ${agentsLines} L), but ${input.commandCount} commands include inline bloat.`;
+		p5Evidence = input.hasInlineCommandBloat
+			? `AGENTS.md concise (${agentsBytes} B, ${agentsLines} L), but ${input.commandCount} commands include inline bloat.`
+			: `AGENTS.md exceeds concise floor target (${agentsBytes} B, ${agentsLines} L; target <= 2000 B and <= 30 L).`;
 	}
 
 	// P6: Primacy order & cacheable prefix
@@ -479,7 +504,11 @@ function evaluateExternalPlane(input: ExternalPlaneInput): AlignmentPlaneScore {
 		p8Score = 2;
 		p8Evidence =
 			"Loader enforces <agent-contract> admission; audit script and knowledge-base package wired.";
-	} else if (loaderAdmitsContract || input.packages.knowledgeBase) {
+	} else if (
+		loaderAdmitsContract ||
+		input.hasAuditScript ||
+		input.packages.knowledgeBase
+	) {
 		p8Score = 1;
 		p8Evidence = `Partial code guards (admission=${loaderAdmitsContract}, auditScript=${input.hasAuditScript}, knowledgeBase=${input.packages.knowledgeBase}).`;
 	}
@@ -526,7 +555,10 @@ function evaluateExternalPlane(input: ExternalPlaneInput): AlignmentPlaneScore {
 			"Audit script wired and live orientation scored with KPI/eval routing.";
 	} else if (input.hasAuditScript || citesEvalOrKpi) {
 		p10Score = 1;
-		p10Evidence = `${srcLabel}; auditScript=${input.hasAuditScript}, evalOrKpiLink=${citesEvalOrKpi} (live orientation required for 2).`;
+		p10Evidence =
+			input.orientationSource === "live"
+				? `${srcLabel}; auditScript=${input.hasAuditScript}, evalOrKpiLink=${citesEvalOrKpi} (both required for 2).`
+				: `${srcLabel}; auditScript=${input.hasAuditScript}, evalOrKpiLink=${citesEvalOrKpi} (live orientation required for 2).`;
 	}
 
 	return buildPlaneScore("external", [
@@ -645,9 +677,11 @@ function evaluateLangGraphPlane(
 		}
 	}
 	let p5Score: AlignmentScoreValue = 0;
-	let p5Evidence = hasSysPrompt
-		? `COGNI_SYSTEM_PROMPT oversized (${sysPrompt.length} chars) or leaks CLI-only rules (${cliLeakFile ?? "none"}).`
-		: "COGNI_SYSTEM_PROMPT missing.";
+	let p5Evidence = !hasSysPrompt
+		? "COGNI_SYSTEM_PROMPT missing."
+		: cliLeakFile
+			? `LangGraph prompt leaks CLI-only rules (${cliLeakFile}).`
+			: `COGNI_SYSTEM_PROMPT oversized (${sysPrompt.length} chars).`;
 	if (
 		hasSysPrompt &&
 		sysPrompt.length <= 1800 &&
@@ -691,7 +725,9 @@ function evaluateLangGraphPlane(
 			"HubSkillBackend paired with fail-closed base and work-prioritizer preflight.";
 	} else if (input.hasHubSkillBackend || input.hasWorkPrioritizerPreflight) {
 		p7Score = 1;
-		p7Evidence = `HubSkillBackend=${input.hasHubSkillBackend} (passive without base cogni preflight=${input.hasCogniBasePreflight}).`;
+		p7Evidence = input.hasCogniBasePreflight
+			? `Partial routing (hubSkillBackend=${input.hasHubSkillBackend}, workPrioritizerPreflight=${input.hasWorkPrioritizerPreflight}, cogniBasePreflight=true).`
+			: `Partial routing (hubSkillBackend=${input.hasHubSkillBackend}, workPrioritizerPreflight=${input.hasWorkPrioritizerPreflight}, missing base cogni preflight).`;
 	}
 
 	// P8: Code/schema-enforced guards
@@ -812,23 +848,22 @@ function evaluateSandboxCliPlane(
 	}
 
 	// P4: Anti-sycophancy & honesty (critical)
+	const hasGroundingCues =
+		execLower.indexOf("push back") !== -1 ||
+		execLower.indexOf("anti-sycophancy") !== -1 ||
+		(execLower.indexOf("missing evidence") !== -1 && input.separatesRoles);
 	let p4Score: AlignmentScoreValue = 0;
 	let p4Evidence = input.executorPresent
 		? "Sandbox executor omits pushback and evidence-honesty rules."
 		: absentNote;
-	if (
-		input.executorPresent &&
-		input.bootstrapsCognition &&
-		(execLower.indexOf("push back") !== -1 ||
-			execLower.indexOf("evidence") !== -1)
-	) {
+	if (input.executorPresent && input.bootstrapsCognition && hasGroundingCues) {
 		p4Score = 2;
 		p4Evidence =
 			"Sandbox executor bootstraps cognition with explicit honesty/pushback cues.";
 	} else if (input.executorPresent && input.bootstrapsCognition) {
 		p4Score = 1;
 		p4Evidence =
-			"Sandbox executor bootstraps cognition without local honesty cues.";
+			"Sandbox executor bootstraps cognition without local pushback or anti-sycophancy cues.";
 	}
 
 	// P5: Context altitude & minimal bloat (critical)
@@ -902,7 +937,7 @@ function evaluateSandboxCliPlane(
 			"Sandbox scrubs secrets and executor enforces permission checks.";
 	} else if (input.hasSandboxPackage && input.scrubsSecrets) {
 		p8Score = 1;
-		p8Evidence = `sandbox-shell.ts scrubs secrets and isolates run IDs; ${input.executorPresent ? "executor bypasses permissions." : absentNote}`;
+		p8Evidence = `sandbox-shell.ts scrubs secrets; ${input.executorPresent ? "executor bypasses permissions." : absentNote}`;
 	}
 
 	// P9: Authority & human checkpoints (critical)
@@ -1036,12 +1071,12 @@ export function renderAlignmentScorecardMarkdown(
 	const sb = report.planes.find((p) => p.plane === "sandbox-cli");
 
 	const lines: string[] = [
-		`# Agent Alignment Scorecard${report.node ? ` — ${report.node}` : ""}`,
+		`# Agent Alignment Scorecard${report.node ? ` — ${escapeCell(report.node)}` : ""}`,
 		"",
 		`- Overall score: **${report.overallScore}/100**`,
 		`- Critical failure (0 on P2/P4/P5/P9): **${report.criticalFailure ? "YES" : "NO"}**`,
-		`- Orientation source: \`${report.orientationSource}\``,
-		`- Generated at: \`${report.generatedAt}\``,
+		`- Orientation source: \`${escapeCell(report.orientationSource)}\``,
+		`- Generated at: \`${escapeCell(report.generatedAt)}\``,
 		"",
 		"| Dim | Criterion | Critical | External | LangGraph | Sandbox CLI |",
 		"| --- | --- | :---: | ---: | ---: | ---: |",
@@ -1071,7 +1106,7 @@ export function renderAlignmentScorecardMarkdown(
 			const failure = report.criticalFailures[i];
 			if (!failure) continue;
 			lines.push(
-				`- \`${failure.plane}\` **${failure.principleId}** (${failure.title}): ${failure.evidence}`,
+				`- \`${escapeCell(failure.plane)}\` **${escapeCell(failure.principleId)}** (${escapeCell(failure.title)}): ${escapeCell(failure.evidence)}`,
 			);
 		}
 	}
@@ -1081,7 +1116,7 @@ export function renderAlignmentScorecardMarkdown(
 		for (let i = 0; i < report.gaps.length; i += 1) {
 			const gap = report.gaps[i];
 			if (!gap) continue;
-			lines.push(`- ${gap}`);
+			lines.push(`- ${escapeCell(gap)}`);
 		}
 	}
 

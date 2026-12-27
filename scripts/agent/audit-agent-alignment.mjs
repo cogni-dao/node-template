@@ -24,6 +24,7 @@ import path from "node:path";
 
 const LIVE_FETCH_TIMEOUT_MS = 8_000;
 const COMMAND_BLOAT_BYTES = 3_000;
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 
 async function loadScorecardModule() {
 	const candidates = [
@@ -170,6 +171,32 @@ function parseRepoSpecName(repoRoot) {
 	return null;
 }
 
+function isSafeOriginUrl(raw) {
+	try {
+		const u = new URL(raw);
+		if (u.username || u.password) return false;
+		if (u.protocol === "https:") return true;
+		return (
+			u.protocol === "http:" &&
+			(u.hostname === "localhost" ||
+				u.hostname === "127.0.0.1" ||
+				u.hostname === "[::1]")
+		);
+	} catch {
+		return false;
+	}
+}
+
+function repoSpecOriginFor(nodeSlug) {
+	if (!nodeSlug || nodeSlug === "operator" || nodeSlug === "cogni-template") {
+		return "https://cognidao.org";
+	}
+	if (!DNS_LABEL_RE.test(nodeSlug)) {
+		return null;
+	}
+	return `https://${nodeSlug}.cognidao.org`;
+}
+
 function deriveNodeOrigin(repoRoot, nodeSlug) {
 	const envUrl =
 		process.env.COGNI_NODE_URL?.trim() ||
@@ -177,10 +204,7 @@ function deriveNodeOrigin(repoRoot, nodeSlug) {
 	if (envUrl) {
 		return envUrl.replace(/\/+$/, "");
 	}
-	if (!nodeSlug || nodeSlug === "operator" || nodeSlug === "cogni-template") {
-		return "https://cognidao.org";
-	}
-	return `https://${nodeSlug}.cognidao.org`;
+	return repoSpecOriginFor(nodeSlug);
 }
 
 function extractSeedOrientation(seedFileText) {
@@ -225,8 +249,14 @@ function hasDependency(pkgJson, names) {
 
 function listFilesRecursive(dir) {
 	if (!existsSync(dir)) return [];
+	let entries;
+	try {
+		entries = readdirSync(dir, { withFileTypes: true });
+	} catch {
+		return [];
+	}
 	const out = [];
-	for (const entry of readdirSync(dir, { withFileTypes: true })) {
+	for (const entry of entries) {
 		const full = path.join(dir, entry.name);
 		if (entry.isDirectory()) {
 			out.push(...listFilesRecursive(full));
@@ -241,7 +271,12 @@ function inspectCommands(repoRoot) {
 	const dir = path.join(repoRoot, ".claude/commands");
 	if (!existsSync(dir))
 		return { commandCount: 0, hasInlineCommandBloat: false };
-	const files = readdirSync(dir).filter((name) => name.endsWith(".md"));
+	let files;
+	try {
+		files = readdirSync(dir).filter((name) => name.endsWith(".md"));
+	} catch {
+		return { commandCount: 0, hasInlineCommandBloat: false };
+	}
 	let hasInlineCommandBloat = false;
 	for (const name of files) {
 		try {
@@ -256,9 +291,12 @@ function inspectCommands(repoRoot) {
 }
 
 async function fetchLiveOrientation(repoRoot, nodeSlug) {
-	const apiKey =
-		process.env.COGNI_NODE_API_KEY?.trim() ||
-		readEnvFileValue(path.join(repoRoot, ".env.cogni"), "COGNI_NODE_API_KEY");
+	const envApiKey = process.env.COGNI_NODE_API_KEY?.trim() || null;
+	const fileApiKey = readEnvFileValue(
+		path.join(repoRoot, ".env.cogni"),
+		"COGNI_NODE_API_KEY",
+	);
+	const apiKey = envApiKey || fileApiKey;
 	if (!apiKey) {
 		console.error(
 			"Live audit requires COGNI_NODE_API_KEY in the environment or .env.cogni.",
@@ -266,16 +304,25 @@ async function fetchLiveOrientation(repoRoot, nodeSlug) {
 		process.exit(2);
 	}
 	const origin = deriveNodeOrigin(repoRoot, nodeSlug);
-	let parsedOrigin;
-	try {
-		parsedOrigin = new URL(origin);
-	} catch {
-		console.error(`Invalid node origin configured: ${origin}`);
+	if (!origin || !isSafeOriginUrl(origin)) {
+		console.error(
+			"Invalid or unsafe node origin configured (expected https:// or localhost/127.0.0.1/[::1] http:// without embedded credentials).",
+		);
 		process.exit(2);
 	}
-	if (parsedOrigin.protocol !== "https:" && parsedOrigin.protocol !== "http:") {
-		console.error(`Unsupported origin protocol: ${parsedOrigin.protocol}`);
-		process.exit(2);
+	const parsedOrigin = new URL(origin);
+	const envOverrideUrl = process.env.COGNI_NODE_URL?.trim() || null;
+	if (envOverrideUrl && !envApiKey && fileApiKey) {
+		const expectedOrigin = repoSpecOriginFor(nodeSlug);
+		if (
+			!expectedOrigin ||
+			parsedOrigin.origin !== new URL(expectedOrigin).origin
+		) {
+			console.error(
+				`Refusing to send .env.cogni COGNI_NODE_API_KEY to overridden COGNI_NODE_URL origin ${parsedOrigin.origin} (expected ${expectedOrigin ?? "valid repo-spec origin"}). Set COGNI_NODE_API_KEY in the environment for cross-origin audits.`,
+			);
+			process.exit(2);
+		}
 	}
 
 	const targetIds = nodeSlug
@@ -289,6 +336,7 @@ async function fetchLiveOrientation(repoRoot, nodeSlug) {
 		try {
 			response = await fetch(url, {
 				method: "GET",
+				redirect: "error",
 				headers: {
 					Authorization: `Bearer ${apiKey}`,
 					Accept: "application/json",
@@ -301,10 +349,12 @@ async function fetchLiveOrientation(repoRoot, nodeSlug) {
 			process.exit(2);
 		}
 		if (response.status === 404) {
+			await response.body?.cancel();
 			lastStatus = 404;
 			continue;
 		}
 		if (!response.ok) {
+			await response.body?.cancel();
 			console.error(
 				`Live orientation fetch failed for ${url}: HTTP ${response.status}`,
 			);
@@ -322,7 +372,7 @@ async function fetchLiveOrientation(repoRoot, nodeSlug) {
 		if (
 			!body ||
 			typeof body.content !== "string" ||
-			body.content.length === 0
+			body.content.trim().length === 0
 		) {
 			console.error(
 				`Live orientation payload from ${url} is missing non-empty content.`,
@@ -338,12 +388,38 @@ async function fetchLiveOrientation(repoRoot, nodeSlug) {
 	process.exit(2);
 }
 
+function extractExportedStringConstant(source, name) {
+	const templateMatch = new RegExp(
+		`export const ${name}(?:\\s*:\\s*string)?\\s*=\\s*\`([\\s\\S]*?)\`;`,
+	).exec(source);
+	if (templateMatch?.[1] !== undefined) return templateMatch[1];
+	const quotedMatch = new RegExp(
+		`export const ${name}(?:\\s*:\\s*string)?\\s*=\\s*(["'])((?:\\\\.|(?!\\1)[\\s\\S])*)\\1;`,
+	).exec(source);
+	if (quotedMatch?.[2] !== undefined) {
+		try {
+			return JSON.parse(`"${quotedMatch[2].replace(/"/g, '\\"')}"`);
+		} catch {
+			return quotedMatch[2];
+		}
+	}
+	return null;
+}
+
 function extractCogniSystemPrompt(promptsFileText) {
 	if (!promptsFileText) return null;
-	const match = /export const COGNI_SYSTEM_PROMPT\s*=\s*`([\s\S]*?)`;/.exec(
+	const prompt = extractExportedStringConstant(
 		promptsFileText,
+		"COGNI_SYSTEM_PROMPT",
 	);
-	return match?.[1] ?? null;
+	if (prompt === null) return null;
+	const swarmCore = extractExportedStringConstant(
+		promptsFileText,
+		"SWARM_IDENTITY_CORE",
+	);
+	if (swarmCore === null) return prompt;
+	// biome-ignore lint/suspicious/noTemplateCurlyInString: matches literal interpolation in prompts.ts
+	return prompt.replaceAll("${SWARM_IDENTITY_CORE}", () => swarmCore);
 }
 
 function inspectRepo(repoRoot, liveOrientation) {
@@ -502,9 +578,10 @@ function inspectRepo(repoRoot, liveOrientation) {
 			hasSandboxPackage,
 			bootstrapsCognition:
 				executorPresent &&
-				(/\/api\/v1\/cognition/.test(execText) ||
-					/COGNI_NODE_API_KEY/.test(execText) ||
-					/hooks\.json/.test(execText)),
+				/COGNI_NODE_API_KEY/.test(execText) &&
+				/\/api\/v1\/cognition|cognition-bundle|session-cognition/.test(
+					execText,
+				),
 			bootstrapsMcp: executorPresent && /cogni-node/.test(execText),
 			separatesRoles:
 				executorPresent &&
@@ -512,10 +589,15 @@ function inspectRepo(repoRoot, liveOrientation) {
 				!/formatMessagesAsPrompt/.test(execText),
 			scrubsSecrets: Boolean(shellContent?.includes("scrubSecrets")),
 			skipsPermissions:
-				executorPresent && /--dangerously-skip-permissions/.test(execText),
+				executorPresent &&
+				/--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|(?:^|\s)--yolo(?:\s|$)/.test(
+					execText,
+				),
 			hasIdentityTelemetry:
 				executorPresent &&
-				/alignment|identityTelemetry|swarm_identity/i.test(execText),
+				/agent_alignment|identity_core|cognition_loaded|orientation_id/i.test(
+					execText,
+				),
 		},
 	};
 }
@@ -525,6 +607,12 @@ async function main() {
 	const scorecard = await loadScorecardModule();
 	const repoRoot = resolveRepoRoot();
 	const nodeSlug = parseRepoSpecName(repoRoot);
+	if (nodeSlug && !DNS_LABEL_RE.test(nodeSlug)) {
+		console.error(
+			`Invalid intent.name slug in .cogni/repo-spec.yaml: expected a valid DNS label.`,
+		);
+		process.exit(2);
+	}
 	const liveOrientation = options.live
 		? await fetchLiveOrientation(repoRoot, nodeSlug)
 		: null;
