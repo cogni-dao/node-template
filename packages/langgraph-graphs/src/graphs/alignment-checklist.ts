@@ -10,7 +10,7 @@
  *   - PROGRAM_PROMPT_COMPOSITION: Entries with `entry.program` validate `composeCogniPrompt(entry.systemPrompt)`; uncomposed entries validate `entry.systemPrompt` directly
  *   - FAIL_CLOSED_MUTATIONS: Tools outside the read-only suffix pattern count as mutating
  * Side-effects: none
- * Links: https://node-template.cognidao.org/knowledge/langgraph-identity-core-design, https://node-template.cognidao.org/knowledge/graph-execution-invariants
+ * Links: https://node-template.cognidao.org/knowledge/agent-identity-axioms, https://node-template.cognidao.org/knowledge/graph-execution-invariants
  * @public
  */
 
