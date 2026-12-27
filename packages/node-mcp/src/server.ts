@@ -8,7 +8,7 @@
  * Invariants:
  *   - STATELESS_CONTAINERS: a fresh `McpServer` and `WebStandardStreamableHTTPServerTransport` per request (`sessionIdGenerator: undefined`, JSON responses).
  *   - MCP_EXPLICIT_ALLOWLIST: only `CORE_MCP_TOOL_NAMES` plus non-banned, non-colliding sorted extra tools are registered.
- *   - SAME_AUTHORITY_PLANE: a write tool calls `authorizeRoute({ toolId, routeId: "mcp.<tool>", userId, via })` and runs its port only on allow.
+ *   - SAME_AUTHORITY_PLANE: a scope-gated write tool calls `authorizeRoute({ toolId, routeId: "mcp.<tool>", userId, via })` and runs its port only on allow; service-gated write tools skip `authorizeRoute` and enforce RBAC inside the owning service.
  *   - DIRECT_CALLER_ATTRIBUTION: a write port gets `routeAttribution(caller.userId)`; no requester, no run id.
  *   - STABLE_CONTEXT_ENVELOPE: `>=400` errors normalize additively to `{ status, code, error, retryable, action }` without dropping owner fields like `issues`.
  *   - ORIGIN_CHECK: a present `Origin` must equal the request origin or an allowed origin, else 403 before the protocol runs.
@@ -110,7 +110,11 @@ function defaultAction(
 		}
 	}
 	if (status === 403 && code === "authz_denied") {
-		return "Caller lacks the required RBAC role (node admin, or inbox owner for close). Inspect caller identity and roles with node_whoami.";
+		const requirement =
+			tool === "knowledge_contribution_close"
+				? "node admin or inbox owner"
+				: "node admin";
+		return `Caller lacks the required RBAC role (${requirement}). Inspect isAdmin status and grants with node_whoami.`;
 	}
 	if (status === 503 && code === "authz_unavailable") {
 		return "Retry shortly; the authorization store did not answer.";

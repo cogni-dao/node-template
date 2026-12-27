@@ -217,6 +217,31 @@ function contributionPostRequest(
 	});
 }
 
+/** Move `NodeAdminRequiredError.action` (an RBAC route slug) to `rbacAction` so `node-mcp`'s `defaultAction` supplies remediation text. */
+function normalizeContributionAuthzError(
+	status: number,
+	body: unknown,
+	rbacAction: "knowledge.contributions.close" | "knowledge.contributions.merge",
+): NodeMcpToolResult {
+	if (
+		(status === 403 || status === 503) &&
+		body &&
+		typeof body === "object" &&
+		!Array.isArray(body)
+	) {
+		const record = body as Record<string, unknown>;
+		if (
+			(record.errorCode === "authz_denied" ||
+				record.errorCode === "authz_unavailable") &&
+			record.action === rbacAction
+		) {
+			const { action: _action, ...rest } = record;
+			return { status, body: { ...rest, rbacAction } };
+		}
+	}
+	return { status, body };
+}
+
 /** This request's ports. Built per request so the contribution write sees the resolved session user. */
 export function nodeMcpPorts(
 	sessionUser: SessionUser,
@@ -409,10 +434,11 @@ export function nodeMcpPorts(
 					contributionId,
 					sessionUser,
 				);
-				return {
-					status: response.status,
-					body: await response.json().catch(() => null),
-				};
+				return normalizeContributionAuthzError(
+					response.status,
+					await response.json().catch(() => null),
+					"knowledge.contributions.close",
+				);
 			},
 			knowledge_contribution_merge: async ({ id, ...body }, { request }) => {
 				const contributionId = String(id ?? "");
@@ -425,10 +451,11 @@ export function nodeMcpPorts(
 					contributionId,
 					sessionUser,
 				);
-				return {
-					status: response.status,
-					body: await response.json().catch(() => null),
-				};
+				return normalizeContributionAuthzError(
+					response.status,
+					await response.json().catch(() => null),
+					"knowledge.contributions.merge",
+				);
 			},
 		},
 	};

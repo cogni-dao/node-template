@@ -7,7 +7,7 @@
  * Scope: Auth and transport hand-off. A signed-in human or a registered bearer agent; anything else is 401 before MCP runs.
  * Invariants:
  *   - STATELESS_CONTAINERS: no session id, JSON responses; GET and DELETE are not served (405).
- *   - SAME_AUTHORITY_PLANE: route auth verifies the caller; each write tool's `authorizeRoute` (routeId `mcp.<tool>`) decides its write.
+ *   - SAME_AUTHORITY_PLANE: route auth verifies the caller; scope-gated write tools call `authorizeRoute` (routeId `mcp.<tool>`) and service-gated writes (`close`/`merge`) enforce owner-or-admin / `ONE_ADMIN_CHECK` inside `ContributionService`.
  *   - NO_SECRETS_IN_LOGS: `mcp.request` and `mcp.tool_call` carry ids, names, outcomes and durations only.
  * Side-effects: IO (HTTP response; reads and writes through the existing routes and handlers)
  * Links: https://node-template.cognidao.org/knowledge/node-mcp-design

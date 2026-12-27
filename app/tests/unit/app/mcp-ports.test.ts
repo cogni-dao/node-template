@@ -346,9 +346,33 @@ describe("MCP host ports", () => {
 			);
 			expect(failed).toEqual({ status: 503, body: { error: "diff failed" } });
 			expect(mockHandleListCommits).toHaveBeenCalledTimes(1);
+
+			mockHandleGetById.mockResolvedValueOnce(
+				NextResponse.json({ error: "not found" }, { status: 404 }),
+			);
+			const missing = await ports.reads.knowledge_contribution_read(
+				{ id: "missing", include: ["diff", "commits"] },
+				callCtx,
+			);
+			expect(missing).toEqual({ status: 404, body: { error: "not found" } });
+
+			mockHandleGetById.mockResolvedValueOnce(
+				NextResponse.json({ contributionId: "c1", state: "open" }),
+			);
+			mockHandleListCommits.mockResolvedValueOnce(
+				NextResponse.json({ error: "commits failed" }, { status: 502 }),
+			);
+			const commitsFailed = await ports.reads.knowledge_contribution_read(
+				{ id: "c1", include: ["commits"] },
+				callCtx,
+			);
+			expect(commitsFailed).toEqual({
+				status: 502,
+				body: { error: "commits failed" },
+			});
 		});
 
-		it("forwards create, commit, close, and merge with Authorization header intact", async () => {
+		it("forwards create, commit, close, and merge with Authorization header intact and unshadows RBAC action slugs", async () => {
 			const ports = nodeMcpPorts(sessionUser, ctx);
 			mockHandleCreate.mockResolvedValueOnce(
 				NextResponse.json({ contributionId: "c1" }, { status: 201 }),
@@ -357,11 +381,22 @@ describe("MCP host ports", () => {
 				NextResponse.json({ seq: 2 }, { status: 201 }),
 			);
 			mockHandleClose.mockResolvedValueOnce(
-				NextResponse.json({ contributionId: "c1", closed: true }),
+				NextResponse.json(
+					{
+						error: "forbidden",
+						errorCode: "authz_denied",
+						action: "knowledge.contributions.close",
+					},
+					{ status: 403 },
+				),
 			);
 			mockHandleMerge.mockResolvedValueOnce(
 				NextResponse.json(
-					{ error: "forbidden", errorCode: "authz_denied" },
+					{
+						error: "forbidden",
+						errorCode: "authz_denied",
+						action: "knowledge.contributions.merge",
+					},
 					{ status: 403 },
 				),
 			);
@@ -387,15 +422,20 @@ describe("MCP host ports", () => {
 				).status,
 			).toBe(201);
 			expect(
-				(
-					await ports.writes.knowledge_contribution_close(
-						{ id: "c1", reason: "done" },
-						callCtx as Parameters<
-							typeof ports.writes.knowledge_contribution_close
-						>[1],
-					)
-				).status,
-			).toBe(200);
+				await ports.writes.knowledge_contribution_close(
+					{ id: "c1", reason: "done" },
+					callCtx as Parameters<
+						typeof ports.writes.knowledge_contribution_close
+					>[1],
+				),
+			).toEqual({
+				status: 403,
+				body: {
+					error: "forbidden",
+					errorCode: "authz_denied",
+					rbacAction: "knowledge.contributions.close",
+				},
+			});
 			expect(
 				await ports.writes.knowledge_contribution_merge(
 					{ id: "c1", confidencePct: 80 },
@@ -405,15 +445,53 @@ describe("MCP host ports", () => {
 				),
 			).toEqual({
 				status: 403,
-				body: { error: "forbidden", errorCode: "authz_denied" },
+				body: {
+					error: "forbidden",
+					errorCode: "authz_denied",
+					rbacAction: "knowledge.contributions.merge",
+				},
 			});
 
+			for (const mockFn of [
+				mockHandleCreate,
+				mockHandleAppendCommit,
+				mockHandleClose,
+				mockHandleMerge,
+			]) {
+				const req = mockFn.mock.calls[0][0] as Request;
+				expect(req.headers.get("authorization")).toBe("Bearer test-token");
+			}
 			const commitReq = mockHandleAppendCommit.mock.calls[0][0] as Request;
 			expect(new URL(commitReq.url).pathname).toBe(
 				"/api/v1/knowledge/contributions/c%2F1/commits",
 			);
-			expect(commitReq.headers.get("authorization")).toBe("Bearer test-token");
 			expect(await commitReq.json()).toEqual({ message: "fix", edits: [] });
+
+			mockHandleMerge.mockResolvedValueOnce(
+				NextResponse.json(
+					{
+						error: "unavailable",
+						errorCode: "authz_unavailable",
+						action: "knowledge.contributions.merge",
+					},
+					{ status: 503 },
+				),
+			);
+			expect(
+				await ports.writes.knowledge_contribution_merge(
+					{ id: "c1" },
+					callCtx as Parameters<
+						typeof ports.writes.knowledge_contribution_merge
+					>[1],
+				),
+			).toEqual({
+				status: 503,
+				body: {
+					error: "unavailable",
+					errorCode: "authz_unavailable",
+					rbacAction: "knowledge.contributions.merge",
+				},
+			});
 		});
 	});
 });

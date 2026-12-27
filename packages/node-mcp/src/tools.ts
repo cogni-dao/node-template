@@ -152,7 +152,7 @@ export const NODE_MCP_INSTRUCTIONS = [
 	"Knowledge: call knowledge_index(domain) or knowledge_search(domain, query) before knowledge_read(id); never guess atom ids.",
 	"Work items: page with work_item_list + cursor, then read details with work_item_read(id, include, artifact). Record stage exit artifacts (work_item_artifact_record) before advancing status (work_item_update).",
 	"Contributions: open a branch inbox with knowledge_contribution_create, iterate with knowledge_contribution_commit, inspect with knowledge_contribution_list / knowledge_contribution_read(include: ['diff', 'commits']), close with knowledge_contribution_close, and merge with knowledge_contribution_merge (RBAC-authorized node admin only; never main directly).",
-	"Writes & auth: on policy_denied or authz_denied, call node_whoami to inspect grants and roles.",
+	"Writes & auth: on policy_denied or authz_denied, call node_whoami to inspect isAdmin status and grants.",
 	"Errors: inspect status, code, retryable, issues, and action; never retry non-retryable 4xx without changing inputs.",
 ].join("\n");
 

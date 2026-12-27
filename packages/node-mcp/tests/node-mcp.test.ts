@@ -1446,16 +1446,44 @@ describe("knowledge contribution lifecycle, RBAC wording, schema parity, and def
 
 		vi.mocked(writes.knowledge_contribution_merge).mockResolvedValueOnce({
 			status: 403,
-			body: { error: "admin required", errorCode: "authz_denied" },
+			body: {
+				error: "admin required",
+				errorCode: "authz_denied",
+				rbacAction: "knowledge.contributions.merge",
+			},
 		});
 		const denied = await callTool(handler, "knowledge_contribution_merge", {
 			id: "c1",
 		});
-		expect(denied.body.result.structuredContent.action).toMatch(/node_whoami/);
+		expect(denied.body.result.structuredContent.action).toMatch(
+			/node admin.*isAdmin.*node_whoami/i,
+		);
+		expect(denied.body.result.structuredContent.action).not.toMatch(/owner/i);
+
+		vi.mocked(writes.knowledge_contribution_close).mockResolvedValueOnce({
+			status: 403,
+			body: {
+				error: "owner or admin required",
+				errorCode: "authz_denied",
+				rbacAction: "knowledge.contributions.close",
+			},
+		});
+		const closeDenied = await callTool(
+			handler,
+			"knowledge_contribution_close",
+			{ id: "c1", reason: "nope" },
+		);
+		expect(closeDenied.body.result.structuredContent.action).toMatch(
+			/node admin or inbox owner.*isAdmin.*node_whoami/i,
+		);
 
 		vi.mocked(writes.knowledge_contribution_merge).mockResolvedValueOnce({
 			status: 503,
-			body: { error: "unavailable", errorCode: "authz_unavailable" },
+			body: {
+				error: "unavailable",
+				errorCode: "authz_unavailable",
+				rbacAction: "knowledge.contributions.merge",
+			},
 		});
 		const unavail = await callTool(handler, "knowledge_contribution_merge", {
 			id: "c1",
