@@ -13,12 +13,24 @@
 
 "use client";
 
+import { ContributionCommitsList } from "@cogni/knowledge-base-ui";
 import type { ContributionRecord } from "@cogni/node-contracts";
+import { useQuery } from "@tanstack/react-query";
 import { type ReactElement, useState } from "react";
 
-import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components";
+import {
+	Alert,
+	AlertDescription,
+	AlertTitle,
+	Sheet,
+	SheetContent,
+	SheetHeader,
+	SheetTitle,
+} from "@/components";
+import { fetchContributionCommits } from "../_api/fetchContributionCommits";
 import { ContributionActions } from "./ContributionActions";
 import { ContributionDiff, diffHasHtmlEntry } from "./ContributionDiff";
+import { CopyForAiButton } from "./CopyForAiButton";
 import { CopyLinkButton } from "./CopyLinkButton";
 import { RelativeTime } from "./RelativeTime";
 
@@ -27,9 +39,16 @@ interface ContributionDetailProps {
 	readonly open: boolean;
 	readonly busy: boolean;
 	readonly rejectBusy: boolean;
+	readonly actionError?: {
+		readonly kind: "merge" | "reject";
+		readonly message: string;
+	} | null;
 	readonly onOpenChange: (open: boolean) => void;
 	readonly onMerge: (item: ContributionRecord) => void;
-	readonly onReject: (item: ContributionRecord, reason: string) => void;
+	readonly onReject: (
+		item: ContributionRecord,
+		reason: string,
+	) => Promise<void> | void;
 }
 
 function Field({
@@ -41,11 +60,11 @@ function Field({
 }): ReactElement | null {
 	if (!children) return null;
 	return (
-		<div className="flex flex-col gap-1">
+		<div className="flex min-w-0 flex-col gap-1">
 			<span className="font-medium text-muted-foreground text-xs uppercase tracking-wider">
 				{label}
 			</span>
-			<div className="text-sm">{children}</div>
+			<div className="min-w-0 text-sm">{children}</div>
 		</div>
 	);
 }
@@ -55,6 +74,7 @@ export function ContributionDetail({
 	open,
 	busy,
 	rejectBusy,
+	actionError = null,
 	onOpenChange,
 	onMerge,
 	onReject,
@@ -62,6 +82,14 @@ export function ContributionDetail({
 	const [htmlForId, setHtmlForId] = useState<string | null>(null);
 	const contributionId = item?.contributionId ?? null;
 	const hasHtml = contributionId !== null && htmlForId === contributionId;
+
+	const commitsQuery = useQuery({
+		queryKey: ["knowledge", "contribution-commits", contributionId],
+		queryFn: () => fetchContributionCommits(contributionId as string),
+		enabled: open && contributionId !== null,
+		staleTime: 15_000,
+		retry: false,
+	});
 
 	return (
 		<Sheet
@@ -77,13 +105,13 @@ export function ContributionDetail({
 				className={
 					hasHtml
 						? "w-full overflow-y-auto sm:max-w-6xl"
-						: "w-full overflow-y-auto sm:max-w-lg"
+						: "w-full overflow-y-auto sm:max-w-4xl"
 				}
 			>
 				{item && (
 					<>
 						<SheetHeader>
-							<div className="flex items-center gap-2 text-muted-foreground text-xs">
+							<div className="flex flex-wrap items-center gap-2 text-muted-foreground text-xs">
 								<span
 									className="inline-flex rounded-md bg-muted px-1.5 py-0.5 font-medium uppercase tracking-wider"
 									title={item.principalId}
@@ -104,7 +132,7 @@ export function ContributionDetail({
 								{item.message}
 							</SheetTitle>
 							<div className="flex items-center gap-1.5">
-								<span className="font-mono text-muted-foreground text-xs">
+								<span className="break-all font-mono text-muted-foreground text-xs">
 									{item.contributionId}
 								</span>
 								<CopyLinkButton
@@ -114,7 +142,7 @@ export function ContributionDetail({
 							</div>
 						</SheetHeader>
 
-						<div className="mt-6 flex flex-col gap-5 px-1">
+						<div className="mt-6 flex min-w-0 flex-col gap-5 px-1">
 							<ContributionActions
 								item={item}
 								busy={busy}
@@ -122,6 +150,35 @@ export function ContributionDetail({
 								onMerge={onMerge}
 								onReject={onReject}
 							/>
+
+							{actionError && (
+								<Alert variant="destructive">
+									<AlertTitle>
+										{actionError.kind === "reject"
+											? "Couldn't reject"
+											: "Couldn't merge"}
+									</AlertTitle>
+									<AlertDescription className="flex flex-col items-start gap-2">
+										<span>{actionError.message}</span>
+										<CopyForAiButton item={item} reason={actionError.message} />
+									</AlertDescription>
+								</Alert>
+							)}
+
+							<Field label="Audit & commits">
+								<ContributionCommitsList
+									audit={item}
+									commits={commitsQuery.data?.commits}
+									isLoading={commitsQuery.isLoading}
+									error={
+										commitsQuery.error instanceof Error
+											? commitsQuery.error.message
+											: commitsQuery.error
+												? String(commitsQuery.error)
+												: null
+									}
+								/>
+							</Field>
 
 							<Field label="Entries">
 								<ContributionDiff
@@ -133,14 +190,6 @@ export function ContributionDetail({
 									}
 								/>
 							</Field>
-
-							{item.idempotencyKey && (
-								<Field label="Idempotency">
-									<span className="font-mono text-muted-foreground text-xs">
-										{item.idempotencyKey}
-									</span>
-								</Field>
-							)}
 						</div>
 					</>
 				)}

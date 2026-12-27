@@ -22,30 +22,14 @@ import {
   ContributionCitationDiffEntrySchema,
   ContributionCommitRecordSchema,
   ContributionDiffEntrySchema,
+  ContributionMessageSchema,
   ContributionRecordSchema,
   KnowledgeContributionEditSchema,
   WrittenRowConfidenceSchema,
 } from "@cogni/knowledge-store/contribution-schemas";
 import { z } from "zod";
 
-function hasControlCharacter(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) return true;
-  }
-  return false;
-}
-
-/** Local mirror of `@cogni/knowledge-store` `ContributionMessageSchema` until train 0.43.0 is adopted. */
-export const ContributionMessageSchema = z
-  .string()
-  .trim()
-  .min(1)
-  .max(512)
-  .refine(
-    (s) => !hasControlCharacter(s),
-    "message must be a single line without control characters"
-  );
+export { ContributionMessageSchema };
 
 export const ContributionsCreateRequestSchema = z.object({
   message: ContributionMessageSchema,
