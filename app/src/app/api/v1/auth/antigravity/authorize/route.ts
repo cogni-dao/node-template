@@ -21,6 +21,7 @@ import { NextResponse } from "next/server";
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
+import { decodeConnectionsEncryptionKey } from "@/shared/crypto/connections-encryption-key";
 import { serverEnv } from "@/shared/env";
 import { checkSameOrigin } from "../_shared";
 
@@ -42,7 +43,7 @@ export const POST = wrapRouteHandlerWithLogging(
 		if (
 			!container.sandboxExecdClient ||
 			!container.connectionBroker ||
-			!serverEnv().CONNECTIONS_ENCRYPTION_KEY
+			!decodeConnectionsEncryptionKey(serverEnv().CONNECTIONS_ENCRYPTION_KEY)
 		) {
 			return NextResponse.json(
 				{ error: "Antigravity sign-in is not configured on this node" },

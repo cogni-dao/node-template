@@ -19,6 +19,8 @@
  */
 
 import type { SandboxShellCapability } from "@cogni/ai-tools";
+import type { KnowledgeStorePort } from "@cogni/knowledge-store";
+import { composeCogniPrompt, hostClockPrompt } from "@cogni/langgraph-graphs";
 import {
 	createSandboxShellCapability as composeSandboxShellCapability,
 	createSandboxAgentExecutor,
@@ -30,11 +32,37 @@ import {
 } from "@cogni/sandbox";
 
 import { getExecutionScope } from "@/adapters/server";
+import { resolveNodeSourceContext } from "@/adapters/server/ai/langgraph/inproc.provider";
+import { issueSandboxMcpToken } from "@/app/_lib/auth/sandbox-mcp-token";
 import type { SandboxActorAuthorizer } from "@/bootstrap/node-admin-gate";
 import type { ConnectionBrokerPort, GraphExecutorPort } from "@/ports";
 import { getNodeName } from "@/shared/config";
 import type { ServerEnv } from "@/shared/env";
 import { EVENT_NAMES, makeLogger } from "@/shared/observability";
+
+const SANDBOX_CLI_INSTRUCTIONS =
+	"You are running inside this node's sandbox with its `cogni` MCP server connected at `/api/v1/mcp` (10 read tools and 4 gated write tools). " +
+	"Load relevant skills or knowledge via `skill_read` / `knowledge_read` before acting, record work-item artifacts before advancing status, " +
+	"propose durable knowledge through `knowledge_contribution_create` (branch only), and never echo secrets or tokens.";
+
+function renderGoverningIndexSection(
+	index:
+		| readonly { readonly id: string; readonly useWhen: string }[]
+		| undefined,
+): string | undefined {
+	if (!index || index.length === 0) return undefined;
+	const lines = [
+		"## Node Governing Index",
+		"Use the `cogni` MCP tools (`skill_read` or `knowledge_read`) to load full bodies before acting:",
+		"| id | useWhen |",
+		"| --- | --- |",
+		...index.map(
+			(row) =>
+				`| \`${row.id}\` | ${row.useWhen.replace(/\|/g, "\\|").replace(/\n/g, " ")} |`,
+		),
+	];
+	return lines.join("\n");
+}
 
 const logger = makeLogger({ component: "SandboxShell" });
 const agentLogger = makeLogger({ component: "SandboxAgentExecutor" });
@@ -120,6 +148,9 @@ export function createSandboxAgentExecutors(params: {
 	readonly client: ExecdSandboxClient;
 	readonly broker: ConnectionBrokerPort;
 	readonly authorizer: SandboxActorAuthorizer;
+	readonly nodeId?: string;
+	readonly mission?: string | null;
+	readonly knowledgeStorePort?: KnowledgeStorePort;
 }): {
 	readonly antigravity: GraphExecutorPort;
 	readonly codex: GraphExecutorPort;
@@ -175,6 +206,8 @@ export function createSandboxAgentExecutors(params: {
 				const scope = getExecutionScope();
 				const tenantId = scope.billing.billingAccountId;
 				const abortSignal = scope.abortSignal;
+				const runKind = scope.runKind;
+				const appBaseUrl = params.env.APP_BASE_URL;
 				const inner = createSandboxAgentExecutor({
 					engine,
 					client: params.client,
@@ -184,6 +217,48 @@ export function createSandboxAgentExecutors(params: {
 					getAbortSignal: () => abortSignal,
 					callEnv,
 					onEvent,
+					resolveSystemPrompt: async () => {
+						const sourceContext = params.nodeId
+							? await resolveNodeSourceContext(
+									false,
+									params.nodeId,
+									appBaseUrl,
+									params.mission ?? null,
+									params.env.APP_BUILD_SHA,
+									params.knowledgeStorePort,
+								).catch(() => undefined)
+							: undefined;
+						const governingSection = renderGoverningIndexSection(
+							sourceContext?.governingIndex,
+						);
+						return [
+							composeCogniPrompt(
+								SANDBOX_CLI_INSTRUCTIONS,
+								sourceContext?.mission,
+							),
+							hostClockPrompt(new Date().toISOString()),
+							governingSection,
+						]
+							.filter(Boolean)
+							.join("\n\n");
+					},
+					resolveMcpConfig: async ({
+						req: innerReq,
+						actorUserId,
+						timeoutSeconds,
+					}) => {
+						if (!appBaseUrl) return undefined;
+						return {
+							url: new URL("/api/v1/mcp", appBaseUrl).toString(),
+							token: issueSandboxMcpToken({
+								userId: actorUserId,
+								graphId: innerReq.graphId,
+								runId: innerReq.runId,
+								...(runKind ? { runKind } : {}),
+								ttlSeconds: timeoutSeconds + 60,
+							}),
+						};
+					},
 					resolveCredentials: async ({ req: innerReq, actorUserId }) => {
 						const connectionId = innerReq.modelRef.connectionId;
 						if (!connectionId) {

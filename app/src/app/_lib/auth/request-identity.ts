@@ -40,123 +40,140 @@
 
 import { createHmac, timingSafeEqual } from "node:crypto";
 import {
-  assertV1NotSuperseded,
-  CredentialRateLimitedError,
-  type CredentialState,
-  CredentialStoreUnavailableError,
-  isRevocableKey,
-  type VerifyResult,
-  verifyBearer,
+	assertV1NotSuperseded,
+	CredentialRateLimitedError,
+	type CredentialState,
+	CredentialStoreUnavailableError,
+	isRevocableKey,
+	type VerifyResult,
+	verifyBearer,
 } from "@cogni/agent-grants/credentials";
 import type { SessionUser } from "@cogni/node-shared";
 import { headers } from "next/headers";
+import {
+	isSandboxMcpToken,
+	sandboxMcpSessionStore,
+} from "@/app/_lib/auth/sandbox-mcp-token";
 import { ServiceAuthUnavailableError } from "@/bootstrap/service-auth-error";
 import { getServerSessionUser } from "@/lib/auth/server";
 import { serverEnv } from "@/shared/env/server";
 
 type AgentTokenPayload = {
-  sub: string;
-  displayName: string | null;
-  iat: number;
-  exp: number;
+	sub: string;
+	displayName: string | null;
+	iat: number;
+	exp: number;
 };
 
 const TOKEN_PREFIX = "cogni_ag_sk_v1_";
 const AGENT_KEY_TTL_SECONDS = 60 * 60 * 24 * 30;
 
 function base64UrlEncode(value: string): string {
-  return Buffer.from(value, "utf8").toString("base64url");
+	return Buffer.from(value, "utf8").toString("base64url");
 }
 
 function safeCompare(a: string, b: string): boolean {
-  const left = Buffer.from(a);
-  const right = Buffer.from(b);
-  if (left.length !== right.length) return false;
-  return timingSafeEqual(left, right);
+	const left = Buffer.from(a);
+	const right = Buffer.from(b);
+	if (left.length !== right.length) return false;
+	return timingSafeEqual(left, right);
 }
 
 function extractBearerToken(authHeader: string | null): string | null {
-  if (!authHeader) return null;
-  // Avoid regex backtracking: use startsWith + slice (O(n), no ReDoS risk).
-  // Flagged by SonarQube on /^Bearer\s+(.+)$/i — the (.+) group allowed
-  // super-linear backtracking on crafted Authorization headers.
-  if (!authHeader.toLowerCase().startsWith("bearer ")) return null;
-  const token = authHeader.slice(7).trimStart();
-  return token || null;
+	if (!authHeader) return null;
+	// Avoid regex backtracking: use startsWith + slice (O(n), no ReDoS risk).
+	// Flagged by SonarQube on /^Bearer\s+(.+)$/i — the (.+) group allowed
+	// super-linear backtracking on crafted Authorization headers.
+	if (!authHeader.toLowerCase().startsWith("bearer ")) return null;
+	const token = authHeader.slice(7).trimStart();
+	return token || null;
 }
 
 function signPayload(payloadB64: string): string {
-  return createHmac("sha256", serverEnv().AUTH_SECRET)
-    .update(payloadB64)
-    .digest("base64url");
+	return createHmac("sha256", serverEnv().AUTH_SECRET)
+		.update(payloadB64)
+		.digest("base64url");
 }
 
 function parseAgentToken(token: string): AgentTokenPayload | null {
-  if (!token.startsWith(TOKEN_PREFIX)) return null;
-  const encoded = token.slice(TOKEN_PREFIX.length);
-  const [payloadB64, signature] = encoded.split(".");
-  if (!payloadB64 || !signature) return null;
-  const expected = signPayload(payloadB64);
-  if (!safeCompare(signature, expected)) return null;
+	if (!token.startsWith(TOKEN_PREFIX)) return null;
+	const encoded = token.slice(TOKEN_PREFIX.length);
+	const [payloadB64, signature] = encoded.split(".");
+	if (!payloadB64 || !signature) return null;
+	const expected = signPayload(payloadB64);
+	if (!safeCompare(signature, expected)) return null;
 
-  try {
-    const parsed = JSON.parse(
-      Buffer.from(payloadB64, "base64url").toString("utf8")
-    ) as AgentTokenPayload;
-    if (!parsed.sub) return null;
-    if (parsed.exp < Math.floor(Date.now() / 1000)) return null;
-    return parsed;
-  } catch {
-    return null;
-  }
+	try {
+		const parsed = JSON.parse(
+			Buffer.from(payloadB64, "base64url").toString("utf8"),
+		) as AgentTokenPayload;
+		if (!parsed.sub) return null;
+		if (parsed.exp < Math.floor(Date.now() / 1000)) return null;
+		return parsed;
+	} catch {
+		return null;
+	}
 }
 
 export function issueAgentApiKey(input: {
-  userId: string;
-  displayName: string | null;
+	userId: string;
+	displayName: string | null;
 }): string {
-  const payload: AgentTokenPayload = {
-    sub: input.userId,
-    displayName: input.displayName,
-    iat: Math.floor(Date.now() / 1000),
-    exp: Math.floor(Date.now() / 1000) + AGENT_KEY_TTL_SECONDS,
-  };
-  const payloadB64 = base64UrlEncode(JSON.stringify(payload));
-  return `${TOKEN_PREFIX}${payloadB64}.${signPayload(payloadB64)}`;
+	const payload: AgentTokenPayload = {
+		sub: input.userId,
+		displayName: input.displayName,
+		iat: Math.floor(Date.now() / 1000),
+		exp: Math.floor(Date.now() / 1000) + AGENT_KEY_TTL_SECONDS,
+	};
+	const payloadB64 = base64UrlEncode(JSON.stringify(payload));
+	return `${TOKEN_PREFIX}${payloadB64}.${signPayload(payloadB64)}`;
 }
 
 /** A compact JWT: three base64url segments. A signed agent key (`cogni_ag_sk_v1_`) has two and its own prefix. */
-const COMPACT_JWT = /^[A-Za-z0-9_-]{4,2048}\.[A-Za-z0-9_-]{4,2048}\.[A-Za-z0-9_-]{4,512}$/;
+const COMPACT_JWT =
+	/^[A-Za-z0-9_-]{4,2048}\.[A-Za-z0-9_-]{4,2048}\.[A-Za-z0-9_-]{4,512}$/;
 
 /** One verdict per request: a service assertion's `jti` is single-use, so asking twice in one request must not look like a replay. */
-const serviceIdentityByRequest = new WeakMap<object, Promise<SessionUser | null>>();
+const serviceIdentityByRequest = new WeakMap<
+	object,
+	Promise<SessionUser | null>
+>();
 
-async function resolveServiceIdentity(token: string): Promise<SessionUser | null> {
-  const { getContainer } = await import("@/bootstrap/container");
-  const container = getContainer();
-  const result = await container.serviceAuth.verify(token);
-  if (!result.ok) {
-    if (result.code === "jwks_unavailable") throw new ServiceAuthUnavailableError();
-    return null;
-  }
-  const userId = await container.agentAuthority.servicePrincipalOf(result);
-  if (!userId) return null;
-  return { id: userId, walletAddress: null, displayName: `${result.service}@${new URL(result.issuer).host}`, avatarColor: null, via: "bearer" };
+async function resolveServiceIdentity(
+	token: string,
+): Promise<SessionUser | null> {
+	const { getContainer } = await import("@/bootstrap/container");
+	const container = getContainer();
+	const result = await container.serviceAuth.verify(token);
+	if (!result.ok) {
+		if (result.code === "jwks_unavailable")
+			throw new ServiceAuthUnavailableError();
+		return null;
+	}
+	const userId = await container.agentAuthority.servicePrincipalOf(result);
+	if (!userId) return null;
+	return {
+		id: userId,
+		walletAddress: null,
+		displayName: `${result.service}@${new URL(result.issuer).host}`,
+		avatarColor: null,
+		via: "bearer",
+	};
 }
 
 function isSameOrigin(origin: string | null, host: string | null): boolean {
-  if (!origin || !host) return true;
-  try {
-    return new URL(origin).host === host;
-  } catch {
-    return false;
-  }
+	if (!origin || !host) return true;
+	try {
+		return new URL(origin).host === host;
+	} catch {
+		return false;
+	}
 }
 
 /** A cookie session identity, marked `via: "session"`: logging and the DENY_BY_DEFAULT write gate (a session passes it; anything else is treated as a bearer). */
 async function resolveSessionIdentity(): Promise<SessionUser | null> {
-  const user = await getServerSessionUser();
-  return user ? { ...user, via: "session" } : null;
+	const user = await getServerSessionUser();
+	return user ? { ...user, via: "session" } : null;
 }
 
 /**
@@ -164,68 +181,88 @@ async function resolveSessionIdentity(): Promise<SessionUser | null> {
  * take a pending or renew_only key. The store is loaded lazily: the v1 and session paths never touch it.
  */
 export async function verifyRevocableKey(
-  token: string,
-  allow: readonly CredentialState[]
+	token: string,
+	allow: readonly CredentialState[],
 ): Promise<VerifyResult> {
-  const { getAgentCredentialStore, admitCredentialLookup, recordCredentialMiss } = await import("@/bootstrap/agent-credentials");
-  const h = await headers();
-  return verifyBearer(getAgentCredentialStore(), token, allow, {
-    admit: () => admitCredentialLookup(h),
-    onInvalid: () => recordCredentialMiss(h),
-  });
+	const {
+		getAgentCredentialStore,
+		admitCredentialLookup,
+		recordCredentialMiss,
+	} = await import("@/bootstrap/agent-credentials");
+	const h = await headers();
+	return verifyBearer(getAgentCredentialStore(), token, allow, {
+		admit: () => admitCredentialLookup(h),
+		onInvalid: () => recordCredentialMiss(h),
+	});
 }
 
 /** The bearer token of the current request, if any (the credential routes read it to tell a signed key from a revocable one). */
 export async function currentBearerToken(): Promise<string | null> {
-  try {
-    return extractBearerToken((await headers()).get("authorization"));
-  } catch {
-    return null;
-  }
+	try {
+		return extractBearerToken((await headers()).get("authorization"));
+	} catch {
+		return null;
+	}
 }
 
 export async function resolveRequestIdentity(): Promise<SessionUser | null> {
-  let h: Awaited<ReturnType<typeof headers>>;
-  try {
-    h = await headers();
-  } catch {
-    return resolveSessionIdentity();
-  }
-  const bearer = extractBearerToken(h.get("authorization"));
-  if (bearer) {
-    if (isRevocableKey(bearer)) {
-      const verified = await verifyRevocableKey(bearer, ["active"]);
-      if (verified.ok) {
-        return { id: verified.userId, walletAddress: null, displayName: verified.name, avatarColor: null, via: "bearer" };
-      }
-      if (verified.reason === "unavailable") throw new CredentialStoreUnavailableError(verified.cause);
-      if (verified.reason === "rate_limited") throw new CredentialRateLimitedError();
-      return null;
-    }
-    if (!bearer.startsWith(TOKEN_PREFIX) && COMPACT_JWT.test(bearer)) {
-      let verdict = serviceIdentityByRequest.get(h);
-      if (!verdict) {
-        verdict = resolveServiceIdentity(bearer);
-        serviceIdentityByRequest.set(h, verdict);
-      }
-      return verdict;
-    }
-    const payload = parseAgentToken(bearer);
-    if (!payload) return null;
-    const { getAgentCredentialStore } = await import("@/bootstrap/agent-credentials");
-    await assertV1NotSuperseded(getAgentCredentialStore(), payload.sub);
-    return {
-      id: payload.sub,
-      walletAddress: null,
-      displayName: payload.displayName,
-      avatarColor: null,
-      via: "bearer",
-    };
-  }
+	let h: Awaited<ReturnType<typeof headers>>;
+	try {
+		h = await headers();
+	} catch {
+		return resolveSessionIdentity();
+	}
+	const bearer = extractBearerToken(h.get("authorization"));
+	if (bearer) {
+		// ROUTE_PINNED_SANDBOX_MCP: a sandbox MCP token is accepted ONLY inside the in-process
+		// route dispatch started by POST /api/v1/mcp; every direct HTTP route outside MCP gets 401.
+		if (isSandboxMcpToken(bearer)) {
+			const pinned = sandboxMcpSessionStore.getStore();
+			return pinned ? pinned.user : null;
+		}
+		if (isRevocableKey(bearer)) {
+			const verified = await verifyRevocableKey(bearer, ["active"]);
+			if (verified.ok) {
+				return {
+					id: verified.userId,
+					walletAddress: null,
+					displayName: verified.name,
+					avatarColor: null,
+					via: "bearer",
+				};
+			}
+			if (verified.reason === "unavailable")
+				throw new CredentialStoreUnavailableError(verified.cause);
+			if (verified.reason === "rate_limited")
+				throw new CredentialRateLimitedError();
+			return null;
+		}
+		if (!bearer.startsWith(TOKEN_PREFIX) && COMPACT_JWT.test(bearer)) {
+			let verdict = serviceIdentityByRequest.get(h);
+			if (!verdict) {
+				verdict = resolveServiceIdentity(bearer);
+				serviceIdentityByRequest.set(h, verdict);
+			}
+			return verdict;
+		}
+		const payload = parseAgentToken(bearer);
+		if (!payload) return null;
+		const { getAgentCredentialStore } = await import(
+			"@/bootstrap/agent-credentials"
+		);
+		await assertV1NotSuperseded(getAgentCredentialStore(), payload.sub);
+		return {
+			id: payload.sub,
+			walletAddress: null,
+			displayName: payload.displayName,
+			avatarColor: null,
+			via: "bearer",
+		};
+	}
 
-  if (!isSameOrigin(h.get("origin"), h.get("host"))) {
-    return null;
-  }
+	if (!isSameOrigin(h.get("origin"), h.get("host"))) {
+		return null;
+	}
 
-  return resolveSessionIdentity();
+	return resolveSessionIdentity();
 }

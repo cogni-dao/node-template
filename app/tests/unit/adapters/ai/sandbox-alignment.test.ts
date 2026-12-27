@@ -1,0 +1,486 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+import { randomBytes, randomUUID } from "node:crypto";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const {
+	mockHeaders,
+	mockAuthSecret,
+	mockAuthorize,
+	mockAuthorizeRoute,
+	mockPrincipalClass,
+	mockResolvePrincipal,
+	mockOnDecision,
+	mockWithTenantRows,
+} = vi.hoisted(() => ({
+	mockHeaders: vi.fn(),
+	mockAuthSecret: "test-auth-secret-minimum-32-chars-sandbox-mcp",
+	mockAuthorize: vi.fn(),
+	mockAuthorizeRoute: vi.fn(),
+	mockPrincipalClass: vi.fn(),
+	mockResolvePrincipal: vi.fn(),
+	mockOnDecision: vi.fn(),
+	mockWithTenantRows: vi.fn(),
+}));
+
+vi.mock("next/headers", () => ({
+	headers: mockHeaders,
+}));
+
+vi.mock("@/shared/env/server", () => ({
+	serverEnv: () => ({
+		AUTH_SECRET: mockAuthSecret,
+		APP_BASE_URL: "https://node-template-test.cognidao.org",
+		APP_BUILD_SHA: "abc1234",
+	}),
+}));
+
+vi.mock("@/shared/env", () => ({
+	serverEnv: () => ({
+		AUTH_SECRET: mockAuthSecret,
+		APP_BASE_URL: "https://node-template-test.cognidao.org",
+		APP_BUILD_SHA: "abc1234",
+	}),
+}));
+
+vi.mock("@/shared/config", () => ({
+	getNodeName: () => "node-template",
+	getNodeId: () => "b927a9dd-6132-4fc9-a51e-e3cee2568e3c",
+}));
+
+vi.mock("@/lib/auth/server", () => ({
+	getServerSessionUser: vi.fn(async () => null),
+}));
+
+vi.mock("@cogni/agent-grants", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("@cogni/agent-grants")>();
+	return {
+		...actual,
+		authorize: mockAuthorize,
+	};
+});
+
+vi.mock("@cogni/db-client", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("@cogni/db-client")>();
+	return {
+		...actual,
+		withTenantScope: async (
+			_db: unknown,
+			_actor: unknown,
+			fn: (tx: unknown) => Promise<unknown>,
+		) => {
+			const tx = {
+				select: () => ({
+					from: () => ({
+						where: () => ({
+							limit: async () => mockWithTenantRows(),
+						}),
+					}),
+				}),
+			};
+			return fn(tx);
+		},
+	};
+});
+
+const mockContainer = {
+	agentAuthority: {
+		authorizeRoute: mockAuthorizeRoute,
+		principalClass: mockPrincipalClass,
+		resolvePrincipal: mockResolvePrincipal,
+		guardDeps: {
+			withStore: async <T>(fn: (store: unknown) => Promise<T>) => fn({}),
+			adminCheck: async () => "allow" as const,
+			onDecision: mockOnDecision,
+		},
+	},
+	toolBundle: [
+		{
+			contract: {
+				name: "core__work_item_update",
+				requires: {
+					scope: "work_item:transition",
+					kind: "node" as const,
+					subject: "member" as const,
+					label: "Update work items",
+					description: "Update work items",
+				},
+			},
+		},
+	],
+};
+
+vi.mock("@/bootstrap/container", () => ({
+	getContainer: () => mockContainer,
+}));
+
+import { runInScope } from "@/adapters/server/ai/execution-scope";
+import { resolveRequestIdentity } from "@/app/_lib/auth/request-identity";
+import {
+	issueSandboxMcpToken,
+	sandboxMcpSessionStore,
+	verifySandboxMcpToken,
+} from "@/app/_lib/auth/sandbox-mcp-token";
+import {
+	SandboxScheduleError,
+	validateAndResolveSandboxScheduleModelRef,
+} from "@/bootstrap/capabilities/sandbox-schedule";
+import { createScheduleCapability } from "@/bootstrap/capabilities/schedule";
+import { createNodeMcpServer } from "@/mcp/server";
+import { decodeConnectionsEncryptionKey } from "@/shared/crypto/connections-encryption-key";
+
+const noopLog = {
+	info: vi.fn(),
+	warn: vi.fn(),
+	error: vi.fn(),
+	debug: vi.fn(),
+};
+
+describe("decodeConnectionsEncryptionKey", () => {
+	const key = randomBytes(32);
+
+	it("accepts strict 64-char hex, canonical base64, and base64url", () => {
+		expect(decodeConnectionsEncryptionKey(key.toString("hex"))).toEqual(key);
+		expect(
+			decodeConnectionsEncryptionKey(key.toString("hex").toUpperCase()),
+		).toEqual(key);
+		expect(
+			decodeConnectionsEncryptionKey(`  ${key.toString("hex")}  `),
+		).toEqual(key);
+		expect(decodeConnectionsEncryptionKey(key.toString("base64"))).toEqual(key);
+		expect(decodeConnectionsEncryptionKey(key.toString("base64url"))).toEqual(
+			key,
+		);
+		expect(
+			decodeConnectionsEncryptionKey(key.toString("base64").replace(/=+$/, "")),
+		).toEqual(key);
+	});
+
+	it("rejects empty, wrong-length, garbage, and non-canonical trailing bits", () => {
+		expect(decodeConnectionsEncryptionKey(undefined)).toBeNull();
+		expect(decodeConnectionsEncryptionKey("")).toBeNull();
+		expect(decodeConnectionsEncryptionKey("deadbeef")).toBeNull();
+		expect(
+			decodeConnectionsEncryptionKey(randomBytes(16).toString("base64")),
+		).toBeNull();
+		const canonical = key.toString("base64").replace(/=+$/, "");
+		const alphabet =
+			"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+		const lastIdx = alphabet.indexOf(canonical[42] ?? "A");
+		const badChar = alphabet[(lastIdx ^ 1) % 64] ?? "B";
+		expect(
+			decodeConnectionsEncryptionKey(`${canonical.slice(0, 42)}${badChar}=`),
+		).toBeNull();
+	});
+});
+
+describe("sandbox-mcp-token and ROUTE_PINNED_SANDBOX_MCP", () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+	});
+
+	it("issues and verifies valid tokens and rejects tampered, expired, or bad-graph tokens", () => {
+		const runId = randomUUID();
+		const token = issueSandboxMcpToken({
+			userId: "user-1",
+			graphId: "antigravity:agent",
+			runId,
+			runKind: "system_scheduled",
+			ttlSeconds: 9999,
+		});
+		const verified = verifySandboxMcpToken(token);
+		expect(verified).toMatchObject({
+			sub: "user-1",
+			graphId: "antigravity:agent",
+			runId,
+			runKind: "system_scheduled",
+			aud: "mcp",
+		});
+		expect((verified?.exp ?? 0) - (verified?.iat ?? 0)).toBe(900);
+		expect(verifySandboxMcpToken(`${token}x`)).toBeNull();
+		expect(
+			issueSandboxMcpToken({
+				userId: "user-1",
+				graphId: "codex:agent",
+				runId,
+				ttlSeconds: 5,
+			}),
+		).toMatch(/^cogni_sb_mcp_v1_/);
+		expect(() =>
+			issueSandboxMcpToken({
+				userId: "user-1",
+				graphId: "langgraph:cogni",
+				runId,
+				ttlSeconds: 120,
+			}),
+		).toThrow();
+	});
+
+	it("rejects cogni_sb_mcp_v1_ in resolveRequestIdentity() outside sandboxMcpSessionStore", async () => {
+		const token = issueSandboxMcpToken({
+			userId: "user-1",
+			graphId: "antigravity:agent",
+			runId: randomUUID(),
+			ttlSeconds: 120,
+		});
+		mockHeaders.mockResolvedValue(
+			new Headers({ authorization: `Bearer ${token}` }),
+		);
+
+		// Direct HTTP route outside POST /api/v1/mcp -> null (401)
+		expect(await resolveRequestIdentity()).toBeNull();
+
+		// Inside POST /api/v1/mcp ALS scope -> pinned user
+		const pinnedUser = {
+			id: "user-1",
+			walletAddress: null,
+			displayName: null,
+			avatarColor: null,
+			via: "bearer" as const,
+		};
+		const inside = await sandboxMcpSessionStore.run(
+			{
+				user: pinnedUser,
+				graphId: "antigravity:agent",
+				runId: randomUUID(),
+				principalClass: "human",
+				actingPrincipalId: "node-ai-id",
+			},
+			() => resolveRequestIdentity(),
+		);
+		expect(inside).toEqual(pinnedUser);
+	});
+});
+
+describe("createNodeMcpServer sandbox RBAC and runAttribution", () => {
+	const callWorkItemUpdate = async (session: {
+		principalClass: string;
+		actingPrincipalId: string | null;
+		runId: string;
+		runKind?: "user_immediate" | "system_scheduled";
+	}) => {
+		const captured: { attribution?: unknown } = {};
+		const handler = sandboxMcpSessionStore.run(
+			{
+				user: {
+					id: "caller-1",
+					walletAddress: null,
+					displayName: null,
+					avatarColor: null,
+					via: "bearer",
+				},
+				graphId: "codex:agent",
+				runId: session.runId,
+				...(session.runKind ? { runKind: session.runKind } : {}),
+				principalClass: session.principalClass,
+				actingPrincipalId: session.actingPrincipalId,
+			},
+			() =>
+				createNodeMcpServer(
+					{
+						reads: {} as never,
+						writes: {
+							work_item_update: async (_args, ctx) => {
+								captured.attribution = ctx.attribution;
+								return { status: 200, body: { ok: true } };
+							},
+						} as never,
+					},
+					noopLog as never,
+				),
+		);
+		const req = new Request(
+			"https://node-template-test.cognidao.org/api/v1/mcp",
+			{
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					accept: "application/json, text/event-stream",
+				},
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: 1,
+					method: "tools/call",
+					params: {
+						name: "work_item_update",
+						arguments: {
+							id: "task.0305",
+							reason: "test update",
+							set: { status: "needs_implement" },
+						},
+					},
+				}),
+			},
+		);
+		const res = await handler(req, {
+			caller: { userId: "caller-1", via: "bearer" },
+			reqId: "req-1",
+		});
+		return { res, body: await res.json(), captured };
+	};
+
+	beforeEach(() => {
+		vi.clearAllMocks();
+	});
+
+	it("uses dual-lock authorize() and runAttribution for human callers", async () => {
+		const runId = randomUUID();
+		mockAuthorize.mockResolvedValue({ decision: "allow", basis: "role" });
+		const { body, captured } = await callWorkItemUpdate({
+			principalClass: "human",
+			actingPrincipalId: "node-ai-uuid",
+			runId,
+			runKind: "system_scheduled",
+		});
+		expect(body.result?.isError).not.toBe(true);
+		expect(mockAuthorize).toHaveBeenCalledWith(
+			expect.anything(),
+			expect.any(Function),
+			expect.objectContaining({
+				principalId: "node-ai-uuid",
+				subjectUserId: "caller-1",
+			}),
+		);
+		expect(captured.attribution).toEqual({
+			actor: "node-ai-uuid",
+			requestedBy: "caller-1",
+			run: { id: runId, kind: "system_scheduled" },
+		});
+	});
+
+	it("delegates external agents to their own agent_roles with zero escalation", async () => {
+		const runId = randomUUID();
+		mockAuthorizeRoute.mockResolvedValue({
+			decision: "deny",
+			code: "policy_denied",
+			reason: "no_role",
+		});
+		const { body } = await callWorkItemUpdate({
+			principalClass: "external",
+			actingPrincipalId: "caller-1",
+			runId,
+		});
+		expect(mockAuthorize).not.toHaveBeenCalled();
+		expect(mockAuthorizeRoute).toHaveBeenCalledWith(
+			expect.objectContaining({
+				toolId: "core__work_item_update",
+				userId: "caller-1",
+				via: "bearer",
+			}),
+		);
+		expect(body.result?.isError).toBe(true);
+	});
+
+	it("denies system principals fail-closed", async () => {
+		const { body } = await callWorkItemUpdate({
+			principalClass: "system",
+			actingPrincipalId: null,
+			runId: randomUUID(),
+		});
+		expect(mockAuthorize).not.toHaveBeenCalled();
+		expect(mockAuthorizeRoute).not.toHaveBeenCalled();
+		expect(body.result?.isError).toBe(true);
+	});
+});
+
+describe("sandbox-schedule and core__schedule_manage parity", () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+	});
+
+	it("rejects non-cohort actors (403) and disconnected users (400)", async () => {
+		const userId = randomUUID();
+		await expect(
+			validateAndResolveSandboxScheduleModelRef(
+				{
+					userId,
+					billingAccountId: "ba-1",
+					graphId: "antigravity:agent",
+					allowAutoResolve: true,
+				},
+				{
+					sandboxConfigured: true,
+					authorizer: {
+						authorize: async () => ({ ok: false, reason: "not_in_cohort" }),
+					},
+					db: {},
+				},
+			),
+		).rejects.toMatchObject({ status: 403 });
+
+		mockWithTenantRows.mockResolvedValue([]);
+		await expect(
+			validateAndResolveSandboxScheduleModelRef(
+				{
+					userId,
+					billingAccountId: "ba-1",
+					graphId: "antigravity:agent",
+					allowAutoResolve: true,
+				},
+				{
+					sandboxConfigured: true,
+					authorizer: { authorize: async () => ({ ok: true }) },
+					db: {},
+				},
+			),
+		).rejects.toBeInstanceOf(SandboxScheduleError);
+	});
+
+	it("auto-resolves active connection for core__schedule_manage without falling back to platform modelRef", async () => {
+		const userId = randomUUID();
+		const connId = randomUUID();
+		mockWithTenantRows.mockResolvedValue([{ id: connId }]);
+		const createSchedule = vi.fn(async (_u, _ba, spec) => ({
+			id: "sched-1",
+			...spec,
+			enabled: true,
+			nextRunAt: null,
+			lastRunAt: null,
+			createdAt: new Date("2026-12-27T00:00:00Z"),
+			updatedAt: new Date("2026-12-27T00:00:00Z"),
+		}));
+		const cap = createScheduleCapability({
+			scheduleManager: {
+				listSchedules: async () => [],
+				createSchedule,
+				updateSchedule: vi.fn(),
+				deleteSchedule: vi.fn(),
+			} as never,
+			getOrCreateBillingAccountId: async () => "ba-1",
+			getSandboxDeps: () => ({
+				sandboxConfigured: true,
+				authorizer: { authorize: async () => ({ ok: true }) },
+				db: {},
+			}),
+		});
+
+		const created = await runInScope(
+			{
+				billing: { billingAccountId: "ba-1", virtualKeyId: "vk-1" },
+				modelRef: { providerKey: "platform", modelId: "gpt-oss-120b" },
+				llmService: {} as never,
+				usageSource: "litellm",
+				runId: randomUUID(),
+				subjectUserId: userId,
+			},
+			() =>
+				cap.create({
+					graphId: "antigravity:agent",
+					cron: "0 9 * * *",
+					timezone: "UTC",
+					input: {
+						messages: [{ role: "user", content: "Daily check" }],
+						_meta: { purpose: "daily-agy-check" },
+					},
+				}),
+		);
+
+		expect(created.input.modelRef).toEqual({
+			providerKey: "antigravity",
+			modelId: "default",
+			connectionId: connId,
+		});
+		expect(createSchedule).toHaveBeenCalledTimes(1);
+	});
+});

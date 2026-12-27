@@ -364,7 +364,7 @@ describe("createSandboxAgentExecutor", () => {
 		await iter.return?.(undefined);
 		expect(limiter.activeCount()).toBe(0);
 		expect(SANDBOX_AGENT_WRAPPER).toContain(
-			"unset SB_AUTH_B64 SB_PROMPT_B64 SB_AUTH_HOME SB_PROMPT_FILE",
+			"unset SB_AUTH_B64 SB_PROMPT_B64 SB_SYSTEM_PROMPT_B64 SB_MCP_URL SB_MCP_TOKEN SB_AUTH_HOME SB_PROMPT_FILE",
 		);
 		expect(SANDBOX_AGENT_WRAPPER).toContain("trap cleanup EXIT");
 		expect(SANDBOX_AGENT_WRAPPER).not.toMatch(/\bexec\s+(agy|codex)\b/);
@@ -464,5 +464,74 @@ describe("createSandboxAgentExecutor", () => {
 			}),
 		).rejects.toThrow("boom");
 		expect(failingClient.runCommand).toHaveBeenCalledTimes(2);
+	});
+
+	it("scrubs cogni_sb_mcp_v1_ tokens and hydrates system prompt + MCP configs with 7-var unset", async () => {
+		const fakeMcp =
+			"cogni_sb_mcp_v1_payloadABC1234567890.signatureXYZ1234567890";
+		expect(scrubSecrets(`Bearer ${fakeMcp}`)).toBe(
+			"Bearer [REDACTED_SANDBOX_MCP_TOKEN]",
+		);
+
+		expect(SANDBOX_AGENT_WRAPPER).toContain(".gemini");
+		expect(SANDBOX_AGENT_WRAPPER).toContain("mcp_config.json");
+		expect(SANDBOX_AGENT_WRAPPER).toContain("config.toml");
+		expect(SANDBOX_AGENT_WRAPPER).toContain(
+			'bearer_token_env_var = \\"COGNI_MCP_TOKEN\\"',
+		);
+		expect(SANDBOX_AGENT_WRAPPER).toContain(
+			"unset SB_AUTH_B64 SB_PROMPT_B64 SB_SYSTEM_PROMPT_B64 SB_MCP_URL SB_MCP_TOKEN SB_AUTH_HOME SB_PROMPT_FILE",
+		);
+		expect(SANDBOX_AGENT_WRAPPER).toContain('COGNI_MCP_TOKEN="$MCP_TOKEN_VAL"');
+		expect(SANDBOX_AGENT_WRAPPER).toContain("unset MCP_TOKEN_VAL");
+
+		const streamCommand = vi.fn(() =>
+			chunksFrom([
+				{
+					type: "stdout",
+					text: '{"event":"result","result":{"status":"SUCCESS","response":"ok","usage":{"input_tokens":1,"output_tokens":2}}}\n',
+				},
+				{ type: "complete", exitCode: 0, errorName: null },
+			]),
+		);
+		const executor = createSandboxAgentExecutor({
+			engine: "codex",
+			client: { streamCommand },
+			authorizeActor: async () => ({ ok: true }),
+			resolveCredentials: async () => ({
+				kind: "codex",
+				accessToken: "at-1",
+			}),
+			resolveSystemPrompt: async () => "Host-owned mission: verify",
+			resolveMcpConfig: async () => ({
+				url: "https://node-template-test.cognidao.org/api/v1/mcp",
+				token: fakeMcp,
+			}),
+		});
+		const res = executor.runGraph(
+			{
+				runId: RUN_ID,
+				graphId: "codex:agent",
+				messages: [{ role: "user", content: "status" }],
+				modelRef: { providerKey: "codex", modelId: "gpt-5.3-codex" },
+			},
+			{ actorUserId: "admin-1" },
+		);
+		for await (const _ev of res.stream) {
+			// drain
+		}
+		expect((await res.final).ok).toBe(true);
+		const call = streamCommand.mock.calls[0]?.[0] as {
+			envs: Record<string, string>;
+		};
+		expect(
+			Buffer.from(call.envs.SB_SYSTEM_PROMPT_B64 ?? "", "base64").toString(
+				"utf8",
+			),
+		).toBe("Host-owned mission: verify");
+		expect(call.envs.SB_MCP_URL).toBe(
+			"https://node-template-test.cognidao.org/api/v1/mcp",
+		);
+		expect(call.envs.SB_MCP_TOKEN).toBe(fakeMcp);
 	});
 });

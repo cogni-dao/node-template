@@ -170,7 +170,7 @@ export function createSandboxConcurrencyLimiter(
 	};
 }
 
-/** Fixed shell wrapper; prompt/auth/model travel only in env vars, and SB_AUTH_B64/SB_PROMPT_B64 are unset before spawning CLI. */
+/** Fixed shell wrapper; prompt/auth/system/mcp/model travel only in env vars, and payload vars are unset before spawning CLI. */
 export const SANDBOX_AGENT_WRAPPER = `set -m
 RUN_DIR="/workspace/$SB_RUN_ID"
 AUTH_HOME="$RUN_DIR/.auth-home"
@@ -203,6 +203,9 @@ import base64, json, os
 auth_home = os.environ["SB_AUTH_HOME"]
 engine = os.environ["SB_ENGINE"]
 payload = json.loads(base64.b64decode(os.environ["SB_AUTH_B64"]).decode("utf-8"))
+sys_prompt_b64 = os.environ.get("SB_SYSTEM_PROMPT_B64") or ""
+mcp_url = os.environ.get("SB_MCP_URL") or ""
+mcp_token = os.environ.get("SB_MCP_TOKEN") or ""
 if engine == "antigravity":
     files = payload.get("files") or {}
     for rel, b64 in files.items():
@@ -213,6 +216,36 @@ if engine == "antigravity":
         with open(target, "wb") as fh:
             fh.write(base64.b64decode(b64))
         os.chmod(target, 0o600)
+    gemini_cfg = os.path.join(auth_home, ".gemini", "config")
+    if sys_prompt_b64:
+        os.makedirs(gemini_cfg, mode=0o700, exist_ok=True)
+        agents_path = os.path.join(gemini_cfg, "AGENTS.md")
+        with open(agents_path, "wb") as af:
+            af.write(base64.b64decode(sys_prompt_b64))
+        os.chmod(agents_path, 0o600)
+    if mcp_url and mcp_token:
+        os.makedirs(gemini_cfg, mode=0o700, exist_ok=True)
+        mcp_path = os.path.join(gemini_cfg, "mcp_config.json")
+        cfg = {}
+        if os.path.isfile(mcp_path):
+            try:
+                with open(mcp_path, "r", encoding="utf-8") as mf:
+                    loaded = json.load(mf)
+                    if isinstance(loaded, dict):
+                        cfg = loaded
+            except Exception:
+                cfg = {}
+        servers = cfg.get("mcpServers")
+        if not isinstance(servers, dict):
+            servers = {}
+        servers["cogni"] = {
+            "serverUrl": mcp_url,
+            "headers": {"Authorization": "Bearer " + mcp_token},
+        }
+        cfg["mcpServers"] = servers
+        with open(mcp_path, "w", encoding="utf-8") as mf:
+            json.dump(cfg, mf)
+        os.chmod(mcp_path, 0o600)
 elif engine == "codex":
     codex_dir = os.path.join(auth_home, ".codex")
     os.makedirs(codex_dir, mode=0o700, exist_ok=True)
@@ -220,6 +253,16 @@ elif engine == "codex":
     with open(target, "w", encoding="utf-8") as fh:
         json.dump(payload, fh)
     os.chmod(target, 0o600)
+    if sys_prompt_b64:
+        agents_path = os.path.join(codex_dir, "AGENTS.md")
+        with open(agents_path, "wb") as af:
+            af.write(base64.b64decode(sys_prompt_b64))
+        os.chmod(agents_path, 0o600)
+    if mcp_url and mcp_token:
+        cfg_path = os.path.join(codex_dir, "config.toml")
+        with open(cfg_path, "w", encoding="utf-8") as cf:
+            cf.write("[mcp_servers.cogni]\\nurl = " + json.dumps(mcp_url) + "\\nbearer_token_env_var = \\"COGNI_MCP_TOKEN\\"\\n")
+        os.chmod(cfg_path, 0o600)
 else:
     raise SystemExit("invalid_engine")
 with open(os.environ["SB_PROMPT_FILE"], "wb") as pf:
@@ -227,7 +270,12 @@ with open(os.environ["SB_PROMPT_FILE"], "wb") as pf:
 os.chmod(os.environ["SB_PROMPT_FILE"], 0o600)
 ' || exit 126
 
-unset SB_AUTH_B64 SB_PROMPT_B64 SB_AUTH_HOME SB_PROMPT_FILE
+MCP_TOKEN_VAL=""
+if [ "$SB_ENGINE" = "codex" ] && [ -n "$SB_MCP_URL" ] && [ -n "$SB_MCP_TOKEN" ]; then
+  MCP_TOKEN_VAL="$SB_MCP_TOKEN"
+fi
+
+unset SB_AUTH_B64 SB_PROMPT_B64 SB_SYSTEM_PROMPT_B64 SB_MCP_URL SB_MCP_TOKEN SB_AUTH_HOME SB_PROMPT_FILE
 
 if [ "$SB_ENGINE" = "antigravity" ]; then
   PROMPT="$(cat "$PROMPT_FILE")"
@@ -242,9 +290,16 @@ if [ "$SB_ENGINE" = "antigravity" ]; then
   fi
   p=$!
 elif [ "$SB_ENGINE" = "codex" ]; then
-  HOME="$AUTH_HOME" CODEX_HOME="$AUTH_HOME/.codex" \\
-    timeout -s KILL "$SB_SECS" codex exec --json --skip-git-repo-check --sandbox workspace-write --config 'approval_policy="never"' --config 'sandbox_workspace_write.network_access=true' --model "$SB_MODEL" < "$PROMPT_FILE" &
-  p=$!
+  if [ -n "$MCP_TOKEN_VAL" ]; then
+    HOME="$AUTH_HOME" CODEX_HOME="$AUTH_HOME/.codex" COGNI_MCP_TOKEN="$MCP_TOKEN_VAL" \\
+      timeout -s KILL "$SB_SECS" codex exec --json --skip-git-repo-check --sandbox workspace-write --config 'approval_policy="never"' --config 'sandbox_workspace_write.network_access=true' --model "$SB_MODEL" < "$PROMPT_FILE" &
+    p=$!
+    unset MCP_TOKEN_VAL
+  else
+    HOME="$AUTH_HOME" CODEX_HOME="$AUTH_HOME/.codex" \\
+      timeout -s KILL "$SB_SECS" codex exec --json --skip-git-repo-check --sandbox workspace-write --config 'approval_policy="never"' --config 'sandbox_workspace_write.network_access=true' --model "$SB_MODEL" < "$PROMPT_FILE" &
+    p=$!
+  fi
 else
   exit 127
 fi
@@ -291,6 +346,15 @@ export interface SandboxAgentExecutorConfig {
 		readonly req: SandboxGraphRunRequest;
 		readonly actorUserId: string;
 	}) => Promise<SandboxAgentCredentials>;
+	readonly resolveSystemPrompt?: (params: {
+		readonly req: SandboxGraphRunRequest;
+		readonly actorUserId: string;
+	}) => Promise<string | undefined>;
+	readonly resolveMcpConfig?: (params: {
+		readonly req: SandboxGraphRunRequest;
+		readonly actorUserId: string;
+		readonly timeoutSeconds: number;
+	}) => Promise<{ readonly url: string; readonly token: string } | undefined>;
 	readonly callEnv?: () => Promise<Readonly<Record<string, string>>>;
 	readonly getAbortSignal?: () => AbortSignal | undefined;
 	readonly limiter?: SandboxConcurrencyLimiter;
@@ -494,6 +558,22 @@ export function createSandboxAgentExecutor(config: SandboxAgentExecutorConfig) {
 						return;
 					}
 					const seconds = Math.max(1, Math.ceil(timeoutMs / 1000));
+					const [systemPrompt, mcpConfig] = await Promise.all([
+						config.resolveSystemPrompt
+							? config
+									.resolveSystemPrompt({ req, actorUserId })
+									.catch(() => undefined)
+							: Promise.resolve(undefined),
+						config.resolveMcpConfig
+							? config
+									.resolveMcpConfig({
+										req,
+										actorUserId,
+										timeoutSeconds: seconds,
+									})
+									.catch(() => undefined)
+							: Promise.resolve(undefined),
+					]);
 					const translatorCtx = {
 						runId: req.runId,
 						attempt: 1,
@@ -533,6 +613,20 @@ export function createSandboxAgentExecutor(config: SandboxAgentExecutorConfig) {
 									JSON.stringify(authPayload),
 									"utf8",
 								).toString("base64"),
+								...(systemPrompt
+									? {
+											SB_SYSTEM_PROMPT_B64: Buffer.from(
+												systemPrompt,
+												"utf8",
+											).toString("base64"),
+										}
+									: {}),
+								...(mcpConfig?.url && mcpConfig?.token
+									? {
+											SB_MCP_URL: mcpConfig.url,
+											SB_MCP_TOKEN: mcpConfig.token,
+										}
+									: {}),
 							},
 						},
 						config.getAbortSignal?.(),

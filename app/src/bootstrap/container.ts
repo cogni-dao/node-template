@@ -271,6 +271,7 @@ import {
 	getScopeId,
 	getStewardWalletConfig,
 } from "@/shared/config";
+import { decodeConnectionsEncryptionKey } from "@/shared/crypto/connections-encryption-key";
 import { serverEnv } from "@/shared/env/server-env";
 import { logEvent, makeLogger } from "@/shared/observability";
 import { USDC_TOKEN_ADDRESS } from "@/shared/web3";
@@ -863,6 +864,11 @@ function createContainer(): Container {
 			});
 			return account.id;
 		},
+		getSandboxDeps: () => ({
+			sandboxConfigured: Boolean(sandboxExecdClient && connectionBroker),
+			authorizer: sandboxActorAuthorizer,
+			db,
+		}),
 	});
 
 	// KnowledgeCapability + EdoCapability for AI tools (require DOLTGRES_URL)
@@ -1309,10 +1315,12 @@ function createContainer(): Container {
 	// Undefined when CONNECTIONS_ENCRYPTION_KEY not set
 	const connectionBroker: ConnectionBrokerPort | undefined = (() => {
 		if (!env.CONNECTIONS_ENCRYPTION_KEY) return undefined;
-		const keyBuf = Buffer.from(env.CONNECTIONS_ENCRYPTION_KEY, "hex");
-		if (keyBuf.length !== 32) {
+		const keyBuf = decodeConnectionsEncryptionKey(
+			env.CONNECTIONS_ENCRYPTION_KEY,
+		);
+		if (!keyBuf) {
 			log.warn(
-				"CONNECTIONS_ENCRYPTION_KEY must be 64 hex chars (32 bytes). BYO-AI disabled.",
+				"CONNECTIONS_ENCRYPTION_KEY must be 64 hex chars or canonical 32-byte base64/base64url. BYO-AI disabled.",
 			);
 			return undefined;
 		}

@@ -14,17 +14,19 @@
  * @public
  */
 
-import { withTenantScope } from "@cogni/db-client";
-import { connections } from "@cogni/db-schema";
-import { toUserId, userActor } from "@cogni/ids";
+import { toUserId } from "@cogni/ids";
 import {
 	ScheduleResponseSchema,
 	schedulesCreateOperation,
 	schedulesListOperation,
 } from "@cogni/node-contracts";
-import { and, eq, isNull } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/app/_lib/auth/session";
+import {
+	isSandboxAgentGraphId,
+	SandboxScheduleError,
+	validateAndResolveSandboxScheduleModelRef,
+} from "@/bootstrap/capabilities/sandbox-schedule";
 import { getContainer, resolveAppDb } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import {
@@ -144,75 +146,36 @@ export const POST = wrapRouteHandlerWithLogging(
 			// Credit gating removed from schedule creation — handled at execution time
 			// via PreflightCreditCheckDecorator (same path as chat). Single authority.
 
-			// Fail-fast gate for v0 shared-sandbox CLI agent schedules.
-			if (
-				input.graphId.startsWith("antigravity:") ||
-				input.graphId.startsWith("codex:")
-			) {
-				if (!container.sandboxExecdClient || !container.connectionBroker) {
-					return NextResponse.json(
-						{ error: "Sandbox CLI agents are not configured on this node" },
-						{ status: 503 },
-					);
-				}
-				const authz = await container.sandboxActorAuthorizer.authorize(
-					sessionUser.id,
-				);
-				if (!authz.ok) {
-					return NextResponse.json(
-						{ error: "Sandbox CLI access denied" },
-						{ status: 403 },
-					);
-				}
-				const expectedProvider = input.graphId.startsWith("antigravity:")
-					? "antigravity"
-					: "codex";
-				const rawModelRef = input.input.modelRef as
-					| { providerKey?: unknown; connectionId?: unknown }
-					| undefined;
-				const expectedDbProvider =
-					expectedProvider === "antigravity"
-						? "google-antigravity"
-						: "openai-chatgpt";
-				if (
-					!rawModelRef ||
-					rawModelRef.providerKey !== expectedProvider ||
-					typeof rawModelRef.connectionId !== "string" ||
-					!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
-						rawModelRef.connectionId,
-					)
-				) {
-					return NextResponse.json(
-						{
-							error: `Agent "${input.graphId}" requires a connected "${expectedProvider}" model and connectionId.`,
-						},
-						{ status: 400 },
-					);
-				}
-				const db = resolveAppDb();
-				const connRows = await withTenantScope(
-					db,
-					userActor(toUserId(sessionUser.id)),
-					(tx) =>
-						tx
-							.select({ provider: connections.provider })
-							.from(connections)
-							.where(
-								and(
-									eq(connections.id, rawModelRef.connectionId as string),
-									eq(connections.billingAccountId, account.id),
-									isNull(connections.revokedAt),
+			// Shared fail-fast gate for v0 shared-sandbox CLI agent schedules (same helper as core__schedule_manage).
+			let scheduleInput = input.input;
+			if (isSandboxAgentGraphId(input.graphId)) {
+				try {
+					const resolvedModelRef =
+						await validateAndResolveSandboxScheduleModelRef(
+							{
+								userId: sessionUser.id,
+								billingAccountId: account.id,
+								graphId: input.graphId,
+								requestedModelRef: input.input.modelRef,
+								allowAutoResolve: false,
+							},
+							{
+								sandboxConfigured: Boolean(
+									container.sandboxExecdClient && container.connectionBroker,
 								),
-							)
-							.limit(1),
-				);
-				if (connRows[0]?.provider !== expectedDbProvider) {
-					return NextResponse.json(
-						{
-							error: `Connection is missing, revoked, or does not match "${expectedProvider}".`,
-						},
-						{ status: 400 },
-					);
+								authorizer: container.sandboxActorAuthorizer,
+								db: resolveAppDb(),
+							},
+						);
+					scheduleInput = { ...input.input, modelRef: resolvedModelRef };
+				} catch (err) {
+					if (err instanceof SandboxScheduleError) {
+						return NextResponse.json(
+							{ error: err.message },
+							{ status: err.status },
+						);
+					}
+					throw err;
 				}
 			}
 
@@ -223,7 +186,7 @@ export const POST = wrapRouteHandlerWithLogging(
 				{
 					nodeId: getNodeId(),
 					graphId: input.graphId,
-					input: input.input,
+					input: scheduleInput,
 					cron: input.cron,
 					timezone: input.timezone,
 				},

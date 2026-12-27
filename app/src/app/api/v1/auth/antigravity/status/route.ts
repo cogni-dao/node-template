@@ -20,6 +20,7 @@ import { getSessionUser } from "@/app/_lib/auth/session";
 import { getContainer, resolveAppDb } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import { getOrCreateBillingAccountForUser } from "@/lib/auth/mapping";
+import { decodeConnectionsEncryptionKey } from "@/shared/crypto/connections-encryption-key";
 import { serverEnv } from "@/shared/env";
 
 export const runtime = "nodejs";
@@ -40,7 +41,9 @@ export const GET = wrapRouteHandlerWithLogging(
 			const configured = Boolean(
 				container.sandboxExecdClient &&
 					container.connectionBroker &&
-					serverEnv().CONNECTIONS_ENCRYPTION_KEY,
+					decodeConnectionsEncryptionKey(
+						serverEnv().CONNECTIONS_ENCRYPTION_KEY,
+					),
 			);
 			const authz = configured
 				? await container.sandboxActorAuthorizer.authorize(sessionUser.id)

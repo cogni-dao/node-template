@@ -15,8 +15,17 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { NODE_AI_PRINCIPAL } from "@cogni/langgraph-graphs";
+import type { SessionUser } from "@cogni/node-shared";
+import { headers } from "next/headers";
 import { NextResponse } from "next/server";
+import {
+	isSandboxMcpToken,
+	sandboxMcpSessionStore,
+	verifySandboxMcpToken,
+} from "@/app/_lib/auth/sandbox-mcp-token";
 import { getSessionUser } from "@/app/_lib/auth/session";
+import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import { createNodeMcpServer } from "@/mcp/server";
 import { nodeMcpPorts } from "./_ports";
@@ -25,6 +34,39 @@ export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
 const VALID_REQUEST_ID = /^[a-zA-Z0-9_-]{1,64}$/;
+
+function extractBearer(authHeader: string | null): string | null {
+	if (!authHeader?.toLowerCase().startsWith("bearer ")) {
+		return null;
+	}
+	const token = authHeader.slice(7).trimStart();
+	return token || null;
+}
+
+/**
+ * Route-local auth resolver for POST /api/v1/mcp only (ROUTE_PINNED_SANDBOX_MCP).
+ * Shared `resolveRequestIdentity()` rejects `cogni_sb_mcp_v1_` on every other HTTP route.
+ */
+async function getMcpSessionUser(): Promise<SessionUser | null> {
+	try {
+		const h = await headers();
+		const bearer = extractBearer(h.get("authorization"));
+		if (bearer && isSandboxMcpToken(bearer)) {
+			const payload = verifySandboxMcpToken(bearer);
+			if (!payload) return null;
+			return {
+				id: payload.sub,
+				walletAddress: null,
+				displayName: null,
+				avatarColor: null,
+				via: "bearer",
+			};
+		}
+	} catch {
+		return null;
+	}
+	return getSessionUser();
+}
 
 function methodNotAllowedResponse(request: Request): NextResponse {
 	const incoming = request.headers.get("x-request-id");
@@ -62,22 +104,66 @@ export const POST = wrapRouteHandlerWithLogging(
 		// One POST carries any MCP method, reads and writes alike, so no single route door fits: reads share POST (KNOWLEDGE_READ_OPEN); each write tool calls authorizeRoute itself (mcp.<tool>).
 		bearerWrite:
 			"per-tool door: reads share POST (KNOWLEDGE_READ_OPEN); every write tool calls agentAuthority.authorizeRoute (routeId mcp.<tool>) before its handler runs",
-		auth: { mode: "required", getSessionUser },
+		auth: { mode: "required", getSessionUser: getMcpSessionUser },
 	},
 	async (ctx, request, sessionUser) => {
-		const handle = createNodeMcpServer(nodeMcpPorts(sessionUser, ctx), ctx.log);
-		const response = await handle(request, {
-			caller: {
-				userId: sessionUser.id,
-				via: sessionUser.via === "session" ? "session" : "bearer",
+		const bearer = extractBearer(request.headers.get("authorization"));
+		const sandboxPayload =
+			bearer && isSandboxMcpToken(bearer)
+				? verifySandboxMcpToken(bearer)
+				: null;
+
+		const dispatch = async () => {
+			const handle = createNodeMcpServer(
+				nodeMcpPorts(sessionUser, ctx),
+				ctx.log,
+			);
+			const response = await handle(request, {
+				caller: {
+					userId: sessionUser.id,
+					via: sessionUser.via === "session" ? "session" : "bearer",
+				},
+				reqId: ctx.reqId,
+			});
+			const headersOut = new Headers(response.headers);
+			headersOut.set("x-request-id", ctx.reqId);
+			return new NextResponse(response.body, {
+				status: response.status,
+				headers: headersOut,
+			});
+		};
+
+		if (!sandboxPayload) {
+			return dispatch();
+		}
+
+		// Pre-resolve principal class & acting principal before entering the ALS scope so
+		// synchronous `routeAttribution` stays fail-closed (no async inside attribution).
+		const authority = getContainer().agentAuthority;
+		let principalClass = "unclassified";
+		let actingPrincipalId: string | null = null;
+		try {
+			principalClass = await authority.principalClass(sessionUser.id);
+			if (principalClass === "external") {
+				actingPrincipalId = sessionUser.id;
+			} else if (principalClass === "human") {
+				actingPrincipalId = await authority.resolvePrincipal(NODE_AI_PRINCIPAL);
+			}
+		} catch {
+			principalClass = "unavailable";
+			actingPrincipalId = null;
+		}
+
+		return sandboxMcpSessionStore.run(
+			{
+				user: sessionUser,
+				graphId: sandboxPayload.graphId,
+				runId: sandboxPayload.runId,
+				...(sandboxPayload.runKind ? { runKind: sandboxPayload.runKind } : {}),
+				principalClass,
+				actingPrincipalId,
 			},
-			reqId: ctx.reqId,
-		});
-		const headers = new Headers(response.headers);
-		headers.set("x-request-id", ctx.reqId);
-		return new NextResponse(response.body, {
-			status: response.status,
-			headers,
-		});
+			dispatch,
+		);
 	},
 );

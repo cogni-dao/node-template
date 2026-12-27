@@ -14,31 +14,149 @@
  * @public
  */
 
-import { routeAttribution, type WriteAttribution } from "@cogni/work-items";
 import {
-  createNodeMcpHandler,
-  type NodeMcpDeps,
-  type NodeMcpRequestContext,
+	type AuthzDecision,
+	authorize,
+	composeAgentRoutes,
+} from "@cogni/agent-grants";
+import {
+	routeAttribution,
+	runAttribution,
+	type WriteAttribution,
+} from "@cogni/work-items";
+import {
+	createNodeMcpHandler,
+	type NodeMcpDeps,
+	type NodeMcpRequestContext,
 } from "@cogni-dao/node-mcp";
+import { sandboxMcpSessionStore } from "@/app/_lib/auth/sandbox-mcp-token";
 import { getContainer } from "@/bootstrap/container";
+import { nodeExtensions } from "@/node-extensions";
 import { getNodeName } from "@/shared/config";
 import { serverEnv } from "@/shared/env";
 import type { RequestContext } from "@/shared/observability";
 
-export type NodeMcpPorts = Pick<NodeMcpDeps<WriteAttribution>, "reads" | "writes">;
+export type NodeMcpPorts = Pick<
+	NodeMcpDeps<WriteAttribution>,
+	"reads" | "writes"
+>;
 
 /** One MCP request's handler over this node's ports. Cheap to build: per request, so ports can close over the request's session. */
 export function createNodeMcpServer(
-  ports: NodeMcpPorts,
-  log: RequestContext["log"]
+	ports: NodeMcpPorts,
+	log: RequestContext["log"],
 ): (request: Request, context: NodeMcpRequestContext) => Promise<Response> {
-  const env = serverEnv();
-  return createNodeMcpHandler<WriteAttribution>({
-    serverInfo: { name: `${getNodeName()}-mcp`, version: env.APP_BUILD_SHA ?? "dev" },
-    ...ports,
-    authorizeRoute: (input) => getContainer().agentAuthority.authorizeRoute(input),
-    routeAttribution,
-    log,
-    allowedOrigins: env.APP_BASE_URL ? [env.APP_BASE_URL] : [],
-  });
+	const env = serverEnv();
+	const sandboxSession = sandboxMcpSessionStore.getStore();
+
+	const authorizeRoute: NodeMcpDeps<WriteAttribution>["authorizeRoute"] =
+		sandboxSession
+			? async (input): Promise<AuthzDecision> => {
+					const container = getContainer();
+					const { agentAuthority } = container;
+					if (sandboxSession.principalClass === "unavailable") {
+						return {
+							decision: "deny",
+							code: "authz_unavailable",
+							reason: "principal_lookup_failed",
+						};
+					}
+					if (sandboxSession.principalClass === "external") {
+						// External agents hold only their own agent_roles grants — zero escalation.
+						return agentAuthority.authorizeRoute({ ...input, via: "bearer" });
+					}
+					if (sandboxSession.principalClass === "human") {
+						const routeOnly = composeAgentRoutes(nodeExtensions.routes)
+							.routeOnlyCapabilities[input.toolId];
+						if (routeOnly) {
+							return agentAuthority.authorizeRoute({
+								...input,
+								via: "session",
+							});
+						}
+						const requires = container.toolBundle.find(
+							(bt) => bt.contract.name === input.toolId,
+						)?.contract.requires;
+						if (!requires) {
+							return {
+								decision: "deny",
+								code: "policy_denied",
+								reason: "no_requires",
+							};
+						}
+						if (!sandboxSession.actingPrincipalId) {
+							return {
+								decision: "deny",
+								code: "policy_denied",
+								reason: "no_principal",
+							};
+						}
+						const principalId = sandboxSession.actingPrincipalId;
+						let decision: AuthzDecision;
+						try {
+							decision = await agentAuthority.guardDeps.withStore((store) =>
+								authorize(store, agentAuthority.guardDeps.adminCheck, {
+									principalId,
+									subjectUserId: input.userId,
+									requires,
+								}),
+							);
+						} catch {
+							decision = {
+								decision: "deny",
+								code: "authz_unavailable",
+								reason: "store_unavailable",
+							};
+						}
+						agentAuthority.guardDeps.onDecision?.({
+							principal: principalId,
+							subject: input.userId,
+							payer: null,
+							tool: input.toolId,
+							decision: decision.decision,
+							code: decision.decision === "allow" ? "allowed" : decision.code,
+							reason:
+								decision.decision === "allow"
+									? decision.basis
+									: decision.reason,
+							runId: sandboxSession.runId,
+							route: input.routeId,
+							account: null,
+						});
+						return decision;
+					}
+					return {
+						decision: "deny",
+						code: "policy_denied",
+						reason: "unsupported_principal_class",
+					};
+				}
+			: (input) => getContainer().agentAuthority.authorizeRoute(input);
+
+	const buildAttribution = sandboxSession
+		? (callerUserId: string): WriteAttribution =>
+				runAttribution(
+					{
+						principalId: sandboxSession.actingPrincipalId ?? undefined,
+						subjectUserId: callerUserId,
+						runId: sandboxSession.runId,
+						...(sandboxSession.runKind
+							? { runKind: sandboxSession.runKind }
+							: {}),
+					},
+					log,
+				)
+		: routeAttribution;
+
+	return createNodeMcpHandler<WriteAttribution>({
+		serverInfo: {
+			name: `${getNodeName()}-mcp`,
+			version: env.APP_BUILD_SHA ?? "dev",
+		},
+		...ports,
+		authorizeRoute,
+		routeAttribution: buildAttribution,
+		log,
+		allowedOrigins: env.APP_BASE_URL ? [env.APP_BASE_URL] : [],
+	});
 }

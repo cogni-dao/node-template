@@ -32,6 +32,7 @@ import { getSessionUser } from "@/app/_lib/auth/session";
 import { getContainer, resolveAppDb } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import { getOrCreateBillingAccountForUser } from "@/lib/auth/mapping";
+import { decodeConnectionsEncryptionKey } from "@/shared/crypto/connections-encryption-key";
 import { serverEnv } from "@/shared/env";
 import { checkSameOrigin } from "../_shared";
 
@@ -53,11 +54,13 @@ export const POST = wrapRouteHandlerWithLogging(
 		if (originErr) return originErr;
 
 		const container = getContainer();
-		const encKeyHex = serverEnv().CONNECTIONS_ENCRYPTION_KEY;
+		const encKey = decodeConnectionsEncryptionKey(
+			serverEnv().CONNECTIONS_ENCRYPTION_KEY,
+		);
 		if (
 			!container.sandboxExecdClient ||
 			!container.connectionBroker ||
-			!encKeyHex
+			!encKey
 		) {
 			return NextResponse.json(
 				{ error: "Antigravity sign-in is not configured on this node" },
@@ -144,7 +147,6 @@ export const POST = wrapRouteHandlerWithLogging(
 				return NextResponse.json({ error: result.message }, { status: 400 });
 			}
 
-			const encKey = Buffer.from(encKeyHex, "hex");
 			const accountService = container.accountsForUser(
 				sessionUser.id as UserId,
 			);

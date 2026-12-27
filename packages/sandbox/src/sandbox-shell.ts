@@ -59,6 +59,7 @@ const GOOGLE_REFRESH_TOKEN = /\b1\/\/[A-Za-z0-9._-]{20,}\b/g;
 const OPENAI_TOKEN = /\bsk-[A-Za-z0-9_-]{20,}\b/g;
 const JWT_TOKEN =
 	/\beyJ[A-Za-z0-9_-]{20,}\.eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b/g;
+const SANDBOX_MCP_TOKEN = /\bcogni_sb_mcp_v1_[A-Za-z0-9_.-]{20,}\b/g;
 
 /** Replaces known token shapes with redacted markers. */
 export function scrubSecrets(text: string): string {
@@ -67,7 +68,8 @@ export function scrubSecrets(text: string): string {
 		.replace(GOOGLE_ACCESS_TOKEN, "[REDACTED_GOOGLE_TOKEN]")
 		.replace(GOOGLE_REFRESH_TOKEN, "[REDACTED_GOOGLE_REFRESH_TOKEN]")
 		.replace(OPENAI_TOKEN, "[REDACTED_OPENAI_TOKEN]")
-		.replace(JWT_TOKEN, "[REDACTED_JWT]");
+		.replace(JWT_TOKEN, "[REDACTED_JWT]")
+		.replace(SANDBOX_MCP_TOKEN, "[REDACTED_SANDBOX_MCP_TOKEN]");
 }
 
 /** Recursively scrubs strings inside objects and arrays without throwing on cycles. */

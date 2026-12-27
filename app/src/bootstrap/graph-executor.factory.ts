@@ -132,6 +132,11 @@ export function createGraphExecutor(
 			client: container.sandboxExecdClient,
 			broker: container.connectionBroker,
 			authorizer: container.sandboxActorAuthorizer,
+			nodeId: container.nodeId,
+			mission: getNodeMission(),
+			...(container.knowledgeStorePort
+				? { knowledgeStorePort: container.knowledgeStorePort }
+				: {}),
 		});
 		providers.set("antigravity", sandboxExecutors.antigravity);
 		providers.set("codex", sandboxExecutors.codex);

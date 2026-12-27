@@ -28,6 +28,7 @@ import { NODE_LOCAL_CATALOG } from "@/bootstrap/ai/secret-probe";
 import { resolveSandboxWorkspaceOrigin } from "@/bootstrap/capabilities/sandbox-workspace";
 import type { AgentDescriptor } from "@/ports";
 import { getNodeName } from "@/shared/config";
+import { decodeConnectionsEncryptionKey } from "@/shared/crypto/connections-encryption-key";
 import { serverEnv } from "@/shared/env";
 
 /**
@@ -57,7 +58,7 @@ export function createAgentCatalog(): {
 
 	if (
 		env.SANDBOX_EXECD_TOKEN &&
-		env.CONNECTIONS_ENCRYPTION_KEY &&
+		decodeConnectionsEncryptionKey(env.CONNECTIONS_ENCRYPTION_KEY) &&
 		resolveSandboxWorkspaceOrigin(env, getNodeName())
 	) {
 		providers.push(new SandboxAgentCatalogProvider());
