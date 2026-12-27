@@ -30,28 +30,44 @@ export function normalizeKnowledgeHtmlNavigation(
   document.querySelectorAll("base").forEach((base) => {
     base.remove();
   });
-  document.querySelectorAll<HTMLAnchorElement>("a").forEach((anchor) => {
-    const authoredHref = anchor.getAttribute("href");
-    if (!authoredHref) return;
-
-    let resolved: URL;
+  document.querySelectorAll("a").forEach((anchor) => {
     try {
-      resolved = new URL(authoredHref, parentUrl);
+      const authoredHref =
+        anchor.getAttribute("href") || anchor.getAttribute("xlink:href");
+      if (!authoredHref) return;
+
+      let resolved: URL;
+      try {
+        resolved = new URL(authoredHref, parentUrl);
+      } catch {
+        anchor.removeAttribute("href");
+        anchor.removeAttribute("xlink:href");
+        anchor.removeAttribute("target");
+        return;
+      }
+
+      if (resolved.protocol !== "http:" && resolved.protocol !== "https:") {
+        anchor.removeAttribute("href");
+        anchor.removeAttribute("xlink:href");
+        anchor.removeAttribute("target");
+        return;
+      }
+
+      // Use setAttribute/removeAttribute (never anchor.href = ...) so SVG <a>
+      // elements (whose href is a read-only SVGAnimatedString) never throw.
+      anchor.setAttribute("href", resolved.href);
+      anchor.removeAttribute("xlink:href");
+      anchor.setAttribute("target", "_top");
+      anchor.setAttribute("rel", "noopener noreferrer");
     } catch {
-      anchor.removeAttribute("href");
-      anchor.removeAttribute("target");
-      return;
+      try {
+        anchor.removeAttribute("href");
+        anchor.removeAttribute("xlink:href");
+        anchor.removeAttribute("target");
+      } catch {
+        // Per-anchor fail-safe: one malformed element must not crash the page.
+      }
     }
-
-    if (resolved.protocol !== "http:" && resolved.protocol !== "https:") {
-      anchor.removeAttribute("href");
-      anchor.removeAttribute("target");
-      return;
-    }
-
-    anchor.href = resolved.href;
-    anchor.target = "_top";
-    anchor.rel = "noopener noreferrer";
   });
 
   const doctype = document.doctype

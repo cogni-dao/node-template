@@ -27,10 +27,10 @@ import type {
  * Algorithm: group gates by `tier`. For each tier in order:
  *  1. Run all gates in that tier concurrently.
  *  2. Collect errors. If any gate failed, return all errors from this tier.
- *  3. If all passed, the candidate may have been sanitized by any gate;
- *     downstream tiers see the LAST gate's sanitized form (gates in the same
- *     tier are concurrent — they all see the input candidate, not each
- *     other's outputs. Cross-tier sanitization flows through.)
+ *  3. If all passed, merge only fields each gate changed relative to the
+ *     input candidate so same-tier gates sanitizing disjoint fields never
+ *     clobber each other (gates in the same tier still run concurrently and
+ *     all see the input candidate).
  *  4. After all tiers pass, return ok with the final sanitized candidate.
  */
 export async function runGateChain(
@@ -46,22 +46,24 @@ export async function runGateChain(
       tierGates.map((g) => g.check(current, ctx))
     );
     const errors: GateError[] = [];
-    let sanitized = current;
+    const merged: Record<string, unknown> = { ...current };
+    const baseline = current as unknown as Record<string, unknown>;
     for (const r of results) {
       if (!r.ok) {
         errors.push(...r.errors);
       } else {
-        // Last successful gate in this tier wins for sanitization — gates in
-        // the same tier are expected to touch disjoint fields, so this is
-        // safe in practice; cross-tier flow is the right place for chained
-        // normalization.
-        sanitized = r.candidate;
+        const next = r.candidate as unknown as Record<string, unknown>;
+        for (const key of Object.keys(next)) {
+          if (!Object.is(next[key], baseline[key])) {
+            merged[key] = next[key];
+          }
+        }
       }
     }
     if (errors.length > 0) {
       return { ok: false, errors };
     }
-    current = sanitized;
+    current = merged as unknown as KnowledgeWriteCandidate;
   }
 
   return { ok: true, candidate: current };

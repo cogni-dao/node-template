@@ -316,7 +316,16 @@ describe("knowledge mutation failure receipts", () => {
       method: () => mockContributions.create,
       invoke: () =>
         contributionMutations.handleCreate(
-          request({ message: "Create" }),
+          request({
+            message: "Create",
+            edits: [
+              {
+                op: "patch",
+                targetRowId: "entry-a",
+                entry: { useWhen: "Inspect after timeout" },
+              },
+            ],
+          }),
           TEST_SESSION_USER_1
         ),
     },

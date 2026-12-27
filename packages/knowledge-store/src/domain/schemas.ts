@@ -49,6 +49,10 @@ export const EntryTypeSchema = z.enum([
   "scorecard",
   "skill",
   "guide",
+  "design",
+  "reference",
+  "metric",
+  "roadmap",
   "html",
   // DAO goal — a human commitment (Statement · KPI · Target · By), not a
   // prediction: admin-merged via a plain contribution insert, excluded from

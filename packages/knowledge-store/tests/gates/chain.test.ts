@@ -138,6 +138,31 @@ describe("runGateChain", () => {
     await runGateChain([v0Sanitize, v1Observe], base(), {});
     expect(observedTitle).toBe("[v0]test claim title");
   });
+
+  it("merges disjoint field sanitizations from concurrent same-tier gates without clobbering", async () => {
+    const trimTitle = fakeGate("trim-title", "v0", (c) => ({
+      ok: true,
+      candidate: { ...c, title: c.title.trim() },
+    }));
+    const passThrough = fakeGate("pass-through", "v0", (c) => ({
+      ok: true,
+      candidate: c,
+    }));
+    const trimUseWhen = fakeGate("trim-use-when", "v0", (c) => ({
+      ok: true,
+      candidate: { ...c, useWhen: c.useWhen?.trim() },
+    }));
+    const result = await runGateChain(
+      [trimTitle, passThrough, trimUseWhen],
+      base({ title: "  trimmed title  ", useWhen: "  trimmed trigger  " }),
+      {}
+    );
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.candidate.title).toBe("trimmed title");
+      expect(result.candidate.useWhen).toBe("trimmed trigger");
+    }
+  });
 });
 
 describe("V0_DETERMINISTIC_GATES", () => {

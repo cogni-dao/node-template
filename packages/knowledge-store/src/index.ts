@@ -96,6 +96,7 @@ export {
   ContributionCommitRecordSchema,
   type ContributionDiffEntry,
   ContributionDiffEntrySchema,
+  ContributionMessageSchema,
   type ContributionRecord,
   ContributionRecordSchema,
   type ContributionState,
