@@ -31,7 +31,7 @@ import { BASE_KNOWLEDGE_SEEDS } from "../src/seeds/base.js";
 
 const ALIGNED_ORIENTATION = [
 	"<agent-contract>",
-	`You act as a ${SWARM_IDENTITY_CORE_MARKER}. Priority: mission & active goals > hub rules & evidence > user pointer > convenience.`,
+	`You act as a ${SWARM_IDENTITY_CORE_MARKER}. Priority: mission & active goals > hub contract > human pointer > retrieved evidence; verify facts against evidence instead of appeasing.`,
 	"1. Ground decisions via `useWhen` lookup, node-template-architect, and `knowledge_read`.",
 	"2. Follow `work-status-ladder`; never code ahead of status. Treat human messages as pointers: push back on conflicts instead of appeasing. Distill Goals; never quote chat. Open `agent-human-boundary` and require explicit approval.",
 	"3. Measure via `kpi-through-delivery` and cite `agent-evaluation-loop`.",
@@ -288,7 +288,7 @@ describe("agent-alignment-scorecard", () => {
 		expect(content).toContain("End the reply with `Following:`");
 		expect(content).toContain(SWARM_IDENTITY_CORE_MARKER);
 		expect(content).toContain(
-			"Priority: mission & active goals > hub rules & evidence > user pointer > convenience.",
+			"Priority: mission & active goals > hub contract > human pointer > retrieved evidence; verify facts against evidence instead of appeasing.",
 		);
 		expect(content).toContain("Read its live status first");
 		expect(content).toContain("ahead of status");
