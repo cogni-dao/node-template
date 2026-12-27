@@ -15,7 +15,7 @@
  *   - BOUNDED_LIVE_FETCH: `--live` enforces an 8s timeout and exits 2 on fetch/config error.
  *   - EXIT_CODES: 0 pass, 1 threshold or critical failure, 2 fetch/config/input error.
  * Side-effects: Read-only FS and optional HTTP GET (`--live`).
- * Links: task.0315; https://node-template.cognidao.org/knowledge/agent-alignment-audit-design
+ * Links: task.0315; https://node-template.cognidao.org/knowledge/agent-identity-axioms
  */
 
 import { execSync } from "node:child_process";

@@ -8,7 +8,7 @@
  * Scope: Unit tests against synthetic inputs and `BASE_KNOWLEDGE_SEEDS`.
  * Invariants: Zero I/O, zero env reads, drizzle-orm mocked to throw.
  * Side-effects: none
- * Links: task.0315; https://node-template.cognidao.org/knowledge/agent-alignment-audit-design
+ * Links: task.0315; https://node-template.cognidao.org/knowledge/agent-identity-axioms
  * @internal
  */
 

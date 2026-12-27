@@ -16,7 +16,7 @@
  *   - SHARED_IDENTITY_MARKER: `SWARM_IDENTITY_CORE_MARKER` matches the
  *     channel-neutral LangGraph identity core wording.
  * Side-effects: none
- * Links: task.0315; https://node-template.cognidao.org/knowledge/agent-alignment-audit-design; https://node-template.cognidao.org/knowledge/cognition-substrate-bootstrap
+ * Links: task.0315; https://node-template.cognidao.org/knowledge/agent-identity-axioms; https://node-template.cognidao.org/knowledge/cognition-substrate-bootstrap
  * @public
  */
 
