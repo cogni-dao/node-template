@@ -349,16 +349,23 @@ async function readConfidence(
 }
 
 /** The deadline-bearing fields of an existing row (patch/update keep them unless replaced). */
-async function readDeadlineFields(
+async function readExistingFields(
   conn: ReservedSql,
   targetRowId: string
 ): Promise<{
   entryType: string | null;
   evaluateAt: Date | null;
   resolutionStrategy: string | null;
+  tags: string[] | null;
+  useWhen: string | null;
+  entityId: string | null;
 }> {
+  const hasUseWhen = await knowledgeColumnExists(conn, "use_when");
+  const selectCols = hasUseWhen
+    ? "entry_type, evaluate_at, resolution_strategy, tags, use_when, entity_id"
+    : "entry_type, evaluate_at, resolution_strategy, tags, entity_id";
   const rows = await conn.unsafe(
-    `SELECT entry_type, evaluate_at, resolution_strategy FROM knowledge WHERE id = ${escapeValue(targetRowId)} LIMIT 1`
+    `SELECT ${selectCols} FROM knowledge WHERE id = ${escapeValue(targetRowId)} LIMIT 1`
   );
   const row = (rows[0] ?? {}) as Record<string, unknown>;
   return {
@@ -366,7 +373,25 @@ async function readDeadlineFields(
     evaluateAt: row.evaluate_at ? new Date(row.evaluate_at as string) : null,
     resolutionStrategy:
       (row.resolution_strategy as string | null | undefined) ?? null,
+    tags: Array.isArray(row.tags) ? (row.tags as string[]) : null,
+    useWhen: hasUseWhen
+      ? ((row.use_when as string | null | undefined) ?? null)
+      : null,
+    entityId: (row.entity_id as string | null | undefined) ?? null,
   };
+}
+
+function isDuplicatePrimaryKeyError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = (error as { code?: unknown }).code;
+  if (code === "23505") return true;
+  const message =
+    error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+  return (
+    message.includes("duplicate primary key") ||
+    message.includes("duplicate key value") ||
+    message.includes("unique constraint")
+  );
 }
 
 /**
@@ -623,8 +648,15 @@ async function insertCitationRow(input: {
   return { id, citedEndpoint: cited };
 }
 
-/** Dolt diff bookkeeping columns, not knowledge fields. */
-const DIFF_META_FIELDS = new Set(["commit", "commit_date", "updated_at"]);
+/** Dolt diff bookkeeping and adapter-stamped provenance columns, not authored content fields. */
+const DIFF_META_FIELDS = new Set([
+  "commit",
+  "commit_date",
+  "updated_at",
+  "source_type",
+  "source_ref",
+  "source_node",
+]);
 
 /**
  * Every knowledge column a modified diff row changes, camelCased, from the full
@@ -801,7 +833,7 @@ async function applyEdit(input: {
         "cannot patch use_when: the knowledge table on this branch has no use_when column"
       );
     }
-    const current = await readDeadlineFields(conn, edit.targetRowId);
+    const current = await readExistingFields(conn, edit.targetRowId);
     assertResultingEvaluateAt(
       edit.targetRowId,
       edit.entry.entryType ?? current.entryType,
@@ -842,10 +874,16 @@ async function applyEdit(input: {
     });
   }
   if (edit.op === "update") {
+    if (edit.entry.id !== edit.targetRowId) {
+      throw new ContributionConflictError(
+        `update entry.id '${edit.entry.id}' must match targetRowId '${edit.targetRowId}'`
+      );
+    }
     await assertKnowledgeRowExists(conn, edit.targetRowId);
-    // GOAL_REQUIRES_DEADLINE + persist: an update carries its own evaluateAt /
-    // resolutionStrategy or keeps the row's current ones — never drops them.
-    const current = await readDeadlineFields(conn, edit.targetRowId);
+    // Preserve omitted metadata fields (`entryType`, `evaluateAt`,
+    // `resolutionStrategy`, `tags`, `useWhen`, `entityId`) rather than wiping
+    // them to NULL. Explicit `tags: []` clears tags.
+    const current = await readExistingFields(conn, edit.targetRowId);
     // An update that omits entryType keeps the row's type (a goal never
     // silently retypes out of the goal list).
     const entryType = edit.entry.entryType ?? current.entryType ?? "finding";
@@ -864,15 +902,21 @@ async function applyEdit(input: {
     const confidencePct = resolved.confidencePct;
     const resolutionStrategy =
       edit.entry.resolutionStrategy ?? current.resolutionStrategy;
+    const tags =
+      edit.entry.tags !== undefined ? edit.entry.tags : current.tags;
+    const entityId =
+      edit.entry.entityId !== undefined ? edit.entry.entityId : current.entityId;
+    const useWhen =
+      edit.entry.useWhen !== undefined ? edit.entry.useWhen : current.useWhen;
     // Omitted configuration preserves it; explicit null clears it. Domain validation is injected by the node boundary.
     const metricAssignments = metricValues
       .map(({ column, value }) => `, ${column} = ${value}`)
       .join("");
     const useWhenAssignment = hasUseWhen
-      ? `, use_when = ${edit.entry.useWhen ? escapeValue(edit.entry.useWhen) : "NULL"}`
+      ? `, use_when = ${useWhen ? escapeValue(useWhen) : "NULL"}`
       : "";
     const result = await conn.unsafe(
-      `UPDATE knowledge SET domain = ${escapeValue(edit.entry.domain)}, entity_id = ${escapeValue(edit.entry.entityId ?? null)}, title = ${escapeValue(edit.entry.title)}, content = ${escapeValue(edit.entry.content)}${useWhenAssignment}${metricAssignments}, entry_type = ${escapeValue(entryType)}, confidence_pct = ${escapeValue(confidencePct)}, source_type = ${escapeValue("external")}, source_ref = ${escapeValue(ref)}, source_node = ${escapeValue(sourceNode)}, tags = ${edit.entry.tags ? escapeValue(edit.entry.tags) : "NULL"}, evaluate_at = ${escapeValue(evaluateAt)}, resolution_strategy = ${escapeValue(resolutionStrategy)}, updated_at = now() WHERE id = ${escapeValue(edit.targetRowId)}`
+      `UPDATE knowledge SET domain = ${escapeValue(edit.entry.domain)}, entity_id = ${escapeValue(entityId)}, title = ${escapeValue(edit.entry.title)}, content = ${escapeValue(edit.entry.content)}${useWhenAssignment}${metricAssignments}, entry_type = ${escapeValue(entryType)}, confidence_pct = ${escapeValue(confidencePct)}, source_type = ${escapeValue("external")}, source_ref = ${escapeValue(ref)}, source_node = ${escapeValue(sourceNode)}, tags = ${tags ? escapeValue(tags) : "NULL"}, evaluate_at = ${escapeValue(evaluateAt)}, resolution_strategy = ${escapeValue(resolutionStrategy)}, updated_at = now() WHERE id = ${escapeValue(edit.targetRowId)}`
     );
     if (result.count === 0) {
       throw new ContributionNotFoundError(
@@ -906,9 +950,19 @@ async function applyEdit(input: {
     : "";
   const metricColumns = metricValues.map(({ column }) => `, ${column}`).join("");
   const metricLiterals = metricValues.map(({ value }) => `, ${value}`).join("");
-  await conn.unsafe(
-    `INSERT INTO knowledge (id, domain, entity_id, title, content${useWhenColumn}${metricColumns}, entry_type, confidence_pct, source_type, source_ref, source_node, tags, evaluate_at, resolution_strategy) VALUES (${escapeValue(entryId)}, ${escapeValue(edit.entry.domain)}, ${escapeValue(edit.entry.entityId ?? null)}, ${escapeValue(edit.entry.title)}, ${escapeValue(edit.entry.content)}${useWhenValue}${metricLiterals}, ${escapeValue(entryType)}, ${escapeValue(confidencePct)}, ${escapeValue("external")}, ${escapeValue(ref)}, ${escapeValue(sourceNode)}, ${edit.entry.tags ? escapeValue(edit.entry.tags) : "NULL"}, ${escapeValue(evaluateAt)}, ${escapeValue(edit.entry.resolutionStrategy ?? null)})`
-  );
+  try {
+    await conn.unsafe(
+      `INSERT INTO knowledge (id, domain, entity_id, title, content${useWhenColumn}${metricColumns}, entry_type, confidence_pct, source_type, source_ref, source_node, tags, evaluate_at, resolution_strategy) VALUES (${escapeValue(entryId)}, ${escapeValue(edit.entry.domain)}, ${escapeValue(edit.entry.entityId ?? null)}, ${escapeValue(edit.entry.title)}, ${escapeValue(edit.entry.content)}${useWhenValue}${metricLiterals}, ${escapeValue(entryType)}, ${escapeValue(confidencePct)}, ${escapeValue("external")}, ${escapeValue(ref)}, ${escapeValue(sourceNode)}, ${edit.entry.tags ? escapeValue(edit.entry.tags) : "NULL"}, ${escapeValue(evaluateAt)}, ${escapeValue(edit.entry.resolutionStrategy ?? null)})`
+    );
+  } catch (error) {
+    if (isDuplicatePrimaryKeyError(error)) {
+      throw new ContributionConflictError(
+        `knowledge entry already exists: ${entryId}`,
+        "entry_already_exists"
+      );
+    }
+    throw error;
+  }
   return { rowId: entryId, op: "insert", ...resolved };
 }
 
@@ -1242,27 +1296,39 @@ export class DoltgresKnowledgeContributionAdapter
 
         let headCommit: string | null = null;
         const writtenRows: WrittenRowConfidence[] = [];
-        if (edits.length > 0) {
-          for (const edit of edits) {
-            const written = await applyEdit({
-              conn,
-              mainSql: this.sql,
-              contributionId,
-              principal: input.principal,
-              seq: 1,
-              edit,
-            });
-            if (written) writtenRows.push(written);
+        let committed = false;
+        try {
+          if (edits.length > 0) {
+            for (const edit of edits) {
+              const written = await applyEdit({
+                conn,
+                mainSql: this.sql,
+                contributionId,
+                principal: input.principal,
+                seq: 1,
+                edit,
+              });
+              if (written) writtenRows.push(written);
+            }
+            const commitMessage = contributionMessage(slug, input.message);
+            owner.transition();
+            const commitResult = await conn.unsafe(
+              `SELECT dolt_commit('-Am', ${escapeValue(commitMessage)})`
+            );
+            headCommit = parseDoltResult(
+              commitResult[0] as Record<string, unknown>,
+              "dolt_commit"
+            );
+            committed = true;
           }
-          const commitMessage = contributionMessage(slug, input.message);
-          owner.transition();
-          const commitResult = await conn.unsafe(
-            `SELECT dolt_commit('-Am', ${escapeValue(commitMessage)})`
-          );
-          headCommit = parseDoltResult(
-            commitResult[0] as Record<string, unknown>,
-            "dolt_commit"
-          );
+        } catch (error) {
+          if (!committed) {
+            await conn
+              .unsafe(`SELECT dolt_checkout('main')`)
+              .catch(() => undefined);
+            await this.reapBranch(conn, branch).catch(() => undefined);
+          }
+          throw error;
         }
 
         owner.transition();
@@ -1461,20 +1527,34 @@ export class DoltgresKnowledgeContributionAdapter
         }
         const baseCommit = await owner.beginFreshEdit(branch);
 
-        const { editCount, message } = await applyBatch({
-          conn,
-          contributionId,
-        });
-        const commitMessage = contributionMessage(slug, message);
-        owner.transition();
-        const commitResult = await conn.unsafe(
-          `SELECT dolt_commit('-Am', ${escapeValue(commitMessage)})`
-        );
-        const headCommit = parseDoltResult(
-          commitResult[0] as Record<string, unknown>,
-          "dolt_commit"
-        );
-
+        let headCommit: string;
+        let editCount: number;
+        let committed = false;
+        try {
+          const applied = await applyBatch({
+            conn,
+            contributionId,
+          });
+          editCount = applied.editCount;
+          const commitMessage = contributionMessage(slug, applied.message);
+          owner.transition();
+          const commitResult = await conn.unsafe(
+            `SELECT dolt_commit('-Am', ${escapeValue(commitMessage)})`
+          );
+          headCommit = parseDoltResult(
+            commitResult[0] as Record<string, unknown>,
+            "dolt_commit"
+          );
+          committed = true;
+        } catch (error) {
+          if (!committed) {
+            await conn
+              .unsafe(`SELECT dolt_checkout('main')`)
+              .catch(() => undefined);
+            await this.reapBranch(conn, branch).catch(() => undefined);
+          }
+          throw error;
+        }
         owner.transition();
         await conn.unsafe(`SELECT dolt_checkout('main')`);
         return await owner.metadata(
@@ -2014,6 +2094,10 @@ export class DoltgresKnowledgeContributionAdapter
             entryType: row.from_entry_type ?? null,
             domain: row.from_domain ?? null,
             confidencePct: row.from_confidence_pct ?? null,
+            tags: row.from_tags ?? null,
+            evaluateAt: row.from_evaluate_at ?? null,
+            resolutionStrategy: row.from_resolution_strategy ?? null,
+            entityId: row.from_entity_id ?? null,
           }
         : null;
       const after: Record<string, unknown> | null = row.to_id
@@ -2027,6 +2111,10 @@ export class DoltgresKnowledgeContributionAdapter
             entryType: row.to_entry_type ?? null,
             domain: row.to_domain ?? null,
             confidencePct: row.to_confidence_pct ?? null,
+            tags: row.to_tags ?? null,
+            evaluateAt: row.to_evaluate_at ?? null,
+            resolutionStrategy: row.to_resolution_strategy ?? null,
+            entityId: row.to_entity_id ?? null,
           }
         : null;
       const rowId = String(row.to_id ?? row.from_id ?? "");

@@ -254,9 +254,11 @@ export interface ParityContext {
 }
 
 export class ContributionConflictError extends Error {
-  constructor(message: string) {
+  readonly code?: string | undefined;
+  constructor(message: string, code?: string) {
     super(message);
     this.name = "ContributionConflictError";
+    this.code = code;
   }
 }
 

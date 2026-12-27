@@ -908,7 +908,15 @@ describe("createContributionService", () => {
     });
     const createdOmitted = await serviceOmitted.create({
       principal: agent,
-      body: { message: "thirteenth open inbox" },
+      body: {
+        message: "thirteenth open inbox",
+        edits: [
+          {
+            op: "insert",
+            entry: { id: "open-13", domain: "meta", title: "Open 13", content: "Body" },
+          },
+        ],
+      },
     });
     expect(createdOmitted.principalId).toBe(agent.id);
     expect(portOmitted.listCalls.some((c) => c.state === "open")).toBe(false);
@@ -923,7 +931,15 @@ describe("createContributionService", () => {
     });
     const createdLegacy = await serviceLegacy.create({
       principal: agent,
-      body: { message: "thirteenth with legacy rateLimit" },
+      body: {
+        message: "thirteenth with legacy rateLimit",
+        edits: [
+          {
+            op: "insert",
+            entry: { id: "open-13-legacy", domain: "meta", title: "Open 13 legacy", content: "Body" },
+          },
+        ],
+      },
     });
     expect(createdLegacy.principalId).toBe(agent.id);
     expect(portLegacy.listCalls.some((c) => c.state === "open")).toBe(false);

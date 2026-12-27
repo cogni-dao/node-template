@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
+// SPDX-FileCopyrightText: 2026 Cogni-DAO
+
+/**
+ * @vitest-environment jsdom
+ */
+
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  ContributionCommitsList,
+  ContributionDiffView,
+  ContributionParityBanner,
+  computeLineDiff,
+} from "../src/contribution-review.js";
+import { normalizeKnowledgeHtmlNavigation } from "../src/knowledge-html-frame.js";
+
+afterEach(cleanup);
+
+describe("normalizeKnowledgeHtmlNavigation (bug.0090)", () => {
+  it("normalizes SVG <a href> and xlink:href anchors via setAttribute without throwing", () => {
+    const input = `<!doctype html><html><body>
+      <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+        <a id="svg-rel" href="/knowledge/target"><text>Go</text></a>
+        <a id="svg-xlink" xlink:href="/knowledge/legacy"><text>Legacy</text></a>
+        <a id="svg-bad" xlink:href="javascript:alert(1)"><text>Bad</text></a>
+      </svg>
+      <a id="html-rel" href="/work/items/task.0001">Task</a>
+      <a id="html-bad" href="javascript:void(0)">Unsafe</a>
+    </body></html>`;
+
+    const out = normalizeKnowledgeHtmlNavigation(
+      input,
+      "https://node-template.cognidao.org/knowledge/demo"
+    );
+    const parsed = new DOMParser().parseFromString(out, "text/html");
+
+    const svgRel = parsed.getElementById("svg-rel");
+    expect(svgRel?.getAttribute("href")).toBe(
+      "https://node-template.cognidao.org/knowledge/target"
+    );
+    expect(svgRel?.getAttribute("target")).toBe("_top");
+    expect(svgRel?.getAttribute("rel")).toBe("noopener noreferrer");
+
+    const svgXlink = parsed.getElementById("svg-xlink");
+    expect(svgXlink?.getAttribute("href")).toBe(
+      "https://node-template.cognidao.org/knowledge/legacy"
+    );
+    expect(svgXlink?.getAttribute("xlink:href")).toBeNull();
+    expect(svgXlink?.getAttribute("target")).toBe("_top");
+
+    const svgBad = parsed.getElementById("svg-bad");
+    expect(svgBad?.getAttribute("href")).toBeNull();
+    expect(svgBad?.getAttribute("xlink:href")).toBeNull();
+
+    const htmlRel = parsed.getElementById("html-rel");
+    expect(htmlRel?.getAttribute("href")).toBe(
+      "https://node-template.cognidao.org/work/items/task.0001"
+    );
+    expect(parsed.getElementById("html-bad")?.getAttribute("href")).toBeNull();
+  });
+});
+
+describe("computeLineDiff", () => {
+  it("computes added/removed/context lines and folds long unchanged runs", () => {
+    const before = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"].join("\n");
+    const after = ["a", "b", "c", "d", "e", "f", "g", "H", "i", "j"].join("\n");
+    const diff = computeLineDiff(before, after, 1);
+    expect(diff.some((l) => l.kind === "gap")).toBe(true);
+    expect(diff.some((l) => l.kind === "removed" && l.text === "h")).toBe(true);
+    expect(diff.some((l) => l.kind === "added" && l.text === "H")).toBe(true);
+  });
+
+  it("handles identical texts with an empty diff", () => {
+    expect(computeLineDiff("same", "same")).toEqual([]);
+  });
+});
+
+describe("ContributionParityBanner", () => {
+  it("separates blocking introduced errors from collapsible pre-existing debt", () => {
+    render(
+      <ContributionParityBanner
+        parity={{
+          ok: false,
+          checkedEntries: 2,
+          sameHubLinks: 4,
+          missingCitations: 2,
+          missingTargets: 0,
+          unlinkedCitations: 0,
+          issues: [
+            {
+              entryId: "a",
+              targetId: "new-target",
+              code: "missing_citation",
+              severity: "error",
+              inTable: true,
+              introducedByDiff: true,
+              message: "new missing",
+            },
+            {
+              entryId: "b",
+              targetId: "old-target",
+              code: "missing_citation",
+              severity: "error",
+              inTable: false,
+              introducedByDiff: false,
+              message: "legacy",
+            },
+          ],
+        }}
+      />
+    );
+    expect(screen.getByRole("alert").textContent).toContain("new-target");
+    expect(screen.getByText(/pre-existing citation debt/i)).toBeTruthy();
+  });
+
+  it("renders clean status when parity is ok", () => {
+    render(
+      <ContributionParityBanner
+        parity={{
+          ok: true,
+          checkedEntries: 1,
+          sameHubLinks: 2,
+          missingCitations: 0,
+          missingTargets: 0,
+          unlinkedCitations: 0,
+          issues: [],
+        }}
+      />
+    );
+    expect(screen.getByRole("status").textContent).toContain("clean");
+  });
+});
+
+describe("ContributionDiffView and ContributionCommitsList", () => {
+  it("defaults modified entries to unified diff, shows metadata diffs, and toggles to rendered preview", () => {
+    render(
+      <ContributionDiffView
+        entries={[
+          {
+            changeType: "modified",
+            rowId: "demo-atom",
+            before: {
+              id: "demo-atom",
+              title: "Old title",
+              content: "line 1\nold line",
+              useWhen: "old trigger",
+              domain: "meta",
+              entryType: "guide",
+              confidencePct: 30,
+              tags: ["alpha", "old"],
+            },
+            after: {
+              id: "demo-atom",
+              title: "New title",
+              content: "line 1\nnew line",
+              useWhen: "new trigger",
+              domain: "meta",
+              entryType: "guide",
+              confidencePct: 50,
+              tags: ["alpha", "new"],
+            },
+            changedFields: ["content", "title", "useWhen", "tags", "confidencePct"],
+          },
+        ]}
+        citations={[]}
+        hrefFor={(id) => `/knowledge/${id}`}
+        renderMarkdown={(content) => <div data-testid="md-preview">{content}</div>}
+        renderHtml={(html, title) => <div data-testid="html-preview">{title}:{html}</div>}
+      />
+    );
+
+    expect(screen.getByText("old line")).toBeTruthy();
+    expect(screen.getByText("new line")).toBeTruthy();
+    expect(screen.getByText("−old")).toBeTruthy();
+    expect(screen.getByText("+new")).toBeTruthy();
+    expect(screen.getByText("Old title")).toBeTruthy();
+    expect(screen.getByText("New title")).toBeTruthy();
+    expect(screen.queryByTestId("md-preview")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Rendered preview" }));
+    expect(screen.getByTestId("md-preview")).toBeTruthy();
+  });
+
+  it("renders audit metadata and commit log, plus empty/error states", () => {
+    const { rerender } = render(
+      <ContributionCommitsList
+        audit={{
+          branch: "contrib/test-1",
+          baseCommit: "aaa111222333",
+          headCommit: "bbb444555666",
+          mergedCommit: null,
+          closedReason: null,
+          resolvedAt: null,
+          resolvedBy: null,
+        }}
+        commits={[
+          {
+            contributionId: "contrib-test-1",
+            seq: 1,
+            commitHash: "bbb444555666",
+            principalKind: "agent",
+            principalId: "agent-1",
+            authSource: "bearer",
+            message: "Initial commit",
+            editCount: 2,
+            sourceRef: "contribution:contrib-test-1:1",
+            createdAt: "2026-12-27T19:00:00.000Z",
+          },
+        ]}
+      />
+    );
+    expect(screen.getByText("contrib/test-1")).toBeTruthy();
+    expect(screen.getByText("Initial commit")).toBeTruthy();
+    expect(screen.getByText("2 edits")).toBeTruthy();
+
+    rerender(<ContributionCommitsList commits={[]} />);
+    expect(screen.getByText("No commits recorded.")).toBeTruthy();
+
+    rerender(<ContributionCommitsList error="commits fetch failed" />);
+    expect(screen.getByRole("alert").textContent).toBe("commits fetch failed");
+  });
+});

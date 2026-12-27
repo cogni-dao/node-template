@@ -24,6 +24,24 @@ import { z } from "zod";
 
 import { ResolutionStrategySchema } from "./schemas.js";
 
+function hasControlCharacter(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+export const ContributionMessageSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(512)
+  .refine(
+    (s) => !hasControlCharacter(s),
+    "message must be a single line without control characters"
+  );
+
 export const PrincipalKindSchema = z.enum(["agent", "user"]);
 export type PrincipalKind = z.infer<typeof PrincipalKindSchema>;
 
@@ -215,6 +233,15 @@ export const KnowledgeContributionEditSchema = z
         code: z.ZodIssueCode.custom,
         message: "cite edge cannot be self-referential (citingId === citedId)",
         path: ["citedId"],
+      });
+    }
+    // Reject mismatched update target ids before reaching the adapter so callers
+    // never think they renamed a row when only targetRowId is updated.
+    if (edit.op === "update" && edit.entry.id !== edit.targetRowId) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "update entry.id must match targetRowId",
+        path: ["entry", "id"],
       });
     }
   });

@@ -28,9 +28,28 @@ import {
 } from "@cogni/knowledge-store/contribution-schemas";
 import { z } from "zod";
 
+function hasControlCharacter(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/** Local mirror of `@cogni/knowledge-store` `ContributionMessageSchema` until train 0.43.0 is adopted. */
+export const ContributionMessageSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(512)
+  .refine(
+    (s) => !hasControlCharacter(s),
+    "message must be a single line without control characters"
+  );
+
 export const ContributionsCreateRequestSchema = z.object({
-  message: z.string().min(1).max(512),
-  edits: z.array(KnowledgeContributionEditSchema).min(1).max(50).optional(),
+  message: ContributionMessageSchema,
+  edits: z.array(KnowledgeContributionEditSchema).min(1).max(50),
   idempotencyKey: z.string().min(8).max(64).optional(),
 });
 export type ContributionsCreateRequest = z.infer<
@@ -38,7 +57,7 @@ export type ContributionsCreateRequest = z.infer<
 >;
 
 export const ContributionAppendCommitRequestSchema = z.object({
-  message: z.string().min(1).max(512),
+  message: ContributionMessageSchema,
   edits: z.array(KnowledgeContributionEditSchema).min(1).max(50),
 });
 export type ContributionAppendCommitRequest = z.infer<
