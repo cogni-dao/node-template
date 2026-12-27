@@ -33,7 +33,7 @@ export function normalizeKnowledgeHtmlNavigation(
   document.querySelectorAll("a").forEach((anchor) => {
     try {
       const authoredHref =
-        anchor.getAttribute("href") ?? anchor.getAttribute("xlink:href");
+        anchor.getAttribute("href") || anchor.getAttribute("xlink:href");
       if (!authoredHref) return;
 
       let resolved: URL;

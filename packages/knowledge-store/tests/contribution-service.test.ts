@@ -945,6 +945,25 @@ describe("createContributionService", () => {
     expect(portLegacy.listCalls.some((c) => c.state === "open")).toBe(false);
   });
 
+  it("rejects empty edits on create with KnowledgeGateError edits_required", async () => {
+    const port = new FakeContributionPort();
+    const service = createContributionService({
+      port,
+      canMergeKnowledge: () => false,
+      nodeAdmin: noAdminAuthority,
+    });
+    await expect(
+      service.create({
+        principal: agent,
+        body: { message: "empty test", edits: [] },
+      })
+    ).rejects.toMatchObject({
+      name: "KnowledgeGateError",
+      errors: [expect.objectContaining({ field: "edits", code: "edits_required" })],
+    });
+    expect(port.lastCreate).toBeNull();
+  });
+
   it("EDO compounding and new branches work without rateLimit or with legacy zero cap (bug.0061)", async () => {
     const port = new FakeContributionPort();
     const service = createContributionService({

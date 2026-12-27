@@ -351,7 +351,8 @@ async function readConfidence(
 /** The deadline-bearing fields of an existing row (patch/update keep them unless replaced). */
 async function readExistingFields(
   conn: ReservedSql,
-  targetRowId: string
+  targetRowId: string,
+  hasUseWhen?: boolean
 ): Promise<{
   entryType: string | null;
   evaluateAt: Date | null;
@@ -360,8 +361,9 @@ async function readExistingFields(
   useWhen: string | null;
   entityId: string | null;
 }> {
-  const hasUseWhen = await knowledgeColumnExists(conn, "use_when");
-  const selectCols = hasUseWhen
+  const includeUseWhen =
+    hasUseWhen ?? (await knowledgeColumnExists(conn, "use_when"));
+  const selectCols = includeUseWhen
     ? "entry_type, evaluate_at, resolution_strategy, tags, use_when, entity_id"
     : "entry_type, evaluate_at, resolution_strategy, tags, entity_id";
   const rows = await conn.unsafe(
@@ -374,7 +376,7 @@ async function readExistingFields(
     resolutionStrategy:
       (row.resolution_strategy as string | null | undefined) ?? null,
     tags: Array.isArray(row.tags) ? (row.tags as string[]) : null,
-    useWhen: hasUseWhen
+    useWhen: includeUseWhen
       ? ((row.use_when as string | null | undefined) ?? null)
       : null,
     entityId: (row.entity_id as string | null | undefined) ?? null,
@@ -833,7 +835,7 @@ async function applyEdit(input: {
         "cannot patch use_when: the knowledge table on this branch has no use_when column"
       );
     }
-    const current = await readExistingFields(conn, edit.targetRowId);
+    const current = await readExistingFields(conn, edit.targetRowId, false);
     assertResultingEvaluateAt(
       edit.targetRowId,
       edit.entry.entryType ?? current.entryType,
@@ -883,7 +885,7 @@ async function applyEdit(input: {
     // Preserve omitted metadata fields (`entryType`, `evaluateAt`,
     // `resolutionStrategy`, `tags`, `useWhen`, `entityId`) rather than wiping
     // them to NULL. Explicit `tags: []` clears tags.
-    const current = await readExistingFields(conn, edit.targetRowId);
+    const current = await readExistingFields(conn, edit.targetRowId, hasUseWhen);
     // An update that omits entryType keeps the row's type (a goal never
     // silently retypes out of the goal list).
     const entryType = edit.entry.entryType ?? current.entryType ?? "finding";
@@ -1203,6 +1205,39 @@ export class DoltgresKnowledgeContributionAdapter
    * durable; throwing here would invite the caller to replay a merge or close
    * that already applied.
    */
+  /**
+   * Discard uncommitted DML on a positively owned fresh contribution branch,
+   * prove a clean `main` checkout, then delete the branch. Mirrors
+   * `@cogni-dao/doltgres-admission/branch-mutation.ts` — never check out `main`
+   * before resetting and proving the owned branch clean.
+   */
+  private async cleanupFailedFreshBranch(
+    conn: ReservedSql,
+    branch: string
+  ): Promise<void> {
+    const activeBranch = async (): Promise<string> => {
+      const rows = (await conn.unsafe(
+        "SELECT active_branch() AS branch_name"
+      )) as ReadonlyArray<Record<string, unknown>>;
+      return String(rows[0]?.branch_name ?? "");
+    };
+    const isClean = async (): Promise<boolean> =>
+      (await conn.unsafe("SELECT * FROM dolt.status")).length === 0;
+
+    if ((await activeBranch()) !== branch) {
+      throw new Error(`Owned branch '${branch}' is not active`);
+    }
+    await conn.unsafe("SELECT dolt_reset('--hard', 'HEAD')");
+    if ((await activeBranch()) !== branch || !(await isClean())) {
+      throw new Error(`Owned branch '${branch}' reset not proven clean`);
+    }
+    await conn.unsafe("SELECT dolt_checkout('main')");
+    if ((await activeBranch()) !== "main" || !(await isClean())) {
+      throw new Error("Clean main checkout not proven after failed create");
+    }
+    await conn.unsafe(`SELECT dolt_branch('-D', ${escapeRef(branch)})`);
+  }
+
   private async reapBranch(
     conn: ReservedSql,
     branch: string
@@ -1296,7 +1331,7 @@ export class DoltgresKnowledgeContributionAdapter
 
         let headCommit: string | null = null;
         const writtenRows: WrittenRowConfidence[] = [];
-        let committed = false;
+        let commitDispatched = false;
         try {
           if (edits.length > 0) {
             for (const edit of edits) {
@@ -1311,6 +1346,7 @@ export class DoltgresKnowledgeContributionAdapter
               if (written) writtenRows.push(written);
             }
             const commitMessage = contributionMessage(slug, input.message);
+            commitDispatched = true;
             owner.transition();
             const commitResult = await conn.unsafe(
               `SELECT dolt_commit('-Am', ${escapeValue(commitMessage)})`
@@ -1319,14 +1355,10 @@ export class DoltgresKnowledgeContributionAdapter
               commitResult[0] as Record<string, unknown>,
               "dolt_commit"
             );
-            committed = true;
           }
         } catch (error) {
-          if (!committed) {
-            await conn
-              .unsafe(`SELECT dolt_checkout('main')`)
-              .catch(() => undefined);
-            await this.reapBranch(conn, branch).catch(() => undefined);
+          if (!commitDispatched) {
+            await this.cleanupFailedFreshBranch(conn, branch);
           }
           throw error;
         }
@@ -1529,7 +1561,7 @@ export class DoltgresKnowledgeContributionAdapter
 
         let headCommit: string;
         let editCount: number;
-        let committed = false;
+        let commitDispatched = false;
         try {
           const applied = await applyBatch({
             conn,
@@ -1537,6 +1569,7 @@ export class DoltgresKnowledgeContributionAdapter
           });
           editCount = applied.editCount;
           const commitMessage = contributionMessage(slug, applied.message);
+          commitDispatched = true;
           owner.transition();
           const commitResult = await conn.unsafe(
             `SELECT dolt_commit('-Am', ${escapeValue(commitMessage)})`
@@ -1545,13 +1578,9 @@ export class DoltgresKnowledgeContributionAdapter
             commitResult[0] as Record<string, unknown>,
             "dolt_commit"
           );
-          committed = true;
         } catch (error) {
-          if (!committed) {
-            await conn
-              .unsafe(`SELECT dolt_checkout('main')`)
-              .catch(() => undefined);
-            await this.reapBranch(conn, branch).catch(() => undefined);
+          if (!commitDispatched) {
+            await this.cleanupFailedFreshBranch(conn, branch);
           }
           throw error;
         }
