@@ -18,6 +18,7 @@ export const tsupConfig = defineConfig({
     "src/index.ts",
     "src/cognition-navigation.ts",
     "src/cognition-bundle.ts",
+    "src/agent-alignment-scorecard.ts",
   ],
   format: ["esm"],
   dts: false,

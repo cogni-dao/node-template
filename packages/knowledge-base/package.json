@@ -24,6 +24,11 @@
       "types": "./dist/cognition-bundle.d.ts",
       "import": "./dist/cognition-bundle.js",
       "default": "./dist/cognition-bundle.js"
+    },
+    "./alignment-audit": {
+      "types": "./dist/agent-alignment-scorecard.d.ts",
+      "import": "./dist/agent-alignment-scorecard.js",
+      "default": "./dist/agent-alignment-scorecard.js"
     }
   },
   "types": "./dist/index.d.ts",
@@ -32,7 +37,7 @@
   ],
   "scripts": {
     "build": "tsup",
-    "postbuild": "node -e \"const fs=require('fs'); for(const f of ['dist/index.js','dist/cognition-navigation.js','dist/cognition-bundle.js']){if(!fs.existsSync(f)){console.error('ERROR: '+f+' missing'); process.exit(1)}}\"",
+    "postbuild": "node -e \"const fs=require('fs'); for(const f of ['dist/index.js','dist/cognition-navigation.js','dist/cognition-bundle.js','dist/agent-alignment-scorecard.js']){if(!fs.existsSync(f)){console.error('ERROR: '+f+' missing'); process.exit(1)}}\"",
     "typecheck": "tsc --noEmit",
     "test": "vitest run --config vitest.config.ts"
   },
