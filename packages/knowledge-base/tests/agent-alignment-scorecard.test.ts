@@ -308,9 +308,27 @@ describe("agent-alignment-scorecard", () => {
 			},
 		});
 		const sb = bareEvidence.planes.find((p) => p.plane === "sandbox-cli");
-		expect(sb?.dimensions.find((d) => d.id === "P4")?.score).toBe(1);
+		const sbP4 = sb?.dimensions.find((d) => d.id === "P4");
+		expect(sbP4?.score).toBe(1);
+		expect(sbP4?.evidence).toContain("role-separated missing-evidence cues");
 
 		const multiByteAgents = "é".repeat(1100); // 1100 chars, 2200 UTF-8 bytes
+		const oversizedAndBloated = evaluateAgentAlignment({
+			...PASSING_INPUT,
+			external: {
+				...PASSING_INPUT.external,
+				agentsMd: multiByteAgents,
+				hasInlineCommandBloat: true,
+			},
+		});
+		const oversizedExtP5 = oversizedAndBloated.planes
+			.find((p) => p.plane === "external")
+			?.dimensions.find((d) => d.id === "P5");
+		expect(oversizedExtP5?.score).toBe(1);
+		expect(oversizedExtP5?.evidence).toContain("exceeds concise floor target");
+		expect(oversizedExtP5?.evidence).toContain("include inline bloat");
+		expect(oversizedExtP5?.evidence).not.toContain("AGENTS.md concise");
+
 		const partialExt = evaluateAgentAlignment({
 			...PASSING_INPUT,
 			external: {
@@ -357,20 +375,23 @@ describe("agent-alignment-scorecard", () => {
 
 		const escapedMd = renderAlignmentScorecardMarkdown({
 			...partialExt,
-			node: "bad|node\nname",
+			node: "bad|node`name\nhere",
+			orientationSource:
+				"live`src" as AlignmentAuditInput["external"]["orientationSource"],
 			gaps: ["[external] P1: a|b\nc"],
 			criticalFailures: [
 				{
 					plane: "external",
 					principleId: "P2",
 					title: "Hierarchy|Check",
-					evidence: "line1\nline2 | pipe",
+					evidence: "line1\nline2 | `pipe`",
 				},
 			],
 		});
-		expect(escapedMd).toContain("bad\\|node name");
+		expect(escapedMd).toContain("bad\\|node'name here");
+		expect(escapedMd).toContain("`live'src`");
 		expect(escapedMd).toContain("Hierarchy\\|Check");
-		expect(escapedMd).toContain("line1 line2 \\| pipe");
+		expect(escapedMd).toContain("line1 line2 \\| 'pipe'");
 		expect(escapedMd).toContain("[external] P1: a\\|b c");
 	});
 });

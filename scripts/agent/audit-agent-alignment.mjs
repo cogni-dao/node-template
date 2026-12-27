@@ -164,8 +164,9 @@ function parseRepoSpecName(repoRoot) {
 			inIntent = false;
 		}
 		if (inIntent) {
-			const match = /^\s+name:\s*["']?([^"'\s#]+)["']?/.exec(line);
-			if (match?.[1]) return match[1];
+			const match = /^\s+name:\s*(?:"([^"]*)"|'([^']*)'|([^\s#]+))/.exec(line);
+			const raw = match?.[1] ?? match?.[2] ?? match?.[3];
+			if (raw !== undefined && raw.trim().length > 0) return raw.trim();
 		}
 	}
 	return null;
@@ -313,13 +314,18 @@ async function fetchLiveOrientation(repoRoot, nodeSlug) {
 	const parsedOrigin = new URL(origin);
 	const envOverrideUrl = process.env.COGNI_NODE_URL?.trim() || null;
 	if (envOverrideUrl && !envApiKey && fileApiKey) {
-		const expectedOrigin = repoSpecOriginFor(nodeSlug);
-		if (
-			!expectedOrigin ||
-			parsedOrigin.origin !== new URL(expectedOrigin).origin
-		) {
+		const fileNodeUrl = readEnvFileValue(
+			path.join(repoRoot, ".env.cogni"),
+			"COGNI_NODE_URL",
+		);
+		const expectedRaw = fileNodeUrl || repoSpecOriginFor(nodeSlug);
+		const expectedOrigin =
+			expectedRaw && isSafeOriginUrl(expectedRaw)
+				? new URL(expectedRaw).origin
+				: null;
+		if (!expectedOrigin || parsedOrigin.origin !== expectedOrigin) {
 			console.error(
-				`Refusing to send .env.cogni COGNI_NODE_API_KEY to overridden COGNI_NODE_URL origin ${parsedOrigin.origin} (expected ${expectedOrigin ?? "valid repo-spec origin"}). Set COGNI_NODE_API_KEY in the environment for cross-origin audits.`,
+				`Refusing to send .env.cogni COGNI_NODE_API_KEY to overridden COGNI_NODE_URL origin ${parsedOrigin.origin} (expected ${expectedOrigin ?? "valid paired origin"}). Set COGNI_NODE_API_KEY in the environment for cross-origin audits.`,
 			);
 			process.exit(2);
 		}
@@ -349,12 +355,12 @@ async function fetchLiveOrientation(repoRoot, nodeSlug) {
 			process.exit(2);
 		}
 		if (response.status === 404) {
-			await response.body?.cancel();
+			await response.body?.cancel().catch(() => {});
 			lastStatus = 404;
 			continue;
 		}
 		if (!response.ok) {
-			await response.body?.cancel();
+			await response.body?.cancel().catch(() => {});
 			console.error(
 				`Live orientation fetch failed for ${url}: HTTP ${response.status}`,
 			);
@@ -397,10 +403,16 @@ function extractExportedStringConstant(source, name) {
 		`export const ${name}(?:\\s*:\\s*string)?\\s*=\\s*(["'])((?:\\\\.|(?!\\1)[\\s\\S])*)\\1;`,
 	).exec(source);
 	if (quotedMatch?.[2] !== undefined) {
+		const raw = quotedMatch[2];
 		try {
-			return JSON.parse(`"${quotedMatch[2].replace(/"/g, '\\"')}"`);
+			const normalized = raw.replace(/\\(.)|"/g, (match, escaped) => {
+				if (match === '"') return '\\"';
+				if (escaped === "'") return "'";
+				return match;
+			});
+			return JSON.parse(`"${normalized}"`);
 		} catch {
-			return quotedMatch[2];
+			return raw;
 		}
 	}
 	return null;
@@ -590,7 +602,7 @@ function inspectRepo(repoRoot, liveOrientation) {
 			scrubsSecrets: Boolean(shellContent?.includes("scrubSecrets")),
 			skipsPermissions:
 				executorPresent &&
-				/--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|(?:^|\s)--yolo(?:\s|$)/.test(
+				/(?<![\w-])(?:--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--yolo)(?![\w-])/.test(
 					execText,
 				),
 			hasIdentityTelemetry:

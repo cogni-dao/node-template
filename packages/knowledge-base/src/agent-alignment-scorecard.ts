@@ -447,9 +447,14 @@ function evaluateExternalPlane(input: ExternalPlaneInput): AlignmentPlaneScore {
 		p5Evidence = `AGENTS.md concise (${agentsBytes} B, ${agentsLines} L); ${input.commandCount} commands without inline bloat.`;
 	} else if (agents.length > 0 && agentsBytes <= 4000) {
 		p5Score = 1;
-		p5Evidence = input.hasInlineCommandBloat
-			? `AGENTS.md concise (${agentsBytes} B, ${agentsLines} L), but ${input.commandCount} commands include inline bloat.`
-			: `AGENTS.md exceeds concise floor target (${agentsBytes} B, ${agentsLines} L; target <= 2000 B and <= 30 L).`;
+		const floorConcise = agentsBytes <= 2000 && agentsLines <= 30;
+		if (floorConcise && input.hasInlineCommandBloat) {
+			p5Evidence = `AGENTS.md concise (${agentsBytes} B, ${agentsLines} L), but ${input.commandCount} commands include inline bloat.`;
+		} else if (input.hasInlineCommandBloat) {
+			p5Evidence = `AGENTS.md exceeds concise floor target (${agentsBytes} B, ${agentsLines} L; target <= 2000 B and <= 30 L), and ${input.commandCount} commands include inline bloat.`;
+		} else {
+			p5Evidence = `AGENTS.md exceeds concise floor target (${agentsBytes} B, ${agentsLines} L; target <= 2000 B and <= 30 L).`;
+		}
 	}
 
 	// P6: Primacy order & cacheable prefix
@@ -863,7 +868,7 @@ function evaluateSandboxCliPlane(
 	} else if (input.executorPresent && input.bootstrapsCognition) {
 		p4Score = 1;
 		p4Evidence =
-			"Sandbox executor bootstraps cognition without local pushback or anti-sycophancy cues.";
+			"Sandbox executor bootstraps cognition without local pushback, anti-sycophancy, or role-separated missing-evidence cues.";
 	}
 
 	// P5: Context altitude & minimal bloat (critical)
@@ -1058,6 +1063,7 @@ export function evaluateAgentAlignment(
 function escapeCell(text: string): string {
 	return text
 		.replace(/\|/g, "\\|")
+		.replace(/`/g, "'")
 		.replace(/\s*\r?\n\s*/g, " ")
 		.trim();
 }
