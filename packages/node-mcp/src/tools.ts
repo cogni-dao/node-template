@@ -9,7 +9,7 @@
  *   - MCP_EXPLICIT_ALLOWLIST: a tool exists on either surface only when it is named here. Banned prefixes are refused for extra tools too.
  *   - One owner per limit: no schema here caps a page. The host's own contract rejects a limit above its maximum (BOUNDED_MCP_READS).
  *   - STABLE_CONTEXT_ENVELOPE: `projectCognitionEnvelope` drops only `COGNITION_EXCLUDED_FIELDS` and passes every other field through unchanged.
- *   - SAME_AUTHORITY_PLANE: every write tool names the agent-grants capability id its `authorizeRoute` decides.
+ *   - SAME_AUTHORITY_PLANE: every scope-gated write tool names the agent-grants capability id its `authorizeRoute` decides; service-gated write tools defer to the owning service's RBAC check (`ONE_ADMIN_CHECK` / owner-or-admin).
  * Side-effects: none
  * Links: https://node-template.cognidao.org/knowledge/node-mcp-design
  * @public
@@ -17,7 +17,7 @@
 
 import { z } from "zod";
 
-/** Remote read tools (10). */
+/** Remote read tools (12). */
 export const CORE_MCP_READ_TOOL_NAMES = [
 	"node_whoami",
 	"node_cognition_read",
@@ -29,14 +29,19 @@ export const CORE_MCP_READ_TOOL_NAMES = [
 	"work_item_list",
 	"work_item_read",
 	"goal_list",
+	"knowledge_contribution_list",
+	"knowledge_contribution_read",
 ] as const;
 
-/** Remote write tools (4). Each runs `authorizeRoute` before its store. */
+/** Remote write tools (7). Five run `authorizeRoute`; two (`close`, `merge`) are service-gated by RBAC. */
 export const CORE_MCP_WRITE_TOOL_NAMES = [
 	"work_item_create",
 	"work_item_update",
 	"work_item_artifact_record",
 	"knowledge_contribution_create",
+	"knowledge_contribution_commit",
+	"knowledge_contribution_close",
+	"knowledge_contribution_merge",
 ] as const;
 
 /** Every remote tool, reads first. */
@@ -124,23 +129,42 @@ export function projectCognitionEnvelope(body: unknown): unknown {
 	return out;
 }
 
+/**
+ * Write tools whose RBAC check runs inside the owning service (`ONE_ADMIN_CHECK` / owner-or-admin)
+ * rather than through an agent-grants scope capability (`authorizeRoute`). Excluded from `?toolset=read`
+ * and still given caller attribution.
+ */
+export const MCP_SERVICE_GATED_WRITE_TOOLS = {
+	knowledge_contribution_close: "owner_or_node_admin",
+	knowledge_contribution_merge: "node_admin",
+} as const;
+
+export type ServiceGatedMcpWriteToolName =
+	keyof typeof MCP_SERVICE_GATED_WRITE_TOOLS;
+export type ScopeGatedMcpWriteToolName = Exclude<
+	NodeMcpWriteToolName,
+	ServiceGatedMcpWriteToolName
+>;
+
 /** Concise, stable server instructions returned from `initialize`. */
 export const NODE_MCP_INSTRUCTIONS = [
 	"Session start: if <agent-contract> was not already injected by a session hook, call node_cognition_read once for mission, agent contract, goals, and domains; skip it when <agent-contract> is already in context.",
 	"Knowledge: call knowledge_index(domain) or knowledge_search(domain, query) before knowledge_read(id); never guess atom ids.",
 	"Work items: page with work_item_list + cursor, then read details with work_item_read(id, include, artifact). Record stage exit artifacts (work_item_artifact_record) before advancing status (work_item_update).",
-	"Writes & auth: on policy_denied, call node_whoami to inspect grants. Knowledge writes open a branch inbox (knowledge_contribution_create); a human merges.",
+	"Contributions: open a branch inbox with knowledge_contribution_create, iterate with knowledge_contribution_commit, inspect with knowledge_contribution_list / knowledge_contribution_read(include: ['diff', 'commits']), close with knowledge_contribution_close, and merge with knowledge_contribution_merge (RBAC-authorized node admin only; never main directly).",
+	"Writes & auth: on policy_denied or authz_denied, call node_whoami to inspect grants and roles.",
 	"Errors: inspect status, code, retryable, issues, and action; never retry non-retryable 4xx without changing inputs.",
 ].join("\n");
 
-/** SAME_AUTHORITY_PLANE: the agent-grants capability each write tool's `authorizeRoute` decides (a tool id or a route-only capability). */
+/** SAME_AUTHORITY_PLANE: the agent-grants capability each scope-gated write tool's `authorizeRoute` decides (a tool id or a route-only capability). */
 export const MCP_WRITE_TOOL_AUTHORITY: Readonly<
-	Record<NodeMcpWriteToolName, string>
+	Record<ScopeGatedMcpWriteToolName, string>
 > = {
 	work_item_create: "core__work_item_update",
 	work_item_update: "core__work_item_update",
 	work_item_artifact_record: "core__work_item_artifact_record",
 	knowledge_contribution_create: "knowledge.contribute",
+	knowledge_contribution_commit: "knowledge.contribute",
 };
 
 /** Tool name prefixes that are never exposed over MCP, on any surface. */
@@ -176,7 +200,12 @@ export const MCP_TOOL_TITLES: Readonly<Record<NodeMcpToolName, string>> = {
 	work_item_create: "Create Work Item",
 	work_item_update: "Update Work Item",
 	work_item_artifact_record: "Record Work Item Artifact",
+	knowledge_contribution_list: "List Knowledge Contributions",
+	knowledge_contribution_read: "Read Knowledge Contribution",
 	knowledge_contribution_create: "Open Knowledge Contribution",
+	knowledge_contribution_commit: "Commit Knowledge Contribution",
+	knowledge_contribution_close: "Close Knowledge Contribution",
+	knowledge_contribution_merge: "Merge Knowledge Contribution",
 };
 
 export interface McpToolAnnotation {
@@ -217,7 +246,17 @@ export const MCP_TOOL_ANNOTATIONS: Readonly<
 	work_item_create: WRITE_ANNOTATION,
 	work_item_update: WRITE_ANNOTATION,
 	work_item_artifact_record: WRITE_ANNOTATION,
+	knowledge_contribution_list: READ_ANNOTATION,
+	knowledge_contribution_read: READ_ANNOTATION,
 	knowledge_contribution_create: WRITE_ANNOTATION,
+	knowledge_contribution_commit: WRITE_ANNOTATION,
+	knowledge_contribution_close: {
+		readOnlyHint: false,
+		destructiveHint: true,
+		idempotentHint: false,
+		openWorldHint: false,
+	},
+	knowledge_contribution_merge: WRITE_ANNOTATION,
 };
 
 const id = z
@@ -317,41 +356,120 @@ const ScorecardRowSchema = z.object({
 		.optional()
 		.describe("Required on YELLOW INDIRECT/UNPROVEN rows."),
 });
+function hasControlCharacter(value: string): boolean {
+	for (let i = 0; i < value.length; i += 1) {
+		const code = value.charCodeAt(i);
+		if (code <= 0x1f || code === 0x7f) return true;
+	}
+	return false;
+}
+
+const ContributionMessageSchema = z
+	.string()
+	.min(1)
+	.max(512)
+	.refine(
+		(s) => s.trim().length > 0 && !hasControlCharacter(s),
+		"message must be a non-empty single line without control characters",
+	)
+	.describe("Single-line commit message (1-512 chars, no control chars).");
+
 const KnowledgeEntryInputSchema = z.looseObject({
-	id: z.string().min(2).max(40),
-	domain: z.string().min(1),
-	title: z.string().min(1),
-	content: z.string().min(1),
-	useWhen: z.string().min(1).optional(),
-	entryType: z.string().min(1).optional(),
-	tags: z.array(z.string()).optional(),
-	evaluateAt: z.string().optional(),
+	id: z
+		.string()
+		.min(2)
+		.max(40)
+		.refine(
+			(v) => /^[a-z0-9]+(-[a-z0-9]+){0,3}$/.test(v),
+			"id must be 2-40 chars, 1-4 lowercase alphanumeric segments joined by hyphens",
+		)
+		.describe("Stable atom slug (2-40 chars, 1-4 lowercase segments)."),
+	domain: z.string().min(1).max(64).describe("Registered hub domain."),
+	entityId: z.string().max(128).optional().describe("Optional entity id."),
+	title: z.string().min(1).max(256).describe("Atomic claim title."),
+	content: z
+		.string()
+		.min(1)
+		.max(65536)
+		.describe("Entry body (Markdown or HTML fragment)."),
+	useWhen: z
+		.string()
+		.min(1)
+		.max(320)
+		.optional()
+		.describe("Retrieval trigger: when an agent should open this atom."),
+	entryType: z
+		.string()
+		.min(1)
+		.max(64)
+		.optional()
+		.describe(
+			"Extensible entry type. Recommended: finding, observation, conclusion, rule, guide, design, reference, skill, metric, roadmap, scorecard, html, event, hypothesis, decision, outcome, goal.",
+		),
+	confidencePct: z
+		.number()
+		.int()
+		.min(1)
+		.max(95)
+		.optional()
+		.describe("Optional confidence 1-95; new contributor rows cap at 30."),
+	tags: z
+		.array(z.string().max(64))
+		.max(32)
+		.optional()
+		.describe("Optional tags (up to 32, <=64 chars each)."),
+	evaluateAt: z
+		.string()
+		.datetime({ offset: true })
+		.optional()
+		.describe("ISO-8601 datetime with offset (required for hypothesis/goal)."),
+	resolutionStrategy: z
+		.string()
+		.min(1)
+		.max(200)
+		.refine(
+			(v) => /^[a-z][a-z0-9_]*(:[A-Za-z0-9_./~^-]+)?$/.test(v),
+			"resolutionStrategy must be 'agent' or 'kind:<value>'",
+		)
+		.optional()
+		.describe("Optional namespaced resolver id on hypotheses."),
+	metricSpec: z
+		.record(z.string(), z.unknown())
+		.nullable()
+		.optional()
+		.describe("Optional stored metric definition."),
+	kpiBindings: z
+		.array(z.record(z.string(), z.unknown()))
+		.max(20)
+		.nullable()
+		.optional()
+		.describe("Optional KPI bindings (up to 20)."),
 });
 const KnowledgeEditSchema = z.discriminatedUnion("op", [
 	z.looseObject({ op: z.literal("insert"), entry: KnowledgeEntryInputSchema }),
 	z.looseObject({
 		op: z.literal("update"),
-		targetRowId: z.string().min(1),
+		targetRowId: z.string().min(1).max(256),
 		entry: KnowledgeEntryInputSchema,
 	}),
 	z.looseObject({
 		op: z.literal("patch"),
-		targetRowId: z.string().min(1),
-		entry: z.looseObject({
-			useWhen: z.string().min(1).optional(),
-			entryType: z.string().min(1).optional(),
-			evaluateAt: z.string().optional(),
+		targetRowId: z.string().min(1).max(256),
+		entry: z.strictObject({
+			useWhen: z.string().min(1).max(320).optional(),
+			entryType: z.string().min(1).max(64).optional(),
+			evaluateAt: z.string().datetime({ offset: true }).optional(),
 		}),
 	}),
 	z.looseObject({
 		op: z.literal("delete"),
-		targetRowId: z.string().min(1),
-		reason: z.string().min(1),
+		targetRowId: z.string().min(1).max(256),
+		reason: z.string().min(1).max(512),
 	}),
 	z.looseObject({
 		op: z.literal("cite"),
-		citingId: z.string().min(1),
-		citedId: z.string().min(1),
+		citingId: z.string().min(1).max(256),
+		citedId: z.string().min(1).max(256),
 		citationType: z.enum([
 			"supports",
 			"contradicts",
@@ -359,12 +477,12 @@ const KnowledgeEditSchema = z.discriminatedUnion("op", [
 			"supersedes",
 			"tracks",
 		]),
-		context: z.string().optional(),
+		context: z.string().max(512).optional(),
 	}),
 	z.looseObject({
 		op: z.literal("uncite"),
-		citingId: z.string().min(1),
-		citedId: z.string().min(1),
+		citingId: z.string().min(1).max(256),
+		citedId: z.string().min(1).max(256),
 		citationType: z.enum([
 			"supports",
 			"contradicts",
@@ -372,7 +490,7 @@ const KnowledgeEditSchema = z.discriminatedUnion("op", [
 			"supersedes",
 			"tracks",
 		]),
-		reason: z.string().min(1),
+		reason: z.string().min(1).max(512),
 	}),
 ]);
 
@@ -586,18 +704,69 @@ export const MCP_TOOL_INPUT_SCHEMAS = {
 			.optional()
 			.describe("Optional http(s) evidence link."),
 	}),
+	knowledge_contribution_list: z.object({
+		state: z
+			.enum(["open", "merged", "closed", "all"])
+			.optional()
+			.describe("Filter by inbox state (default: open)."),
+		principalId: z
+			.string()
+			.min(1)
+			.optional()
+			.describe("Optional principal user id filter."),
+		limit: limit.optional(),
+	}),
+	knowledge_contribution_read: z.object({
+		id: id.describe("Contribution inbox id, e.g. `contrib-...`."),
+		include: z
+			.array(z.enum(["diff", "commits"]))
+			.optional()
+			.describe(
+				"Optional envelope parts: `diff` (entry/citation diff + ToC parity) and/or `commits` (commit history).",
+			),
+	}),
 	knowledge_contribution_create: z.looseObject({
-		message: z.string().min(1).describe("3-10 word commit message."),
+		message: ContributionMessageSchema,
 		edits: z
 			.array(KnowledgeEditSchema)
-			.optional()
-			.describe("Up to 50 edits: insert, update, patch, delete, cite, uncite."),
+			.min(1)
+			.max(50)
+			.describe(
+				"1-50 edits: insert, update, patch, delete, cite, uncite. Every same-hub link in content needs a matching cite edge or existing edge.",
+			),
 		idempotencyKey: z
 			.string()
 			.min(8)
 			.max(64)
 			.optional()
 			.describe("Client key (8-64 chars) for safe retries."),
+	}),
+	knowledge_contribution_commit: z.looseObject({
+		id: id.describe("Open contribution inbox id to append to."),
+		message: ContributionMessageSchema,
+		edits: z
+			.array(KnowledgeEditSchema)
+			.min(1)
+			.max(50)
+			.describe("1-50 edits: insert, update, patch, delete, cite, uncite."),
+	}),
+	knowledge_contribution_close: z.looseObject({
+		id: id.describe("Open contribution inbox id to close."),
+		reason: z
+			.string()
+			.min(1)
+			.max(512)
+			.describe("Why the inbox is being closed (1-512 chars)."),
+	}),
+	knowledge_contribution_merge: z.looseObject({
+		id: id.describe("Open contribution inbox id to merge into main."),
+		confidencePct: z
+			.number()
+			.int()
+			.min(30)
+			.max(95)
+			.optional()
+			.describe("Optional reviewer confidence override (30-95)."),
 	}),
 } satisfies Record<NodeMcpToolName, z.ZodType<Record<string, unknown>>>;
 
@@ -629,8 +798,18 @@ export const MCP_TOOL_DESCRIPTIONS: Readonly<Record<NodeMcpToolName, string>> =
 			"Patch whitelisted fields on a work item (`reason` <=25 words required). Needs `work_item:transition`. Record the stage exit artifact before advancing status.",
 		work_item_artifact_record:
 			"Record a stage artifact (triage, review, validation, closeout) on a work item. Needs `work_item:transition`.",
+		knowledge_contribution_list:
+			"List knowledge contribution inboxes (default state: open). Filter by state, principalId, or limit. Then inspect one with knowledge_contribution_read(id, include).",
+		knowledge_contribution_read:
+			"Read one knowledge contribution inbox. Pass include: ['diff', 'commits'] for entry/citation diff, ToC parity, and commit history.",
 		knowledge_contribution_create:
-			"Open a knowledge contribution inbox (branch only; never main). Needs `knowledge:contribute`. Pass `idempotencyKey` for safe retries. A human merges.",
+			"Open a knowledge contribution inbox (branch only; never main). Needs `knowledge:contribute`. Pass `idempotencyKey` for safe retries. Then iterate with knowledge_contribution_commit or review with knowledge_contribution_read.",
+		knowledge_contribution_commit:
+			"Append a commit of 1-50 edits to an open knowledge contribution inbox. Needs `knowledge:contribute`. Then inspect with knowledge_contribution_read(id, ['diff', 'commits']).",
+		knowledge_contribution_close:
+			"Close an open knowledge contribution inbox with a reason. Service-gated: inbox owner or RBAC node admin (session or bearer).",
+		knowledge_contribution_merge:
+			"Merge an open knowledge contribution inbox into main. Service-gated: RBAC node admin only (session or bearer). Inspect diff and parity first with knowledge_contribution_read.",
 	};
 
 function query(
@@ -688,6 +867,8 @@ export const MCP_READ_ROUTES = {
 	work_item_read: (args: Record<string, unknown>) =>
 		`/api/v1/work/items/${segment(args.id)}${query(args, ["include", "artifact"])}`,
 	goal_list: () => "/api/v1/metrics/goals?history=none",
+	knowledge_contribution_list: (args: Record<string, unknown>) =>
+		`/api/v1/knowledge/contributions${query(args, ["state", "principalId", "limit"])}`,
 } as const satisfies Partial<
 	Record<NodeMcpReadToolName, (args: Record<string, unknown>) => string>
 >;

@@ -222,6 +222,22 @@ describe("agent.json identity", () => {
     });
   });
 
+  it("advertises MCP readTools (12), scope-gated writeTools (5), and serviceGatedWriteTools (2)", async () => {
+    const { mcp } = await read();
+    expect(mcp.readTools).toHaveLength(12);
+    expect(mcp.writeTools).toEqual({
+      work_item_create: "core__work_item_update",
+      work_item_update: "core__work_item_update",
+      work_item_artifact_record: "core__work_item_artifact_record",
+      knowledge_contribution_create: "knowledge.contribute",
+      knowledge_contribution_commit: "knowledge.contribute",
+    });
+    expect(mcp.serviceGatedWriteTools).toEqual({
+      knowledge_contribution_close: "owner_or_node_admin",
+      knowledge_contribution_merge: "node_admin",
+    });
+  });
+
   it("answers the identity with no permissions, and logs, when the container fails; it retries only after the back-off", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-11-26T10:00:00Z"));

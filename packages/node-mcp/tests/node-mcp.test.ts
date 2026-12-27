@@ -12,8 +12,16 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { composeAgentRoutes, DEFERRED_WRITE_ROUTES } from "@cogni/agent-grants";
 import {
+	KnowledgeEntryInputSchema as StoreKnowledgeEntryInputSchema,
+	KnowledgeEntryPatchSchema as StoreKnowledgeEntryPatchSchema,
+} from "@cogni/knowledge-store/contribution-schemas";
+import {
 	CognitionBundleResponseSchema,
+	ContributionAppendCommitRequestSchema,
+	ContributionCloseRequestSchema,
+	ContributionMergeRequestSchema,
 	ContributionsCreateRequestSchema,
+	ContributionsListQuerySchema,
 } from "@cogni/node-contracts";
 import {
 	WORK_ITEM_CREATE_FIELDS,
@@ -32,6 +40,8 @@ import {
 	createNodeMcpHandler,
 	hasAgentContract,
 	MCP_READ_ROUTES,
+	MCP_SERVICE_GATED_WRITE_TOOLS,
+	MCP_TOOL_ANNOTATIONS,
 	MCP_TOOL_DESCRIPTIONS,
 	MCP_TOOL_INPUT_SCHEMAS,
 	MCP_WRITE_TOOL_AUTHORITY,
@@ -135,7 +145,7 @@ const callTool = (
 const sortedKeys = (obj: Record<string, unknown>) => Object.keys(obj).sort();
 
 describe("falsifier 1: initialize + tools/list expose the allowlist only", () => {
-	it("initializes statelessly and lists exactly the 14 core tools, none banned", async () => {
+	it("initializes statelessly and lists exactly the 19 core tools, none banned", async () => {
 		const { handler } = harness();
 		const init = await rpc(handler, "initialize", {
 			protocolVersion: "2025-06-18",
@@ -284,6 +294,17 @@ describe("falsifier 3: an ungranted caller is refused before any store", () => {
 		});
 		const res = await callTool(handler, "knowledge_contribution_create", {
 			message: "m",
+			edits: [
+				{
+					op: "insert",
+					entry: {
+						id: "test-atom",
+						domain: "meta",
+						title: "Test atom",
+						content: "Body",
+					},
+				},
+			],
 		});
 		expect(writes.knowledge_contribution_create).not.toHaveBeenCalled();
 		expect(res.body.result.structuredContent).toMatchObject({
@@ -295,28 +316,67 @@ describe("falsifier 3: an ungranted caller is refused before any store", () => {
 });
 
 describe("falsifier 4: a granted caller writes as itself", () => {
-	it.each(CORE_MCP_WRITE_TOOL_NAMES)(
-		"%s: routeAttribution(caller.userId), no requester or run",
+	const sampleArgs = {
+		id: "task.1",
+		reason: "r",
+		set: { status: "needs_triage" },
+		kind: "validation",
+		subject: "s",
+		verdict: "pass",
+		type: "task",
+		title: "t",
+		message: "m",
+		edits: [
+			{
+				op: "insert",
+				entry: {
+					id: "test-atom",
+					domain: "meta",
+					title: "Test atom",
+					content: "Body",
+				},
+			},
+		],
+		actorUserId: "someone-else",
+	};
+	const scopeGated = Object.keys(MCP_WRITE_TOOL_AUTHORITY) as Array<
+		keyof typeof MCP_WRITE_TOOL_AUTHORITY
+	>;
+	const serviceGated = Object.keys(MCP_SERVICE_GATED_WRITE_TOOLS) as Array<
+		keyof typeof MCP_SERVICE_GATED_WRITE_TOOLS
+	>;
+
+	it.each(scopeGated)(
+		"%s: authorizeRoute + routeAttribution(caller.userId), no requester or run",
 		async (name) => {
 			const { handler, writes, routeAttribution, authorizeRoute } = harness();
-			const res = await callTool(handler, name, {
-				id: "task.1",
-				reason: "r",
-				set: { status: "needs_triage" },
-				kind: "validation",
-				subject: "s",
-				verdict: "pass",
-				type: "task",
-				title: "t",
-				message: "m",
-				actorUserId: "someone-else",
-			});
+			const res = await callTool(handler, name, sampleArgs);
 			expect(authorizeRoute).toHaveBeenCalledWith(
 				expect.objectContaining({
 					toolId: MCP_WRITE_TOOL_AUTHORITY[name],
 					routeId: `mcp.${name}`,
 				}),
 			);
+			expect(routeAttribution).toHaveBeenCalledWith("user-1");
+			expect(writes[name]).toHaveBeenCalledWith(
+				expect.anything(),
+				expect.objectContaining({
+					attribution: { actorUserId: "user-1", requester: null, runId: null },
+				}),
+			);
+			expect(res.body.result.isError).toBeUndefined();
+		},
+	);
+
+	it.each(serviceGated)(
+		"%s: skips authorizeRoute (service-gated RBAC) and still passes routeAttribution(caller.userId)",
+		async (name) => {
+			const { handler, writes, routeAttribution, authorizeRoute } = harness({
+				decision: "deny",
+				code: "policy_denied",
+			});
+			const res = await callTool(handler, name, sampleArgs);
+			expect(authorizeRoute).not.toHaveBeenCalled();
 			expect(routeAttribution).toHaveBeenCalledWith("user-1");
 			expect(writes[name]).toHaveBeenCalledWith(
 				expect.anything(),
@@ -501,9 +561,25 @@ describe("falsifier 6: WebMCP registers 7 read tools, strips $schema, fetches sa
 	});
 });
 
-describe("falsifier 7: every write tool rides an existing door", () => {
+describe("falsifier 7: every write tool rides an existing door or service RBAC check", () => {
 	const routes = composeAgentRoutes();
-	it.each(CORE_MCP_WRITE_TOOL_NAMES)(
+	const scopeGated = Object.keys(MCP_WRITE_TOOL_AUTHORITY) as Array<
+		keyof typeof MCP_WRITE_TOOL_AUTHORITY
+	>;
+	const serviceGated = Object.keys(MCP_SERVICE_GATED_WRITE_TOOLS) as Array<
+		keyof typeof MCP_SERVICE_GATED_WRITE_TOOLS
+	>;
+
+	it("partitions CORE_MCP_WRITE_TOOL_NAMES cleanly between scope-gated and service-gated maps", () => {
+		expect([...scopeGated, ...serviceGated].sort()).toEqual(
+			[...CORE_MCP_WRITE_TOOL_NAMES].sort(),
+		);
+		for (const name of serviceGated) {
+			expect(name in MCP_WRITE_TOOL_AUTHORITY).toBe(false);
+		}
+	});
+
+	it.each(scopeGated)(
 		"%s exists in sameDoorRoutes or routeOnlyCapabilities and maps to no deferred route",
 		(name) => {
 			const authority = MCP_WRITE_TOOL_AUTHORITY[name];
@@ -555,7 +631,7 @@ describe("falsifier 8: projectCognitionEnvelope exhaustion-minus-exclusion guard
 });
 
 describe("falsifier 9: schema-key parity with owning workspace contracts", () => {
-	it("matches WorkSummaryQuerySchema, WorkItemGetInputSchema, WORK_ITEM_CREATE_FIELDS, WorkItemPatchInputSchema, WorkItemArtifactInputSchema, and ContributionsCreateRequestSchema", () => {
+	it("matches WorkSummaryQuerySchema, WorkItemGetInputSchema, WORK_ITEM_CREATE_FIELDS, WorkItemPatchInputSchema, WorkItemArtifactInputSchema, and all contribution contracts", () => {
 		expect(sortedKeys(MCP_TOOL_INPUT_SCHEMAS.work_item_list.shape)).toEqual(
 			sortedKeys(WorkSummaryQuerySchema.shape),
 		);
@@ -575,11 +651,53 @@ describe("falsifier 9: schema-key parity with owning workspace contracts", () =>
 			sortedKeys(MCP_TOOL_INPUT_SCHEMAS.work_item_artifact_record.shape),
 		).toEqual(["id", ...Object.keys(WorkItemArtifactInputSchema.shape)].sort());
 		expect(
+			sortedKeys(MCP_TOOL_INPUT_SCHEMAS.knowledge_contribution_list.shape),
+		).toEqual(sortedKeys(ContributionsListQuerySchema.shape));
+		expect(
 			sortedKeys(MCP_TOOL_INPUT_SCHEMAS.knowledge_contribution_create.shape),
 		).toEqual(sortedKeys(ContributionsCreateRequestSchema.shape));
+		expect(
+			sortedKeys(MCP_TOOL_INPUT_SCHEMAS.knowledge_contribution_commit.shape),
+		).toEqual(
+			[
+				"id",
+				...Object.keys(ContributionAppendCommitRequestSchema.shape),
+			].sort(),
+		);
+		expect(
+			sortedKeys(MCP_TOOL_INPUT_SCHEMAS.knowledge_contribution_close.shape),
+		).toEqual(
+			["id", ...Object.keys(ContributionCloseRequestSchema.shape)].sort(),
+		);
+		expect(
+			sortedKeys(MCP_TOOL_INPUT_SCHEMAS.knowledge_contribution_merge.shape),
+		).toEqual(
+			["id", ...Object.keys(ContributionMergeRequestSchema.shape)].sort(),
+		);
+
+		const editOptions =
+			MCP_TOOL_INPUT_SCHEMAS.knowledge_contribution_create.shape.edits.element
+				.options;
+		const insertOpt = editOptions[0];
+		expect(sortedKeys(insertOpt.shape.entry.shape)).toEqual(
+			sortedKeys(StoreKnowledgeEntryInputSchema.shape),
+		);
+		const patchOpt = editOptions[2];
+		expect(sortedKeys(patchOpt.shape.entry.shape)).toEqual(
+			sortedKeys(StoreKnowledgeEntryPatchSchema.shape),
+		);
 	});
 
-	it("forwards all extended work_item_list filters and work_item_read include/artifact params", () => {
+	it("forwards all extended work_item_list filters, work_item_read include/artifact params, and contribution list filters", () => {
+		expect(
+			MCP_READ_ROUTES.knowledge_contribution_list({
+				state: "all",
+				principalId: "user-1",
+				limit: 10,
+			}),
+		).toBe(
+			"/api/v1/knowledge/contributions?state=all&principalId=user-1&limit=10",
+		);
 		expect(
 			MCP_READ_ROUTES.work_item_list({
 				labelPrefix: "goal:",
@@ -1065,32 +1183,42 @@ describe("vNext bootstrap, normalization, attribution, toolset, 405, listChanged
 			{ caller, reqId: "req-full" },
 		);
 		expect(fullRes.status).toBe(200);
-		expect((await fullRes.json()).result.tools).toHaveLength(16);
+		expect((await fullRes.json()).result.tools).toHaveLength(21);
 
-		const blockedWriteRes = await handler(
-			new Request("https://node.internal/api/v1/mcp?toolset=read", {
-				method: "POST",
-				headers: {
-					"content-type": "application/json",
-					accept: "application/json",
-				},
-				body: JSON.stringify({
-					jsonrpc: "2.0",
-					id: 2,
-					method: "tools/call",
-					params: {
-						name: "work_item_create",
-						arguments: { type: "task", title: "blocked" },
+		for (const blockedName of [
+			"work_item_create",
+			"knowledge_contribution_close",
+			"knowledge_contribution_merge",
+		]) {
+			const blockedWriteRes = await handler(
+				new Request("https://node.internal/api/v1/mcp?toolset=read", {
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						accept: "application/json",
 					},
+					body: JSON.stringify({
+						jsonrpc: "2.0",
+						id: 2,
+						method: "tools/call",
+						params: {
+							name: blockedName,
+							arguments:
+								blockedName === "work_item_create"
+									? { type: "task", title: "blocked" }
+									: { id: "contrib-1", reason: "blocked" },
+						},
+					}),
 				}),
-			}),
-			{ caller, reqId: "req-read-block" },
-		);
-		const blockedWriteBody = await blockedWriteRes.json();
-		expect(
-			Boolean(blockedWriteBody.error) ||
-				Boolean(blockedWriteBody.result?.isError),
-		).toBe(true);
+				{ caller, reqId: "req-read-block" },
+			);
+			const blockedWriteBody = await blockedWriteRes.json();
+			expect(
+				Boolean(blockedWriteBody.error) ||
+					Boolean(blockedWriteBody.result?.isError),
+				blockedName,
+			).toBe(true);
+		}
 	});
 
 	it("branches defaultAction on conflict codes and gate_unmet missing values without a catch-all 409 artifact hint", async () => {
@@ -1212,5 +1340,173 @@ describe("vNext bootstrap, normalization, attribution, toolset, 405, listChanged
 		expect(unregistered).not.toContain("skill_list");
 		expect(unregistered).toContain("work_item_list");
 		expect(unregistered).toContain("knowledge_read");
+	});
+});
+
+describe("knowledge contribution lifecycle, RBAC wording, schema parity, and defaultAction (task.0313)", () => {
+	it("contains no human-only merge prose and marks close destructive", () => {
+		expect(NODE_MCP_INSTRUCTIONS).not.toMatch(/a human merges|human-only/i);
+		for (const [name, desc] of Object.entries(MCP_TOOL_DESCRIPTIONS)) {
+			expect(desc, name).not.toMatch(/a human merges|human-only/i);
+		}
+		expect(
+			MCP_TOOL_ANNOTATIONS.knowledge_contribution_close.destructiveHint,
+		).toBe(true);
+	});
+
+	it("validates nested contribution schemas strictly without .transform() so JSON Schema generation works", () => {
+		for (const tool of [
+			"knowledge_contribution_list",
+			"knowledge_contribution_read",
+			"knowledge_contribution_create",
+			"knowledge_contribution_commit",
+			"knowledge_contribution_close",
+			"knowledge_contribution_merge",
+		] as const) {
+			expect(() => z.toJSONSchema(MCP_TOOL_INPUT_SCHEMAS[tool])).not.toThrow();
+		}
+
+		// Message rejects whitespace-only and control chars.
+		const validEdit = {
+			op: "insert",
+			entry: {
+				id: "valid-atom",
+				domain: "meta",
+				title: "Valid atom",
+				content: "Body",
+				entryType: "custom_signal",
+			},
+		};
+		expect(
+			MCP_TOOL_INPUT_SCHEMAS.knowledge_contribution_create.safeParse({
+				message: "add atom",
+				edits: [validEdit],
+			}).success,
+		).toBe(true);
+		expect(
+			MCP_TOOL_INPUT_SCHEMAS.knowledge_contribution_create.safeParse({
+				message: "   ",
+				edits: [validEdit],
+			}).success,
+		).toBe(false);
+		expect(
+			MCP_TOOL_INPUT_SCHEMAS.knowledge_contribution_create.safeParse({
+				message: "line1\nline2",
+				edits: [validEdit],
+			}).success,
+		).toBe(false);
+		// Empty edits refused.
+		expect(
+			MCP_TOOL_INPUT_SCHEMAS.knowledge_contribution_create.safeParse({
+				message: "empty",
+				edits: [],
+			}).success,
+		).toBe(false);
+		// Strict patch rejects gated fields.
+		expect(
+			MCP_TOOL_INPUT_SCHEMAS.knowledge_contribution_commit.safeParse({
+				id: "contrib-1",
+				message: "patch bad",
+				edits: [
+					{
+						op: "patch",
+						targetRowId: "valid-atom",
+						entry: { useWhen: "trigger", content: "forbidden" },
+					},
+				],
+			}).success,
+		).toBe(false);
+		expect(
+			MCP_TOOL_INPUT_SCHEMAS.knowledge_contribution_commit.safeParse({
+				id: "contrib-1",
+				message: "patch good",
+				edits: [
+					{
+						op: "patch",
+						targetRowId: "valid-atom",
+						entry: { useWhen: "trigger" },
+					},
+				],
+			}).success,
+		).toBe(true);
+	});
+
+	it("returns actionable defaultAction hints for contribution lifecycle errors", async () => {
+		const { handler, reads, writes } = harness();
+		vi.mocked(reads.knowledge_contribution_read).mockResolvedValueOnce({
+			status: 404,
+			body: { error: "not found" },
+		});
+		const nf = await callTool(handler, "knowledge_contribution_read", {
+			id: "missing",
+		});
+		expect(nf.body.result.structuredContent.action).toMatch(
+			/knowledge_contribution_list/,
+		);
+
+		vi.mocked(writes.knowledge_contribution_merge).mockResolvedValueOnce({
+			status: 403,
+			body: { error: "admin required", errorCode: "authz_denied" },
+		});
+		const denied = await callTool(handler, "knowledge_contribution_merge", {
+			id: "c1",
+		});
+		expect(denied.body.result.structuredContent.action).toMatch(/node_whoami/);
+
+		vi.mocked(writes.knowledge_contribution_merge).mockResolvedValueOnce({
+			status: 503,
+			body: { error: "unavailable", errorCode: "authz_unavailable" },
+		});
+		const unavail = await callTool(handler, "knowledge_contribution_merge", {
+			id: "c1",
+		});
+		expect(unavail.body.result.structuredContent.action).toMatch(
+			/authorization store/i,
+		);
+
+		vi.mocked(writes.knowledge_contribution_create).mockResolvedValueOnce({
+			status: 409,
+			body: { error: "exists", code: "entry_already_exists" },
+		});
+		const dup = await callTool(handler, "knowledge_contribution_create", {
+			message: "dup",
+			edits: [
+				{
+					op: "insert",
+					entry: { id: "dup-atom", domain: "meta", title: "Dup", content: "x" },
+				},
+			],
+		});
+		expect(dup.body.result.structuredContent.action).toMatch(/op:'update'/);
+
+		vi.mocked(writes.knowledge_contribution_create).mockResolvedValueOnce({
+			status: 400,
+			body: { error: "gate", code: "knowledge_gate_failed", issues: ["x"] },
+		});
+		const gate = await callTool(handler, "knowledge_contribution_create", {
+			message: "gate",
+			edits: [
+				{
+					op: "insert",
+					entry: { id: "gate-atom", domain: "meta", title: "G", content: "x" },
+				},
+			],
+		});
+		expect(gate.body.result.structuredContent.action).toMatch(/gate rules/i);
+
+		vi.mocked(writes.knowledge_contribution_create).mockResolvedValueOnce({
+			status: 400,
+			body: { error: "domain not registered" },
+		});
+		const noIssues = await callTool(handler, "knowledge_contribution_create", {
+			message: "bad",
+			edits: [
+				{
+					op: "insert",
+					entry: { id: "bad-atom", domain: "nope", title: "B", content: "x" },
+				},
+			],
+		});
+		expect(noIssues.body.result.structuredContent.action).not.toMatch(/issues/);
 	});
 });

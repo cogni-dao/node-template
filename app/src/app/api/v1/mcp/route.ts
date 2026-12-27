@@ -3,7 +3,7 @@
 
 /**
  * Module: `@app/api/v1/mcp/route`
- * Purpose: POST /api/v1/mcp — this node's stateless Streamable HTTP MCP endpoint (`@cogni-dao/node-mcp`): 10 read tools and 4 gated write tools.
+ * Purpose: POST /api/v1/mcp — this node's stateless Streamable HTTP MCP endpoint (`@cogni-dao/node-mcp`): 12 read tools and 7 write tools.
  * Scope: Auth and transport hand-off. A signed-in human or a registered bearer agent; anything else is 401 before MCP runs.
  * Invariants:
  *   - STATELESS_CONTAINERS: no session id, JSON responses; GET and DELETE are not served (405).
@@ -61,7 +61,7 @@ export const POST = wrapRouteHandlerWithLogging(
 		routeId: "mcp",
 		// One POST carries any MCP method, reads and writes alike, so no single route door fits: reads share POST (KNOWLEDGE_READ_OPEN); each write tool calls authorizeRoute itself (mcp.<tool>).
 		bearerWrite:
-			"per-tool door: reads share POST (KNOWLEDGE_READ_OPEN); every write tool calls agentAuthority.authorizeRoute (routeId mcp.<tool>) before its handler runs",
+			"per-tool door: reads share POST (KNOWLEDGE_READ_OPEN); scope-gated writes call agentAuthority.authorizeRoute (routeId mcp.<tool>) and service-gated writes (close/merge) enforce owner-or-admin / ONE_ADMIN_CHECK inside ContributionService",
 		auth: { mode: "required", getSessionUser },
 	},
 	async (ctx, request, sessionUser) => {
