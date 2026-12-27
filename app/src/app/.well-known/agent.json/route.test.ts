@@ -90,12 +90,17 @@ describe("GET /.well-known/agent.json", () => {
       stateless: true,
       auth: { type: "bearer" },
     });
-    expect(body.mcp.readTools).toHaveLength(10);
+    expect(body.mcp.readTools).toHaveLength(12);
     expect(body.mcp.writeTools).toEqual({
       work_item_create: "core__work_item_update",
       work_item_update: "core__work_item_update",
       work_item_artifact_record: "core__work_item_artifact_record",
       knowledge_contribution_create: "knowledge.contribute",
+      knowledge_contribution_commit: "knowledge.contribute",
+    });
+    expect(body.mcp.serviceGatedWriteTools).toEqual({
+      knowledge_contribution_close: "owner_or_node_admin",
+      knowledge_contribution_merge: "node_admin",
     });
     expect(body.mcp.browser.tools).toHaveLength(7);
     // MCP_EXPLICIT_ALLOWLIST: nothing banned is advertised.

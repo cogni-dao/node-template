@@ -87,7 +87,7 @@ export interface NodeMcpDeps<TAttribution = unknown> {
 	readonly writes: Readonly<
 		Record<NodeMcpWriteToolName, NodeMcpWritePort<TAttribution>>
 	>;
-	/** SAME_AUTHORITY_PLANE: `agentAuthority.authorizeRoute`. Called once per write tool call, before the write port. */
+	/** SAME_AUTHORITY_PLANE: `agentAuthority.authorizeRoute`. Called once per scope-gated write tool call, before the write port. */
 	authorizeRoute(input: {
 		toolId: string;
 		routeId: string;

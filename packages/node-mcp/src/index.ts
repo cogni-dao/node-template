@@ -23,6 +23,7 @@ export {
 	isSkillEntry,
 	MCP_BANNED_TOOL_PREFIXES,
 	MCP_READ_ROUTES,
+	MCP_SERVICE_GATED_WRITE_TOOLS,
 	MCP_TOOL_ANNOTATIONS,
 	MCP_TOOL_DESCRIPTIONS,
 	MCP_TOOL_INPUT_SCHEMAS,
@@ -37,6 +38,8 @@ export {
 	normalizeKnowledgeId,
 	projectCognitionEnvelope,
 	type RouteBackedReadToolName,
+	type ScopeGatedMcpWriteToolName,
+	type ServiceGatedMcpWriteToolName,
 	WEBMCP_TOOL_NAMES,
 	type WebMcpToolName,
 } from "./tools";
