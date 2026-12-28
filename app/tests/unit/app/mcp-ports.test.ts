@@ -47,6 +47,7 @@ vi.mock("@cogni/work-items", async (importOriginal) => {
 	};
 });
 
+import { NodeAdminRequiredError } from "@/app/_facades/work/items.server";
 import { hasAgentContract as appHasAgentContract } from "@/app/api/v1/cognition/_bundle";
 import {
 	KnowledgeSearchArgsSchema,
@@ -260,6 +261,48 @@ describe("MCP host ports", () => {
 				status: 409,
 				body: { error: "already exists", errorCode: "work_item_exists" },
 			});
+		});
+
+		it("maps NodeAdminRequiredError.action to rbacAction in workItemErrors (task.0320)", async () => {
+			mockHandleWorkItemCreate.mockImplementationOnce(
+				async (opts: { mapNodeError: (e: unknown) => unknown }) => {
+					const mapped = opts.mapNodeError(
+						new NodeAdminRequiredError(
+							{ ok: false, errorCode: "authz_denied", reason: "not admin" },
+							"work.items.create",
+						),
+					) as {
+						status: number;
+						errorCode?: string;
+						body: Record<string, unknown>;
+					};
+					return {
+						status: mapped.status,
+						body: mapped.body,
+						event: {
+							event: "work_item.create_error",
+							errorCode: mapped.errorCode,
+						},
+					};
+				},
+			);
+			const ports = nodeMcpPorts(sessionUser, ctx);
+			const res = await ports.writes.work_item_create(
+				{ type: "task", title: "needs admin" },
+				{
+					caller: { userId: "user-1", via: "bearer" },
+					request: new Request("https://node.internal/api/v1/mcp", {
+						method: "POST",
+					}),
+					attribution: { actorUserId: "user-1", requester: null, runId: null },
+				} as Parameters<typeof ports.writes.work_item_create>[1],
+			);
+			expect(res.status).toBe(403);
+			expect(res.body).toMatchObject({
+				errorCode: "authz_denied",
+				rbacAction: "work.items.create",
+			});
+			expect("action" in (res.body as Record<string, unknown>)).toBe(false);
 		});
 	});
 

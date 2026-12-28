@@ -200,7 +200,7 @@ class FakeSql {
 // merge and a conflicted one. Abort returns its own benign record.
 class FakeMergeReservedSql extends FakeReservedSql {
   constructor(
-    private readonly mergeRow: unknown[],
+    private readonly mergeRow: unknown,
     private readonly throwOnMerge?: string
   ) {
     super();
@@ -863,6 +863,48 @@ describe("DoltgresKnowledgeContributionAdapter", () => {
         )
       )
       .toBe(true);
+  });
+
+  it("strips Doltgres tuple parentheses from string merge records and persisted merged_commit refs (task.0320)", async () => {
+    const cleanConn = new FakeMergeReservedSql(
+      '(0be4t6sb661ftfln5rca68qovh33leki,1,0,"merge successful")'
+    );
+    const cleanResult = await adapterFor(new FakeMergeSql(cleanConn)).merge({
+      contributionId: "contrib-agent-1-abc123",
+      principal: reviewer,
+    });
+    expect(cleanResult.commitHash).toBe("0be4t6sb661ftfln5rca68qovh33leki");
+
+    const conflictConn = new FakeMergeReservedSql('(,0,2,"conflicts found")');
+    await expect(
+      adapterFor(new FakeMergeSql(conflictConn)).merge({
+        contributionId: "contrib-agent-1-abc123",
+        principal: reviewer,
+      })
+    ).rejects.toThrow(/conflict/i);
+    expect(
+      conflictConn.queries.some((q) => q.includes("dolt_merge('--abort')"))
+    ).toBe(true);
+
+    const readFake = {
+      async unsafe(query: string): Promise<Record<string, unknown>[]> {
+        if (query.includes("FROM knowledge_contributions")) {
+          return [
+            {
+              ...record,
+              state: "merged",
+              merged_commit: "(0be4t6sb661ftfln5rca68qovh33leki",
+            },
+          ];
+        }
+        return [];
+      },
+      async reserve(): Promise<ReservedSql> {
+        return new FakeReservedSql() as unknown as ReservedSql;
+      },
+    };
+    const loaded = await adapterFor(readFake).getById("contrib-agent-1-abc123");
+    expect(loaded?.mergedCommit).toBe("0be4t6sb661ftfln5rca68qovh33leki");
   });
 
   it("maps a thrown Dolt conflict to a clean human message, never the raw SQL (bug.5120)", async () => {
