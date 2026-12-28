@@ -20,6 +20,7 @@ import {
 	KNOWLEDGE_SEARCH_LIMIT_MAX,
 	KNOWLEDGE_SEARCH_RELATED_MAX,
 	KNOWLEDGE_SEARCH_SNIPPET_MAX_CHARS,
+	KNOWLEDGE_SUGGEST_ID_MAX_CHARS,
 	KNOWLEDGE_SUGGESTIONS_MAX,
 	type KnowledgeIndexEntry,
 	type KnowledgeSearchHit,
@@ -448,15 +449,20 @@ export function extractSearchSnippet(
 	return combined.length <= maxLen ? combined : combined.slice(0, maxLen);
 }
 
-/** Execute pure 5-field BM25F search with separate degree-normalized 1-hop `related` expansion. */
-export function searchKnowledgeIndex(
+/**
+ * Internal ranking engine supporting an explicit `maxLimit` so `searchKnowledge` honors
+ * caller `limit + 1` pagination probes (e.g. `21`) while `searchKnowledgeIndex` caps at `20`.
+ */
+export function rankKnowledgeIndex(
 	index: KnowledgeSearchIndex,
 	input: KnowledgeSearchInput,
+	maxLimit: number = KNOWLEDGE_SEARCH_LIMIT_MAX,
 ): KnowledgeSearchResponse {
-	const limit = Math.min(
-		Math.max(1, input.limit ?? KNOWLEDGE_SEARCH_LIMIT_MAX),
-		KNOWLEDGE_SEARCH_LIMIT_MAX,
-	);
+	const rawLimit = input.limit ?? KNOWLEDGE_SEARCH_LIMIT_MAX;
+	if (!Number.isFinite(rawLimit) || rawLimit <= 0) {
+		return { items: [], related: [], hasMore: false, totalMatches: 0 };
+	}
+	const limit = Math.min(Math.floor(rawLimit), maxLimit);
 	const queryTrimmed = input.query.trim();
 	if (!queryTrimmed) {
 		return { items: [], related: [], hasMore: false, totalMatches: 0 };
@@ -637,52 +643,79 @@ export function searchKnowledgeIndex(
 	};
 }
 
+/** Execute pure 5-field BM25F search capped at `KNOWLEDGE_SEARCH_LIMIT_MAX` (20) with 1-hop `related`. */
+export function searchKnowledgeIndex(
+	index: KnowledgeSearchIndex,
+	input: KnowledgeSearchInput,
+): KnowledgeSearchResponse {
+	return rankKnowledgeIndex(index, input, KNOWLEDGE_SEARCH_LIMIT_MAX);
+}
+
+/** Ukkonen-banded Levenshtein distance in O(n * maxDist) worst-case time. */
 function boundedEditDistance(a: string, b: string, maxDist: number): number {
 	if (Math.abs(a.length - b.length) > maxDist) return maxDist + 1;
-	const rows = a.length + 1;
+	const sentinel = maxDist + 1;
 	const cols = b.length + 1;
-	let prev = new Array<number>(cols);
-	let curr = new Array<number>(cols);
-	for (let j = 0; j < cols; j += 1) prev[j] = j;
-	for (let i = 1; i < rows; i += 1) {
-		curr[0] = i;
-		let rowMin = curr[0];
-		for (let j = 1; j < cols; j += 1) {
+	let prev = new Array<number>(cols).fill(sentinel);
+	let curr = new Array<number>(cols).fill(sentinel);
+	for (let j = 0; j <= Math.min(b.length, maxDist); j += 1) prev[j] = j;
+	for (let i = 1; i <= a.length; i += 1) {
+		const jStart = Math.max(1, i - maxDist);
+		const jEnd = Math.min(b.length, i + maxDist);
+		curr.fill(sentinel);
+		if (i <= maxDist) curr[0] = i;
+		let rowMin = curr[0] ?? sentinel;
+		for (let j = jStart; j <= jEnd; j += 1) {
 			const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-			const up = prev[j] ?? maxDist + 1;
-			const left = curr[j - 1] ?? maxDist + 1;
-			const diag = prev[j - 1] ?? maxDist + 1;
+			const up = prev[j] ?? sentinel;
+			const left = curr[j - 1] ?? sentinel;
+			const diag = prev[j - 1] ?? sentinel;
 			const val = Math.min(up + 1, left + 1, diag + cost);
 			curr[j] = val;
 			if (val < rowMin) rowMin = val;
 		}
-		if (rowMin > maxDist) return maxDist + 1;
+		if (rowMin > maxDist) return sentinel;
 		const swap = prev;
 		prev = curr;
 		curr = swap;
 	}
-	return prev[cols - 1] ?? maxDist + 1;
+	return prev[b.length] ?? sentinel;
 }
 
-function bigramDice(a: string, b: string): number {
-	const s1 = a.replace(/[^a-z0-9]/g, "");
-	const s2 = b.replace(/[^a-z0-9]/g, "");
-	if (s1.length < 2 || s2.length < 2) return 0;
-	const grams = new Map<string, number>();
-	for (let i = 0; i < s1.length - 1; i += 1) {
-		const g = s1.slice(i, i + 2);
-		grams.set(g, (grams.get(g) ?? 0) + 1);
+function buildBigramCounts(raw: string): {
+	readonly counts: Map<string, number>;
+	readonly total: number;
+} {
+	const cleaned = raw.replace(/[^a-z0-9]/g, "");
+	const counts = new Map<string, number>();
+	if (cleaned.length < 2) return { counts, total: 0 };
+	for (let i = 0; i < cleaned.length - 1; i += 1) {
+		const g = cleaned.slice(i, i + 2);
+		counts.set(g, (counts.get(g) ?? 0) + 1);
 	}
+	return { counts, total: cleaned.length - 1 };
+}
+
+function bigramDiceAgainst(
+	slugBigrams: ReadonlyMap<string, number>,
+	slugTotal: number,
+	candidate: string,
+): number {
+	const s2 = candidate.replace(/[^a-z0-9]/g, "");
+	if (slugTotal === 0 || s2.length < 2) return 0;
+	const used = new Map<string, number>();
 	let overlap = 0;
 	for (let i = 0; i < s2.length - 1; i += 1) {
 		const g = s2.slice(i, i + 2);
-		const left = grams.get(g) ?? 0;
-		if (left > 0) {
+		const cap = slugBigrams.get(g) ?? 0;
+		if (cap === 0) continue;
+		const seen = used.get(g) ?? 0;
+		if (seen < cap) {
 			overlap += 1;
-			grams.set(g, left - 1);
+			used.set(g, seen + 1);
 		}
 	}
-	return (2 * overlap) / (s1.length - 1 + s2.length - 1);
+	return (2 * overlap) / (slugTotal + s2.length - 1);
 }
 
 /**
@@ -698,7 +731,9 @@ export function suggestKnowledgeIdsFromIndex(
 		.trim()
 		.toLowerCase()
 		.replace(/^knowledge:/, "");
-	if (slug.length < 3) return [];
+	if (slug.length < 3 || slug.length > KNOWLEDGE_SUGGEST_ID_MAX_CHARS) {
+		return [];
+	}
 
 	const limit = Math.min(
 		Math.max(1, opts?.limit ?? KNOWLEDGE_SUGGESTIONS_MAX),
@@ -706,6 +741,8 @@ export function suggestKnowledgeIdsFromIndex(
 	);
 	const queryTokens = tokenizeSlugRaw(slug);
 	const queryTokenSet = new Set(queryTokens);
+	const { counts: slugBigrams, total: slugBigramTotal } =
+		buildBigramCounts(slug);
 
 	const scored: Array<{ id: string; score: number }> = [];
 	for (const entry of index.docs) {
@@ -743,7 +780,11 @@ export function suggestKnowledgeIdsFromIndex(
 				: 0;
 		const useWhenRecall =
 			queryTokenSet.size > 0 ? sharedUseWhen / queryTokenSet.size : 0;
-		const bDice = bigramDice(slug, entry.idLower);
+		const bDice = bigramDiceAgainst(
+			slugBigrams,
+			slugBigramTotal,
+			entry.idLower,
+		);
 
 		// Require strong lexical token overlap or tight edit distance on slug.
 		const hasTightEdit = editSim >= 0.72;
@@ -791,6 +832,7 @@ export function filterKnowledgeIndexRows(
 	},
 ): KnowledgeIndexEntry[] {
 	const limit = opts?.limit ?? 500;
+	if (!Number.isFinite(limit) || limit <= 0) return [];
 	const domain = opts?.domain;
 	const needle = opts?.q?.trim().toLowerCase() ?? "";
 	const useWhenOnly = opts?.useWhenOnly ?? true;

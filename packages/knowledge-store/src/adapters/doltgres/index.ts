@@ -71,6 +71,7 @@ import {
   type KnowledgeSearchCitationEdge,
   type KnowledgeSearchDocument,
   type KnowledgeSearchIndex,
+  rankKnowledgeIndex,
   searchKnowledgeIndex,
   suggestKnowledgeIdsFromIndex,
 } from "../../domain/search-index.js";
@@ -428,22 +429,16 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
   private readonly graphTimeoutMs: number;
   private readonly browseTotals = new Map<string, number>();
   private readonly hideEdoReads: boolean;
-  private searchIndexMemo: {
-    revision: string;
-    value: KnowledgeSearchIndex;
-  } | null = null;
-  private searchIndexInFlight: {
-    revision: string;
-    promise: Promise<KnowledgeSearchIndex>;
-  } | null = null;
-  private indexRowsMemo: {
-    revision: string;
-    value: KnowledgeIndexEntry[];
-  } | null = null;
-  private indexRowsInFlight: {
-    revision: string;
-    promise: Promise<KnowledgeIndexEntry[]>;
-  } | null = null;
+  private readonly searchIndexCache: {
+    memo: { revision: string; value: KnowledgeSearchIndex; gen: number } | null;
+    inFlight: { revision: string; promise: Promise<KnowledgeSearchIndex> } | null;
+    nextGen: number;
+  } = { memo: null, inFlight: null, nextGen: 0 };
+  private readonly indexRowsCache: {
+    memo: { revision: string; value: KnowledgeIndexEntry[]; gen: number } | null;
+    inFlight: { revision: string; promise: Promise<KnowledgeIndexEntry[]> } | null;
+    nextGen: number;
+  } = { memo: null, inFlight: null, nextGen: 0 };
 
   constructor(config: DoltgresAdapterConfig) {
     this.hideEdoReads = config.edoReads === "hidden";
@@ -779,7 +774,11 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
   }
 
   private async getRevisionMemo<T>(
-    slot: "searchIndex" | "indexRows",
+    cache: {
+      memo: { revision: string; value: T; gen: number } | null;
+      inFlight: { revision: string; promise: Promise<T> } | null;
+      nextGen: number;
+    },
     load: (
       read: (text: string) => Promise<readonly Record<string, unknown>[]>
     ) => Promise<T>
@@ -796,18 +795,12 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
       undefined,
       async (read) => this.readHeadRevision(read)
     );
-    const memo =
-      slot === "searchIndex" ? this.searchIndexMemo : this.indexRowsMemo;
-    if (memo && memo.revision === head) return memo.value as T;
-
-    const inflight =
-      slot === "searchIndex"
-        ? this.searchIndexInFlight
-        : this.indexRowsInFlight;
-    if (inflight && inflight.revision === head) {
-      return inflight.promise as Promise<T>;
+    if (cache.memo && cache.memo.revision === head) return cache.memo.value;
+    if (cache.inFlight && cache.inFlight.revision === head) {
+      return cache.inFlight.promise;
     }
 
+    const gen = ++cache.nextGen;
     let inflightEntry: { revision: string; promise: Promise<T> } | null = null;
     const promise = (async (): Promise<T> => {
       try {
@@ -829,54 +822,30 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
             );
           }
         );
-        if (slot === "searchIndex") {
-          this.searchIndexMemo = loaded as {
-            revision: string;
-            value: KnowledgeSearchIndex;
-          };
-        } else {
-          this.indexRowsMemo = loaded as {
-            revision: string;
-            value: KnowledgeIndexEntry[];
-          };
+        if (!cache.memo || gen > cache.memo.gen) {
+          cache.memo = { ...loaded, gen };
         }
         return loaded.value;
       } finally {
-        if (slot === "searchIndex") {
-          if (this.searchIndexInFlight === inflightEntry) {
-            this.searchIndexInFlight = null;
-          }
-        } else if (this.indexRowsInFlight === inflightEntry) {
-          this.indexRowsInFlight = null;
+        if (cache.inFlight === inflightEntry) {
+          cache.inFlight = null;
         }
       }
     })();
 
     inflightEntry = { revision: head, promise };
-    if (slot === "searchIndex") {
-      this.searchIndexInFlight =
-        inflightEntry as {
-          revision: string;
-          promise: Promise<KnowledgeSearchIndex>;
-        };
-    } else {
-      this.indexRowsInFlight =
-        inflightEntry as {
-          revision: string;
-          promise: Promise<KnowledgeIndexEntry[]>;
-        };
-    }
+    cache.inFlight = inflightEntry;
     return promise;
   }
 
   private async getSearchIndex(): Promise<KnowledgeSearchIndex> {
-    return this.getRevisionMemo("searchIndex", async (read) => {
+    return this.getRevisionMemo(this.searchIndexCache, async (read) => {
       // Projected SQL with no ILIKE/LOWER() on TEXT (Doltgres panics on *val.TextStorage).
       const docRows = await read(
         "SELECT id, domain, title, content, use_when, entry_type, tags FROM knowledge"
       );
       const citationRows = await read(
-        "SELECT citing_id, cited_id, citation_type FROM citations"
+        "SELECT citing_id, cited_id, citation_type FROM citations ORDER BY citing_id, cited_id, citation_type"
       );
       const docs: KnowledgeSearchDocument[] = docRows.map((row) => ({
         id: String(row.id),
@@ -899,7 +868,7 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
   }
 
   private async getIndexRows(): Promise<KnowledgeIndexEntry[]> {
-    return this.getRevisionMemo("indexRows", async (read) => {
+    return this.getRevisionMemo(this.indexRowsCache, async (read) => {
       // Projected metadata columns only; never SELECT * or content (INDEX_BUILT_BY_OWN_QUERY).
       const rows = await read(
         "SELECT id, domain, entry_type, title, use_when FROM knowledge ORDER BY created_at DESC"
@@ -953,12 +922,19 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
     opts?: { limit?: number; includeEdo?: boolean }
   ): Promise<Knowledge[]> {
     const limit = opts?.limit ?? 20;
-    const ranked = await this.searchKnowledgeRanked({
-      domain,
-      query,
-      limit,
-      includeRelated: false,
-    });
+    if (!Number.isFinite(limit) || limit <= 0) return [];
+    // Use `rankKnowledgeIndex` directly with unbounded maxLimit so caller `limit + 1`
+    // pagination sentinels (e.g. MCP `limit: 21`) never get silently clamped at 20.
+    const ranked = rankKnowledgeIndex(
+      await this.getSearchIndex(),
+      {
+        domain,
+        query,
+        limit: Math.floor(limit),
+        includeRelated: false,
+      },
+      Number.POSITIVE_INFINITY
+    );
     if (ranked.items.length === 0) return [];
     const ids = ranked.items.map((item) => item.id);
     const escaped = ids.map((id) => escapeValue(id)).join(", ");
@@ -968,7 +944,7 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
     const byId = new Map<string, Knowledge>();
     for (const r of rows) {
       const entry = rowToKnowledge(r as Record<string, unknown>);
-      byId.set(entry.id, entry);
+      if (entry.domain === domain) byId.set(entry.id, entry);
     }
     const ordered: Knowledge[] = [];
     for (const id of ids) {

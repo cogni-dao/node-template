@@ -114,7 +114,14 @@ export function readKnowledgeNeighborhoodFromSnapshot(
 
 	if (depthLimit === 1) {
 		const allEdges = adjacency.get(rootNode.id) ?? [];
-		const slice = allEdges.slice(startOffset, startOffset + limit);
+		const uniqueEdges: TraversalEdge[] = [];
+		const seenEdges = new Set<string>();
+		for (const item of allEdges) {
+			if (seenEdges.has(item.citation.id)) continue;
+			seenEdges.add(item.citation.id);
+			uniqueEdges.push(item);
+		}
+		const slice = uniqueEdges.slice(startOffset, startOffset + limit);
 		const seenNodes = new Set<string>();
 		const nodes: KnowledgeNeighborhoodNode[] = [];
 		const edges: KnowledgeNeighborhoodEdge[] = [];
@@ -138,7 +145,7 @@ export function readKnowledgeNeighborhoodFromSnapshot(
 		}
 
 		const nextOffset = startOffset + slice.length;
-		const truncated = nextOffset < allEdges.length;
+		const truncated = nextOffset < uniqueEdges.length;
 		return {
 			root: { ...rootNode, depth: 0 },
 			nodes,

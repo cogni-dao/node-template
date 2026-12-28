@@ -226,7 +226,7 @@ describe("search-index pure engine", () => {
 		).toEqual(["r1", "r2", "r3"]);
 	});
 
-	it("gates didYouMean suggestions away from content and foreign IDs", () => {
+	it("gates didYouMean suggestions away from content, foreign IDs, and oversized slugs", () => {
 		const index = buildKnowledgeSearchIndex(
 			[
 				doc({
@@ -260,10 +260,38 @@ describe("search-index pure engine", () => {
 		expect(
 			suggestKnowledgeIdsFromIndex(index, "knowledge-syntropy-protocl"),
 		).toContain("knowledge-syntropy-protocol");
-		// Body-only token and completely foreign slugs must return [].
+		// Body-only token, completely foreign slugs, and oversized slugs (>256 chars) must return [].
 		expect(suggestKnowledgeIdsFromIndex(index, "foreignxyzword")).toEqual([]);
 		expect(
 			suggestKnowledgeIdsFromIndex(index, "zzznonexistentatomxyz999"),
+		).toEqual([]);
+		expect(suggestKnowledgeIdsFromIndex(index, "a".repeat(300))).toEqual([]);
+	});
+
+	it("honors limit > 20 in searchKnowledge for hasMore pagination probes", async () => {
+		const fake = new FakeKnowledgeStoreAdapter();
+		await fake.registerDomain({ id: "build-agents", name: "Build Agents" });
+		await fake.withWrite(
+			{ operationId: "bulk", message: "seed" },
+			async (w) => {
+				for (let i = 0; i < 24; i += 1) {
+					await w.addKnowledge({
+						id: `probe-entry-${i}`,
+						domain: "build-agents",
+						title: `Probe entry ${i}`,
+						content: "Contains shared pagination sentinel word.",
+						entryType: "finding",
+						sourceType: "manual",
+					});
+				}
+			},
+		);
+		const rows = await fake.searchKnowledge("build-agents", "sentinel", {
+			limit: 21,
+		});
+		expect(rows).toHaveLength(21);
+		expect(
+			await fake.searchKnowledge("build-agents", "sentinel", { limit: 0 }),
 		).toEqual([]);
 	});
 });
@@ -299,16 +327,14 @@ describe("adapter parity and Doltgres revision cache", () => {
 
 	it("caches per HEAD revision, deduplicates in-flight loads, retries on HEAD drift, and evicts errors", async () => {
 		let head = "rev-1";
-		let driftOnce = false;
+		let driftDuringLoad = false;
 		let failOnce = false;
 		let knowledgeLoads = 0;
+		const executedSql: string[] = [];
 
 		const unsafe = vi.fn(async (sqlText: string) => {
+			executedSql.push(sqlText);
 			if (sqlText.includes("dolt_hashof('HEAD')")) {
-				if (driftOnce) {
-					driftOnce = false;
-					head = "rev-2";
-				}
 				return [{ hash: head }];
 			}
 			if (sqlText.includes("FROM knowledge WHERE id IN")) {
@@ -334,13 +360,21 @@ describe("adapter parity and Doltgres revision cache", () => {
 					err.name = "PostgresError";
 					throw err;
 				}
+				if (driftDuringLoad) {
+					// Flip HEAD *during* the projected load so attempt 0 sees a mismatch and must retry.
+					driftDuringLoad = false;
+					head = "rev-after-drift";
+				}
 				await new Promise((resolve) => setTimeout(resolve, 10));
+				const docId =
+					head === "rev-after-drift" ? "post-drift-doc" : "alpha-doc";
 				if (sqlText.includes("content,")) {
 					return [
 						{
-							id: "alpha-doc",
+							id: docId,
 							domain: "build-agents",
-							title: "Alpha doc",
+							title:
+								docId === "post-drift-doc" ? "Post drift alpha" : "Alpha doc",
 							content: "Alpha body text.",
 							use_when: "testing alpha",
 							entry_type: "reference",
@@ -350,9 +384,10 @@ describe("adapter parity and Doltgres revision cache", () => {
 				}
 				return [
 					{
-						id: "alpha-doc",
+						id: docId,
 						domain: "build-agents",
-						title: "Alpha doc",
+						title:
+							docId === "post-drift-doc" ? "Post drift alpha" : "Alpha doc",
 						use_when: "testing alpha",
 						entry_type: "reference",
 					},
@@ -377,9 +412,26 @@ describe("adapter parity and Doltgres revision cache", () => {
 		expect(b.items[0]?.id).toBe("alpha-doc");
 		expect(knowledgeLoads).toBe(1);
 
-		// Warm hit on same revision skips knowledge table scan.
-		await adapter.searchKnowledge("build-agents", "alpha");
+		// Warm hit on same revision skips knowledge table scan and returns ranked row.
+		const legacyRows = await adapter.searchKnowledge("build-agents", "alpha");
+		expect(legacyRows.map((r) => r.id)).toEqual(["alpha-doc"]);
 		expect(knowledgeLoads).toBe(1);
+
+		// Projected listKnowledgeIndex never runs SELECT * or fetches content.
+		executedSql.length = 0;
+		const idxRows = await adapter.listKnowledgeIndex({
+			q: "alpha",
+			useWhenOnly: true,
+		});
+		expect(idxRows.map((r) => r.id)).toEqual(["alpha-doc"]);
+		const indexQueries = executedSql.filter(
+			(s) => s.includes("FROM knowledge") && !s.includes("WHERE id IN"),
+		);
+		expect(indexQueries.length).toBeGreaterThanOrEqual(1);
+		for (const q of indexQueries) {
+			expect(q).not.toContain("SELECT *");
+			expect(q).not.toContain("content");
+		}
 
 		// New revision + failed load evicts in-flight error so subsequent retry succeeds.
 		head = "rev-err";
@@ -390,11 +442,12 @@ describe("adapter parity and Doltgres revision cache", () => {
 		const afterErr = await adapter.searchKnowledgeRanked({ query: "alpha" });
 		expect(afterErr.items[0]?.id).toBe("alpha-doc");
 
-		// HEAD drift between reads retries load cleanly.
+		// HEAD drift *during* load triggers exact retry (attempt 0 discarded, attempt 1 succeeds).
 		head = "rev-drift";
-		driftOnce = true;
+		driftDuringLoad = true;
 		const beforeDriftLoads = knowledgeLoads;
-		await adapter.searchKnowledgeRanked({ query: "alpha" });
-		expect(knowledgeLoads).toBeGreaterThanOrEqual(beforeDriftLoads + 1);
+		const afterDrift = await adapter.searchKnowledgeRanked({ query: "alpha" });
+		expect(knowledgeLoads).toBe(beforeDriftLoads + 2);
+		expect(afterDrift.items[0]?.id).toBe("post-drift-doc");
 	});
 });

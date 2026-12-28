@@ -54,6 +54,7 @@ import {
   buildKnowledgeSearchIndex,
   filterKnowledgeIndexRows,
   type KnowledgeSearchIndex,
+  rankKnowledgeIndex,
   searchKnowledgeIndex,
   suggestKnowledgeIdsFromIndex,
 } from "../../domain/search-index.js";
@@ -435,12 +436,18 @@ export class FakeKnowledgeStoreAdapter implements KnowledgeStorePort {
     query: string,
     opts?: { limit?: number; includeEdo?: boolean }
   ): Promise<Knowledge[]> {
-    const ranked = await this.searchKnowledgeRanked({
-      domain,
-      query,
-      limit: opts?.limit ?? 20,
-      includeRelated: false,
-    });
+    const limit = opts?.limit ?? 20;
+    if (!Number.isFinite(limit) || limit <= 0) return [];
+    const ranked = rankKnowledgeIndex(
+      this.buildSearchIndex(),
+      {
+        domain,
+        query,
+        limit: Math.floor(limit),
+        includeRelated: false,
+      },
+      Number.POSITIVE_INFINITY
+    );
     const out: Knowledge[] = [];
     for (const hit of ranked.items) {
       const row = this.rows.get(hit.id);

@@ -572,6 +572,7 @@ export const KNOWLEDGE_SEARCH_LIMIT_MAX = 20;
 export const KNOWLEDGE_SEARCH_RELATED_MAX = 5;
 export const KNOWLEDGE_SEARCH_SNIPPET_MAX_CHARS = 180;
 export const KNOWLEDGE_SUGGESTIONS_MAX = 3;
+export const KNOWLEDGE_SUGGEST_ID_MAX_CHARS = 256;
 export const KNOWLEDGE_NEIGHBORHOOD_LIMIT_MAX = 50;
 
 export const KnowledgeSearchInputSchema = z.object({
