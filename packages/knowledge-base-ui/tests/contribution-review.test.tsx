@@ -285,8 +285,11 @@ describe("ContributionDiffView and ContributionCommitsList", () => {
 		expect(
 			screen.queryByRole("button", { name: "Expand conf-only" }),
 		).toBeNull();
+		expect(screen.getAllByRole("button", { name: /Expand/ })).toHaveLength(2);
+		expect(screen.queryByText("guide")).toBeNull();
 
 		fireEvent.click(screen.getByRole("button", { name: "Expand demo-atom" }));
+		expect(screen.getByText("guide")).toBeTruthy();
 		expect(screen.getByText("old line")).toBeTruthy();
 		expect(screen.getByText("new line")).toBeTruthy();
 		expect(screen.queryByText(/^Changed:/)).toBeNull();
@@ -304,9 +307,76 @@ describe("ContributionDiffView and ContributionCommitsList", () => {
 		expect(screen.queryByTestId("md-preview")).toBeNull();
 		expect(screen.getByRole("button", { name: "Expand all" })).toBeTruthy();
 
-		// Clicking the row fill area also expands the entry (preserving selected view mode).
-		fireEvent.click(screen.getAllByText("meta")[0] as HTMLElement);
+		// Clicking the stretched toggle button expands the row (preserving selected view mode).
+		fireEvent.click(screen.getByRole("button", { name: "Expand demo-atom" }));
 		expect(screen.getByTestId("md-preview")).toBeTruthy();
+	});
+
+	it("omits confidence on added rows, excludes content/tags from metaOnlyHint, and omits ID when absent", () => {
+		const { rerender } = render(
+			<ContributionDiffView
+				entries={[
+					{
+						changeType: "added",
+						rowId: "brand-new",
+						before: null,
+						after: {
+							id: "brand-new",
+							title: "New atom",
+							content: "hello",
+							domain: "meta",
+							entryType: "finding",
+							confidencePct: 50,
+						},
+						changedFields: ["content", "confidencePct"],
+					},
+					{
+						changeType: "modified",
+						rowId: "meta-edit",
+						before: {
+							id: "meta-edit",
+							title: "Meta",
+							content: "same",
+							useWhen: "old",
+							domain: "meta",
+							entryType: "guide",
+							tags: ["a"],
+						},
+						after: {
+							id: "meta-edit",
+							title: "Meta",
+							content: "same",
+							useWhen: "new",
+							domain: "meta",
+							entryType: "guide",
+							tags: ["b"],
+						},
+						changedFields: ["content", "tags", "useWhen"],
+					},
+				]}
+				hrefFor={(id) => `/knowledge/${id}`}
+				renderMarkdown={(c) => <p>{c}</p>}
+				renderHtml={(h) => <p>{h}</p>}
+			/>,
+		);
+		expect(screen.queryByText(/confidence 50%/)).toBeNull();
+		expect(screen.getByText("useWhen")).toBeTruthy();
+		rerender(
+			<ContributionCommitsList
+				audit={{
+					branch: "contrib/no-id",
+					baseCommit: "aaa111222333",
+					headCommit: null,
+					mergedCommit: null,
+					closedReason: null,
+					resolvedAt: null,
+					resolvedBy: null,
+				}}
+				commits={[]}
+			/>,
+		);
+		expect(screen.queryByText("ID")).toBeNull();
+		expect(screen.getByText("aaa1112223")).toBeTruthy();
 	});
 
 	it("keeps closedReason and error visible while collapsing metadata and commits without Branch or AGENT badge", () => {

@@ -453,12 +453,14 @@ export function ContributionCommitsList({
 								{audit.contributionId && (
 									<AuditField label="ID" value={audit.contributionId} mono />
 								)}
-								<AuditField
-									label="Head"
-									value={(audit.headCommit ?? audit.baseCommit).slice(0, 10)}
-									fullValue={audit.headCommit ?? audit.baseCommit}
-									mono
-								/>
+								{(audit.headCommit || audit.baseCommit) && (
+									<AuditField
+										label="Head"
+										value={(audit.headCommit ?? audit.baseCommit).slice(0, 10)}
+										fullValue={audit.headCommit ?? audit.baseCommit}
+										mono
+									/>
+								)}
 								{cleanMerged && (
 									<AuditField
 										label="Merged"
@@ -852,127 +854,100 @@ function EntryDiffCard({
 		(authored && (unchangedTitle || entryType)) || showViewToggle,
 	);
 
-	const rowFillContent = (
-		<>
-			<span className="min-w-0 truncate font-mono text-muted-foreground">
-				{domain ?? ""}
-			</span>
-			<span className="flex shrink-0 flex-wrap items-center justify-end gap-2">
-				{metaOnlyHint && (
-					<span className="font-mono text-muted-foreground">
-						{metaOnlyHint}
-					</span>
-				)}
-				{confidence && confidence.from !== confidence.to && (
-					<span className="text-muted-foreground tabular-nums">
-						confidence {formatPercent(confidence.from)} →{" "}
-						{formatPercent(confidence.to)}
-					</span>
-				)}
-				{edges.length > 0 && (
-					<span className="font-mono text-muted-foreground tabular-nums">
-						{edges.length} link{edges.length === 1 ? "" : "s"}
-					</span>
-				)}
-				{hasLineStats && (
-					<span className="inline-flex items-center gap-1.5 font-mono tabular-nums">
-						{stats.added > 0 && (
-							<span className="text-success">+{stats.added}</span>
-						)}
-						{stats.removed > 0 && (
-							<span className="text-destructive">−{stats.removed}</span>
-						)}
-						<DiffSquareMeter added={stats.added} removed={stats.removed} />
-					</span>
-				)}
-			</span>
-		</>
-	);
-
 	return (
 		<article className="min-w-0">
 			<div
 				className={cn(
-					"flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 px-2 py-0.5 text-xs",
+					"relative flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 px-2.5 py-0.5 text-xs",
+					hasBody && "hover:bg-accent/40",
 					showExpandedBody && "border-border/50 border-b bg-muted/25",
 				)}
 			>
-				<div className="flex min-w-0 shrink-0 items-center gap-1">
+				{hasBody && (
+					<button
+						type="button"
+						aria-expanded={expanded}
+						aria-label={`${expanded ? "Collapse" : "Expand"} ${rowId}`}
+						onClick={onToggle}
+						className="absolute inset-0 cursor-pointer rounded-[inherit] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+					/>
+				)}
+				<div className="pointer-events-none relative z-10 flex min-w-0 max-w-full items-center gap-1.5">
 					{hasBody ? (
-						<button
-							type="button"
-							aria-expanded={expanded}
-							aria-label={`${expanded ? "Collapse" : "Expand"} ${rowId}`}
-							onClick={onToggle}
-							className="inline-flex min-h-8 shrink-0 items-center gap-1.5 rounded px-1 text-left text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+						<svg
+							aria-hidden="true"
+							viewBox="0 0 16 16"
+							fill="none"
+							stroke="currentColor"
+							strokeWidth="1.75"
+							strokeLinecap="round"
+							strokeLinejoin="round"
+							className={cn(
+								"size-3.5 shrink-0 text-muted-foreground transition-transform",
+								expanded && "rotate-90",
+							)}
 						>
-							<svg
-								aria-hidden="true"
-								viewBox="0 0 16 16"
-								fill="none"
-								stroke="currentColor"
-								strokeWidth="1.75"
-								strokeLinecap="round"
-								strokeLinejoin="round"
-								className={cn(
-									"size-3.5 shrink-0 transition-transform",
-									expanded && "rotate-90",
-								)}
-							>
-								<path d="M6 3.5L10.5 8L6 12.5" />
-							</svg>
-							{badgeLabel && (
-								<span
-									className={cn(
-										"inline-flex rounded px-1.5 py-0.5 font-mono text-[11px] uppercase leading-none tracking-wider",
-										badgeClass,
-									)}
-								>
-									{badgeLabel}
-								</span>
-							)}
-						</button>
+							<path d="M6 3.5L10.5 8L6 12.5" />
+						</svg>
 					) : (
-						<span className="inline-flex min-h-8 shrink-0 items-center gap-1.5 px-1">
-							<span
-								aria-hidden="true"
-								className="inline-flex size-3.5 shrink-0"
-							/>
-							{badgeLabel && (
-								<span
-									className={cn(
-										"inline-flex rounded px-1.5 py-0.5 font-mono text-[11px] uppercase leading-none tracking-wider",
-										badgeClass,
-									)}
-								>
-									{badgeLabel}
-								</span>
+						<span
+							aria-hidden="true"
+							className="inline-flex size-3.5 shrink-0"
+						/>
+					)}
+					{badgeLabel && (
+						<span
+							className={cn(
+								"inline-flex shrink-0 rounded px-1.5 py-0.5 font-mono text-[11px] uppercase leading-none tracking-wider",
+								badgeClass,
 							)}
+						>
+							{badgeLabel}
 						</span>
 					)}
 					<LinkComponent
 						href={hrefFor(rowId)}
 						entityId={rowId}
-						className="inline-flex min-h-8 shrink-0 items-center break-all font-medium font-mono text-foreground hover:underline"
+						className="pointer-events-auto relative z-10 inline-flex min-h-8 min-w-0 items-center break-all font-medium font-mono text-foreground hover:underline"
 					>
 						{rowId}
 					</LinkComponent>
+					{domain && (
+						<span className="truncate font-mono text-muted-foreground">
+							{domain}
+						</span>
+					)}
 				</div>
 
-				{hasBody ? (
-					<button
-						type="button"
-						tabIndex={-1}
-						onClick={onToggle}
-						className="flex min-h-8 min-w-0 flex-1 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 rounded px-1 text-left text-xs hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-					>
-						{rowFillContent}
-					</button>
-				) : (
-					<div className="flex min-h-8 min-w-0 flex-1 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 px-1 text-xs">
-						{rowFillContent}
-					</div>
-				)}
+				<div className="pointer-events-none relative z-10 flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2 pl-5 sm:pl-0">
+					{metaOnlyHint && (
+						<span className="font-mono text-muted-foreground">
+							{metaOnlyHint}
+						</span>
+					)}
+					{confidence && confidence.from !== confidence.to && (
+						<span className="text-muted-foreground tabular-nums">
+							confidence {formatPercent(confidence.from)} →{" "}
+							{formatPercent(confidence.to)}
+						</span>
+					)}
+					{edges.length > 0 && (
+						<span className="font-mono text-muted-foreground tabular-nums">
+							{edges.length} link{edges.length === 1 ? "" : "s"}
+						</span>
+					)}
+					{hasLineStats && (
+						<span className="inline-flex items-center gap-1.5 font-mono tabular-nums">
+							{stats.added > 0 && (
+								<span className="text-success">+{stats.added}</span>
+							)}
+							{stats.removed > 0 && (
+								<span className="text-destructive">−{stats.removed}</span>
+							)}
+							<DiffSquareMeter added={stats.added} removed={stats.removed} />
+						</span>
+					)}
+				</div>
 			</div>
 
 			{showExpandedBody && (
@@ -992,7 +967,7 @@ function EntryDiffCard({
 								)}
 							</div>
 							{showViewToggle && (
-								<div className="inline-flex w-fit shrink-0 items-center gap-0.5 rounded-md border border-border/60 bg-muted/40 p-0.5">
+								<div className="inline-flex w-fit max-w-full flex-wrap items-center gap-0.5 rounded-md border border-border/60 bg-muted/40 p-0.5">
 									<button
 										type="button"
 										aria-pressed={viewMode === "diff"}
