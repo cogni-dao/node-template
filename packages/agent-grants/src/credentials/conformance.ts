@@ -17,9 +17,15 @@ import { REVOCABLE_KEY_PREFIX, formatRevocableKey, isWellFormedRevocableKey } fr
 import {
   confirmCredential,
   hashAgentKey,
+  liftAgentStop,
+  listCredentials,
+  type ActiveMintedKey,
   type MintedKey,
+  registerAgentKey,
+  resetAgentKey,
   revokeCredential,
   rotateCredential,
+  stopAgentPrincipal,
   upgradeSignedKey,
   verifyBearer,
 } from "./service";
@@ -63,6 +69,10 @@ export interface CredentialConformanceHarness {
 }
 
 const okKey = (m: MintedKey) => {
+  if (!m.ok) throw new Error(`refused: ${m.reason}`);
+  return m;
+};
+const okActive = (m: ActiveMintedKey) => {
   if (!m.ok) throw new Error(`refused: ${m.reason}`);
   return m;
 };
@@ -211,10 +221,15 @@ export function runCredentialConformance(h: CredentialConformanceHarness): void 
       const broken = h.broken();
       expect(await verifyBearer(broken, key.apiKey)).toEqual({ ok: false, reason: "unavailable" });
       for (const call of [
+        () => registerAgentKey(broken, { userId: ids.alice as string }),
         () => upgradeSignedKey(broken, { userId: ids.alice as string }),
         () => rotateCredential(broken, { credentialId: key.credentialId }),
         () => confirmCredential(broken, { credentialId: key.credentialId }),
         () => revoke(broken, key.credentialId, ids.alice as string),
+        () => listCredentials(broken, { userId: ids.alice as string }),
+        () => stopAgentPrincipal(broken, { userId: ids.alice as string, stoppedBy: ids.alice as string, reason: "leak" }),
+        () => liftAgentStop(broken, { userId: ids.alice as string, liftedBy: ids.alice as string }),
+        () => resetAgentKey(broken, { userId: ids.alice as string, issuedBy: ids.alice as string }),
       ]) {
         await expect(call()).rejects.toMatchObject({ code: "authz_unavailable" });
       }
@@ -265,24 +280,17 @@ export function runCredentialConformance(h: CredentialConformanceHarness): void 
       expect(await upgradeSignedKey(store, { userId: ids.agentWithWallet as string })).toMatchObject({ ok: true });
     });
 
-    it("BINDING_BEFORE_UPGRADE: a principal with roles and no GitHub binding is refused; with a binding it passes", async () => {
-      const { store, ids } = await h.setup({ roled: { roles: true }, bound: { roles: true, github: true } });
-      expect(await upgradeSignedKey(store, { userId: ids.roled as string })).toEqual({ ok: false, reason: "binding_required" });
-      expect(await upgradeSignedKey(store, { userId: ids.bound as string })).toMatchObject({ ok: true });
-    });
+    it("role-holding principals without a GitHub binding upgrade and confirm immediately (no hardcoded binding_required block)", async () => {
+      const { store, ids } = await h.setup({ roled: { roles: true }, late: {} });
+      const roled = okKey(await upgradeSignedKey(store, { userId: ids.roled as string }));
+      expect(await confirmCredential(store, { credentialId: roled.credentialId })).toMatchObject({ ok: true, status: "confirmed" });
+      expect(await verifyBearer(store, roled.apiKey)).toMatchObject({ ok: true, userId: ids.roled });
 
-    it("BINDING_BEFORE_UPGRADE is re-checked at confirm: roles approved after the upgrade call, no binding, refuses confirm; a rotation key is not re-checked", async () => {
-      const { store, ids } = await h.setup({ late: {}, bound: { github: true } });
       const late = okKey(await upgradeSignedKey(store, { userId: ids.late as string }));
       await h.addRoles(ids.late as string);
-      expect(await confirmCredential(store, { credentialId: late.credentialId })).toEqual({ ok: false, reason: "binding_required" });
-      expect(await verifyBearer(store, late.apiKey, ["pending", "active"])).toMatchObject({ ok: true, state: "pending" });
-      expect(await store.everConfirmed(ids.late as string)).toBe(false); // the signed key still works; nothing was activated
-      // With a binding the same roles pass, and a rotation of an active key is never re-checked.
-      const bound = okKey(await upgradeSignedKey(store, { userId: ids.bound as string }));
-      await h.addRoles(ids.bound as string);
-      expect(await confirmCredential(store, { credentialId: bound.credentialId })).toMatchObject({ ok: true, status: "confirmed" });
-      const next = okKey(await rotateCredential(store, { credentialId: bound.credentialId }));
+      expect(await confirmCredential(store, { credentialId: late.credentialId })).toMatchObject({ ok: true, status: "confirmed" });
+      expect(await verifyBearer(store, late.apiKey)).toMatchObject({ ok: true, userId: ids.late });
+      const next = okKey(await rotateCredential(store, { credentialId: late.credentialId }));
       expect(await confirmCredential(store, { credentialId: next.credentialId })).toMatchObject({ ok: true, status: "confirmed" });
     });
   });
@@ -405,6 +413,98 @@ export function runCredentialConformance(h: CredentialConformanceHarness): void 
         expect(v.ok).toBe(k === key);
         if (v.ok) expect(v.userId).toBe(ids.alice);
       }
+    });
+  });
+
+  describe("credential conformance: register, list, stop, lift and reset (task.0283)", () => {
+    it("registerAgentKey mints an immediately active v2 key with created_from='register' and supersedes v1", async () => {
+      const { store, ids } = await h.setup({ alice: {}, human: { human: true }, internal: { internal: true } });
+      const key = okActive(await registerAgentKey(store, { userId: ids.alice as string }));
+      expect(key.userId).toBe(ids.alice);
+      expect(isWellFormedRevocableKey(key.apiKey)).toBe(true);
+      expect(await verifyBearer(store, key.apiKey)).toMatchObject({ ok: true, userId: ids.alice, state: "active" });
+      expect(await store.everConfirmed(ids.alice as string)).toBe(true);
+      expect(await h.storedHash(key.credentialId)).toBe(await hashAgentKey(key.apiKey));
+      expect(await registerAgentKey(store, { userId: ids.human as string })).toEqual({ ok: false, reason: "wallet_user" });
+      expect(await registerAgentKey(store, { userId: ids.internal as string })).toEqual({ ok: false, reason: "internal_principal" });
+      const list = await listCredentials(store, { userId: ids.alice as string });
+      expect(list.stopped).toBe(false);
+      expect(list.credentials).toHaveLength(1);
+      expect(list.credentials[0]).toMatchObject({ credentialId: key.credentialId, state: "active", createdFrom: "register" });
+      expect(JSON.stringify(list)).not.toContain(key.apiKey);
+      expect(JSON.stringify(list)).not.toContain(await hashAgentKey(key.apiKey));
+    });
+
+    it("listCredentials returns only the caller's own metadata and reflects active stop state", async () => {
+      const { store, ids } = await h.setup({ alice: {}, bob: {}, admin: { human: true } });
+      const a = okActive(await registerAgentKey(store, { userId: ids.alice as string }));
+      const b = okActive(await registerAgentKey(store, { userId: ids.bob as string }));
+      const aliceList = await listCredentials(store, { userId: ids.alice as string });
+      expect(aliceList.credentials.map((c) => c.credentialId)).toEqual([a.credentialId]);
+      expect(aliceList.credentials.map((c) => c.credentialId)).not.toContain(b.credentialId);
+      await stopAgentPrincipal(store, { userId: ids.alice as string, stoppedBy: ids.admin as string, reason: "Compromised" });
+      expect((await listCredentials(store, { userId: ids.alice as string })).stopped).toBe(true);
+      expect((await listCredentials(store, { userId: ids.bob as string })).stopped).toBe(false);
+    });
+
+    it("stop revokes all v2 keys, blocks upgrade/rotate/confirm/reset, leaves other users intact, and requires explicit lift before reset", async () => {
+      const { store, ids } = await h.setup({ alice: {}, bob: {}, admin: { human: true } });
+      const aliceKey = okActive(await registerAgentKey(store, { userId: ids.alice as string }));
+      const pending = okKey(await rotateCredential(store, { credentialId: aliceKey.credentialId }));
+      const bobKey = okActive(await registerAgentKey(store, { userId: ids.bob as string }));
+
+      expect(await stopAgentPrincipal(store, { userId: ids.alice as string, stoppedBy: ids.admin as string, reason: "   " })).toEqual({
+        ok: false,
+        reason: "invalid_reason",
+      });
+
+      const stopped = await stopAgentPrincipal(store, { userId: ids.alice as string, stoppedBy: ids.admin as string, reason: "Leak response" });
+      expect(stopped).toMatchObject({ ok: true, userId: ids.alice, revokedCount: 2, reason: "Leak response" });
+      expect(await verifyBearer(store, aliceKey.apiKey)).toEqual(INVALID);
+      expect(await verifyBearer(store, pending.apiKey, ["pending", "active"])).toEqual(INVALID);
+      expect(await verifyBearer(store, bobKey.apiKey)).toMatchObject({ ok: true, userId: ids.bob });
+      expect(await upgradeSignedKey(store, { userId: ids.alice as string })).toEqual({ ok: false, reason: "principal_stopped" });
+      expect(await rotateCredential(store, { credentialId: aliceKey.credentialId })).toEqual({ ok: false, reason: "principal_stopped" });
+      expect(await confirmCredential(store, { credentialId: pending.credentialId })).toEqual({ ok: false, reason: "principal_stopped" });
+      expect(await resetAgentKey(store, { userId: ids.alice as string, issuedBy: ids.admin as string })).toEqual({
+        ok: false,
+        reason: "principal_stopped",
+      });
+
+      // Lift stop, then reset on the SAME users.id.
+      expect(await liftAgentStop(store, { userId: ids.alice as string, liftedBy: ids.admin as string })).toEqual({
+        ok: true,
+        userId: ids.alice,
+        lifted: true,
+      });
+      expect(await liftAgentStop(store, { userId: ids.alice as string, liftedBy: ids.admin as string })).toEqual({
+        ok: true,
+        userId: ids.alice,
+        lifted: false,
+      });
+      const reset = okActive(await resetAgentKey(store, { userId: ids.alice as string, issuedBy: ids.admin as string }));
+      expect(reset.userId).toBe(ids.alice);
+      expect(await verifyBearer(store, aliceKey.apiKey)).toEqual(INVALID);
+      expect(await verifyBearer(store, reset.apiKey)).toMatchObject({ ok: true, userId: ids.alice, state: "active" });
+      expect((await listCredentials(store, { userId: ids.alice as string })).credentials[0]).toMatchObject({
+        credentialId: reset.credentialId,
+        createdFrom: "recovery_grant",
+      });
+    });
+
+    it("NO_V1_REVIVAL: stopping and lifting a v1-only principal keeps everConfirmed true forever", async () => {
+      const { store, ids } = await h.setup({ legacy: {}, admin: { human: true } });
+      expect(await store.everConfirmed(ids.legacy as string)).toBe(false);
+      expect(await stopAgentPrincipal(store, { userId: ids.legacy as string, stoppedBy: ids.admin as string, reason: "Stop v1" })).toMatchObject({
+        ok: true,
+        revokedCount: 0,
+      });
+      expect(await store.everConfirmed(ids.legacy as string)).toBe(true);
+      await liftAgentStop(store, { userId: ids.legacy as string, liftedBy: ids.admin as string });
+      expect(await store.everConfirmed(ids.legacy as string)).toBe(true);
+      // Admin reset restores access on the same users.id using a revocable v2 key.
+      const reset = okActive(await resetAgentKey(store, { userId: ids.legacy as string, issuedBy: ids.admin as string }));
+      expect(await verifyBearer(store, reset.apiKey)).toMatchObject({ ok: true, userId: ids.legacy });
     });
   });
 }

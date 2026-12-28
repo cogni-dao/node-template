@@ -13,7 +13,7 @@
  *   - ONE_GRANT_ROW (task.5465): node and account grants are one table, `agent_roles`; `resource` and `account_id` say which.
  *   - TOKEN_HASH_ONLY / STATE_IS_DERIVED: `agent_credentials` stores sha256 of the key and timestamps only; state (pending, active,
  *     renew_only, expired, revoked) is derived by the SQL function `agent_credential_state` (migration), never stored.
- *   - SERVICE_ROLE_ONLY_WRITES: `agent_credentials`, `payer_bindings` and the six org tables have ENABLE + FORCE RLS and no policy (deny-all for the app role). `agent_roles` has ENABLE + FORCE RLS
+ *   - SERVICE_ROLE_ONLY_WRITES: `agent_credentials`, `agent_stops`, `payer_bindings` and the six org tables have ENABLE + FORCE RLS and no policy (deny-all for the app role). `agent_roles` has ENABLE + FORCE RLS
  *     and ONE narrow select policy (an account row naming the connection's own user as principal); no write policy.
  *     `agent_principals` is readable by every role (its select policy) and writable only by a BYPASSRLS service
  *     connection. FORCE is added by hand in the migration.
@@ -37,6 +37,7 @@ export const {
   agentPrincipals,
   agentRoles,
   agentCredentials,
+  agentStops,
   payerBindings,
   orgAccounts,
   orgEvents,

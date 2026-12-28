@@ -59,13 +59,10 @@ describe("store role guard", () => {
     expect(queries.some((q) => q.includes("rolsuper"))).toBe(true);
   });
 
-  it("a throwing hasRoles is an outage at upgrade, never 'no roles'", async () => {
-    const { client } = fakeSql({ bypass: true });
-    const store = createPostgresCredentialStore(client, {
-      hasRoles: async () => {
-        throw new Error("openfga down");
-      },
-    });
-    await expect(upgradeSignedKey(store, { userId: "u" })).rejects.toMatchObject({ code: "authz_unavailable" });
+  it("options are optional and a role query without hasRoles still enforces BYPASSRLS", async () => {
+    const { client, queries } = fakeSql({ bypass: false });
+    const store = createPostgresCredentialStore(client);
+    await expect(store.listForUser("u")).rejects.toThrow(/BYPASSRLS/);
+    expect(queries.every((q) => q.includes("pg_roles"))).toBe(true);
   });
 });

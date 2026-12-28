@@ -13,14 +13,19 @@
  */
 
 import type { ApprovalCaller } from "@cogni/agent-grants";
+import { type CredentialStore, liftAgentStop, resetAgentKey, stopAgentPrincipal } from "@cogni/agent-grants/credentials";
 
 import type { AgentToolAuthority } from "@/bootstrap/agent-authority";
+import { getAgentCredentialStore } from "@/bootstrap/agent-credentials";
 import type { AdminSession, NodeAdminPort } from "@/ports";
 
 /** The admin session is the proof of node-admin: it rides in `admin`, and only `requireAdminSession()` can make one. */
 const adminCaller = (session: AdminSession): ApprovalCaller => ({ userId: session.userId, admin: session });
 
-export function createNodeAdminPort(authority: AgentToolAuthority): NodeAdminPort {
+export function createNodeAdminPort(
+  authority: AgentToolAuthority,
+  credentialStore: () => CredentialStore = getAgentCredentialStore
+): NodeAdminPort {
   return {
     listNodeAi: () => authority.listNodeAi(),
     async turnAiPermissionOn(session, { ref, scope }) {
@@ -37,6 +42,15 @@ export function createNodeAdminPort(authority: AgentToolAuthority): NodeAdminPor
     },
     async previewAiRequest(_session, token) {
       return authority.previewAsk({ token, resource: "node" });
+    },
+    stopAgentPrincipal(session, { userId, reason }) {
+      return stopAgentPrincipal(credentialStore(), { userId, stoppedBy: session.userId, reason });
+    },
+    liftAgentStop(session, userId) {
+      return liftAgentStop(credentialStore(), { userId, liftedBy: session.userId });
+    },
+    resetAgentCredential(session, userId) {
+      return resetAgentKey(credentialStore(), { userId, issuedBy: session.userId });
     },
   };
 }

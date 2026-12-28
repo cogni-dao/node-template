@@ -34,4 +34,6 @@ END
 $$;--> statement-breakpoint
 CREATE TRIGGER "agent_credentials_external_principal_only"
   BEFORE INSERT OR UPDATE OF user_id ON "agent_credentials"
-  FOR EACH ROW EXECUTE FUNCTION agent_credentials_require_external_principal();
+  FOR EACH ROW EXECUTE FUNCTION agent_credentials_require_external_principal();--> statement-breakpoint
+-- agent_stops has NO policy: ENABLE + FORCE = deny-all for the app role. Only the BYPASSRLS service role reads or writes it.
+ALTER TABLE "agent_stops" FORCE ROW LEVEL SECURITY;

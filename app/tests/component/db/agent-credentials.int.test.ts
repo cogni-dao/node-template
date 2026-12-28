@@ -19,14 +19,17 @@
 import { randomUUID } from "node:crypto";
 import { runCredentialConformance } from "@cogni/agent-grants/conformance";
 import {
-  agentRolesHasRoles,
   assertV1NotSuperseded,
   type CredentialSql,
   confirmCredential,
   createPostgresCredentialStore,
   hashAgentKey,
+  liftAgentStop,
   type MintedKey,
+  registerAgentKey,
+  resetAgentKey,
   rotateCredential,
+  stopAgentPrincipal,
   upgradeSignedKey,
   verifyBearer,
 } from "@cogni/agent-grants/credentials";
@@ -47,8 +50,7 @@ describe("agent credentials (real Postgres)", () => {
     else if (!opts.human) await service`INSERT INTO agent_principals (kind, user_id) VALUES ('external', ${id})`;
     return id;
   };
-  const store = () =>
-    createPostgresCredentialStore(service as unknown as CredentialSql, { hasRoles: agentRolesHasRoles(service as unknown as CredentialSql) });
+  const store = () => createPostgresCredentialStore(service as unknown as CredentialSql);
   const ok = (m: MintedKey) => {
     if (!m.ok) throw new Error(`refused: ${m.reason}`);
     return m;
@@ -63,6 +65,7 @@ describe("agent credentials (real Postgres)", () => {
   });
 
   afterAll(async () => {
+    await service?.unsafe("DELETE FROM agent_stops WHERE user_id = ANY($1) OR stopped_by = ANY($1) OR lifted_by = ANY($1)", [users]);
     await service?.unsafe("DELETE FROM agent_credentials WHERE user_id = ANY($1)", [users]);
     await service?.unsafe("DELETE FROM agent_roles WHERE principal_user_id = ANY($1) OR approved_by = ANY($1)", [users]);
     await service?.unsafe("DELETE FROM agent_principals WHERE user_id = ANY($1)", [users]);
@@ -113,8 +116,7 @@ describe("agent credentials (real Postgres)", () => {
       createPostgresCredentialStore(
         (async () => {
           throw new Error("db down");
-        }) as unknown as CredentialSql,
-        { hasRoles: async () => false }
+        }) as unknown as CredentialSql
       ),
     storedHash: async (credentialId) =>
       (await service`SELECT token_hash FROM agent_credentials WHERE id = ${credentialId}`)[0]?.token_hash ?? null,
@@ -146,19 +148,21 @@ describe("agent credentials (real Postgres)", () => {
       await expect(assertV1NotSuperseded(store(), user)).rejects.toMatchObject({ code: "v1_superseded" });
     });
 
-    it("hasRoles is the node's read: a true answer refuses upgrade without a binding even with no agent_roles row; a throw is an outage", async () => {
+    it("agent_stops is deny-all for the app role (FORCE RLS, no policy) and enforces paired lift columns", async () => {
       const user = await makeUser();
-      const sql = service as unknown as CredentialSql;
-      const openFga = createPostgresCredentialStore(sql, { hasRoles: async () => true });
-      expect(await upgradeSignedKey(openFga, { userId: user })).toEqual({ ok: false, reason: "binding_required" });
-      await service`INSERT INTO user_bindings (id, user_id, provider, external_id) VALUES (${randomUUID()}, ${user}, 'github', ${`gh-${randomUUID()}`})`;
-      expect(await upgradeSignedKey(openFga, { userId: user })).toMatchObject({ ok: true });
-      const down = createPostgresCredentialStore(sql, {
-        hasRoles: async () => {
-          throw new Error("openfga down");
-        },
-      });
-      await expect(upgradeSignedKey(down, { userId: user })).rejects.toMatchObject({ code: "authz_unavailable" });
+      const admin = await makeUser({ human: true });
+      const key = await registerAgentKey(store(), { userId: user });
+      if (!key.ok) throw new Error(`refused: ${key.reason}`);
+      expect(await stopAgentPrincipal(store(), { userId: user, stoppedBy: admin, reason: "sql stop check" })).toMatchObject({ ok: true, revokedCount: 1 });
+      expect(await app`SELECT 1 FROM agent_stops`).toHaveLength(0);
+      await expect(
+        service`UPDATE agent_stops SET lifted_at = now(), lifted_by = NULL WHERE user_id = ${user}`
+      ).rejects.toThrow(/agent_stops_lift_is_paired/);
+      await expect(assertV1NotSuperseded(store(), user)).rejects.toMatchObject({ code: "v1_superseded" });
+      expect(await liftAgentStop(store(), { userId: user, liftedBy: admin })).toMatchObject({ ok: true, lifted: true });
+      await expect(assertV1NotSuperseded(store(), user)).rejects.toMatchObject({ code: "v1_superseded" });
+      const reset = await resetAgentKey(store(), { userId: user, issuedBy: admin });
+      expect(reset.ok).toBe(true);
     });
 
     it("only a user with an EXTERNAL agent principal may hold a credential (trigger)", async () => {

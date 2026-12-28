@@ -10,8 +10,8 @@
  * Invariants:
  *   - V1_ONLY: the caller must authenticate with a signed key (a session or a revocable key is 403 `signed_key_required`). An expired signed key never reaches
  *     here (the resolver answers 401).
- *   - Refuses a wallet user and an internal principal (403 `not_agent_key`), a user that already holds a live revocable key (409 `already_upgraded`),
- *     and a principal with node roles and no GitHub binding (409 `binding_required`, BINDING_BEFORE_UPGRADE).
+ *   - Refuses a wallet user and an internal principal (403 `not_agent_key`), a stopped principal (403 `principal_stopped`), and a user that already holds a live revocable key (409 `already_upgraded`).
+ *     Role-holding principals upgrade directly onto v2 without requiring a GitHub binding (task.0283).
  *   - The signed key keeps working while the revocable key is only pending. Once the revocable key is confirmed the signed key is superseded (401 `v1_superseded`, resolver).
  *     Never logs or stores a key. A store failure at any step is 503 `authz_unavailable`.
  * Side-effects: IO (service-role db), log `agent.credential.upgraded`

@@ -21,13 +21,14 @@
 import { z } from "zod";
 
 import {
+  type ActiveMintedKey,
   CredentialRateLimitedError,
   CredentialStoreUnavailableError,
   type MintedKey,
   V1SupersededError,
   type VerifyResult,
 } from "./service";
-import type { ConfirmResult } from "./types";
+import type { ConfirmResult, CredentialListResult, LiftStopResult, StopPrincipalResult } from "./types";
 
 const pendingKey = z.object({
   userId: z.string().min(1),
@@ -61,6 +62,60 @@ export const revokeAgentCredentialOperation = {
   output: z.object({ credentialId: z.string().min(1), revoked: z.literal(true) }),
 } as const;
 
+export const credentialSummarySchema = z.object({
+  credentialId: z.string().min(1),
+  state: z.enum(["pending", "pending_expired", "active", "renew_only", "expired", "revoked"]),
+  createdFrom: z.enum(["register", "spawn_grant", "rotation", "key_upgrade", "binding_recovery", "recovery_grant"]),
+  issuedAt: z.string().min(1),
+  expiresAt: z.string().min(1),
+  renewUntil: z.string().min(1),
+  confirmedAt: z.string().min(1).nullable(),
+  revokedAt: z.string().min(1).nullable(),
+  revokedReason: z.string().nullable(),
+});
+
+export const listAgentCredentialsOperation = {
+  id: "agent.credentials.list",
+  output: z.object({
+    credentials: z.array(credentialSummarySchema),
+    stopped: z.boolean(),
+  }),
+} as const;
+
+export const adminStopAgentOperation = {
+  id: "admin.agent-credentials.stop",
+  input: z.object({ reason: z.string().trim().min(1).max(500) }),
+  output: z.object({
+    userId: z.string().min(1),
+    stopped: z.literal(true),
+    revokedCount: z.number().int().min(0),
+    stoppedAt: z.string().min(1),
+    reason: z.string().min(1),
+  }),
+} as const;
+
+export const adminLiftAgentStopOperation = {
+  id: "admin.agent-credentials.lift-stop",
+  output: z.object({
+    userId: z.string().min(1),
+    stopped: z.literal(false),
+    lifted: z.boolean(),
+  }),
+} as const;
+
+export const adminResetAgentCredentialOperation = {
+  id: "admin.agent-credentials.reset",
+  output: z.object({
+    userId: z.string().min(1),
+    credentialId: z.string().min(1),
+    /** One-time recovery key. Shown once; never logged. */
+    apiKey: z.string().min(1),
+    status: z.literal("active"),
+    expiresAt: z.string().min(1),
+    renewUntil: z.string().min(1),
+  }),
+} as const;
+
 /** A framework-free HTTP answer. `refusal` is the machine code of a non-2xx answer, for the node's log line. */
 export interface CredentialHttpResponse {
   readonly status: number;
@@ -84,9 +139,18 @@ const UPGRADE_REFUSALS = {
   unknown_user: [403, "not_agent_key"],
   wallet_user: [403, "not_agent_key"],
   internal_principal: [403, "not_agent_key"],
+  principal_stopped: [403, "principal_stopped"],
   not_rotatable: [409, "not_rotatable"],
   already_upgraded: [409, "already_upgraded"],
   binding_required: [409, "binding_required"],
+} as const;
+
+const PRINCIPAL_REFUSALS = {
+  unknown_user: [404, "not_found"],
+  wallet_user: [403, "not_agent_key"],
+  internal_principal: [403, "not_agent_key"],
+  principal_stopped: [403, "principal_stopped"],
+  invalid_reason: [400, "invalid input"],
 } as const;
 
 const CONFIRM_REFUSALS = {
@@ -102,9 +166,13 @@ export type CredentialHttpInput =
   | { readonly op: "rotate"; readonly result: MintedKey }
   | { readonly op: "confirm"; readonly credentialId: string; readonly result: ConfirmResult }
   | { readonly op: "revoke"; readonly credentialId: string; readonly revoked: boolean }
+  | { readonly op: "list"; readonly result: CredentialListResult }
+  | { readonly op: "admin_stop"; readonly result: StopPrincipalResult }
+  | { readonly op: "admin_lift_stop"; readonly result: LiftStopResult }
+  | { readonly op: "admin_reset"; readonly result: ActiveMintedKey }
   /** upgrade was called with a session or a revocable key instead of a signed key. */
   | { readonly op: "signed_key_required" }
-  /** the revoke body failed `revokeAgentCredentialOperation.input`. */
+  /** the revoke or stop body failed input validation. */
   | { readonly op: "invalid_input" };
 
 /** The answer for the result of a credential route operation. */
@@ -118,7 +186,8 @@ export function credentialHttp(input: CredentialHttpInput): CredentialHttpRespon
     case "rotate": {
       const minted = input.result;
       if (!minted.ok) {
-        // Rotate has one refusal; upgrade names each one.
+        if (minted.reason === "principal_stopped") return refuse(403, "principal_stopped");
+        // Rotate has one remaining refusal; upgrade names each one.
         const [status, error] = input.op === "rotate" ? ([409, "not_rotatable"] as const) : UPGRADE_REFUSALS[minted.reason];
         return refuse(status, error);
       }
@@ -135,7 +204,10 @@ export function credentialHttp(input: CredentialHttpInput): CredentialHttpRespon
     }
     case "confirm": {
       const result = input.result;
-      if (!result.ok) return refuse(409, CONFIRM_REFUSALS[result.reason]);
+      if (!result.ok) {
+        if (result.reason === "principal_stopped") return refuse(403, "principal_stopped");
+        return refuse(409, CONFIRM_REFUSALS[result.reason]);
+      }
       return ok(
         confirmAgentCredentialOperation.output.parse({
           userId: result.userId,
@@ -151,6 +223,55 @@ export function credentialHttp(input: CredentialHttpInput): CredentialHttpRespon
       return input.revoked
         ? ok(revokeAgentCredentialOperation.output.parse({ credentialId: input.credentialId, revoked: true }))
         : refuse(404, "not_found");
+    case "list":
+      return ok(listAgentCredentialsOperation.output.parse(input.result));
+    case "admin_stop": {
+      const result = input.result;
+      if (!result.ok) {
+        const [status, error] = PRINCIPAL_REFUSALS[result.reason];
+        return refuse(status, error);
+      }
+      return ok(
+        adminStopAgentOperation.output.parse({
+          userId: result.userId,
+          stopped: true,
+          revokedCount: result.revokedCount,
+          stoppedAt: result.stoppedAt,
+          reason: result.reason,
+        })
+      );
+    }
+    case "admin_lift_stop": {
+      const result = input.result;
+      if (!result.ok) {
+        const [status, error] = PRINCIPAL_REFUSALS[result.reason];
+        return refuse(status, error);
+      }
+      return ok(
+        adminLiftAgentStopOperation.output.parse({
+          userId: result.userId,
+          stopped: false,
+          lifted: result.lifted,
+        })
+      );
+    }
+    case "admin_reset": {
+      const minted = input.result;
+      if (!minted.ok) {
+        const [status, error] = PRINCIPAL_REFUSALS[minted.reason];
+        return refuse(status, error);
+      }
+      return ok(
+        adminResetAgentCredentialOperation.output.parse({
+          userId: minted.userId,
+          credentialId: minted.credentialId,
+          apiKey: minted.apiKey,
+          status: "active",
+          expiresAt: minted.expiresAt,
+          renewUntil: minted.renewUntil,
+        })
+      );
+    }
   }
 }
 

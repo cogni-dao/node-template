@@ -15,6 +15,7 @@ import {
   type AgentRoutes,
   composeAgentRoutes,
 } from "@cogni/agent-grants";
+import { REVOCABLE_KEY_PREFIX } from "@cogni/agent-grants/credentials";
 import { buildPermissionCatalog, buildRequiresById } from "@cogni/agent-grants/host";
 import { CORE_TOOL_BUNDLE } from "@cogni/ai-tools";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -88,9 +89,15 @@ describe("agent.json identity", () => {
   });
 
   it("lists the identity actions with their method and path", async () => {
-    const { actions, endpoints, permissionGuideUrl, permissionsHow } = await read();
+    const { actions, auth, endpoints, permissionGuideUrl, permissionsHow } = await read();
     const base = "https://node.example/api/v1/agent";
     expect(endpoints.agentMe).toBe(`${base}/me`);
+    expect(auth).toEqual({
+      type: "bearer",
+      keyPrefix: REVOCABLE_KEY_PREFIX,
+      revocableKeyPrefix: REVOCABLE_KEY_PREFIX,
+      legacyKeyPrefix: "cogni_ag_sk_v1_",
+    });
     expect(permissionGuideUrl).toBe(AGENT_PERMISSION_GUIDE_URL);
     expect(permissionsHow).toContain("permissionGuideUrl");
     expect(permissionsHow).toContain("whoAmI");
@@ -99,6 +106,7 @@ describe("agent.json identity", () => {
         [
           "register",
           "whoAmI",
+          "listCredentials",
           "upgradeCredential",
           "confirmCredential",
           "rotateCredential",
@@ -110,6 +118,7 @@ describe("agent.json identity", () => {
     ).toEqual({
       register: `POST ${base}/register`,
       whoAmI: `GET ${base}/me`,
+      listCredentials: `GET ${base}/credentials`,
       upgradeCredential: `POST ${base}/credentials/upgrade`,
       confirmCredential: `POST ${base}/credentials/confirm`,
       rotateCredential: `POST ${base}/credentials/rotate`,
