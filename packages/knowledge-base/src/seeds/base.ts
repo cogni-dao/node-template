@@ -43,7 +43,7 @@ export const BASE_KNOWLEDGE_SEEDS: NewKnowledge[] = [
       "1. Read `.cogni/repo-spec.yaml` and this node's hub before making claims.",
       "2. Before implementation, make the first substantive message propose one E2E Goal (≤12 words), one measurable Done when acceptance test, and ownership. Align once with this node's human CEO.",
       "3. Persist the CEO-approved strings byte-for-byte as `Goal =` and `Done when =` in one owned story. Never request alignment again unless proposing a reviewed pivot.",
-      "4. Refine this starter into a sibling `<slug>-agent-orientation` in this node's own Dolt hub. Preserve the shared contract below exactly; replace generic identity with the node's mission, authority boundaries, and recall routes.",
+      "4. Refine this starter into a sibling `<slug>-agent-orientation` in this node's own Dolt hub. Preserve the shared contract below exactly; replace generic identity with the node's mission, authority boundaries, and recall routes. Run [agent-identity-grill](https://node-template.cognidao.org/knowledge/agent-identity-grill) with this node's human lead to elicit the node's mission, authority contract, and RSI loop before finalizing it.",
       "5. The cognition bundle prefers the exact `<slug>-agent-orientation`; this generic row remains only the safe fallback. Never copy another node's mission or node-specific contract.",
       "",
       "Git owns only the universal node-neutral baseline, including domains `meta`, `mission`, and `strategy` and this starter. Every node owns its evolving mission and orientation in its own Dolt database.",

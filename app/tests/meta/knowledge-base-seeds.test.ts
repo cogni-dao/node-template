@@ -59,6 +59,7 @@ describe("knowledge base seeds", () => {
 		expect(orientation?.content).toContain(
 			"Never copy another node's mission or node-specific contract",
 		);
+		expect(orientation?.content).toContain("agent-identity-grill");
 	});
 
 	it("preserves the shared five-rule agent contract without retired status-contract", () => {
