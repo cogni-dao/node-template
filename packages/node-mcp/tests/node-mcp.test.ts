@@ -145,7 +145,7 @@ const callTool = (
 const sortedKeys = (obj: Record<string, unknown>) => Object.keys(obj).sort();
 
 describe("falsifier 1: initialize + tools/list expose the allowlist only", () => {
-	it("initializes statelessly and lists exactly the 19 core tools, none banned", async () => {
+	it("initializes statelessly and lists exactly the 20 core tools, none banned", async () => {
 		const { handler } = harness();
 		const init = await rpc(handler, "initialize", {
 			protocolVersion: "2025-06-18",
@@ -1183,7 +1183,7 @@ describe("vNext bootstrap, normalization, attribution, toolset, 405, listChanged
 			{ caller, reqId: "req-full" },
 		);
 		expect(fullRes.status).toBe(200);
-		expect((await fullRes.json()).result.tools).toHaveLength(21);
+		expect((await fullRes.json()).result.tools).toHaveLength(22);
 
 		for (const blockedName of [
 			"work_item_create",
@@ -1536,5 +1536,128 @@ describe("knowledge contribution lifecycle, RBAC wording, schema parity, and def
 			],
 		});
 		expect(noIssues.body.result.structuredContent.action).not.toMatch(/issues/);
+	});
+
+	it("exposes knowledge_citations (remote #13, WebMCP #8), optional domain on knowledge_search, KNOWLEDGE_SEARCH event, and didYouMean-aware 404 defaultAction", async () => {
+		expect(CORE_MCP_READ_TOOL_NAMES).toHaveLength(13);
+		expect(CORE_MCP_READ_TOOL_NAMES).toContain("knowledge_citations");
+		expect(WEBMCP_TOOL_NAMES).toHaveLength(8);
+		expect(WEBMCP_TOOL_NAMES).toContain("knowledge_citations");
+		expect(NODE_MCP_EVENTS.KNOWLEDGE_SEARCH).toBe("knowledge.search");
+
+		expect(
+			MCP_TOOL_INPUT_SCHEMAS.knowledge_citations.safeParse({
+				id: "knowledge:node-template-architect",
+				cursor: "opaque-c1",
+			}).success,
+		).toBe(true);
+		expect(
+			MCP_TOOL_INPUT_SCHEMAS.knowledge_citations.safeParse({ id: "task.0307" })
+				.success,
+		).toBe(true);
+		for (const bad of ["knowledge:", "knowledge:..", "KNOWLEDGE:foo"]) {
+			expect(
+				MCP_TOOL_INPUT_SCHEMAS.knowledge_citations.safeParse({ id: bad })
+					.success,
+			).toBe(false);
+		}
+		expect(
+			MCP_READ_ROUTES.knowledge_citations({
+				id: "knowledge:node-template-architect",
+				cursor: "c2",
+			}),
+		).toBe("/api/v1/citations/node-template-architect?cursor=c2");
+		expect(MCP_READ_ROUTES.knowledge_citations({ id: "task.0307" })).toBe(
+			"/api/v1/citations/task.0307",
+		);
+		expect(MCP_TOOL_DESCRIPTIONS.knowledge_citations).toMatch(/200/);
+		expect(MCP_TOOL_DESCRIPTIONS.knowledge_citations).toMatch(/task\.0307/);
+
+		expect(
+			MCP_TOOL_INPUT_SCHEMAS.knowledge_search.safeParse({
+				query: "context envelope",
+			}).success,
+		).toBe(true);
+		expect(
+			MCP_TOOL_INPUT_SCHEMAS.knowledge_search.safeParse({
+				domain: "build-agents",
+				query: "context envelope",
+			}).success,
+		).toBe(true);
+
+		const { handler, reads } = harness();
+		vi.mocked(reads.knowledge_read).mockResolvedValueOnce({
+			status: 404,
+			body: {
+				error: "not found",
+				didYouMean: [
+					"agent-contract-design-basis",
+					"INJECTED TEXT; drop table",
+					"knowledge-confidence-policy",
+					"third-slug",
+					"fourth-ignored",
+				],
+			},
+		});
+		const kSuggest = await callTool(handler, "knowledge_read", {
+			id: "agent-contract",
+		});
+		expect(kSuggest.body.result.structuredContent.action).toContain(
+			"agent-contract-design-basis",
+		);
+		expect(kSuggest.body.result.structuredContent.action).not.toContain(
+			"INJECTED",
+		);
+		expect(kSuggest.body.result.structuredContent.action).not.toContain(
+			"fourth-ignored",
+		);
+
+		vi.mocked(reads.knowledge_read).mockResolvedValueOnce({
+			status: 404,
+			body: { error: "not found" },
+		});
+		const kPlain = await callTool(handler, "knowledge_read", {
+			id: "missing-atom",
+		});
+		expect(kPlain.body.result.structuredContent.action).toMatch(
+			/cross-domain/i,
+		);
+		expect(kPlain.body.result.structuredContent.action).toMatch(
+			/knowledge_contribution_list/,
+		);
+
+		vi.mocked(reads.skill_read).mockResolvedValueOnce({
+			status: 404,
+			body: { error: "not found", didYouMean: ["node-template-architect"] },
+		});
+		const sSuggest = await callTool(handler, "skill_read", {
+			id: "node-template-arch",
+		});
+		expect(sSuggest.body.result.structuredContent.action).toContain(
+			"node-template-architect",
+		);
+		expect(sSuggest.body.result.structuredContent.action).toContain(
+			"skill_list",
+		);
+
+		vi.mocked(reads.skill_read).mockResolvedValueOnce({
+			status: 404,
+			body: { error: "not found" },
+		});
+		const sPlain = await callTool(handler, "skill_read", {
+			id: "missing-skill",
+		});
+		expect(sPlain.body.result.structuredContent.action).toContain("skill_list");
+		expect(sPlain.body.result.structuredContent.action).toMatch(
+			/knowledge_search/,
+		);
+
+		// Ensure no human-only merge phrasing sneaks into instructions or descriptions.
+		for (const text of [
+			NODE_MCP_INSTRUCTIONS,
+			...Object.values(MCP_TOOL_DESCRIPTIONS),
+		]) {
+			expect(text).not.toMatch(/human[- ]only/i);
+		}
 	});
 });

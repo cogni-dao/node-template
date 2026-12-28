@@ -40,6 +40,7 @@ import {
 	type RouteBackedReadToolName,
 } from "@cogni-dao/node-mcp";
 import { NextRequest, type NextResponse } from "next/server";
+import pLimit from "p-limit";
 import { z } from "zod";
 import {
 	createWorkItem,
@@ -56,6 +57,7 @@ import {
 	type RequestContext,
 } from "@/shared/observability";
 import { GET as agentMe } from "../agent/me/route";
+import { GET as citationsLinks } from "../citations/[id]/route";
 import { GET as cognition } from "../cognition/route";
 import { GET as knowledgeGet } from "../knowledge/[id]/route";
 import {
@@ -85,6 +87,7 @@ const READ_ROUTE_HANDLERS: Readonly<Record<RouteBackedReadToolName, RouteGet>> =
 		node_cognition_read: cognition as RouteGet,
 		knowledge_index: knowledgeIndex as RouteGet,
 		knowledge_read: knowledgeGet as RouteGet,
+		knowledge_citations: citationsLinks as RouteGet,
 		skill_list: cognition as RouteGet,
 		skill_read: knowledgeGet as RouteGet,
 		work_item_list: workSummaries as RouteGet,
@@ -121,7 +124,10 @@ async function readThroughRoute(
 	args: Record<string, unknown>,
 	request: Request,
 ): Promise<NodeMcpToolResult> {
-	const isKnowledgeRead = name === "knowledge_read" || name === "skill_read";
+	const isKnowledgeRead =
+		name === "knowledge_read" ||
+		name === "skill_read" ||
+		name === "knowledge_citations";
 	const id =
 		typeof args.id === "string"
 			? isKnowledgeRead
@@ -151,44 +157,221 @@ const viaRoute =
 		readThroughRoute(name, args, request);
 
 /**
- * `knowledge_search`: the store's text search over one domain, capped at `1..20` (default `20`), matching `core__knowledge_search` `HARD_BOUNDS`.
- * Ids and routing columns, no bodies. Reads one row past `limit` so `hasMore` is true only when more matches exist; `port.searchKnowledge` returns no total or cursor.
+ * `knowledge_search`: optional `domain` (omitted searches across all domains), capped at `1..20` (default `20`).
+ * Feature-detects `@cogni-dao/knowledge-store` `searchKnowledgeRanked` (BM25F + snippets + 1-hop `related`).
+ * Falls back on older pinned stores via bounded `pLimit(2)` fan-out with truthful `hasMore`.
+ * Emits `EVENT_NAMES.KNOWLEDGE_SEARCH` on executed `200` searches only (zero query text).
  */
 export const KnowledgeSearchArgsSchema = z.object({
-	domain: KnowledgeIndexQuerySchema.shape.domain.unwrap(),
+	domain: KnowledgeIndexQuerySchema.shape.domain,
 	query: z.string().min(1).max(320),
 	limit: z.number().int().min(1).max(20).optional().default(20),
 });
 
-const knowledgeSearch: NodeMcpReadPort = async (args) => {
-	const parsed = KnowledgeSearchArgsSchema.safeParse({
-		domain: args.domain,
-		query: args.query,
-		limit: args.limit,
-	});
-	if (!parsed.success) {
-		return {
-			status: 400,
-			body: { error: "invalid query", issues: parsed.error.issues },
-		};
-	}
-	const port = getContainer().knowledgeStorePort;
-	if (!port)
-		return {
-			status: 503,
-			body: { error: "knowledge store not configured", retryable: true },
-		};
-	const { domain, query, limit } = parsed.data;
-	const rows = await port.searchKnowledge(domain, query, { limit: limit + 1 });
-	const items = rows.slice(0, limit).map((r) => ({
-		id: r.id,
-		domain: r.domain,
-		entryType: r.entryType ?? "finding",
-		title: r.title,
-		useWhen: r.useWhen ?? null,
-	}));
-	return { status: 200, body: { items, hasMore: rows.length > limit } };
+const VALID_DID_YOU_MEAN_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+){0,7}$/;
+const MAX_DID_YOU_MEAN = 3;
+const FALLBACK_DOMAIN_CONCURRENCY = 2;
+
+type RankedSearchCapablePort = {
+	searchKnowledgeRanked?: (input: {
+		query: string;
+		domain?: string;
+		limit?: number;
+	}) => Promise<{
+		items: unknown[];
+		related?: unknown[];
+		hasMore: boolean;
+		totalMatches?: number;
+	}>;
+	suggestKnowledgeIds?: (
+		missingId: string,
+		opts?: { limit?: number },
+	) => Promise<string[]>;
 };
+
+async function attachDidYouMean(
+	result: NodeMcpToolResult,
+	rawId: unknown,
+): Promise<NodeMcpToolResult> {
+	if (result.status !== 404 || typeof rawId !== "string") return result;
+	const port = getContainer().knowledgeStorePort as unknown as
+		| RankedSearchCapablePort
+		| undefined;
+	if (typeof port?.suggestKnowledgeIds !== "function") return result;
+	const normalized = normalizeKnowledgeId(rawId);
+	if (!normalized) return result;
+	try {
+		const rawSuggestions = await port.suggestKnowledgeIds(normalized, {
+			limit: MAX_DID_YOU_MEAN,
+		});
+		if (!Array.isArray(rawSuggestions)) return result;
+		const valid: string[] = [];
+		for (const slug of rawSuggestions) {
+			if (
+				typeof slug === "string" &&
+				slug.length <= 64 &&
+				VALID_DID_YOU_MEAN_SLUG.test(slug) &&
+				!valid.includes(slug)
+			) {
+				valid.push(slug);
+				if (valid.length >= MAX_DID_YOU_MEAN) break;
+			}
+		}
+		if (valid.length === 0) return result;
+		const body =
+			result.body &&
+			typeof result.body === "object" &&
+			!Array.isArray(result.body)
+				? { ...(result.body as Record<string, unknown>), didYouMean: valid }
+				: { error: "not_found", didYouMean: valid };
+		return { status: result.status, body };
+	} catch {
+		// Fail open: preserve original 404 if suggestion lookup fails.
+		return result;
+	}
+}
+
+function compareFallbackMatch(
+	a: { id: string; domain: string; title: string },
+	b: { id: string; domain: string; title: string },
+	queryLower: string,
+): number {
+	const rank = (row: { id: string; title: string }): number => {
+		const idLower = row.id.toLowerCase();
+		if (idLower === queryLower) return 0;
+		if (idLower.startsWith(queryLower)) return 1;
+		if (row.title.toLowerCase().includes(queryLower)) return 2;
+		return 3;
+	};
+	const ra = rank(a);
+	const rb = rank(b);
+	if (ra !== rb) return ra - rb;
+	if (a.domain !== b.domain) return a.domain < b.domain ? -1 : 1;
+	return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+function makeKnowledgeSearch(ctx: RequestContext): NodeMcpReadPort {
+	return async (args) => {
+		const parsed = KnowledgeSearchArgsSchema.safeParse({
+			domain: args.domain,
+			query: args.query,
+			limit: args.limit,
+		});
+		if (!parsed.success) {
+			return {
+				status: 400,
+				body: { error: "invalid query", issues: parsed.error.issues },
+			};
+		}
+		const port = getContainer().knowledgeStorePort;
+		if (!port) {
+			return {
+				status: 503,
+				body: { error: "knowledge store not configured", retryable: true },
+			};
+		}
+		const { domain, query, limit } = parsed.data;
+		const startedAt = Date.now();
+		const rankedPort = port as unknown as RankedSearchCapablePort;
+
+		if (typeof rankedPort.searchKnowledgeRanked === "function") {
+			const res = await rankedPort.searchKnowledgeRanked({
+				query,
+				...(domain !== undefined ? { domain } : {}),
+				limit,
+			});
+			const items = Array.isArray(res.items) ? res.items : [];
+			logEvent(ctx.log, EVENT_NAMES.KNOWLEDGE_SEARCH, {
+				reqId: ctx.reqId,
+				routeId: "mcp.knowledge_search",
+				domainScoped: domain !== undefined,
+				resultCount: items.length,
+				zeroResults: items.length === 0,
+				durationMs: Date.now() - startedAt,
+			});
+			return {
+				status: 200,
+				body: {
+					items,
+					...(Array.isArray(res.related) ? { related: res.related } : {}),
+					hasMore: Boolean(res.hasMore),
+				},
+			};
+		}
+
+		let items: Array<{
+			id: string;
+			domain: string;
+			entryType: string;
+			title: string;
+			useWhen: string | null;
+		}>;
+		let hasMore = false;
+
+		if (domain !== undefined) {
+			const rows = await port.searchKnowledge(domain, query, {
+				limit: limit + 1,
+			});
+			items = rows.slice(0, limit).map((r) => ({
+				id: r.id,
+				domain: r.domain,
+				entryType: r.entryType ?? "finding",
+				title: r.title,
+				useWhen: r.useWhen ?? null,
+			}));
+			hasMore = rows.length > limit;
+		} else {
+			const domains = await port.listDomains();
+			const run = pLimit(FALLBACK_DOMAIN_CONCURRENCY);
+			const perDomain = await Promise.all(
+				domains.map((d) =>
+					run(() => port.searchKnowledge(d, query, { limit: limit + 1 })),
+				),
+			);
+			let anyDomainHasMore = false;
+			const deduped = new Map<
+				string,
+				{
+					id: string;
+					domain: string;
+					entryType: string;
+					title: string;
+					useWhen: string | null;
+				}
+			>();
+			for (const rows of perDomain) {
+				if (rows.length > limit) anyDomainHasMore = true;
+				for (const r of rows) {
+					if (!deduped.has(r.id)) {
+						deduped.set(r.id, {
+							id: r.id,
+							domain: r.domain,
+							entryType: r.entryType ?? "finding",
+							title: r.title,
+							useWhen: r.useWhen ?? null,
+						});
+					}
+				}
+			}
+			const queryLower = query.trim().toLowerCase();
+			const sorted = [...deduped.values()].sort((a, b) =>
+				compareFallbackMatch(a, b, queryLower),
+			);
+			items = sorted.slice(0, limit);
+			hasMore = sorted.length > limit || anyDomainHasMore;
+		}
+
+		logEvent(ctx.log, EVENT_NAMES.KNOWLEDGE_SEARCH, {
+			reqId: ctx.reqId,
+			routeId: "mcp.knowledge_search",
+			domainScoped: domain !== undefined,
+			resultCount: items.length,
+			zeroResults: items.length === 0,
+			durationMs: Date.now() - startedAt,
+		});
+		return { status: 200, body: { items, hasMore } };
+	};
+}
 
 function workItemErrors(e: unknown) {
 	if (e instanceof WorkItemNotFoundError)
@@ -262,8 +445,14 @@ export function nodeMcpPorts(
 					: result;
 			},
 			knowledge_index: viaRoute("knowledge_index"),
-			knowledge_search: knowledgeSearch,
-			knowledge_read: viaRoute("knowledge_read"),
+			knowledge_search: makeKnowledgeSearch(ctx),
+			knowledge_read: async (args, { request }) => {
+				const result = await readThroughRoute("knowledge_read", args, request);
+				return result.status === 404
+					? attachDidYouMean(result, args.id)
+					: result;
+			},
+			knowledge_citations: viaRoute("knowledge_citations"),
 			skill_list: async (args, { request }) => {
 				const result = await readThroughRoute("skill_list", args, request);
 				return result.status === 200
@@ -274,15 +463,18 @@ export function nodeMcpPorts(
 				const normalizedId =
 					typeof args.id === "string" ? normalizeKnowledgeId(args.id) : args.id;
 				const result = await readThroughRoute("skill_read", args, request);
-				return result.status === 200 && !isSkillEntry(result.body)
-					? {
-							status: 404,
-							body: {
-								error: "not_a_skill",
-								id: normalizedId,
-								action: "List skills with skill_list.",
-							},
-						}
+				if (result.status === 200 && !isSkillEntry(result.body)) {
+					return {
+						status: 404,
+						body: {
+							error: "not_a_skill",
+							id: normalizedId,
+							action: "List skills with skill_list.",
+						},
+					};
+				}
+				return result.status === 404
+					? attachDidYouMean(result, args.id)
 					: result;
 			},
 			work_item_list: viaRoute("work_item_list"),

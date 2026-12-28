@@ -14,7 +14,8 @@ Rules (a published contract; changing any is a version bump):
 - STABLE_CONTEXT_ENVELOPE: `initialize` returns `NODE_MCP_INSTRUCTIONS`; `projectCognitionEnvelope` drops only `COGNITION_EXCLUDED_FIELDS`; `>=400` errors normalize additively (`status`, slug `code`, `error`, `retryable`, `action`).
 - ORIGIN_CHECK: a present `Origin` must match the request origin or `allowedOrigins`, else 403.
 - BOUNDED_MCP_READS: no page cap or body cut here (except `knowledge_search` host port caps `1..20`); a port answers with its owning handler's status and body.
-- NO_SECRETS_IN_LOGS: `mcp.tool_call` logs bounded slug `errorCode` (`^[a-z0-9_.-]{1,64}$`), never free-text errors.
+- NO_SECRETS_IN_LOGS: `mcp.tool_call` logs bounded slug `errorCode` (`^[a-z0-9_.-]{1,64}$`), never free-text errors; `knowledge.search` emits `{ reqId, routeId, domainScoped, resultCount, zeroResults, durationMs }` only (zero query text).
+- Surface counts: 13 remote reads (incl. `knowledge_citations`), 7 remote writes (20 total), 8 browser WebMCP reads.
 - CLIENT_BUNDLE_ZERO_SERVER_SDK: `./webmcp` imports only react, zod and the catalog; strips `$schema` from JSON Schema. The build splits the two entries.
 
 Leaf package: no app, logger, DB or framework imports beyond the MCP SDK and zod (react only in `./webmcp`). Dev-only parity tests (`tests/node-mcp.test.ts`) check unit falsifiers 1–11 against real workspace contracts.

@@ -3,7 +3,7 @@
 
 /**
  * Module: `@cogni-dao/node-mcp/webmcp`
- * Purpose: Browser WebMCP: register the 7 read-only node tools on the W3C `modelContext` of an open tab, each a same-origin GET of the node's own route.
+ * Purpose: Browser WebMCP: register the 8 read-only node tools on the W3C `modelContext` of an open tab, each a same-origin GET of the node's own route.
  * Scope: Client only ("use client"). Registers on mount, unregisters on unmount, does nothing when the browser has no `modelContext`.
  * Invariants:
  *   - CLIENT_BUNDLE_ZERO_SERVER_SDK: imports only react, zod and `./tools`; never `@modelcontextprotocol/server`, a Node built-in or a server adapter.
@@ -111,7 +111,7 @@ async function readRoute(
 	return body;
 }
 
-/** Register the 7 read-only tools. Returns the cleanup. A browser without `modelContext` gets a no-op cleanup. */
+/** Register the 8 read-only tools. Returns the cleanup. A browser without `modelContext` gets a no-op cleanup. */
 export function registerNodeWebMcpTools(
 	options: RegisterNodeWebMcpOptions = {},
 ): () => void {
