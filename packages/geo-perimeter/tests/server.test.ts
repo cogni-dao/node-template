@@ -45,6 +45,7 @@ describe("Cloudflare CIDR verification & IP normalization", () => {
     expect(isCloudflarePeerIp("0:0:0:0:0:ffff:172.64.1.1")).toBe(true);
     expect(isCloudflarePeerIp("::ffff:ac40:0101")).toBe(true);
     expect(isCloudflarePeerIp("2606:4700::1")).toBe(true);
+    expect(isCloudflarePeerIp("2606:4700::172.64.1.1")).toBe(true);
     expect(isCloudflarePeerIp("198.51.100.10")).toBe(false);
   });
 
@@ -74,13 +75,25 @@ describe("Cloudflare CIDR verification & IP normalization", () => {
     }
     expect(isPublicIp("203.0.113.5")).toBe("203.0.113.5");
     expect(isPublicIp("fe8::1")).toBe("fe8::1");
+    expect(isPublicIp("fe8::1.2.3.4")).toBe("fe8::1.2.3.4");
+    expect(isPublicIp("2606:4700::8.8.8.8")).toBe("2606:4700::8.8.8.8");
   });
 
-  it("scans x-forwarded-for right-to-left skipping private hops", () => {
+  it("scans x-forwarded-for right-to-left skipping private hops and caps at 64 hops", () => {
     const headers = new Headers({
       "x-forwarded-for": "198.51.100.1, 203.0.113.9, 10.0.0.2, 100.64.1.1, 127.0.0.1",
     });
     expect(extractPublicClientIp(headers)).toBe("203.0.113.9");
+    expect(
+      extractPublicClientIp(
+        new Headers({ "x-forwarded-for": `203.0.113.9, ${Array(63).fill("10.0.0.1").join(",")}` }),
+      ),
+    ).toBe("203.0.113.9");
+    expect(
+      extractPublicClientIp(
+        new Headers({ "x-forwarded-for": `203.0.113.9, ${Array(64).fill("10.0.0.1").join(",")}` }),
+      ),
+    ).toBeNull();
   });
 
   it("trusts cf-connecting-ip only when all present public peer headers match CF CIDRs", () => {

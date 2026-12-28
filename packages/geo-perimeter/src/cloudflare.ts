@@ -90,22 +90,28 @@ function expandIpv6Hextets(ip: string): number[] | null {
   return groups.map((g) => Number.parseInt(g, 16));
 }
 
+function expandDottedTailIpv6Hextets(lower: string): {
+  readonly hextets: number[];
+  readonly tail: string;
+} | null {
+  const lastColon = lower.lastIndexOf(":");
+  if (lastColon === -1) return null;
+  const tail = lower.slice(lastColon + 1);
+  const ipv4Num = ipv4ToUint32(tail);
+  if (ipv4Num === null) return null;
+  const prefixPart = lower.slice(0, lastColon);
+  // Always keep `:0:0` so `prefix::a.b.c.d` preserves `::` as `prefix::0:0`.
+  const hextets = expandIpv6Hextets(`${prefixPart}:0:0`);
+  if (!hextets) return null;
+  hextets[6] = (ipv4Num >>> 16) & 0xffff;
+  hextets[7] = ipv4Num & 0xffff;
+  return { hextets, tail };
+}
+
 function ipv6ToBigInt(ip: string): bigint | null {
   const lower = ip.toLowerCase();
-  let hextets = expandIpv6Hextets(lower);
-  if (!hextets) {
-    const lastColon = lower.lastIndexOf(":");
-    const tail = lastColon !== -1 ? lower.slice(lastColon + 1) : "";
-    const ipv4Num = ipv4ToUint32(tail);
-    if (ipv4Num === null) return null;
-    const prefixPart = lower.slice(0, lastColon);
-    const probe = prefixPart.endsWith(":") ? `${prefixPart}0:0` : `${prefixPart}:0:0`;
-    const prefixHextets = expandIpv6Hextets(probe);
-    if (!prefixHextets) return null;
-    prefixHextets[6] = (ipv4Num >>> 16) & 0xffff;
-    prefixHextets[7] = ipv4Num & 0xffff;
-    hextets = prefixHextets;
-  }
+  const hextets = expandIpv6Hextets(lower) ?? expandDottedTailIpv6Hextets(lower)?.hextets ?? null;
+  if (!hextets) return null;
   let value = 0n;
   for (const h of hextets) {
     value = (value << 16n) | BigInt(h);
@@ -153,14 +159,10 @@ export function normalizeIp(raw: string | null | undefined): string | null {
   if (family === 4) return lower;
   if (family !== 6) return null;
 
-  const lastColon = lower.lastIndexOf(":");
-  const tail = lastColon !== -1 ? lower.slice(lastColon + 1) : "";
-  if (isIP(tail) === 4) {
-    const prefixPart = lower.slice(0, lastColon);
-    const probe = prefixPart.endsWith(":") ? `${prefixPart}0:0` : `${prefixPart}:0:0`;
-    const hextets = expandIpv6Hextets(probe);
+  const dotted = expandDottedTailIpv6Hextets(lower);
+  if (dotted) {
+    const { hextets, tail } = dotted;
     if (
-      hextets &&
       hextets[0] === 0 &&
       hextets[1] === 0 &&
       hextets[2] === 0 &&
@@ -256,11 +258,13 @@ export function isPublicIp(raw: string | null | undefined): string | null {
 function extractRightmostPublicXff(headers: Pick<Headers, "get">): string | null {
   const xff = headers.get("x-forwarded-for");
   if (!xff) return null;
-  const parts = xff.split(",");
-  const minIndex = Math.max(0, parts.length - MAX_XFF_HOPS);
-  for (let i = parts.length - 1; i >= minIndex; i -= 1) {
-    const candidate = isPublicIp(parts[i]);
+  let end = xff.length;
+  for (let hops = 0; hops < MAX_XFF_HOPS && end > 0; hops += 1) {
+    const comma = xff.lastIndexOf(",", end - 1);
+    const candidate = isPublicIp(xff.slice(comma + 1, end));
     if (candidate) return candidate;
+    if (comma === -1) break;
+    end = comma;
   }
   return null;
 }
