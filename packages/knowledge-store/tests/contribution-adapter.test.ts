@@ -907,6 +907,35 @@ describe("DoltgresKnowledgeContributionAdapter", () => {
     expect(loaded?.mergedCommit).toBe("0be4t6sb661ftfln5rca68qovh33leki");
   });
 
+  it("falls back to main HEAD when dolt_merge returns an empty hash on already-merged retry and maps '(' ref to null (task.0320)", async () => {
+    const conn = new FakeMergeReservedSql('(,0,0,"Everything up-to-date")');
+    const result = await adapterFor(new FakeMergeSql(conn)).merge({
+      contributionId: "contrib-agent-1-abc123",
+      principal: reviewer,
+    });
+    expect(result.commitHash).toBe(HEAD);
+    expect(
+      conn.queries.some((q) => q.includes(`merged_commit = '${HEAD}'`))
+    ).toBe(true);
+    expect(
+      conn.queries.some((q) => q.includes("dolt_hashof('main')"))
+    ).toBe(true);
+
+    const readFake = {
+      async unsafe(query: string): Promise<Record<string, unknown>[]> {
+        if (query.includes("FROM knowledge_contributions")) {
+          return [{ ...record, state: "merged", merged_commit: "(" }];
+        }
+        return [];
+      },
+      async reserve(): Promise<ReservedSql> {
+        return new FakeReservedSql() as unknown as ReservedSql;
+      },
+    };
+    const loaded = await adapterFor(readFake).getById("contrib-agent-1-abc123");
+    expect(loaded?.mergedCommit).toBeNull();
+  });
+
   it("maps a thrown Dolt conflict to a clean human message, never the raw SQL (bug.5120)", async () => {
     // Doltgres throws on a conflicted merge with @autocommit on. The raw text
     // ("@@dolt_allow_commit_conflicts", branch refs, dolt_conflicts tables) must

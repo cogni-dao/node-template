@@ -299,7 +299,9 @@ function parseDoltMergeResult(row: Record<string, unknown>): {
 
 function normalizeOptionalDoltCommitRef(value: unknown): string | null {
   const ref = optionalString(value);
-  return ref ? normalizeDoltCommitRef(ref) : null;
+  if (!ref) return null;
+  const normalized = normalizeDoltCommitRef(ref);
+  return normalized || null;
 }
 
 // Human-facing merge failure copy (bug.5120). These reach an admin in the
@@ -2392,6 +2394,13 @@ export class DoltgresKnowledgeContributionAdapter
             // Best-effort cleanup; the session runner also checks out main.
           }
           throw new ContributionConflictError(MERGE_CONFLICT_MESSAGE);
+        }
+
+        // Doltgres returns an empty hash on an already-merged ("everything up-to-date")
+        // retry after a failed metadata phase; resolve main HEAD so merged_commit is
+        // never persisted blank and IDEMPOTENT_ON_REPEAT stays intact.
+        if (!mergeCommit) {
+          mergeCommit = await currentHash(conn, "main");
         }
 
         return await owner.metadata(
