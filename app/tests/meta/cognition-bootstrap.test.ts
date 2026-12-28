@@ -14,10 +14,13 @@
 import { execFileSync } from "node:child_process";
 import {
 	chmodSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	readlinkSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -178,9 +181,9 @@ describe("session cognition hook", () => {
 		);
 	});
 
-	it("never copies cognition between checkouts (story.0001)", () => {
-		// Each session fetches its own bundle; a copy from the clone root would hand
-		// a new worktree cognition another session acquired.
+	it("never copies credentials or cognition between checkouts (story.0001, bug.0118)", () => {
+		// Each session fetches its own bundle, and .worktreeinclude overrides Conductor's
+		// default .env* copy rule so .env.cogni/.local-auth are symlinked rather than copied.
 		const settings = readFileSync(
 			path.join(REPO_ROOT, ".conductor/settings.toml"),
 			"utf8",
@@ -189,11 +192,237 @@ describe("session cognition hook", () => {
 		expect(settings).toContain(
 			'setup = "bash scripts/conductor-worktree-setup.sh"',
 		);
-		for (const legacy of [".worktreeinclude", "conductor.json"])
-			expect(() => readFileSync(path.join(REPO_ROOT, legacy))).toThrow();
+		expect(() =>
+			readFileSync(path.join(REPO_ROOT, "conductor.json")),
+		).toThrow();
+		const worktreeInclude = readFileSync(
+			path.join(REPO_ROOT, ".worktreeinclude"),
+			"utf8",
+		);
+		const rules = worktreeInclude
+			.split("\n")
+			.map((line) => line.trim())
+			.filter((line) => line.length > 0 && !line.startsWith("#"));
+		expect(rules.every((line) => line.startsWith("!"))).toBe(true);
+		for (const excluded of [
+			"!.env.cogni*",
+			"!.env*.bak*",
+			"!.env.local*",
+			"!.cogni/.cognition-cache.md",
+		]) {
+			expect(rules).toContain(excluded);
+		}
 		const loader = readFileSync(LOADER, "utf8");
 		expect(loader).not.toContain("git-common-dir");
 		expect(loader).not.toContain("settings.local.toml");
+	});
+
+	it("passes bearer keys via escaped curl --config - stdin, never argv (NO_ARGV_SECRETS, bug.0118)", () => {
+		const root = fixture();
+		const repo = path.join(root, "repo");
+		mkdirSync(path.join(repo, ".cogni"), { recursive: true });
+		writeFileSync(
+			path.join(repo, ".cogni/repo-spec.yaml"),
+			"intent:\n  name: node-template\n",
+		);
+		execFileSync("git", ["init", "-q"], { cwd: repo });
+
+		const bin = path.join(root, "bin");
+		mkdirSync(bin);
+		const argsFile = path.join(root, "curl.args");
+		const stdinFile = path.join(root, "curl.stdin");
+		const curl = path.join(bin, "curl");
+		writeFileSync(
+			curl,
+			`#!/bin/sh\nprintf '%s\\n' "$@" > "${argsFile}"\ncat > "${stdinFile}"\nprintf '%s\\n' '${JSON.stringify({ markdown: LIVE })}'\n`,
+		);
+		chmodSync(curl, 0o755);
+
+		const codexHome = path.join(root, "codex");
+		const geminiHome = path.join(root, "gemini");
+		const secret = 'test-key-with\\slash"quote';
+		const env = {
+			...process.env,
+			CODEX_HOME: codexHome,
+			GEMINI_HOME: geminiHome,
+			CODEX_THREAD_ID: "stdin-check",
+			COGNI_NODE_API_KEY: secret,
+			PATH: `${bin}:${process.env.PATH ?? ""}`,
+			TMPDIR: root,
+		};
+		execFileSync("bash", [INSTALLER], { env });
+		execFileSync("bash", [AGY_INSTALLER], { env });
+
+		const runs: Array<{ label: string; cmd: string[]; input?: string }> = [
+			{ label: "session-cognition.sh", cmd: [LOADER] },
+			{
+				label: "codex hook",
+				cmd: [path.join(codexHome, "hooks/cogni-session-cognition.sh")],
+			},
+			{
+				label: "agy hook",
+				cmd: [path.join(geminiHome, "hooks/cogni-session-cognition.sh")],
+				input: JSON.stringify({ conversationId: "agy-stdin-1", cwd: repo }),
+			},
+		];
+		for (const run of runs) {
+			rmSync(argsFile, { force: true });
+			rmSync(stdinFile, { force: true });
+			execFileSync("bash", run.cmd, {
+				cwd: repo,
+				env: {
+					...env,
+					CODEX_THREAD_ID: run.label === "codex hook" ? "" : "stdin-check",
+				},
+				...(run.input ? { input: run.input } : {}),
+				encoding: "utf8",
+			});
+			const argv = readFileSync(argsFile, "utf8");
+			const stdin = readFileSync(stdinFile, "utf8");
+			expect(argv, run.label).toContain("--config\n-\n");
+			expect(argv, run.label).not.toContain(secret);
+			expect(argv, run.label).not.toContain("Authorization:");
+			expect(stdin, run.label).toBe(
+				'header = "Authorization: Bearer test-key-with\\\\slash\\"quote"\n',
+			);
+		}
+	});
+
+	it("uses a stable host-scoped name and symlinks byte-identical regular copies while preserving divergent files and directories (bug.0118)", () => {
+		const setup = readFileSync(CONDUCTOR_SETUP, "utf8");
+		expect(setup).not.toContain("date -u +%Y%m%dT%H%M%SZ");
+		expect(setup).toContain(
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: asserting literal bash variable syntax
+			'agent_name="${user_slug:-agent}-conductor-${host_slug:-local}"',
+		);
+
+		const root = fixture();
+		const authRoot = path.join(root, "auth");
+		const worktree = path.join(root, "worktree");
+		mkdirSync(path.join(authRoot, ".local-auth"), { recursive: true });
+		mkdirSync(path.join(worktree, ".cogni"), { recursive: true });
+		mkdirSync(path.join(worktree, ".local-auth"), { recursive: true });
+		writeFileSync(
+			path.join(worktree, ".cogni/repo-spec.yaml"),
+			"intent:\n  name: node-template\n",
+		);
+		execFileSync("git", ["init", "-q"], { cwd: worktree });
+
+		const sharedEnv = "COGNI_NODE_API_KEY=shared-key\n";
+		writeFileSync(path.join(authRoot, ".env.cogni"), sharedEnv);
+		writeFileSync(path.join(worktree, ".env.cogni"), sharedEnv);
+
+		const fnStart = setup.indexOf("warn() {");
+		const fnEnd = setup.indexOf("write_setup_proof() {");
+		const helpers = setup.slice(fnStart, fnEnd);
+		execFileSync(
+			"bash",
+			[
+				"-c",
+				`set -euo pipefail\nAUTH_ROOT="$1"\nWORKSPACE_ROOT="$2"\ncd "$WORKSPACE_ROOT"\n${helpers}\nlink_from_auth_root ".env.cogni"\nlink_from_auth_root ".local-auth"\n`,
+				"--",
+				authRoot,
+				worktree,
+			],
+			{ encoding: "utf8" },
+		);
+		expect(lstatSync(path.join(worktree, ".env.cogni")).isSymbolicLink()).toBe(
+			true,
+		);
+		expect(readlinkSync(path.join(worktree, ".env.cogni"))).toBe(
+			path.join(authRoot, ".env.cogni"),
+		);
+		expect(lstatSync(path.join(worktree, ".local-auth")).isDirectory()).toBe(
+			true,
+		);
+		expect(lstatSync(path.join(worktree, ".local-auth")).isSymbolicLink()).toBe(
+			false,
+		);
+
+		// Divergent local override is preserved by link_from_auth_root and hook installers.
+		rmSync(path.join(worktree, ".env.cogni"), { force: true });
+		writeFileSync(
+			path.join(worktree, ".env.cogni"),
+			"COGNI_NODE_API_KEY=local-override\n",
+		);
+		execFileSync(
+			"bash",
+			[
+				"-c",
+				`set -euo pipefail\nAUTH_ROOT="$1"\nWORKSPACE_ROOT="$2"\ncd "$WORKSPACE_ROOT"\n${helpers}\nlink_from_auth_root ".env.cogni"\n`,
+				"--",
+				authRoot,
+				worktree,
+			],
+			{ encoding: "utf8" },
+		);
+		expect(lstatSync(path.join(worktree, ".env.cogni")).isSymbolicLink()).toBe(
+			false,
+		);
+		expect(readFileSync(path.join(worktree, ".env.cogni"), "utf8")).toBe(
+			"COGNI_NODE_API_KEY=local-override\n",
+		);
+
+		// Hook installers convert byte-identical regular copies even when valid_env_cogni succeeds.
+		const codexHome = path.join(root, "codex");
+		const geminiHome = path.join(root, "gemini");
+		const bin = path.join(root, "bin");
+		mkdirSync(bin);
+		writeFileSync(
+			path.join(bin, "curl"),
+			`#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ markdown: LIVE })}'\n`,
+		);
+		chmodSync(path.join(bin, "curl"), 0o755);
+		const env = {
+			...process.env,
+			CODEX_HOME: codexHome,
+			GEMINI_HOME: geminiHome,
+			COGNI_NODE_AUTH_ROOT: authRoot,
+			CODEX_THREAD_ID: "",
+			PATH: `${bin}:${process.env.PATH ?? ""}`,
+			TMPDIR: root,
+		};
+		execFileSync("bash", [INSTALLER], { env });
+		execFileSync("bash", [AGY_INSTALLER], { env });
+
+		for (const hook of [
+			{
+				cmd: [path.join(codexHome, "hooks/cogni-session-cognition.sh")],
+			},
+			{
+				cmd: [path.join(geminiHome, "hooks/cogni-session-cognition.sh")],
+				input: JSON.stringify({ conversationId: "agy-link-1", cwd: worktree }),
+			},
+		]) {
+			rmSync(path.join(worktree, ".env.cogni"), { force: true });
+			writeFileSync(path.join(worktree, ".env.cogni"), sharedEnv);
+			execFileSync("bash", hook.cmd, {
+				cwd: worktree,
+				env,
+				...(hook.input ? { input: hook.input } : {}),
+				encoding: "utf8",
+			});
+			expect(
+				lstatSync(path.join(worktree, ".env.cogni")).isSymbolicLink(),
+			).toBe(true);
+			expect(readlinkSync(path.join(worktree, ".env.cogni"))).toBe(
+				path.join(authRoot, ".env.cogni"),
+			);
+			// Re-run preserves an existing valid symlink target without rewriting it.
+			const customTarget = path.join(root, "custom.env");
+			writeFileSync(customTarget, "COGNI_NODE_API_KEY=custom-key\n");
+			rmSync(path.join(worktree, ".env.cogni"), { force: true });
+			symlinkSync(customTarget, path.join(worktree, ".env.cogni"));
+			execFileSync("bash", hook.cmd, {
+				cwd: worktree,
+				env,
+				...(hook.input ? { input: hook.input } : {}),
+				encoding: "utf8",
+			});
+			expect(readlinkSync(path.join(worktree, ".env.cogni"))).toBe(
+				customTarget,
+			);
+		}
 	});
 
 	it("refresh replaces the cache only with a complete hub bundle (bug.0024)", () => {

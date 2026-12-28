@@ -146,8 +146,11 @@ register_auth_root_cogni_agent() {
     return 1
   fi
 
+  local user_slug host_slug
   base_url="$(node_hub_base_url)"
-  agent_name="${USER:-agent}-conductor-$(hostname -s 2>/dev/null || printf 'local')-$(date -u +%Y%m%dT%H%M%SZ)"
+  user_slug="$(printf '%s' "${USER:-agent}" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9-' '-' | sed 's/^-//;s/-$//')"
+  host_slug="$(hostname -s 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9-' '-' | sed 's/^-//;s/-$//')"
+  agent_name="${user_slug:-agent}-conductor-${host_slug:-local}"
   response="$(
     curl -fsS --max-time 10 -X POST "$base_url/api/v1/agent/register" \
       -H 'content-type: application/json' \
@@ -220,9 +223,13 @@ link_from_auth_root() {
   fi
 
   if [[ -e "$name" && ! -L "$name" ]]; then
-    # A real (non-symlink) file is the source of truth — e.g. a node ships its own
-    # node-scoped .env.cogni that must not be replaced by the auth-root copy.
-    warn "$name is a real file, not a symlink; keeping it and skipping the auth-root link"
+    if [[ -f "$name" && -f "$src_path" ]] && cmp -s "$src_path" "$name"; then
+      ln -sfn "$src_path" "$name"
+      return
+    fi
+    # A divergent real file or directory is the source of truth — e.g. a node ships its own
+    # node-scoped .env.cogni or local directory that must not be replaced by the auth-root copy.
+    warn "$name is a divergent real file or directory, not a symlink; keeping it and skipping the auth-root link"
     return
   fi
 

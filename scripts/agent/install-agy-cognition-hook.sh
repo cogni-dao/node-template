@@ -123,15 +123,26 @@ derive_auth_root() {
 }
 
 ensure_env_cogni_link() {
-  valid_env_cogni ".env.cogni" && return 0
-
   local auth_root
   auth_root="$(derive_auth_root || true)"
-  [[ -n "$auth_root" && "$auth_root" != "$repo_root" ]] || return 0
-  valid_env_cogni "$auth_root/.env.cogni" || return 0
-  [[ ! -e ".env.cogni" || -L ".env.cogni" ]] || return 0
+  if [[ -n "$auth_root" && "$auth_root" != "$repo_root" ]] && valid_env_cogni "$auth_root/.env.cogni"; then
+    # Keep an existing valid symlink untouched (avoids rewriting custom links or mtime).
+    if [[ -L ".env.cogni" ]] && valid_env_cogni ".env.cogni"; then
+      return 0
+    fi
+    # Convert a byte-identical regular copy (bug.0118) into a symlink so key rotation propagates;
+    # keep any genuinely divergent local file or directory untouched.
+    if [[ -f ".env.cogni" && ! -L ".env.cogni" && -f "$auth_root/.env.cogni" ]] && cmp -s "$auth_root/.env.cogni" ".env.cogni"; then
+      ln -sfn "$auth_root/.env.cogni" ".env.cogni" 2>/dev/null || true
+      return 0
+    fi
+    if [[ ! -e ".env.cogni" || -L ".env.cogni" ]]; then
+      ln -sfn "$auth_root/.env.cogni" ".env.cogni" 2>/dev/null || true
+      return 0
+    fi
+  fi
 
-  ln -sfn "$auth_root/.env.cogni" ".env.cogni" 2>/dev/null || true
+  valid_env_cogni ".env.cogni" && return 0
 }
 
 ensure_env_cogni_link
@@ -153,7 +164,10 @@ agent_key="${COGNI_NODE_API_KEY:-$(read_env_file_value COGNI_NODE_API_KEY)}"
 
 fetch_bundle() {
   if [[ -n "$agent_key" ]]; then
-    curl -fsS --max-time "$FETCH_TIMEOUT" -H "Authorization: Bearer ${agent_key}" "$url" 2>/dev/null \
+    local escaped_key
+    escaped_key="$(printf '%s' "$agent_key" | tr -d '\r\n' | sed 's/\\/\\\\/g; s/"/\\"/g')"
+    printf 'header = "Authorization: Bearer %s"\n' "$escaped_key" \
+      | curl -fsS --max-time "$FETCH_TIMEOUT" --config - "$url" 2>/dev/null \
       | jq -r '.markdown // empty' 2>/dev/null
   else
     curl -fsS --max-time "$FETCH_TIMEOUT" "$url" 2>/dev/null \

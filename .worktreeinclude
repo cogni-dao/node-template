@@ -1,0 +1,9 @@
+# Override Conductor's default `.env*` copy rule (bug.0118).
+# Omitting positive copy globs disables automatic copying of `.env*` files; auth and
+# secrets (`.env.cogni`, `.local-auth`) are symlinked by `scripts/conductor-worktree-setup.sh`
+# so key rotation propagates across all worktrees. Explicit exclusions below also guard
+# against future positive globs copying credentials, backups, or per-checkout cognition cache (story.0001).
+!.env.cogni*
+!.env*.bak*
+!.env.local*
+!.cogni/.cognition-cache.md
