@@ -18,6 +18,7 @@ export const tsupConfig = defineConfig([{
     "src/index.ts",
     "src/migrations.ts",
     "src/domain/contribution-schemas.ts",
+    "src/domain/goal-loop.ts",
     "src/adapters/doltgres/index.ts",
     "src/adapters/fake/index.ts",
   ],

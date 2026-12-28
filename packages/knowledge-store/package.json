@@ -20,6 +20,11 @@
       "import": "./dist/domain/contribution-schemas.js",
       "default": "./dist/domain/contribution-schemas.js"
     },
+    "./goal-loop": {
+      "types": "./dist/domain/goal-loop.d.ts",
+      "import": "./dist/domain/goal-loop.js",
+      "default": "./dist/domain/goal-loop.js"
+    },
     "./adapters/doltgres": {
       "types": "./dist/adapters/doltgres/index.d.ts",
       "import": "./dist/adapters/doltgres/index.js",

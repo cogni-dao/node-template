@@ -66,6 +66,7 @@ import type {
   ContributionCitationDiffEntry,
   ContributionCommitRecord,
   ContributionDiffEntry,
+  ContributionMergePreview,
   ContributionRecord,
   ContributionState,
   KnowledgeContributionEdit,
@@ -77,6 +78,7 @@ import {
   KNOWLEDGE_ENTRY_PATCH_FIELDS,
   knowledgeEntryPatchIsEmpty,
 } from "../../domain/contribution-schemas.js";
+import { stripDangerousControlChars } from "../../domain/sanitize.js";
 import type { CitationType } from "../../domain/schemas.js";
 import {
   citedEntryTypesFor,
@@ -113,6 +115,11 @@ import {
   HypothesisMissingEvaluateAtError,
   KnowledgeWriteOutcomeUnknownError,
 } from "../../port/knowledge-store.port.js";
+import {
+  previewContributionMerge,
+  previewMainIsClean,
+  unavailableMergePreview,
+} from "./merge-preview.js";
 import type { DoltWriteConnection as ReservedSql } from "./session-admission.js";
 import {
   type BranchSessionLogger,
@@ -340,7 +347,7 @@ function knowledgePatchColumns(
   if (patch.useWhen !== undefined) {
     columns.push({
       column: "use_when",
-      value: patch.useWhen,
+      value: stripDangerousControlChars(patch.useWhen),
     });
   }
   if (patch.entryType !== undefined) {
@@ -521,7 +528,7 @@ async function insertKnowledgeRow(input: {
   }
   await assertDomainRegistered(conn, domain);
   await conn.unsafe(
-    `INSERT INTO knowledge (id, domain, entity_id, title, content, entry_type, confidence_pct, source_type, source_ref, source_node, tags, evaluate_at, resolution_strategy) VALUES (${escapeValue(id)}, ${escapeValue(domain)}, NULL, ${escapeValue(title)}, ${escapeValue(content)}, ${escapeValue(entryType)}, ${escapeValue(confidencePct)}, ${escapeValue(provenance.sourceType)}, ${escapeValue(provenance.sourceRef)}, ${escapeValue(provenance.sourceNode)}, ${tags && tags.length > 0 ? escapeValue(tags) : "NULL"}, ${escapeValue(evaluateAt ?? null)}, ${escapeValue(resolutionStrategy ?? null)})`
+    `INSERT INTO knowledge (id, domain, entity_id, title, content, entry_type, confidence_pct, source_type, source_ref, source_node, tags, evaluate_at, resolution_strategy) VALUES (${escapeValue(id)}, ${escapeValue(domain)}, NULL, ${escapeValue(stripDangerousControlChars(title))}, ${escapeValue(stripDangerousControlChars(content))}, ${escapeValue(entryType)}, ${escapeValue(confidencePct)}, ${escapeValue(provenance.sourceType)}, ${escapeValue(provenance.sourceRef)}, ${escapeValue(provenance.sourceNode)}, ${tags && tags.length > 0 ? escapeValue(tags) : "NULL"}, ${escapeValue(evaluateAt ?? null)}, ${escapeValue(resolutionStrategy ?? null)})`
   );
 }
 
@@ -935,10 +942,10 @@ async function applyEdit(input: {
       .map(({ column, value }) => `, ${column} = ${value}`)
       .join("");
     const useWhenAssignment = hasUseWhen
-      ? `, use_when = ${useWhen ? escapeValue(useWhen) : "NULL"}`
+      ? `, use_when = ${useWhen ? escapeValue(stripDangerousControlChars(useWhen)) : "NULL"}`
       : "";
     const result = await conn.unsafe(
-      `UPDATE knowledge SET domain = ${escapeValue(edit.entry.domain)}, entity_id = ${escapeValue(entityId)}, title = ${escapeValue(edit.entry.title)}, content = ${escapeValue(edit.entry.content)}${useWhenAssignment}${metricAssignments}, entry_type = ${escapeValue(entryType)}, confidence_pct = ${escapeValue(confidencePct)}, source_type = ${escapeValue("external")}, source_ref = ${escapeValue(ref)}, source_node = ${escapeValue(sourceNode)}, tags = ${tags ? escapeValue(tags) : "NULL"}, evaluate_at = ${escapeValue(evaluateAt)}, resolution_strategy = ${escapeValue(resolutionStrategy)}, updated_at = now() WHERE id = ${escapeValue(edit.targetRowId)}`
+      `UPDATE knowledge SET domain = ${escapeValue(edit.entry.domain)}, entity_id = ${escapeValue(entityId)}, title = ${escapeValue(stripDangerousControlChars(edit.entry.title))}, content = ${escapeValue(stripDangerousControlChars(edit.entry.content))}${useWhenAssignment}${metricAssignments}, entry_type = ${escapeValue(entryType)}, confidence_pct = ${escapeValue(confidencePct)}, source_type = ${escapeValue("external")}, source_ref = ${escapeValue(ref)}, source_node = ${escapeValue(sourceNode)}, tags = ${tags ? escapeValue(tags) : "NULL"}, evaluate_at = ${escapeValue(evaluateAt)}, resolution_strategy = ${escapeValue(resolutionStrategy)}, updated_at = now() WHERE id = ${escapeValue(edit.targetRowId)}`
     );
     if (result.count === 0) {
       throw new ContributionNotFoundError(
@@ -968,13 +975,13 @@ async function applyEdit(input: {
   const confidencePct = resolved.confidencePct;
   const useWhenColumn = hasUseWhen ? ", use_when" : "";
   const useWhenValue = hasUseWhen
-    ? `, ${edit.entry.useWhen ? escapeValue(edit.entry.useWhen) : "NULL"}`
+    ? `, ${edit.entry.useWhen ? escapeValue(stripDangerousControlChars(edit.entry.useWhen)) : "NULL"}`
     : "";
   const metricColumns = metricValues.map(({ column }) => `, ${column}`).join("");
   const metricLiterals = metricValues.map(({ value }) => `, ${value}`).join("");
   try {
     await conn.unsafe(
-      `INSERT INTO knowledge (id, domain, entity_id, title, content${useWhenColumn}${metricColumns}, entry_type, confidence_pct, source_type, source_ref, source_node, tags, evaluate_at, resolution_strategy) VALUES (${escapeValue(entryId)}, ${escapeValue(edit.entry.domain)}, ${escapeValue(edit.entry.entityId ?? null)}, ${escapeValue(edit.entry.title)}, ${escapeValue(edit.entry.content)}${useWhenValue}${metricLiterals}, ${escapeValue(entryType)}, ${escapeValue(confidencePct)}, ${escapeValue("external")}, ${escapeValue(ref)}, ${escapeValue(sourceNode)}, ${edit.entry.tags ? escapeValue(edit.entry.tags) : "NULL"}, ${escapeValue(evaluateAt)}, ${escapeValue(edit.entry.resolutionStrategy ?? null)})`
+      `INSERT INTO knowledge (id, domain, entity_id, title, content${useWhenColumn}${metricColumns}, entry_type, confidence_pct, source_type, source_ref, source_node, tags, evaluate_at, resolution_strategy) VALUES (${escapeValue(entryId)}, ${escapeValue(edit.entry.domain)}, ${escapeValue(edit.entry.entityId ?? null)}, ${escapeValue(stripDangerousControlChars(edit.entry.title))}, ${escapeValue(stripDangerousControlChars(edit.entry.content))}${useWhenValue}${metricLiterals}, ${escapeValue(entryType)}, ${escapeValue(confidencePct)}, ${escapeValue("external")}, ${escapeValue(ref)}, ${escapeValue(sourceNode)}, ${edit.entry.tags ? escapeValue(edit.entry.tags) : "NULL"}, ${escapeValue(evaluateAt)}, ${escapeValue(edit.entry.resolutionStrategy ?? null)})`
     );
   } catch (error) {
     if (isDuplicatePrimaryKeyError(error)) {
@@ -2117,6 +2124,27 @@ export class DoltgresKnowledgeContributionAdapter
         }
       }
       throw error;
+    }
+  }
+
+  async previewMerge(
+    contributionId: string
+  ): Promise<ContributionMergePreview> {
+    try {
+      return await this.session.run(
+        "contribution.merge_check",
+        async (conn, _guard, owner) => {
+          // Register before the first SQL. No mutation reconciliation is needed:
+          // uncertain or dirty state is retained by the existing native owner.
+          owner.registerReconciliation(() => previewMainIsClean(conn));
+          return await previewContributionMerge(conn, contributionId);
+        },
+        { awaitSettlement: true }
+      );
+    } catch {
+      // Unsupported engine, timeout, admission and uncertain cleanup are all
+      // unknown; SQL details and native credentials never reach this surface.
+      return unavailableMergePreview(contributionId);
     }
   }
 

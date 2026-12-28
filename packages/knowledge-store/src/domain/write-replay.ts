@@ -10,6 +10,7 @@
  * Links: knowledge-store.port.ts
  * @internal
  */
+import { stripDangerousControlChars } from "./sanitize.js";
 import type { Citation, Knowledge, NewKnowledge } from "./schemas.js";
 
 export class KnowledgeWriteConflictError extends Error {
@@ -34,9 +35,9 @@ export function assertKnowledgeReplay(
     id: entry.id,
     domain: entry.domain,
     entityId: entry.entityId ?? null,
-    title: entry.title,
-    content: entry.content,
-    useWhen: entry.useWhen ?? null,
+    title: stripDangerousControlChars(entry.title),
+    content: stripDangerousControlChars(entry.content),
+    useWhen: entry.useWhen ? stripDangerousControlChars(entry.useWhen) : null,
     entryType: entry.entryType ?? "finding",
     sourceType: entry.sourceType,
     sourceRef: entry.sourceRef ?? null,

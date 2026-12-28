@@ -43,6 +43,7 @@ import type {
   KnowledgeGraphNode,
   KnowledgeGraphSnapshot,
 } from "../../domain/knowledge-graph.js";
+import { stripDangerousControlChars } from "../../domain/sanitize.js";
 import type {
   Citation,
   CitationType,
@@ -55,6 +56,7 @@ import type {
 import {
   citedEntryTypesFor,
   HYPOTHESIS_TARGETED_EDGES,
+  isEdoEntryType,
   isWorkItemEndpointId,
   requiresEvaluateAt,
 } from "../../domain/schemas.js";
@@ -118,7 +120,13 @@ export class FakeKnowledgeStoreAdapter implements KnowledgeStorePort {
   readonly commitLog: Array<{ hash: string; message: string; at: Date }> = [];
   private commitCounter = 0;
   private scopeOpen = false;
+  private readonly hideEdoReads: boolean;
   private tail: Promise<void> = Promise.resolve();
+
+  /** `edoReads: "hidden"` mirrors the Doltgres adapter option of the same name. */
+  constructor(private readonly options: { edoReads?: "visible" | "hidden" } = {}) {
+    this.hideEdoReads = options.edoReads === "hidden";
+  }
 
   private assertWriteScope(): void {
     if (!this.scopeOpen) throw new KnowledgeWriteScopeRequiredError();
@@ -135,7 +143,7 @@ export class FakeKnowledgeStoreAdapter implements KnowledgeStorePort {
       leave = resolve;
     });
     await before;
-    const scoped = new FakeKnowledgeStoreAdapter();
+    const scoped = new FakeKnowledgeStoreAdapter(this.options);
     for (const [id, row] of this.rows) scoped.rows.set(id, row);
     for (const [id, row] of this.edges) scoped.edges.set(id, row);
     for (const [id, row] of this.domainsMap) scoped.domainsMap.set(id, row);
@@ -257,9 +265,18 @@ export class FakeKnowledgeStoreAdapter implements KnowledgeStorePort {
 
   async listKnowledge(
     domain: string,
-    opts?: { tags?: string[]; limit?: number; q?: string }
+    opts?: {
+      tags?: string[];
+      limit?: number;
+      q?: string;
+      includeEdo?: boolean;
+    }
   ): Promise<Knowledge[]> {
-    let out = Array.from(this.rows.values()).filter((r) => r.domain === domain);
+    let out = Array.from(this.rows.values()).filter(
+      (r) =>
+        r.domain === domain &&
+        (!this.hideEdoReads || opts?.includeEdo || !isEdoEntryType(r.entryType))
+    );
     if (opts?.tags?.length) {
       const wanted = new Set(opts.tags);
       out = out.filter((r) => (r.tags ?? []).some((t) => wanted.has(t)));
@@ -341,12 +358,13 @@ export class FakeKnowledgeStoreAdapter implements KnowledgeStorePort {
   async searchKnowledge(
     domain: string,
     query: string,
-    opts?: { limit?: number }
+    opts?: { limit?: number; includeEdo?: boolean }
   ): Promise<Knowledge[]> {
     const q = query.toLowerCase();
     const out = Array.from(this.rows.values()).filter(
       (r) =>
         r.domain === domain &&
+        (!this.hideEdoReads || opts?.includeEdo || !isEdoEntryType(r.entryType)) &&
         (r.title.toLowerCase().includes(q) ||
           r.content.toLowerCase().includes(q))
     );
@@ -475,9 +493,9 @@ export class FakeKnowledgeStoreAdapter implements KnowledgeStorePort {
       id: entry.id,
       domain: entry.domain,
       entityId: entry.entityId ?? null,
-      title: entry.title,
-      content: entry.content,
-      useWhen: entry.useWhen ?? null,
+      title: stripDangerousControlChars(entry.title),
+      content: stripDangerousControlChars(entry.content),
+      useWhen: entry.useWhen ? stripDangerousControlChars(entry.useWhen) : null,
       entryType: entry.entryType ?? "finding",
       confidencePct: initializeConfidence(entry).confidencePct,
       sourceType: entry.sourceType,
@@ -520,8 +538,12 @@ export class FakeKnowledgeStoreAdapter implements KnowledgeStorePort {
       ...existing,
       ...(update.domain !== undefined && { domain: update.domain }),
       ...(update.entityId !== undefined && { entityId: update.entityId }),
-      ...(update.title !== undefined && { title: update.title }),
-      ...(update.content !== undefined && { content: update.content }),
+      ...(update.title !== undefined && {
+        title: stripDangerousControlChars(update.title),
+      }),
+      ...(update.content !== undefined && {
+        content: stripDangerousControlChars(update.content),
+      }),
       ...(update.entryType !== undefined && { entryType: update.entryType }),
       ...(update.confidencePct !== undefined && {
         confidencePct: update.confidencePct,

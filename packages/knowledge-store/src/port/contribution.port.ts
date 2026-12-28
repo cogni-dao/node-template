@@ -17,6 +17,7 @@
 
 import type {
   ContributionCitationDiffEntry,
+  ContributionMergePreview,
   ContributionCommitRecord,
   ContributionDiffEntry,
   ContributionRecord,
@@ -181,6 +182,12 @@ export interface KnowledgeContributionPort {
   listCommits(contributionId: string): Promise<ContributionCommitRecord[]>;
 
   diff(contributionId: string): Promise<ContributionDiffEntry[]>;
+
+  /**
+   * Optional native check of the immutable committed pair (main, branch head).
+   * A port without it makes the service answer `unavailable`. Never mutates.
+   */
+  previewMerge?(contributionId: string): Promise<ContributionMergePreview>;
 
   /**
    * CITATION_DIFF_FOR_REVIEW: every citation edge the contribution adds,

@@ -126,7 +126,11 @@ export class DoltBranchSessionRunner {
         ): void;
       }
     ) => Promise<T>,
-    options: { readonly operationId?: string } = {}
+    options: {
+      readonly operationId?: string;
+      /** Read-only callers retain capacity until native work settles. */
+      readonly awaitSettlement?: boolean;
+    } = {}
   ): Promise<T> {
     return await this.executor.run(operation, fn, options);
   }
