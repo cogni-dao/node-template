@@ -71,6 +71,7 @@ export const BASE_KNOWLEDGE_SEEDS: NewKnowledge[] = [
       "- Operator-owned control plane: flight, validation, merge, promotion, secrets, and logs.",
       "- Recall next: the session skills index, this node's merged hub, and the canonical operator CI/CD sequence.",
       "- Refine durable learning in the hub; prefer an existing atom over a new entry.",
+      "- Review or refine any soul, system prompt, floor, memory, skill, harness, or eval rubric with [agent-cognition-review](https://node-template.cognidao.org/knowledge/agent-cognition-review).",
     ].join("\n"),
     sourceType: "human",
     confidencePct: 60,
