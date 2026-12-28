@@ -16,6 +16,11 @@ import {
   KNOWLEDGE_BROWSE_PAGE_SIZE,
   type KnowledgeBrowsePage,
   type KnowledgeBrowseQuery,
+  type KnowledgeIndexEntry,
+  type KnowledgeNeighborhoodInput,
+  type KnowledgeNeighborhoodResponse,
+  type KnowledgeSearchInput,
+  type KnowledgeSearchResponse,
 } from "../../contracts.js";
 import {
   browseQuery,
@@ -39,11 +44,19 @@ import {
   type GoverningIndexRow,
   selectGoverningIndex,
 } from "../../domain/governing.js";
+import { readKnowledgeNeighborhoodFromSnapshot } from "../../domain/graph-neighborhood.js";
 import type {
   KnowledgeGraphNode,
   KnowledgeGraphSnapshot,
 } from "../../domain/knowledge-graph.js";
 import { stripDangerousControlChars } from "../../domain/sanitize.js";
+import {
+  buildKnowledgeSearchIndex,
+  filterKnowledgeIndexRows,
+  type KnowledgeSearchIndex,
+  searchKnowledgeIndex,
+  suggestKnowledgeIdsFromIndex,
+} from "../../domain/search-index.js";
 import type {
   Citation,
   CitationType,
@@ -355,20 +368,85 @@ export class FakeKnowledgeStoreAdapter implements KnowledgeStorePort {
     );
   }
 
+  private buildSearchIndex(): KnowledgeSearchIndex {
+    const docs = Array.from(this.rows.values()).map((r) => ({
+      id: r.id,
+      domain: r.domain,
+      title: r.title,
+      content: r.content,
+      useWhen: r.useWhen ?? null,
+      entryType: r.entryType ?? "finding",
+      tags: r.tags ?? null,
+    }));
+    const citations = Array.from(this.edges.values()).map((e) => ({
+      citingId: e.citingId,
+      citedId: e.citedId,
+      citationType: e.citationType,
+    }));
+    return buildKnowledgeSearchIndex(docs, citations);
+  }
+
+  async searchKnowledgeRanked(
+    input: KnowledgeSearchInput
+  ): Promise<KnowledgeSearchResponse> {
+    return searchKnowledgeIndex(this.buildSearchIndex(), input);
+  }
+
+  async suggestKnowledgeIds(
+    missingId: string,
+    opts?: { limit?: number }
+  ): Promise<string[]> {
+    return suggestKnowledgeIdsFromIndex(
+      this.buildSearchIndex(),
+      missingId,
+      opts
+    );
+  }
+
+  async listKnowledgeIndex(opts?: {
+    domain?: string;
+    q?: string;
+    limit?: number;
+    useWhenOnly?: boolean;
+  }): Promise<KnowledgeIndexEntry[]> {
+    const rows: KnowledgeIndexEntry[] = Array.from(this.rows.values())
+      .sort(
+        (a, b) => (b.createdAt?.getTime() ?? 0) - (a.createdAt?.getTime() ?? 0)
+      )
+      .map((r) => ({
+        id: r.id,
+        domain: r.domain,
+        entryType: r.entryType ?? "finding",
+        title: r.title,
+        useWhen: r.useWhen ?? null,
+      }));
+    return filterKnowledgeIndexRows(rows, opts);
+  }
+
+  async readKnowledgeNeighborhood(
+    input: KnowledgeNeighborhoodInput
+  ): Promise<KnowledgeNeighborhoodResponse> {
+    const snapshot = await this.readKnowledgeGraphSnapshot();
+    return readKnowledgeNeighborhoodFromSnapshot(snapshot, input);
+  }
+
   async searchKnowledge(
     domain: string,
     query: string,
     opts?: { limit?: number; includeEdo?: boolean }
   ): Promise<Knowledge[]> {
-    const q = query.toLowerCase();
-    const out = Array.from(this.rows.values()).filter(
-      (r) =>
-        r.domain === domain &&
-        (!this.hideEdoReads || opts?.includeEdo || !isEdoEntryType(r.entryType)) &&
-        (r.title.toLowerCase().includes(q) ||
-          r.content.toLowerCase().includes(q))
-    );
-    return opts?.limit ? out.slice(0, opts.limit) : out;
+    const ranked = await this.searchKnowledgeRanked({
+      domain,
+      query,
+      limit: opts?.limit ?? 20,
+      includeRelated: false,
+    });
+    const out: Knowledge[] = [];
+    for (const hit of ranked.items) {
+      const row = this.rows.get(hit.id);
+      if (row) out.push(row);
+    }
+    return out;
   }
 
   async listDomains(): Promise<string[]> {

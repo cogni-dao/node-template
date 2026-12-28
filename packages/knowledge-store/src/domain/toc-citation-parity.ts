@@ -12,7 +12,7 @@
  *   - UNDIRECTED_NON_TRACKS: any non-`tracks` knowledge citation edge connecting `(entryId, targetId)` satisfies parity.
  *   - BOUNDED_REPORT: parity issues cap at `TOC_PARITY_MAX_ISSUES` (200) while total counts remain exact.
  * Side-effects: none
- * Links: https://node-template.cognidao.org/knowledge/knowledge-citation-read-design, https://node-template.cognidao.org/knowledge/knowledge-syntropy-protocol
+ * Links: https://node-template.cognidao.org/knowledge/knowledge-recall-path, https://node-template.cognidao.org/knowledge/knowledge-syntropy-protocol
  * @public
  */
 

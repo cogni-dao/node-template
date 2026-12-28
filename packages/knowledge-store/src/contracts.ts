@@ -563,3 +563,113 @@ export const KNOWLEDGE_GRAPH_NODE_BYTES_BUDGET = 200;
 export const KNOWLEDGE_GRAPH_ENVELOPE_BYTES_BUDGET = 16 * 1024;
 export const KNOWLEDGE_GRAPH_EDGE_BYTES_BUDGET = 110;
 export const KNOWLEDGE_GRAPH_RESPONSE_BYTES_BUDGET = 8 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// Hybrid BM25F search, projected index, and bounded neighborhood traversal
+// ---------------------------------------------------------------------------
+
+export const KNOWLEDGE_SEARCH_LIMIT_MAX = 20;
+export const KNOWLEDGE_SEARCH_RELATED_MAX = 5;
+export const KNOWLEDGE_SEARCH_SNIPPET_MAX_CHARS = 180;
+export const KNOWLEDGE_SUGGESTIONS_MAX = 3;
+export const KNOWLEDGE_NEIGHBORHOOD_LIMIT_MAX = 50;
+
+export const KnowledgeSearchInputSchema = z.object({
+  query: z.string().min(1).max(320),
+  domain: z.string().min(1).max(64).optional(),
+  entryTypes: z.array(z.string().min(1).max(64)).max(20).optional(),
+  includeSuperseded: z.boolean().optional(),
+  includeRelated: z.boolean().optional(),
+  limit: z.number().int().min(1).max(KNOWLEDGE_SEARCH_LIMIT_MAX).optional(),
+});
+export type KnowledgeSearchInput = z.infer<typeof KnowledgeSearchInputSchema>;
+
+export const KnowledgeSearchHitSchema = z.object({
+  id: z.string(),
+  domain: z.string(),
+  entryType: z.string(),
+  title: z.string(),
+  useWhen: z.string().nullable(),
+  score: z.number(),
+  snippet: z.string().max(KNOWLEDGE_SEARCH_SNIPPET_MAX_CHARS),
+  supersededBy: z.string().optional(),
+});
+export type KnowledgeSearchHit = z.infer<typeof KnowledgeSearchHitSchema>;
+
+export const KnowledgeSearchRelatedSchema = z.object({
+  id: z.string(),
+  domain: z.string(),
+  entryType: z.string(),
+  title: z.string(),
+  useWhen: z.string().nullable(),
+  via: z.string(),
+  citationType: z.string(),
+  direction: z.enum(["out", "in"]),
+});
+export type KnowledgeSearchRelated = z.infer<
+  typeof KnowledgeSearchRelatedSchema
+>;
+
+export const KnowledgeSearchResponseSchema = z.object({
+  items: z.array(KnowledgeSearchHitSchema).max(KNOWLEDGE_SEARCH_LIMIT_MAX),
+  related: z
+    .array(KnowledgeSearchRelatedSchema)
+    .max(KNOWLEDGE_SEARCH_RELATED_MAX),
+  hasMore: z.boolean(),
+  totalMatches: z.number().int().min(0),
+});
+export type KnowledgeSearchResponse = z.infer<
+  typeof KnowledgeSearchResponseSchema
+>;
+
+export const KnowledgeIndexEntrySchema = z.object({
+  id: z.string(),
+  domain: z.string(),
+  entryType: z.string(),
+  title: z.string(),
+  useWhen: z.string().nullable(),
+});
+export type KnowledgeIndexEntry = z.infer<typeof KnowledgeIndexEntrySchema>;
+
+export const KnowledgeNeighborhoodInputSchema = z.object({
+  id: z.string().min(1).max(256),
+  depth: z.number().int().min(1).max(2).optional(),
+  direction: z.enum(["both", "in", "out"]).optional(),
+  citationTypes: z.array(z.string().min(1).max(64)).max(10).optional(),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(KNOWLEDGE_NEIGHBORHOOD_LIMIT_MAX)
+    .optional(),
+  cursor: z.string().min(1).max(64).optional(),
+});
+export type KnowledgeNeighborhoodInput = z.infer<
+  typeof KnowledgeNeighborhoodInputSchema
+>;
+
+export const KnowledgeNeighborhoodNodeSchema = KnowledgeGraphNodeSchema.extend({
+  depth: z.number().int().min(0).max(2),
+});
+export type KnowledgeNeighborhoodNode = z.infer<
+  typeof KnowledgeNeighborhoodNodeSchema
+>;
+
+export const KnowledgeNeighborhoodEdgeSchema = KnowledgeGraphEdgeSchema.extend({
+  direction: z.enum(["out", "in"]),
+  depth: z.number().int().min(1).max(2),
+});
+export type KnowledgeNeighborhoodEdge = z.infer<
+  typeof KnowledgeNeighborhoodEdgeSchema
+>;
+
+export const KnowledgeNeighborhoodResponseSchema = z.object({
+  root: KnowledgeNeighborhoodNodeSchema.nullable(),
+  nodes: z.array(KnowledgeNeighborhoodNodeSchema),
+  edges: z.array(KnowledgeNeighborhoodEdgeSchema),
+  nextCursor: z.string().nullable(),
+  truncated: z.boolean(),
+});
+export type KnowledgeNeighborhoodResponse = z.infer<
+  typeof KnowledgeNeighborhoodResponseSchema
+>;
