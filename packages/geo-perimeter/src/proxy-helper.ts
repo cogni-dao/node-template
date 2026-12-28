@@ -158,7 +158,7 @@ export function createNextGeoProxyHelper(
       const siteHost = resolveRequestHostname(
         req.headers.get("host") ?? req.host ?? null,
         req.headers.get("x-forwarded-host"),
-        allowedHosts.size > 0 ? { allowedHosts } : undefined,
+        { allowedHosts },
       );
       const routeClass = classifyRoute({
         pathname: req.pathname,

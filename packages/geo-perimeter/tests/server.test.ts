@@ -42,12 +42,13 @@ describe("Cloudflare CIDR verification & IP normalization", () => {
     expect(normalizeIp("::ffff:ac40:0101")).toBe("172.64.1.1");
     expect(normalizeIp("[2606:4700::1]")).toBe("2606:4700::1");
     expect(isCloudflarePeerIp("::ffff:172.64.1.1")).toBe(true);
+    expect(isCloudflarePeerIp("0:0:0:0:0:ffff:172.64.1.1")).toBe(true);
     expect(isCloudflarePeerIp("::ffff:ac40:0101")).toBe(true);
     expect(isCloudflarePeerIp("2606:4700::1")).toBe(true);
     expect(isCloudflarePeerIp("198.51.100.10")).toBe(false);
   });
 
-  it("skips private, loopback, CGNAT, link-local, and ULA addresses", () => {
+  it("skips private, loopback, unspecified, IPv4-compatible, CGNAT, link-local, and ULA addresses", () => {
     for (const addr of [
       "10.0.0.1",
       "127.0.0.1",
@@ -55,14 +56,24 @@ describe("Cloudflare CIDR verification & IP normalization", () => {
       "169.254.1.1",
       "172.16.0.1",
       "192.168.1.1",
+      "::",
+      "::0",
+      "0::0",
       "::1",
+      "0::1",
+      "0:0:0:0:0:0:0:1",
+      "::10.0.0.1",
+      "::127.0.0.1",
       "fd00::1",
+      "fc00::1",
       "fe80::1",
+      "febf::1",
       "ff02::1",
     ]) {
       expect(isPublicIp(addr), addr).toBeNull();
     }
     expect(isPublicIp("203.0.113.5")).toBe("203.0.113.5");
+    expect(isPublicIp("fe8::1")).toBe("fe8::1");
   });
 
   it("scans x-forwarded-for right-to-left skipping private hops", () => {
@@ -245,6 +256,72 @@ describe("createNextGeoProxyHelper", () => {
     expect(serialized).not.toContain("198.51.100.2");
     expect(events.some((ev) => ev.event === "geo.perimeter.self_test")).toBe(true);
     expect(events.some((ev) => ev.event === "geo.perimeter.access")).toBe(true);
+  });
+
+  it("redirects on HEAD, refuses redirect on POST, omits access event when aligned, and guards throwing onEvent", () => {
+    const events: GeoPerimeterEvent[] = [];
+    const helper = createNextGeoProxyHelper({
+      policy: { ...TEST_POLICY, redirectEnabled: true },
+      baseUrl: "https://app.cognidao.org",
+      aliasHosts: "app-alt.cognidao.org",
+      lookupCountry: () => "AA",
+      onEvent: (ev) => {
+        events.push(ev);
+      },
+    });
+    const headRedirect = helper.evaluate({
+      method: "HEAD",
+      pathname: "/docs",
+      host: "app.cognidao.org",
+      headers: new Headers({ "x-real-ip": "198.51.100.2" }),
+    });
+    expect(headRedirect.action).toBe("redirect_307");
+
+    const postNoRedirect = helper.evaluate({
+      method: "POST",
+      pathname: "/docs",
+      host: "app.cognidao.org",
+      headers: new Headers({ "x-real-ip": "198.51.100.2" }),
+    });
+    expect(postNoRedirect.action).toBe("pass");
+
+    const alignedEvents: GeoPerimeterEvent[] = [];
+    const alignedHelper = createNextGeoProxyHelper({
+      policy: { ...TEST_POLICY, redirectEnabled: true },
+      baseUrl: "https://app.cognidao.org",
+      aliasHosts: "app-alt.cognidao.org",
+      lookupCountry: () => "BB",
+      onEvent: (ev) => {
+        alignedEvents.push(ev);
+      },
+    });
+    const aligned = alignedHelper.evaluate({
+      method: "GET",
+      pathname: "/docs",
+      host: "app.cognidao.org",
+      headers: new Headers({ "x-real-ip": "198.51.100.2" }),
+    });
+    expect(aligned.action).toBe("pass");
+    expect(alignedEvents.filter((ev) => ev.event === "geo.perimeter.access")).toHaveLength(0);
+
+    const throwingHelper = createNextGeoProxyHelper({
+      policy: TEST_POLICY,
+      lookupCountry: () => "AA",
+      onEvent: () => {
+        throw new Error("logger down");
+      },
+    });
+    expect(
+      throwingHelper.evaluate({
+        method: "GET",
+        pathname: "/",
+        host: "localhost",
+        headers: new Headers({
+          "x-forwarded-host": "evil.org",
+          "x-real-ip": "198.51.100.2",
+        }),
+      }).action,
+    ).toBe("pass");
   });
 
   it("keeps root entry free of node builtins and geoip-country imports", () => {

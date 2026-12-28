@@ -59,7 +59,7 @@ describe("createAliasHostPairs", () => {
     }
   });
 
-  it("fails closed when aliasLabel does not match boundary (rejects substring false positives)", () => {
+  it("fails closed when aliasLabel does not match boundary or env suffix", () => {
     expect(
       createAliasHostPairs({
         baseUrl: "https://app.cognidao.org",
@@ -69,6 +69,18 @@ describe("createAliasHostPairs", () => {
     ).toEqual({
       primaryHost: "app.cognidao.org",
       aliasHosts: ["app-australia.cognidao.org", "app-eu.cognidao.org"],
+      primaryToAlias: {},
+      aliasToPrimary: {},
+    });
+    expect(
+      createAliasHostPairs({
+        baseUrl: "https://app-test.cognidao.org",
+        aliasHosts: ["app-us.cognidao.org"],
+        aliasLabel: "us",
+      }),
+    ).toEqual({
+      primaryHost: "app-test.cognidao.org",
+      aliasHosts: ["app-us.cognidao.org"],
       primaryToAlias: {},
       aliasToPrimary: {},
     });

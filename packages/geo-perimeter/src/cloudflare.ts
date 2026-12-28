@@ -91,8 +91,21 @@ function expandIpv6Hextets(ip: string): number[] | null {
 }
 
 function ipv6ToBigInt(ip: string): bigint | null {
-  const hextets = expandIpv6Hextets(ip.toLowerCase());
-  if (!hextets) return null;
+  const lower = ip.toLowerCase();
+  let hextets = expandIpv6Hextets(lower);
+  if (!hextets) {
+    const lastColon = lower.lastIndexOf(":");
+    const tail = lastColon !== -1 ? lower.slice(lastColon + 1) : "";
+    const ipv4Num = ipv4ToUint32(tail);
+    if (ipv4Num === null) return null;
+    const prefixPart = lower.slice(0, lastColon);
+    const probe = prefixPart.endsWith(":") ? `${prefixPart}0:0` : `${prefixPart}:0:0`;
+    const prefixHextets = expandIpv6Hextets(probe);
+    if (!prefixHextets) return null;
+    prefixHextets[6] = (ipv4Num >>> 16) & 0xffff;
+    prefixHextets[7] = ipv4Num & 0xffff;
+    hextets = prefixHextets;
+  }
   let value = 0n;
   for (const h of hextets) {
     value = (value << 16n) | BigInt(h);
@@ -212,19 +225,17 @@ function isPrivateOrNonPublicIpv4(ip: string): boolean {
   return false;
 }
 
+const MAX_XFF_HOPS = 64;
+
 function isPrivateOrNonPublicIpv6(ip: string): boolean {
-  const lower = ip.toLowerCase();
-  if (lower === "::" || lower === "::1") return true;
-  if (lower.startsWith("fc") || lower.startsWith("fd")) return true; // ULA fc00::/7
-  if (
-    lower.startsWith("fe8") ||
-    lower.startsWith("fe9") ||
-    lower.startsWith("fea") ||
-    lower.startsWith("feb")
-  ) {
-    return true; // Link-local fe80::/10
-  }
-  if (lower.startsWith("ff")) return true; // Multicast
+  const num = ipv6ToBigInt(ip);
+  if (num === null) return true; // Fail closed on unparseable literals.
+  if (num === 0n) return true; // ::/128 unspecified
+  if (num === 1n) return true; // ::1/128 loopback
+  if (num >> 32n === 0n) return true; // ::/96 deprecated IPv4-compatible
+  if (num >> 121n === 0x7en) return true; // fc00::/7 ULA
+  if (num >> 118n === 0x3fan) return true; // fe80::/10 link-local
+  if (num >> 120n === 0xffn) return true; // ff00::/8 multicast
   return false;
 }
 
@@ -246,7 +257,8 @@ function extractRightmostPublicXff(headers: Pick<Headers, "get">): string | null
   const xff = headers.get("x-forwarded-for");
   if (!xff) return null;
   const parts = xff.split(",");
-  for (let i = parts.length - 1; i >= 0; i -= 1) {
+  const minIndex = Math.max(0, parts.length - MAX_XFF_HOPS);
+  for (let i = parts.length - 1; i >= minIndex; i -= 1) {
     const candidate = isPublicIp(parts[i]);
     if (candidate) return candidate;
   }

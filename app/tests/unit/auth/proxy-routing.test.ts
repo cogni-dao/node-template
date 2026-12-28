@@ -11,7 +11,10 @@
  * @public
  */
 
-import type { GeoPolicyConfig } from "@cogni/geo-perimeter";
+import {
+	GEO_PERIMETER_EVENTS,
+	type GeoPolicyConfig,
+} from "@cogni/geo-perimeter";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -549,8 +552,21 @@ describe("proxy — opt-in geo perimeter", () => {
 		expect(redirectRes.headers.get("location")).toBe(
 			"https://example-us.cognidao.org/?tab=home",
 		);
+		expect(redirectRes.headers.get("cache-control")).toBe("no-store");
 		expect(redirectRes.headers.get("x-cogni-geo-site-jurisdiction")).toBe(
 			"global",
+		);
+		expect(mockLoggerInfo).toHaveBeenCalledWith(
+			expect.objectContaining({ event: GEO_PERIMETER_EVENTS.GEO_SELF_TEST }),
+			GEO_PERIMETER_EVENTS.GEO_SELF_TEST,
+		);
+		expect(mockLoggerInfo).toHaveBeenCalledWith(
+			expect.objectContaining({
+				event: GEO_PERIMETER_EVENTS.GEO_ACCESS,
+				action: "redirect_alias",
+				status: 307,
+			}),
+			GEO_PERIMETER_EVENTS.GEO_ACCESS,
 		);
 
 		// 451 beats 307 on open_write even on public API routes.
@@ -564,11 +580,23 @@ describe("proxy — opt-in geo perimeter", () => {
 			}),
 		);
 		expect(blockedRes.status).toBe(451);
+		expect(blockedRes.headers.get("cache-control")).toBe("no-store");
+		expect(blockedRes.headers.get("x-cogni-geo-site-jurisdiction")).toBe(
+			"global",
+		);
 		expect(await blockedRes.json()).toMatchObject({
 			error: "region_restricted",
 			country: "US",
 			siteJurisdiction: "global",
 		});
+		expect(mockLoggerInfo).toHaveBeenCalledWith(
+			expect.objectContaining({
+				event: GEO_PERIMETER_EVENTS.GEO_ACCESS,
+				action: "block_451",
+				status: 451,
+			}),
+			GEO_PERIMETER_EVENTS.GEO_ACCESS,
+		);
 
 		// Qualification route bypasses geo blocking as infra.
 		const infraRes = await proxy(
@@ -591,5 +619,79 @@ describe("proxy — opt-in geo perimeter", () => {
 		expect(
 			infraRes.headers.get("x-middleware-request-x-cogni-geo-visitor-country"),
 		).toBeNull();
+	});
+
+	it("forwards sanitized geo headers on agent-bearer and final passNext exits and keeps EVENT_NAMES parity", async () => {
+		const actualObs = await vi.importActual<
+			typeof import("@/shared/observability")
+		>("@/shared/observability");
+		expect(actualObs.EVENT_NAMES.GEO_SELF_TEST).toBe(
+			GEO_PERIMETER_EVENTS.GEO_SELF_TEST,
+		);
+		expect(actualObs.EVENT_NAMES.GEO_ACCESS).toBe(
+			GEO_PERIMETER_EVENTS.GEO_ACCESS,
+		);
+
+		mockNodeGeoPolicy = {
+			aliasTargetCountries: ["US"],
+			aliasLabel: "us",
+			primaryJurisdiction: "global",
+			aliasJurisdiction: "us",
+			redirectEnabled: false,
+		};
+
+		// Agent-bearer exit (app/src/proxy.ts passNext).
+		const agentRes = await proxy(
+			new NextRequest("https://example.cognidao.org/api/v1/cognition", {
+				headers: {
+					host: "example.cognidao.org",
+					authorization: "Bearer cogni_ag_sk_v1_test.payload.signature",
+					"x-real-ip": "8.8.8.8",
+					"x-cogni-geo-visitor-country": "CA",
+					"x-cogni-geo-spoofed": "1",
+				},
+			}),
+		);
+		expect(agentRes.status).toBe(200);
+		expect(agentRes.headers.get("x-cogni-geo-site-jurisdiction")).toBe(
+			"global",
+		);
+		expect(
+			agentRes.headers.get("x-middleware-request-x-cogni-geo-visitor-country"),
+		).toBe("US");
+		expect(
+			agentRes.headers.get("x-middleware-request-x-cogni-geo-spoofed"),
+		).toBeNull();
+		expect(
+			agentRes.headers.get("x-middleware-request-x-cogni-geo-country-class"),
+		).toBe("alias_target");
+
+		// Final return exit (session authenticated app route passNext).
+		mockGetToken.mockResolvedValue({ id: "user-1" });
+		const finalRes = await proxy(
+			new NextRequest("https://example.cognidao.org/chat", {
+				headers: {
+					host: "example.cognidao.org",
+					"x-real-ip": "8.8.8.8",
+					"x-cogni-geo-visitor-country": "CA",
+					"x-cogni-geo-spoofed": "1",
+				},
+			}),
+		);
+		expect(finalRes.status).toBe(200);
+		expect(finalRes.headers.get("x-cogni-geo-site-jurisdiction")).toBe(
+			"global",
+		);
+		expect(
+			finalRes.headers.get("x-middleware-request-x-cogni-geo-visitor-country"),
+		).toBe("US");
+		expect(
+			finalRes.headers.get("x-middleware-request-x-cogni-geo-spoofed"),
+		).toBeNull();
+		expect(
+			finalRes.headers.get(
+				"x-middleware-request-x-cogni-geo-effective-jurisdiction",
+			),
+		).toBe("us");
 	});
 });

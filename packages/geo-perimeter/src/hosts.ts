@@ -202,6 +202,8 @@ function matchAliasForLabel(
   for (const candidate of aliasHosts) {
     const { first, zone } = splitHost(candidate);
     if (!labelBoundaryRe.test(first)) continue;
+    const candidateEnvSuffix = ENV_SUFFIX_RE.exec(first)?.[0] ?? "";
+    if (candidateEnvSuffix !== envSuffix) continue;
     if (zone === pZone) return candidate;
     if (crossZoneMatch === null) crossZoneMatch = candidate;
   }
