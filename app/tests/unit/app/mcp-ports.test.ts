@@ -196,6 +196,7 @@ describe("MCP host ports", () => {
 		beforeEach(() => {
 			mockKnowledgeGet.mockReset();
 			mockHandleWorkItemCreate.mockReset();
+			mockContainer.knowledgeStorePort = undefined;
 		});
 
 		const sessionUser = { id: "user-1", via: "bearer" } as Parameters<
@@ -659,20 +660,22 @@ describe("MCP host ports", () => {
 				}),
 			};
 			const res = await ports.reads.knowledge_search(
-				{ query: "secret-query", limit: 2 },
+				{ query: "secret-query", limit: 3 },
 				callCtx,
 			);
 			expect(res.status).toBe(200);
-			expect(maxActive).toBeLessThanOrEqual(2);
+			expect(maxActive).toBe(2);
 			const body = res.body as {
 				items: Array<{ id: string }>;
 				hasMore: boolean;
 			};
+			// Dedup collapses duplicate `shared-id` across d1/d2 so total unique is 3 (hasMore: false).
 			expect(body.items.map((i) => i.id)).toEqual([
 				"secret-query",
 				"alpha-title",
+				"shared-id",
 			]);
-			expect(body.hasMore).toBe(true);
+			expect(body.hasMore).toBe(false);
 			expect(logInfo).toHaveBeenCalledTimes(1);
 			const [fields, eventName] = logInfo.mock.calls[0];
 			expect(eventName).toBe("knowledge.search");
@@ -680,7 +683,7 @@ describe("MCP host ports", () => {
 				reqId: "req-search-1",
 				routeId: "mcp.knowledge_search",
 				domainScoped: false,
-				resultCount: 2,
+				resultCount: 3,
 				zeroResults: false,
 			});
 			expect(JSON.stringify(fields)).not.toContain("secret-query");
@@ -736,6 +739,23 @@ describe("MCP host ports", () => {
 			});
 			expect(logInfo.mock.calls[0][0]).toMatchObject({
 				domainScoped: true,
+				resultCount: 0,
+				zeroResults: true,
+			});
+
+			// Omitted domain also routes through searchKnowledgeRanked without a `domain` key.
+			searchKnowledgeRanked.mockClear();
+			logInfo.mockClear();
+			await ports.reads.knowledge_search(
+				{ query: "cross", limit: 10 },
+				callCtx,
+			);
+			expect(searchKnowledgeRanked).toHaveBeenCalledWith({
+				query: "cross",
+				limit: 10,
+			});
+			expect(logInfo.mock.calls[0][0]).toMatchObject({
+				domainScoped: false,
 				resultCount: 0,
 				zeroResults: true,
 			});

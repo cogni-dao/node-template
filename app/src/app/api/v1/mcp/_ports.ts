@@ -194,13 +194,16 @@ async function attachDidYouMean(
 	rawId: unknown,
 ): Promise<NodeMcpToolResult> {
 	if (result.status !== 404 || typeof rawId !== "string") return result;
-	const port = getContainer().knowledgeStorePort as unknown as
-		| RankedSearchCapablePort
-		| undefined;
-	if (typeof port?.suggestKnowledgeIds !== "function") return result;
+	if (/^knowledge:/i.test(rawId) && !rawId.startsWith("knowledge:")) {
+		return result;
+	}
 	const normalized = normalizeKnowledgeId(rawId);
-	if (!normalized) return result;
+	if (!normalized || normalized === "." || normalized === "..") return result;
 	try {
+		const port = getContainer().knowledgeStorePort as unknown as
+			| RankedSearchCapablePort
+			| undefined;
+		if (typeof port?.suggestKnowledgeIds !== "function") return result;
 		const rawSuggestions = await port.suggestKnowledgeIds(normalized, {
 			limit: MAX_DID_YOU_MEAN,
 		});

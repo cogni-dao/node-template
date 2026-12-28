@@ -221,8 +221,10 @@ function normalizeToolError(
 					hasIssues,
 					didYouMean,
 				);
+	const { didYouMean: _rawDidYouMean, ...rest } = base;
 	return {
-		...base,
+		...rest,
+		...(didYouMean ? { didYouMean } : {}),
 		status: result.status,
 		code,
 		error: typeof base.error === "string" ? base.error : code,

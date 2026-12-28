@@ -1555,7 +1555,12 @@ describe("knowledge contribution lifecycle, RBAC wording, schema parity, and def
 			MCP_TOOL_INPUT_SCHEMAS.knowledge_citations.safeParse({ id: "task.0307" })
 				.success,
 		).toBe(true);
-		for (const bad of ["knowledge:", "knowledge:..", "KNOWLEDGE:foo"]) {
+		for (const bad of [
+			"knowledge:",
+			"knowledge:.",
+			"knowledge:..",
+			"KNOWLEDGE:foo",
+		]) {
 			expect(
 				MCP_TOOL_INPUT_SCHEMAS.knowledge_citations.safeParse({ id: bad })
 					.success,
@@ -1605,12 +1610,20 @@ describe("knowledge contribution lifecycle, RBAC wording, schema parity, and def
 		expect(kSuggest.body.result.structuredContent.action).toContain(
 			"agent-contract-design-basis",
 		);
+		expect(kSuggest.body.result.structuredContent.action).toContain(
+			"third-slug",
+		);
 		expect(kSuggest.body.result.structuredContent.action).not.toContain(
 			"INJECTED",
 		);
 		expect(kSuggest.body.result.structuredContent.action).not.toContain(
 			"fourth-ignored",
 		);
+		expect(kSuggest.body.result.structuredContent.didYouMean).toEqual([
+			"agent-contract-design-basis",
+			"knowledge-confidence-policy",
+			"third-slug",
+		]);
 
 		vi.mocked(reads.knowledge_read).mockResolvedValueOnce({
 			status: 404,
