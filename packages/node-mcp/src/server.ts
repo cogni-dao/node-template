@@ -82,16 +82,46 @@ function errorCodeOf(result: NodeMcpToolResult): string | undefined {
 	return STATUS_ERROR_SLUGS[result.status] ?? `http_${result.status}`;
 }
 
+const VALID_DID_YOU_MEAN_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+){0,7}$/;
+const MAX_DID_YOU_MEAN = 3;
+
+function parseDidYouMean(raw: unknown): readonly string[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const valid: string[] = [];
+	for (const entry of raw) {
+		if (
+			typeof entry === "string" &&
+			entry.length <= 64 &&
+			VALID_DID_YOU_MEAN_SLUG.test(entry) &&
+			!valid.includes(entry)
+		) {
+			valid.push(entry);
+			if (valid.length >= MAX_DID_YOU_MEAN) break;
+		}
+	}
+	return valid.length > 0 ? valid : undefined;
+}
+
 function defaultAction(
 	tool: string,
 	status: number,
 	code: string,
 	missing?: string,
 	hasIssues = false,
+	didYouMean?: readonly string[],
 ): string | undefined {
 	if (status === 404) {
-		if (tool === "knowledge_read" || tool === "skill_read") {
-			return "Check valid ids with knowledge_index(domain), knowledge_search(domain, query), or skill_list.";
+		if (tool === "knowledge_read") {
+			if (didYouMean?.length) {
+				return `Try didYouMean ids (${didYouMean.join(", ")}), search cross-domain with knowledge_search(query), or check knowledge_index(domain).`;
+			}
+			return "Search cross-domain with knowledge_search(query), check open diffs with knowledge_contribution_list, browse with knowledge_index(domain), or verify whether the atom lives on the upstream hub.";
+		}
+		if (tool === "skill_read") {
+			if (didYouMean?.length) {
+				return `Try didYouMean ids (${didYouMean.join(", ")}), list skills with skill_list, or search with knowledge_search(query).`;
+			}
+			return "List skills with skill_list, search cross-domain with knowledge_search(query), or check valid ids with knowledge_index(domain).";
 		}
 		if (
 			tool === "work_item_read" ||
@@ -179,12 +209,22 @@ function normalizeToolError(
 			: result.status === 429 || result.status === 503 || result.status >= 500;
 	const missing = typeof base.missing === "string" ? base.missing : undefined;
 	const hasIssues = Array.isArray(base.issues) && base.issues.length > 0;
+	const didYouMean = parseDidYouMean(base.didYouMean);
 	const action =
 		typeof base.action === "string" && base.action.trim().length > 0
 			? base.action
-			: defaultAction(tool, result.status, code, missing, hasIssues);
+			: defaultAction(
+					tool,
+					result.status,
+					code,
+					missing,
+					hasIssues,
+					didYouMean,
+				);
+	const { didYouMean: _rawDidYouMean, ...rest } = base;
 	return {
-		...base,
+		...rest,
+		...(didYouMean ? { didYouMean } : {}),
 		status: result.status,
 		code,
 		error: typeof base.error === "string" ? base.error : code,
