@@ -14,13 +14,6 @@
  * @public
  */
 
-// Alignment checklist validator
-export {
-	assertCatalogAlignment,
-	type CatalogAlignmentFinding,
-	type CatalogAlignmentResult,
-	validateCatalogEntryAlignment,
-} from "./alignment-checklist";
 // Cogni coordinator harness
 export {
 	type AgentProfile,

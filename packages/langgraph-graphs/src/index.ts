@@ -34,13 +34,6 @@ export {
 	NODE_LANGGRAPH_GRAPH_IDS,
 	PRIORITIZER_PRINCIPAL,
 } from "./catalog";
-// Re-export swarm identity core and catalog alignment checklist validator
-export {
-	assertCatalogAlignment,
-	type CatalogAlignmentFinding,
-	type CatalogAlignmentResult,
-	validateCatalogEntryAlignment,
-} from "./graphs/alignment-checklist";
 // Re-export shared host-owned prompt helpers so sandbox CLI executors reuse LangGraph prompts verbatim.
 export {
 	COGNI_SYSTEM_PROMPT,

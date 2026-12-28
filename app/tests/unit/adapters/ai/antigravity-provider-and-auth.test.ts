@@ -35,7 +35,9 @@ describe("AntigravityModelProvider", () => {
 					traceId: "trace-1",
 				},
 			}),
-		).rejects.toThrow(/Antigravity models cannot run as a LangGraph LLM proxy/);
+		).rejects.toThrow(
+			/Antigravity models execute via the Antigravity CLI sandbox runtime/,
+		);
 		expect(
 			await provider.requiresPlatformCredits({
 				providerKey: "antigravity",

@@ -11,6 +11,7 @@ import {
 	ContributionCommitsList,
 	ContributionDiffView,
 	ContributionParityBanner,
+	computeDiffStats,
 	computeLineDiff,
 } from "../src/contribution-review.js";
 import { normalizeKnowledgeHtmlNavigation } from "../src/knowledge-html-frame.js";
@@ -99,8 +100,19 @@ describe("computeLineDiff", () => {
 	});
 });
 
+describe("computeDiffStats", () => {
+	it("counts added and removed lines matching computeLineDiff", () => {
+		expect(computeDiffStats("", "")).toEqual({ added: 0, removed: 0 });
+		expect(computeDiffStats("same", "same")).toEqual({ added: 0, removed: 0 });
+		expect(computeDiffStats("a\nb\nc", "a\nB\nc\nd")).toEqual({
+			added: 2,
+			removed: 1,
+		});
+	});
+});
+
 describe("ContributionParityBanner", () => {
-	it("separates blocking introduced errors from collapsible pre-existing debt", () => {
+	it("separates blocking introduced static link errors from collapsible pre-existing debt and warnings", () => {
 		render(
 			<ContributionParityBanner
 				parity={{
@@ -129,16 +141,33 @@ describe("ContributionParityBanner", () => {
 							introducedByDiff: false,
 							message: "legacy",
 						},
+						{
+							entryId: "c",
+							targetId: "warn-target",
+							code: "unlinked_citation",
+							severity: "warning",
+							inTable: false,
+							introducedByDiff: true,
+							message: "warn",
+						},
 					],
 				}}
 			/>,
 		);
-		expect(screen.getByRole("alert").textContent).toContain("new-target");
-		expect(screen.getByText(/pre-existing citation debt/i)).toBeTruthy();
+		const alert = screen.getByRole("alert");
+		expect(alert.textContent).toContain("new-target");
+		expect(alert.textContent).toMatch(/static link check/i);
+		expect(alert.textContent).toMatch(/not a quality review/i);
+		expect(
+			screen.getByText(/pre-existing static link issue.*not a quality review/i),
+		).toBeTruthy();
+		expect(
+			screen.getByText(/static link warning.*not a quality review/i),
+		).toBeTruthy();
 	});
 
-	it("renders clean status when parity is ok and alerts when ok:false with empty issues or truncated", () => {
-		const { rerender } = render(
+	it("renders nothing when clean and alerts plainly when ok:false with empty issues or truncated", () => {
+		const { container, rerender } = render(
 			<ContributionParityBanner
 				parity={{
 					ok: true,
@@ -151,7 +180,7 @@ describe("ContributionParityBanner", () => {
 				}}
 			/>,
 		);
-		expect(screen.getByRole("status").textContent).toContain("clean");
+		expect(container.firstChild).toBeNull();
 
 		rerender(
 			<ContributionParityBanner
@@ -167,15 +196,18 @@ describe("ContributionParityBanner", () => {
 				}}
 			/>,
 		);
-		expect(screen.getByRole("alert").textContent).toContain(
-			"3 missing citations",
-		);
-		expect(screen.getByText(/truncated/i)).toBeTruthy();
+		const alert = screen.getByRole("alert");
+		expect(alert.textContent).toMatch(/static link check failed/i);
+		expect(alert.textContent).toMatch(/not a quality review/i);
+		expect(alert.textContent).toContain("3 missing citations");
+		expect(
+			screen.getByText(/static link check report truncated/i),
+		).toBeTruthy();
 	});
 });
 
 describe("ContributionDiffView and ContributionCommitsList", () => {
-	it("defaults modified entries to unified diff, shows metadata diffs, and toggles to rendered preview", () => {
+	it("defaults collapsed with summary bar and diffstats, expands on demand, and hides toggle on confidence-only rows", () => {
 		render(
 			<ContributionDiffView
 				entries={[
@@ -210,6 +242,27 @@ describe("ContributionDiffView and ContributionCommitsList", () => {
 							"confidencePct",
 						],
 					},
+					{
+						changeType: "modified",
+						rowId: "conf-only",
+						before: {
+							id: "conf-only",
+							title: "Conf only",
+							content: "unchanged",
+							domain: "meta",
+							entryType: "finding",
+							confidencePct: 30,
+						},
+						after: {
+							id: "conf-only",
+							title: "Conf only",
+							content: "unchanged",
+							domain: "meta",
+							entryType: "finding",
+							confidencePct: 45,
+						},
+						changedFields: ["confidencePct"],
+					},
 				]}
 				citations={[]}
 				hrefFor={(id) => `/knowledge/${id}`}
@@ -224,6 +277,16 @@ describe("ContributionDiffView and ContributionCommitsList", () => {
 			/>,
 		);
 
+		expect(screen.getByText("2 entries")).toBeTruthy();
+		expect(screen.getAllByText("+1").length).toBeGreaterThanOrEqual(2);
+		expect(screen.getAllByText("−1").length).toBeGreaterThanOrEqual(2);
+		expect(screen.queryByText("old line")).toBeNull();
+		expect(screen.queryByText("new line")).toBeNull();
+		expect(
+			screen.queryByRole("button", { name: "Expand conf-only" }),
+		).toBeNull();
+
+		fireEvent.click(screen.getByRole("button", { name: "Expand demo-atom" }));
 		expect(screen.getByText("old line")).toBeTruthy();
 		expect(screen.getByText("new line")).toBeTruthy();
 		expect(screen.getByText("−old")).toBeTruthy();
@@ -234,19 +297,25 @@ describe("ContributionDiffView and ContributionCommitsList", () => {
 
 		fireEvent.click(screen.getByRole("button", { name: "Rendered preview" }));
 		expect(screen.getByTestId("md-preview")).toBeTruthy();
+
+		fireEvent.click(screen.getByRole("button", { name: "Collapse all" }));
+		expect(screen.queryByText("old line")).toBeNull();
+		expect(screen.queryByTestId("md-preview")).toBeNull();
+		expect(screen.getByRole("button", { name: "Expand all" })).toBeTruthy();
 	});
 
-	it("renders audit metadata and commit log, plus empty/error states", () => {
-		const { rerender } = render(
+	it("keeps closedReason and error visible while collapsing metadata and commits without Branch or AGENT badge", () => {
+		const { container, rerender } = render(
 			<ContributionCommitsList
 				audit={{
 					branch: "contrib/test-1",
 					baseCommit: "aaa111222333",
 					headCommit: "bbb444555666",
-					mergedCommit: null,
-					closedReason: null,
-					resolvedAt: null,
-					resolvedBy: null,
+					mergedCommit: "(0be4t6sb661ftfln5rca68qovh33leki",
+					closedReason: "superseded by newer branch",
+					resolvedAt: "2026-12-27T19:05:00.000Z",
+					resolvedBy: "user-admin",
+					idempotencyKey: "idem-key-1",
 				}}
 				commits={[
 					{
@@ -264,23 +333,34 @@ describe("ContributionDiffView and ContributionCommitsList", () => {
 				]}
 			/>,
 		);
-		expect(screen.getByText("contrib/test-1")).toBeTruthy();
+		expect(screen.getByText("superseded by newer branch")).toBeTruthy();
+		expect(screen.getByText("Details · 1 commit")).toBeTruthy();
+		expect(screen.queryByText("contrib/test-1")).toBeNull();
+		expect(screen.queryByText(/^agent$/i)).toBeNull();
+		expect(screen.getByText("0be4t6sb66")).toBeTruthy();
+		const details = container.querySelector("details");
+		expect(details?.open).toBe(false);
 		expect(screen.getByText("Initial commit")).toBeTruthy();
 		expect(screen.getByText("2 edits")).toBeTruthy();
 
 		rerender(<ContributionCommitsList commits={[]} />);
+		expect(screen.getByText("Details")).toBeTruthy();
 		expect(screen.getByText("No commits recorded.")).toBeTruthy();
 
 		rerender(<ContributionCommitsList error="commits fetch failed" />);
 		expect(screen.getByRole("alert").textContent).toBe("commits fetch failed");
+		expect(container.querySelector("details")).toBeNull();
+		expect(screen.queryByText("No commits recorded.")).toBeNull();
 
 		rerender(<ContributionCommitsList isLoading />);
+		expect(screen.getByText("Details · loading commits…")).toBeTruthy();
 		expect(screen.getByRole("status").textContent).toContain("Loading commits");
 	});
 
-	it("supports HTML Before/After/Source diff preview toggles", () => {
+	it("supports HTML Before/After/Source diff preview toggles when expanded", () => {
 		render(
 			<ContributionDiffView
+				defaultExpanded
 				entries={[
 					{
 						changeType: "modified",
