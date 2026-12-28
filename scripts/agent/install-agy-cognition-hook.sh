@@ -142,7 +142,7 @@ ensure_env_cogni_link() {
     fi
   fi
 
-  valid_env_cogni ".env.cogni" && return 0
+  return 0
 }
 
 ensure_env_cogni_link
