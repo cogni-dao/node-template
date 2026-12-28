@@ -434,6 +434,11 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
     inFlight: { revision: string; promise: Promise<KnowledgeSearchIndex> } | null;
     nextGen: number;
   } = { memo: null, inFlight: null, nextGen: 0 };
+  private readonly searchIndexNonEdoCache: {
+    memo: { revision: string; value: KnowledgeSearchIndex; gen: number } | null;
+    inFlight: { revision: string; promise: Promise<KnowledgeSearchIndex> } | null;
+    nextGen: number;
+  } = { memo: null, inFlight: null, nextGen: 0 };
   private readonly indexRowsCache: {
     memo: { revision: string; value: KnowledgeIndexEntry[]; gen: number } | null;
     inFlight: { revision: string; promise: Promise<KnowledgeIndexEntry[]> } | null;
@@ -838,24 +843,39 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
     return promise;
   }
 
-  private async getSearchIndex(): Promise<KnowledgeSearchIndex> {
-    return this.getRevisionMemo(this.searchIndexCache, async (read) => {
+  private async getSearchIndex(
+    includeEdo?: boolean
+  ): Promise<KnowledgeSearchIndex> {
+    const excludeEdo = this.hideEdoReads && !includeEdo;
+    const cache = excludeEdo
+      ? this.searchIndexNonEdoCache
+      : this.searchIndexCache;
+    return this.getRevisionMemo(cache, async (read) => {
       // Projected SQL with no ILIKE/LOWER() on TEXT (Doltgres panics on *val.TextStorage).
+      // When `edoReads: "hidden"` and `!includeEdo`, push plain `entry_type NOT IN` into SQL
+      // so EDO machinery content is never read into the index.
+      const whereClause = excludeEdo ? ` WHERE ${EXCLUDE_EDO_SQL}` : "";
       const docRows = await read(
-        "SELECT id, domain, title, content, use_when, entry_type, tags FROM knowledge"
+        `SELECT id, domain, entry_type, title, use_when, tags, content, created_at FROM knowledge${whereClause} ORDER BY created_at DESC`
       );
       const citationRows = await read(
         "SELECT citing_id, cited_id, citation_type FROM citations ORDER BY citing_id, cited_id, citation_type"
       );
-      const docs: KnowledgeSearchDocument[] = docRows.map((row) => ({
-        id: String(row.id),
-        domain: String(row.domain),
-        title: String(row.title),
-        content: String(row.content ?? ""),
-        useWhen: (row.use_when as string | null) ?? null,
-        entryType: (row.entry_type as string | null) ?? "finding",
-        tags: parseTagsColumn(row.tags),
-      }));
+      const docs: KnowledgeSearchDocument[] = docRows.map((row) => {
+        const parsedTime = row.created_at
+          ? new Date(String(row.created_at)).getTime()
+          : 0;
+        return {
+          id: String(row.id),
+          domain: String(row.domain),
+          title: String(row.title),
+          content: String(row.content ?? ""),
+          useWhen: (row.use_when as string | null) ?? null,
+          entryType: (row.entry_type as string | null) ?? "finding",
+          tags: parseTagsColumn(row.tags),
+          createdAtMs: Number.isFinite(parsedTime) ? parsedTime : 0,
+        };
+      });
       const citations: KnowledgeSearchCitationEdge[] = citationRows.map(
         (row) => ({
           citingId: String(row.citing_id),
@@ -886,15 +906,19 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
   async searchKnowledgeRanked(
     input: KnowledgeSearchInput
   ): Promise<KnowledgeSearchResponse> {
-    return searchKnowledgeIndex(await this.getSearchIndex(), input);
+    return searchKnowledgeIndex(
+      await this.getSearchIndex(input.includeEdo),
+      input
+    );
   }
 
   async suggestKnowledgeIds(
     missingId: string,
     opts?: { limit?: number }
   ): Promise<string[]> {
+    // Exact-ID reads can target EDO rows directly, so suggestions search the full index.
     return suggestKnowledgeIdsFromIndex(
-      await this.getSearchIndex(),
+      await this.getSearchIndex(true),
       missingId,
       opts
     );
@@ -926,7 +950,7 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
     // Use `rankKnowledgeIndex` directly with unbounded maxLimit so caller `limit + 1`
     // pagination sentinels (e.g. MCP `limit: 21`) never get silently clamped at 20.
     const ranked = rankKnowledgeIndex(
-      await this.getSearchIndex(),
+      await this.getSearchIndex(opts?.includeEdo),
       {
         domain,
         query,
@@ -937,14 +961,17 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
     );
     if (ranked.items.length === 0) return [];
     const ids = ranked.items.map((item) => item.id);
-    const escaped = ids.map((id) => escapeValue(id)).join(", ");
-    const rows = await this.sql.unsafe(
-      `SELECT * FROM knowledge WHERE id IN (${escaped})`
-    );
     const byId = new Map<string, Knowledge>();
-    for (const r of rows) {
-      const entry = rowToKnowledge(r as Record<string, unknown>);
-      if (entry.domain === domain) byId.set(entry.id, entry);
+    for (let i = 0; i < ids.length; i += SEARCH_HYDRATE_BATCH) {
+      const batch = ids.slice(i, i + SEARCH_HYDRATE_BATCH);
+      const escaped = batch.map((id) => escapeValue(id)).join(", ");
+      const rows = await this.sql.unsafe(
+        `SELECT * FROM knowledge WHERE id IN (${escaped})`
+      );
+      for (const r of rows) {
+        const entry = rowToKnowledge(r as Record<string, unknown>);
+        if (entry.domain === domain) byId.set(entry.id, entry);
+      }
     }
     const ordered: Knowledge[] = [];
     for (const id of ids) {

@@ -41,6 +41,8 @@ export interface KnowledgeSearchDocument {
 	readonly useWhen: string | null;
 	readonly entryType: string;
 	readonly tags: readonly string[] | null;
+	/** Optional creation timestamp (ms since epoch) used for newest-first tie-breaks. */
+	readonly createdAtMs?: number;
 }
 
 export interface KnowledgeSearchCitationEdge {
@@ -551,6 +553,7 @@ export function rankKnowledgeIndex(
 	scored.sort(
 		(a, b) =>
 			b.score - a.score ||
+			(b.entry.doc.createdAtMs ?? 0) - (a.entry.doc.createdAtMs ?? 0) ||
 			a.entry.doc.domain.localeCompare(b.entry.doc.domain) ||
 			a.entry.doc.id.localeCompare(b.entry.doc.id),
 	);

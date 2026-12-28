@@ -369,16 +369,20 @@ export class FakeKnowledgeStoreAdapter implements KnowledgeStorePort {
     );
   }
 
-  private buildSearchIndex(): KnowledgeSearchIndex {
-    const docs = Array.from(this.rows.values()).map((r) => ({
-      id: r.id,
-      domain: r.domain,
-      title: r.title,
-      content: r.content,
-      useWhen: r.useWhen ?? null,
-      entryType: r.entryType ?? "finding",
-      tags: r.tags ?? null,
-    }));
+  private buildSearchIndex(includeEdo?: boolean): KnowledgeSearchIndex {
+    const excludeEdo = this.hideEdoReads && !includeEdo;
+    const docs = Array.from(this.rows.values())
+      .filter((r) => !excludeEdo || !isEdoEntryType(r.entryType))
+      .map((r) => ({
+        id: r.id,
+        domain: r.domain,
+        title: r.title,
+        content: r.content,
+        useWhen: r.useWhen ?? null,
+        entryType: r.entryType ?? "finding",
+        tags: r.tags ?? null,
+        createdAtMs: r.createdAt?.getTime() ?? 0,
+      }));
     const citations = Array.from(this.edges.values()).map((e) => ({
       citingId: e.citingId,
       citedId: e.citedId,
@@ -390,7 +394,7 @@ export class FakeKnowledgeStoreAdapter implements KnowledgeStorePort {
   async searchKnowledgeRanked(
     input: KnowledgeSearchInput
   ): Promise<KnowledgeSearchResponse> {
-    return searchKnowledgeIndex(this.buildSearchIndex(), input);
+    return searchKnowledgeIndex(this.buildSearchIndex(input.includeEdo), input);
   }
 
   async suggestKnowledgeIds(
@@ -398,7 +402,7 @@ export class FakeKnowledgeStoreAdapter implements KnowledgeStorePort {
     opts?: { limit?: number }
   ): Promise<string[]> {
     return suggestKnowledgeIdsFromIndex(
-      this.buildSearchIndex(),
+      this.buildSearchIndex(true),
       missingId,
       opts
     );
@@ -439,7 +443,7 @@ export class FakeKnowledgeStoreAdapter implements KnowledgeStorePort {
     const limit = opts?.limit ?? 20;
     if (!Number.isFinite(limit) || limit <= 0) return [];
     const ranked = rankKnowledgeIndex(
-      this.buildSearchIndex(),
+      this.buildSearchIndex(opts?.includeEdo),
       {
         domain,
         query,

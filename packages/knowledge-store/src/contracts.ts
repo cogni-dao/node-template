@@ -581,6 +581,8 @@ export const KnowledgeSearchInputSchema = z.object({
   entryTypes: z.array(z.string().min(1).max(64)).max(20).optional(),
   includeSuperseded: z.boolean().optional(),
   includeRelated: z.boolean().optional(),
+  /** Include EDO machinery rows when the adapter configures `edoReads: "hidden"`. */
+  includeEdo: z.boolean().optional(),
   limit: z.number().int().min(1).max(KNOWLEDGE_SEARCH_LIMIT_MAX).optional(),
 });
 export type KnowledgeSearchInput = z.infer<typeof KnowledgeSearchInputSchema>;
