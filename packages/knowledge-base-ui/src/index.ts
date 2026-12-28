@@ -55,8 +55,10 @@ export {
 	type ContributionDiffViewProps,
 	ContributionParityBanner,
 	type ContributionParityBannerProps,
+	computeDiffStats,
 	computeLineDiff,
 	type DiffLine,
+	type DiffStats,
 	type ParityIssueLike,
 	type ParityReportLike,
 } from "./contribution-review.js";

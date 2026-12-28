@@ -199,7 +199,7 @@ function workItemErrors(e: unknown) {
 		return {
 			status: e.status,
 			errorCode: e.errorCode,
-			body: { error: e.message, errorCode: e.errorCode, action: e.action },
+			body: { error: e.message, errorCode: e.errorCode, rbacAction: e.action },
 		};
 	return undefined;
 }
