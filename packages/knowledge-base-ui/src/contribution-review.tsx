@@ -85,6 +85,7 @@ export interface ContributionCommitLike {
 
 /** Structural audit metadata matching `ContributionRecord` fields. */
 export interface ContributionAuditLike {
+	readonly contributionId?: string | null | undefined;
 	readonly branch: string;
 	readonly baseCommit: string;
 	readonly headCommit: string | null;
@@ -415,7 +416,8 @@ export function ContributionCommitsList({
 		: null;
 	const hasMeta = Boolean(
 		audit &&
-			(audit.headCommit ||
+			(audit.contributionId ||
+				audit.headCommit ||
 				audit.baseCommit ||
 				cleanMerged ||
 				audit.resolvedBy ||
@@ -441,19 +443,24 @@ export function ContributionCommitsList({
 				</p>
 			)}
 			{showDetails && (
-				<details className="min-w-0 rounded-md border border-border/60 bg-muted/20 text-xs">
-					<summary className="min-h-8 cursor-pointer select-none px-3 font-medium text-muted-foreground leading-8 hover:text-foreground">
+				<details className="min-w-0 text-xs">
+					<summary className="min-h-8 w-fit cursor-pointer select-none px-1 font-medium text-muted-foreground text-xs leading-8 hover:text-foreground">
 						{summaryLabel}
 					</summary>
-					<div className="flex min-w-0 flex-col gap-2 border-border/50 border-t px-3 py-2.5">
+					<div className="mt-1 flex min-w-0 flex-col gap-2 rounded-md border border-border/60 bg-muted/20 p-3">
 						{hasMeta && audit && (
 							<dl className="grid min-w-0 grid-cols-1 gap-x-4 gap-y-1.5 sm:grid-cols-2">
-								<AuditField
-									label="Head"
-									value={(audit.headCommit ?? audit.baseCommit).slice(0, 10)}
-									fullValue={audit.headCommit ?? audit.baseCommit}
-									mono
-								/>
+								{audit.contributionId && (
+									<AuditField label="ID" value={audit.contributionId} mono />
+								)}
+								{(audit.headCommit || audit.baseCommit) && (
+									<AuditField
+										label="Head"
+										value={(audit.headCommit ?? audit.baseCommit).slice(0, 10)}
+										fullValue={audit.headCommit ?? audit.baseCommit}
+										mono
+									/>
+								)}
 								{cleanMerged && (
 									<AuditField
 										label="Merged"
@@ -613,47 +620,6 @@ function DiffSquareMeter({ added, removed }: DiffStats): ReactElement | null {
 
 function formatPercent(value: unknown): string {
 	return value == null ? "—" : `${String(value)}%`;
-}
-
-function toStringArray(value: unknown): string[] {
-	return Array.isArray(value)
-		? value.filter((item): item is string => typeof item === "string")
-		: [];
-}
-
-function TagDiffPills({
-	before,
-	after,
-}: {
-	readonly before: unknown;
-	readonly after: unknown;
-}): ReactElement | null {
-	const prev = new Set(toStringArray(before));
-	const next = new Set(toStringArray(after));
-	const added = [...next].filter((t) => !prev.has(t));
-	const removed = [...prev].filter((t) => !next.has(t));
-	if (added.length === 0 && removed.length === 0) return null;
-	return (
-		<div className="flex flex-wrap items-center gap-1.5 text-xs">
-			<span className="font-medium text-muted-foreground">Tags:</span>
-			{removed.map((tag) => (
-				<span
-					key={`rem:${tag}`}
-					className="rounded-md bg-destructive/15 px-1.5 py-0.5 font-mono text-destructive line-through"
-				>
-					−{tag}
-				</span>
-			))}
-			{added.map((tag) => (
-				<span
-					key={`add:${tag}`}
-					className="rounded-md bg-success/15 px-1.5 py-0.5 font-mono text-success"
-				>
-					+{tag}
-				</span>
-			))}
-		</div>
-	);
 }
 
 function ScalarMetaDiff({
@@ -840,13 +806,12 @@ function EntryDiffCard({
 		(field) => field !== "confidencePct",
 	);
 	const hasLineStats = authored && (stats.added > 0 || stats.removed > 0);
+	const metaOnlyFields = changedFields.filter(
+		(f) => f !== "content" && f !== "tags",
+	);
 	const metaOnlyHint =
-		authored &&
-		isModified &&
-		!hasLineStats &&
-		changedFields.length > 0 &&
-		changedFields.filter((f) => f !== "content").length > 0
-			? changedFields.filter((f) => f !== "content").join(", ")
+		authored && isModified && !hasLineStats && metaOnlyFields.length > 0
+			? metaOnlyFields.join(", ")
 			: null;
 	const badgeLabel =
 		entry && authored
@@ -879,47 +844,61 @@ function EntryDiffCard({
 
 	const hasBody = authored || edges.length > 0;
 	const showExpandedBody = hasBody && expanded;
+	const unchangedTitle =
+		authored && title && (!isModified || beforeRow?.title === afterRow?.title)
+			? title
+			: undefined;
+	const showViewToggle =
+		authored && isModified && Boolean(beforeContent || afterContent);
+	const showSubBar = Boolean(
+		(authored && (unchangedTitle || entryType)) || showViewToggle,
+	);
 
 	return (
-		<article className="min-w-0 overflow-hidden rounded-md border border-border/60 bg-card">
+		<article className="min-w-0">
 			<div
 				className={cn(
-					"flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-2 py-1.5 text-xs",
-					showExpandedBody && "border-border/50 border-b bg-muted/30",
+					"relative flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 px-2.5 py-0.5 text-xs",
+					hasBody && "hover:bg-accent/40",
+					showExpandedBody && "border-border/50 border-b bg-muted/25",
 				)}
 			>
-				<div className="flex min-w-0 flex-wrap items-center gap-1.5">
+				{hasBody && (
+					<button
+						type="button"
+						aria-expanded={expanded}
+						aria-label={`${expanded ? "Collapse" : "Expand"} ${rowId}`}
+						onClick={onToggle}
+						className="absolute inset-0 cursor-pointer rounded-[inherit] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+					/>
+				)}
+				<div className="pointer-events-none relative z-10 flex min-w-0 max-w-full items-center gap-1.5">
 					{hasBody ? (
-						<button
-							type="button"
-							aria-expanded={expanded}
-							aria-label={`${expanded ? "Collapse" : "Expand"} ${rowId}`}
-							onClick={onToggle}
-							className="inline-flex min-h-8 min-w-8 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+						<svg
+							aria-hidden="true"
+							viewBox="0 0 16 16"
+							fill="none"
+							stroke="currentColor"
+							strokeWidth="1.75"
+							strokeLinecap="round"
+							strokeLinejoin="round"
+							className={cn(
+								"size-3.5 shrink-0 text-muted-foreground transition-transform",
+								expanded && "rotate-90",
+							)}
 						>
-							<svg
-								aria-hidden="true"
-								viewBox="0 0 16 16"
-								fill="none"
-								stroke="currentColor"
-								strokeWidth="1.75"
-								strokeLinecap="round"
-								strokeLinejoin="round"
-								className={cn(
-									"size-3.5 transition-transform",
-									expanded && "rotate-90",
-								)}
-							>
-								<path d="M6 3.5L10.5 8L6 12.5" />
-							</svg>
-						</button>
+							<path d="M6 3.5L10.5 8L6 12.5" />
+						</svg>
 					) : (
-						<span aria-hidden="true" className="inline-flex size-8 shrink-0" />
+						<span
+							aria-hidden="true"
+							className="inline-flex size-3.5 shrink-0"
+						/>
 					)}
 					{badgeLabel && (
 						<span
 							className={cn(
-								"inline-flex rounded-md px-1.5 py-0.5 font-mono text-xs uppercase tracking-wider",
+								"inline-flex shrink-0 rounded px-1.5 py-0.5 font-mono text-[11px] uppercase leading-none tracking-wider",
 								badgeClass,
 							)}
 						>
@@ -929,31 +908,21 @@ function EntryDiffCard({
 					<LinkComponent
 						href={hrefFor(rowId)}
 						entityId={rowId}
-						className="inline-flex min-h-8 items-center break-all font-medium font-mono text-foreground hover:underline"
+						className="pointer-events-auto relative z-10 inline-flex min-h-8 min-w-0 items-center break-all font-medium font-mono text-foreground hover:underline"
 					>
 						{rowId}
 					</LinkComponent>
 					{domain && (
-						<span className="inline-flex rounded-md bg-primary/10 px-1.5 py-0.5 font-mono text-primary text-xs">
+						<span className="truncate font-mono text-muted-foreground">
 							{domain}
-						</span>
-					)}
-					{entryType && (
-						<span className="font-mono text-muted-foreground text-xs">
-							{entryType}
 						</span>
 					)}
 				</div>
 
-				<div className="flex min-w-0 flex-wrap items-center justify-end gap-2 pl-9 sm:pl-0">
+				<div className="pointer-events-none relative z-10 flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2 pl-5 sm:pl-0">
 					{metaOnlyHint && (
 						<span className="font-mono text-muted-foreground">
 							{metaOnlyHint}
-						</span>
-					)}
-					{entry?.changeType === "added" && row?.confidencePct != null && (
-						<span className="text-muted-foreground tabular-nums">
-							confidence {formatPercent(row.confidencePct)}
 						</span>
 					)}
 					{confidence && confidence.from !== confidence.to && (
@@ -983,20 +952,67 @@ function EntryDiffCard({
 
 			{showExpandedBody && (
 				<div className="min-w-0 px-3 py-2.5">
-					{isModified && authored && (
-						<p className="text-muted-foreground text-xs">
-							Changed:{" "}
-							{changedFields.length > 0
-								? changedFields.join(", ")
-								: "fields not reported"}
-						</p>
+					{showSubBar && (
+						<div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+							<div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+								{unchangedTitle && (
+									<p className="line-clamp-2 font-medium text-foreground text-sm">
+										{unchangedTitle}
+									</p>
+								)}
+								{entryType && (
+									<span className="font-mono text-muted-foreground text-xs">
+										{entryType}
+									</span>
+								)}
+							</div>
+							{showViewToggle && (
+								<div className="inline-flex w-fit max-w-full flex-wrap items-center gap-0.5 rounded-md border border-border/60 bg-muted/40 p-0.5">
+									<button
+										type="button"
+										aria-pressed={viewMode === "diff"}
+										onClick={() => setViewMode("diff")}
+										className={cn(
+											"inline-flex min-h-8 items-center rounded px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+											viewMode === "diff"
+												? "bg-background font-medium text-foreground shadow-sm"
+												: "text-muted-foreground hover:text-foreground",
+										)}
+									>
+										{isHtml ? "Source diff" : "Unified diff"}
+									</button>
+									<button
+										type="button"
+										aria-pressed={viewMode === "preview"}
+										onClick={() => setViewMode("preview")}
+										className={cn(
+											"inline-flex min-h-8 items-center rounded px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+											viewMode === "preview"
+												? "bg-background font-medium text-foreground shadow-sm"
+												: "text-muted-foreground hover:text-foreground",
+										)}
+									>
+										{isHtml ? "After preview" : "Rendered preview"}
+									</button>
+									{isHtml && beforeContent && (
+										<button
+											type="button"
+											aria-pressed={viewMode === "before"}
+											onClick={() => setViewMode("before")}
+											className={cn(
+												"inline-flex min-h-8 items-center rounded px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+												viewMode === "before"
+													? "bg-background font-medium text-foreground shadow-sm"
+													: "text-muted-foreground hover:text-foreground",
+											)}
+										>
+											Before preview
+										</button>
+									)}
+								</div>
+							)}
+						</div>
 					)}
-
-					{authored &&
-						title &&
-						(!isModified || beforeRow?.title === afterRow?.title) && (
-							<p className="mt-1 line-clamp-2 font-medium text-sm">{title}</p>
-						)}
 
 					{isModified && authored && (
 						<div className="mt-1.5 flex min-w-0 flex-col gap-1">
@@ -1010,7 +1026,6 @@ function EntryDiffCard({
 								before={beforeRow?.useWhen}
 								after={afterRow?.useWhen}
 							/>
-							<TagDiffPills before={beforeRow?.tags} after={afterRow?.tags} />
 							<ScalarMetaDiff
 								label="Evaluate at"
 								before={beforeRow?.evaluateAt}
@@ -1038,20 +1053,6 @@ function EntryDiffCard({
 							className="text-muted-foreground text-sm leading-relaxed [&>span]:font-medium"
 						/>
 					)}
-
-					{entry?.changeType === "added" &&
-						toStringArray(afterRow?.tags).length > 0 && (
-							<div className="mt-1.5 flex flex-wrap gap-1">
-								{toStringArray(afterRow?.tags).map((tag) => (
-									<span
-										key={tag}
-										className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-muted-foreground text-xs"
-									>
-										{tag}
-									</span>
-								))}
-							</div>
-						)}
 
 					{entry &&
 						authored &&
@@ -1094,52 +1095,6 @@ function EntryDiffCard({
 								</div>
 							</details>
 						)}
-
-					{authored && isModified && (beforeContent || afterContent) && (
-						<div className="mt-2 flex flex-wrap items-center gap-1 rounded-md border border-border/60 bg-muted/40 p-0.5">
-							<button
-								type="button"
-								aria-pressed={viewMode === "diff"}
-								onClick={() => setViewMode("diff")}
-								className={cn(
-									"inline-flex min-h-8 items-center rounded px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-									viewMode === "diff"
-										? "bg-background font-medium text-foreground shadow-sm"
-										: "text-muted-foreground hover:text-foreground",
-								)}
-							>
-								{isHtml ? "Source diff" : "Unified diff"}
-							</button>
-							<button
-								type="button"
-								aria-pressed={viewMode === "preview"}
-								onClick={() => setViewMode("preview")}
-								className={cn(
-									"inline-flex min-h-8 items-center rounded px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-									viewMode === "preview"
-										? "bg-background font-medium text-foreground shadow-sm"
-										: "text-muted-foreground hover:text-foreground",
-								)}
-							>
-								{isHtml ? "After preview" : "Rendered preview"}
-							</button>
-							{isHtml && beforeContent && (
-								<button
-									type="button"
-									aria-pressed={viewMode === "before"}
-									onClick={() => setViewMode("before")}
-									className={cn(
-										"inline-flex min-h-8 items-center rounded px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-										viewMode === "before"
-											? "bg-background font-medium text-foreground shadow-sm"
-											: "text-muted-foreground hover:text-foreground",
-									)}
-								>
-									Before preview
-								</button>
-							)}
-						</div>
-					)}
 
 					{authored && isModified && viewMode === "diff" && (
 						<div className="mt-2 min-w-0">
@@ -1288,54 +1243,56 @@ export function ContributionDiffView({
 	return (
 		<div className={cn("flex min-w-0 flex-col gap-2", className)}>
 			<ContributionParityBanner parity={parity} />
-			<div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border border-border/50 bg-muted/20 px-2.5 py-1.5 text-xs">
-				<div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5 text-muted-foreground tabular-nums">
-					<span className="font-medium text-foreground">
-						{changes.length} entr{changes.length === 1 ? "y" : "ies"}
-					</span>
-					{(totalAdded > 0 || totalRemoved > 0) && (
-						<span className="inline-flex items-center gap-1.5 font-mono">
-							{totalAdded > 0 && (
-								<span className="text-success">+{totalAdded}</span>
-							)}
-							{totalRemoved > 0 && (
-								<span className="text-destructive">−{totalRemoved}</span>
-							)}
+			<div className="min-w-0 divide-y divide-border/50 overflow-hidden rounded-md border border-border/60 bg-card">
+				<div className="flex min-w-0 flex-wrap items-center justify-between gap-2 bg-muted/30 px-3 py-1.5 text-xs">
+					<div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5 text-muted-foreground tabular-nums">
+						<span className="font-medium text-foreground">
+							{changes.length} entr{changes.length === 1 ? "y" : "ies"}
 						</span>
-					)}
-					{totalLinks > 0 && (
-						<span>
-							{totalLinks} link change{totalLinks === 1 ? "" : "s"}
-						</span>
+						{(totalAdded > 0 || totalRemoved > 0) && (
+							<span className="inline-flex items-center gap-1.5 font-mono">
+								{totalAdded > 0 && (
+									<span className="text-success">+{totalAdded}</span>
+								)}
+								{totalRemoved > 0 && (
+									<span className="text-destructive">−{totalRemoved}</span>
+								)}
+							</span>
+						)}
+						{totalLinks > 0 && (
+							<span>
+								{totalLinks} link change{totalLinks === 1 ? "" : "s"}
+							</span>
+						)}
+					</div>
+					{expandableChanges.length > 0 && (
+						<button
+							type="button"
+							onClick={toggleAll}
+							className="inline-flex min-h-8 items-center rounded px-2 text-muted-foreground text-xs hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+						>
+							{allExpanded ? "Collapse all" : "Expand all"}
+						</button>
 					)}
 				</div>
-				{expandableChanges.length > 0 && (
-					<button
-						type="button"
-						onClick={toggleAll}
-						className="inline-flex min-h-8 items-center rounded-md border border-border/60 bg-background px-2.5 text-foreground text-xs hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-					>
-						{allExpanded ? "Collapse all" : "Expand all"}
-					</button>
-				)}
+				{changes.map((change, index) => (
+					<EntryDiffCard
+						key={change.rowId}
+						entry={change.entry}
+						rowId={change.rowId}
+						authored={change.authored}
+						confidence={change.confidence}
+						edges={change.edges}
+						stats={changeStats[index] ?? { added: 0, removed: 0 }}
+						expanded={isExpanded(change.rowId)}
+						onToggle={() => toggleRow(change.rowId)}
+						hrefFor={hrefFor}
+						LinkComponent={LinkComponent}
+						renderMarkdown={renderMarkdown}
+						renderHtml={renderHtml}
+					/>
+				))}
 			</div>
-			{changes.map((change, index) => (
-				<EntryDiffCard
-					key={change.rowId}
-					entry={change.entry}
-					rowId={change.rowId}
-					authored={change.authored}
-					confidence={change.confidence}
-					edges={change.edges}
-					stats={changeStats[index] ?? { added: 0, removed: 0 }}
-					expanded={isExpanded(change.rowId)}
-					onToggle={() => toggleRow(change.rowId)}
-					hrefFor={hrefFor}
-					LinkComponent={LinkComponent}
-					renderMarkdown={renderMarkdown}
-					renderHtml={renderHtml}
-				/>
-			))}
 		</div>
 	);
 }
