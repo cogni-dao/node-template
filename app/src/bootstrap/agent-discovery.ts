@@ -22,13 +22,9 @@ import {
 	AggregatingAgentCatalog,
 	LangGraphDevAgentCatalogProvider,
 	LangGraphInProcAgentCatalogProvider,
-	SandboxAgentCatalogProvider,
 } from "@/adapters/server";
 import { NODE_LOCAL_CATALOG } from "@/bootstrap/ai/secret-probe";
-import { resolveSandboxWorkspaceOrigin } from "@/bootstrap/capabilities/sandbox-workspace";
 import type { AgentDescriptor } from "@/ports";
-import { getNodeName } from "@/shared/config";
-import { decodeConnectionsEncryptionKey } from "@/shared/crypto/connections-encryption-key";
 import { serverEnv } from "@/shared/env";
 
 /**
@@ -55,14 +51,6 @@ export function createAgentCatalog(): {
 					createNodeCatalog(LANGGRAPH_CATALOG, { add: NODE_LOCAL_CATALOG }),
 				),
 			];
-
-	if (
-		env.SANDBOX_EXECD_TOKEN &&
-		decodeConnectionsEncryptionKey(env.CONNECTIONS_ENCRYPTION_KEY) &&
-		resolveSandboxWorkspaceOrigin(env, getNodeName())
-	) {
-		providers.push(new SandboxAgentCatalogProvider());
-	}
 
 	return new AggregatingAgentCatalog(providers);
 }

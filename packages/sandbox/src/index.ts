@@ -57,13 +57,12 @@ export {
 	type SandboxPushTokenConfig,
 } from "./push-token";
 export {
+	buildRoleSeparatedPrompt,
 	createSandboxAgentExecutor,
 	createSandboxConcurrencyLimiter,
-	SANDBOX_AGENT_DESCRIPTORS,
 	SANDBOX_AGENT_WRAPPER,
 	type SandboxAgentAuditEvent,
 	type SandboxAgentCredentials,
-	type SandboxAgentDescriptor,
 	type SandboxAgentExecutorConfig,
 	type SandboxConcurrencyLimiter,
 	type SandboxExecutionContext,

@@ -23,7 +23,7 @@ import {
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/app/_lib/auth/session";
 import {
-	isSandboxAgentGraphId,
+	isAntigravityModelRef,
 	SandboxScheduleError,
 	validateAndResolveSandboxScheduleModelRef,
 } from "@/bootstrap/capabilities/sandbox-schedule";
@@ -153,16 +153,16 @@ export const POST = wrapRouteHandlerWithLogging(
 			// Credit gating removed from schedule creation — handled at execution time
 			// via PreflightCreditCheckDecorator (same path as chat). Single authority.
 
-			// Shared fail-fast gate for v0 shared-sandbox CLI agent schedules (same helper as core__schedule_manage).
+			// Shared fail-fast gate for v0 shared-sandbox CLI runtime schedules (same helper as core__schedule_manage).
 			let scheduleInput = input.input;
-			if (isSandboxAgentGraphId(input.graphId)) {
+			if (isAntigravityModelRef(input.input.modelRef)) {
 				try {
 					const resolvedModelRef =
 						await validateAndResolveSandboxScheduleModelRef(
 							{
 								userId: sessionUser.id,
 								getBillingAccountId: resolveBillingAccountId,
-								graphId: input.graphId,
+								providerKey: "antigravity",
 								requestedModelRef: input.input.modelRef,
 								allowAutoResolve: false,
 							},

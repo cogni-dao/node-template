@@ -340,7 +340,7 @@ describe("createSandboxAgentExecutors ALS capture", () => {
 			executor: executors.antigravity,
 			req: {
 				runId: "11111111-1111-4111-8111-111111111111",
-				graphId: "antigravity:agent",
+				graphId: "langgraph:cogni",
 				messages: [{ role: "user", content: "hello" }],
 				modelRef: {
 					providerKey: "antigravity",

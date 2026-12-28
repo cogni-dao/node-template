@@ -352,6 +352,7 @@ export async function completeAntigravityLogin(
 		result = await client.runCommand({
 			command: EXCHANGE_LOGIN_SCRIPT,
 			timeoutMs: 45_000,
+			maxOutputChars: 2 * 1024 * 1024,
 			envs: {
 				AGY_LOGIN_ID: params.loginId,
 				AGY_INPUT_B64: inputB64,

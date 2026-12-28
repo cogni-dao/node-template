@@ -20,7 +20,12 @@
 
 import type { SandboxShellCapability } from "@cogni/ai-tools";
 import type { KnowledgeStorePort } from "@cogni/knowledge-store";
-import { composeCogniPrompt, hostClockPrompt } from "@cogni/langgraph-graphs";
+import {
+	composeCogniPrompt,
+	hostClockPrompt,
+	LANGGRAPH_CATALOG,
+} from "@cogni/langgraph-graphs";
+import { createNodeCatalog } from "@cogni/langgraph-graphs/inproc";
 import {
 	createSandboxShellCapability as composeSandboxShellCapability,
 	createSandboxAgentExecutor,
@@ -34,14 +39,27 @@ import {
 import { getExecutionScope } from "@/adapters/server";
 import { resolveNodeSourceContext } from "@/adapters/server/ai/langgraph/inproc.provider";
 import { issueSandboxMcpToken } from "@/app/_lib/auth/sandbox-mcp-token";
+import { NODE_LOCAL_CATALOG } from "@/bootstrap/ai/secret-probe";
 import type { SandboxActorAuthorizer } from "@/bootstrap/node-admin-gate";
 import type { ConnectionBrokerPort, GraphExecutorPort } from "@/ports";
 import { getNodeName } from "@/shared/config";
 import type { ServerEnv } from "@/shared/env";
 import { EVENT_NAMES, makeLogger } from "@/shared/observability";
 
+const nodeCatalog = createNodeCatalog(LANGGRAPH_CATALOG, {
+	add: NODE_LOCAL_CATALOG,
+});
+
+function resolveCatalogEntry(graphId: string) {
+	if (!graphId.startsWith("langgraph:")) return undefined;
+	const graphName = graphId.slice("langgraph:".length);
+	return Object.hasOwn(nodeCatalog, graphName)
+		? nodeCatalog[graphName]
+		: undefined;
+}
+
 const SANDBOX_CLI_INSTRUCTIONS =
-	"You are running inside this node's sandbox with its `cogni` MCP server connected at `/api/v1/mcp` (read tools plus gated work-item and branch-only knowledge contribution tools). " +
+	"You are running inside this node's sandbox with its `cogni-node` MCP server connected at `/api/v1/mcp` (read tools plus gated work-item and branch-only knowledge contribution tools). " +
 	"Load relevant skills or knowledge via `skill_read` / `knowledge_read` before acting, record work-item artifacts before advancing status, " +
 	"propose durable knowledge through `knowledge_contribution_create` / `knowledge_contribution_commit` (branch only), and never echo secrets or tokens.";
 
@@ -140,7 +158,8 @@ export function createSandboxExecdClient(
 }
 
 /**
- * Create standardized GraphExecutorPort instances for `antigravity:agent` and `codex:agent`.
+ * Create standardized GraphExecutorPort runtime executors for `antigravity` and `codex` CLI runtimes.
+ * Dispatched orthogonally behind `GraphExecutorPort` for any registered catalog agent.
  * Credentials are resolved inside the executor via ConnectionBrokerPort (never stored on ExecutionScope).
  */
 export function createSandboxAgentExecutors(params: {
@@ -180,6 +199,8 @@ export function createSandboxAgentExecutors(params: {
 		exitCode?: number;
 		durationMs?: number;
 		error?: string;
+		sessionId?: string;
+		cognitionLoaded?: boolean;
 	}) => {
 		const { event: auditKind, ...auditRest } = audit;
 		const eventName =
@@ -227,7 +248,8 @@ export function createSandboxAgentExecutors(params: {
 							},
 							"sandbox.agent.bootstrap_warn",
 						),
-					resolveSystemPrompt: async () => {
+					resolveSystemPrompt: async ({ req: innerReq }) => {
+						const entry = resolveCatalogEntry(innerReq.graphId);
 						const sourceContext = params.nodeId
 							? await resolveNodeSourceContext(
 									false,
@@ -250,11 +272,14 @@ export function createSandboxAgentExecutors(params: {
 						const governingSection = renderGoverningIndexSection(
 							sourceContext?.governingIndex,
 						);
+						const agentBasePrompt = [
+							entry?.systemPrompt,
+							SANDBOX_CLI_INSTRUCTIONS,
+						]
+							.filter(Boolean)
+							.join("\n\n");
 						return [
-							composeCogniPrompt(
-								SANDBOX_CLI_INSTRUCTIONS,
-								sourceContext?.mission,
-							),
+							composeCogniPrompt(agentBasePrompt, sourceContext?.mission),
 							hostClockPrompt(new Date().toISOString()),
 							governingSection,
 						]
@@ -267,11 +292,13 @@ export function createSandboxAgentExecutors(params: {
 						timeoutSeconds,
 					}) => {
 						if (!appBaseUrl) return undefined;
+						const entry = resolveCatalogEntry(innerReq.graphId);
 						return {
 							url: new URL("/api/v1/mcp", appBaseUrl).toString(),
 							token: issueSandboxMcpToken({
 								userId: actorUserId,
 								graphId: innerReq.graphId,
+								...(entry?.principal ? { principalSlug: entry.principal } : {}),
 								runId: innerReq.runId,
 								...(runKind ? { runKind } : {}),
 								ttlSeconds: timeoutSeconds + 60,

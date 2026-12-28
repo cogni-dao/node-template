@@ -29,7 +29,7 @@ import { z } from "zod";
 
 import { getExecutionScope, scopeUserId } from "@/adapters/server";
 import {
-	isSandboxAgentGraphId,
+	sandboxProviderForModelRef,
 	type ValidateSandboxScheduleDeps,
 	validateAndResolveSandboxScheduleModelRef,
 } from "@/bootstrap/capabilities/sandbox-schedule";
@@ -149,16 +149,13 @@ export function createScheduleCapability(
 
 		async create(input: ScheduleCreateParams): Promise<ScheduleInfo> {
 			const userId = resolveUserId();
-			const isSandboxAgent = isSandboxAgentGraphId(input.graphId);
-			if (!isSandboxAgent) {
-				const graphName = input.graphId.startsWith("langgraph:")
-					? input.graphId.slice("langgraph:".length)
-					: "";
-				if (!Object.hasOwn(NODE_LANGGRAPH_CATALOG, graphName)) {
-					throw new Error(
-						"ScheduleCapability: workflow is not registered on this node",
-					);
-				}
+			const graphName = input.graphId.startsWith("langgraph:")
+				? input.graphId.slice("langgraph:".length)
+				: "";
+			if (!Object.hasOwn(NODE_LANGGRAPH_CATALOG, graphName)) {
+				throw new Error(
+					"ScheduleCapability: workflow is not registered on this node",
+				);
 			}
 			const messages = z
 				.array(
@@ -198,27 +195,37 @@ export function createScheduleCapability(
 			const { purpose } = z
 				.object({ purpose: z.string().min(1).max(200) })
 				.parse(input.input._meta);
-			let modelRef = getExecutionScope().modelRef;
+			const scopeModelRef = getExecutionScope().modelRef;
+			const requestedModelRef = (input.input as Record<string, unknown>)
+				.modelRef;
+			const requestedProvider = sandboxProviderForModelRef(requestedModelRef);
+			const usesAntigravityRuntime =
+				requestedProvider === "antigravity" ||
+				(requestedModelRef === undefined &&
+					scopeModelRef?.providerKey === "antigravity");
+			let modelRef = scopeModelRef;
 			let billingAccountId: string | undefined;
 			const resolveBillingAccountId = async () => {
 				billingAccountId ??= await getOrCreateBillingAccountId(userId);
 				return billingAccountId;
 			};
-			if (isSandboxAgent) {
+			if (usesAntigravityRuntime) {
 				const sandboxDeps = deps.getSandboxDeps?.();
 				if (!sandboxDeps) {
 					throw new Error(
-						"ScheduleCapability: sandbox CLI agents are not configured on this node",
+						"ScheduleCapability: sandbox CLI runtimes are not configured on this node",
 					);
 				}
-				// Never fall back to getExecutionScope().modelRef for sandbox CLI agents.
+				// Never fall back to a platform modelRef when scheduling on the Antigravity runtime.
 				modelRef = await validateAndResolveSandboxScheduleModelRef(
 					{
 						userId,
 						getBillingAccountId: resolveBillingAccountId,
-						graphId: input.graphId,
-						requestedModelRef: (input.input as Record<string, unknown>)
-							.modelRef,
+						providerKey: "antigravity",
+						requestedModelRef:
+							requestedProvider === "antigravity"
+								? requestedModelRef
+								: undefined,
 						allowAutoResolve: true,
 					},
 					sandboxDeps,

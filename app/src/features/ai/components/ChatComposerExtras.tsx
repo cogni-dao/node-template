@@ -102,78 +102,22 @@ export function ChatComposerExtras({
 			);
 			if (validated !== localModel) {
 				setLocalModel(validated);
-				if (
-					matchedModel?.ref.providerKey === "antigravity" &&
-					!selectedGraph.startsWith("antigravity:")
-				) {
-					onGraphChange?.("antigravity:agent" as GraphId);
-				}
 				onModelChange(
 					matchedModel?.ref ?? { providerKey: "platform", modelId: validated },
 				);
 			}
 		}
-	}, [
-		modelsQuery.data,
-		defaultModelId,
-		localModel,
-		selectedGraph,
-		onGraphChange,
-		onModelChange,
-	]);
+	}, [modelsQuery.data, defaultModelId, localModel, onModelChange]);
 
 	const handleModelChange = (ref: ModelRef) => {
 		setLocalModel(ref.modelId);
 		setSelectedConnectionId(ref.connectionId);
 		setPreferredModelId(ref.modelId);
-		if (
-			ref.providerKey === "antigravity" &&
-			!selectedGraph.startsWith("antigravity:")
-		) {
-			onGraphChange?.("antigravity:agent" as GraphId);
-		} else if (
-			(ref.providerKey === "platform" ||
-				ref.providerKey === "openai-compatible") &&
-			(selectedGraph.startsWith("antigravity:") ||
-				selectedGraph.startsWith("codex:"))
-		) {
-			onGraphChange?.(DEFAULT_GRAPH_ID);
-		} else if (
-			ref.providerKey === "codex" &&
-			selectedGraph.startsWith("antigravity:")
-		) {
-			onGraphChange?.(DEFAULT_GRAPH_ID);
-		}
 		onModelChange(ref);
 	};
 
 	const handleGraphChange = (graphId: GraphId) => {
 		onGraphChange?.(graphId);
-		if (graphId.startsWith("antigravity:")) {
-			const agModel = modelsQuery.data?.models.find(
-				(m) => m.ref.providerKey === "antigravity",
-			);
-			if (agModel) {
-				handleModelChange(agModel.ref);
-			}
-		} else if (graphId.startsWith("codex:")) {
-			handleModelChange({
-				providerKey: "codex",
-				modelId: CHATGPT_MODELS[0].id,
-			});
-		} else if (graphId.startsWith("langgraph:")) {
-			const activeModel = modelsQuery.data?.models.find(
-				(m) => m.ref.modelId === localModel,
-			);
-			if (activeModel?.ref.providerKey === "antigravity") {
-				const fallback =
-					modelsQuery.data?.defaultRef ??
-					modelsQuery.data?.models.find(
-						(m) => m.ref.providerKey !== "antigravity",
-					)?.ref;
-				if (fallback) handleModelChange(fallback);
-			}
-		}
 	};
 
 	return (

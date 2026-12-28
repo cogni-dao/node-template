@@ -5,10 +5,10 @@
  * Module: `@tests/unit/app/antigravity-ui-fixes.spec`
  * Purpose: Regression tests for Derek's candidate-a Antigravity UI findings.
  * Scope:
- *   1. ChatComposerExtras shows the Antigravity tab even while on langgraph:cogni
- *      and auto-switches the graph to antigravity:agent on model selection.
+ *   1. ChatComposerExtras shows the Antigravity tab on langgraph:cogni
+ *      and keeps the selected agent orthogonal when selecting an Antigravity model.
  *   2. Sharing one QueryClient between ChatComposerExtras and CreateScheduleForm
- *      never collides on agent cache shape and renders Antigravity + Codex cleanly.
+ *      never collides on agent cache shape and renders only real agents (no runtimes).
  *   3. ProfileView with initialAiProviders renders final provider states on first
  *      paint with zero loading flash and zero mount fetches to /api/v1/auth/*\/status,
  *      and AntigravityConnectFlow asks for an authentication code (not callback URL).
@@ -171,16 +171,16 @@ const AGENTS_RESPONSE = {
 			description: "Default operator",
 		},
 		{
-			agentId: "antigravity:agent",
-			graphId: "antigravity:agent",
-			name: "Antigravity",
-			description: "Sandbox Antigravity CLI",
+			agentId: "langgraph:work-prioritizer",
+			graphId: "langgraph:work-prioritizer",
+			name: "Work Prioritizer",
+			description: "Triages open work",
 		},
 		{
-			agentId: "codex:agent",
-			graphId: "codex:agent",
-			name: "Codex",
-			description: "Sandbox Codex CLI",
+			agentId: "langgraph:work-closeout",
+			graphId: "langgraph:work-closeout",
+			name: "Work Closeout",
+			description: "Closes live shipped work",
 		},
 	],
 	defaultAgentId: "langgraph:cogni",
@@ -231,7 +231,7 @@ describe("Antigravity live-test UI fixes", () => {
 		vi.unstubAllGlobals();
 	});
 
-	it("shows Antigravity tab in ChatComposerExtras on langgraph:cogni and switches graph to antigravity:agent", async () => {
+	it("shows Antigravity tab in ChatComposerExtras on langgraph:cogni without switching agent", async () => {
 		vi.stubGlobal("fetch", stubCatalogFetch());
 		const queryClient = new QueryClient({
 			defaultOptions: { queries: { retry: false } },
@@ -262,7 +262,7 @@ describe("Antigravity live-test UI fixes", () => {
 		});
 
 		fireEvent.click(agyTab);
-		expect(onGraphChange).toHaveBeenCalledWith("antigravity:agent");
+		expect(onGraphChange).not.toHaveBeenCalled();
 		expect(onModelChange).toHaveBeenCalledWith({
 			providerKey: "antigravity",
 			modelId: "default",
@@ -270,7 +270,7 @@ describe("Antigravity live-test UI fixes", () => {
 		});
 	});
 
-	it("shares QueryClient between ChatComposerExtras and CreateScheduleForm without cache collision", async () => {
+	it("shares QueryClient between ChatComposerExtras and CreateScheduleForm without cache collision or fake runtime agents", async () => {
 		vi.stubGlobal("fetch", stubCatalogFetch());
 		const queryClient = new QueryClient({
 			defaultOptions: { queries: { retry: false } },
@@ -299,11 +299,20 @@ describe("Antigravity live-test UI fixes", () => {
 		);
 
 		expect(
-			await screen.findByTestId("agent-item-antigravity:agent"),
-		).toHaveTextContent("Antigravity");
-		expect(screen.getByTestId("agent-item-codex:agent")).toHaveTextContent(
-			"Codex",
-		);
+			await screen.findByTestId("agent-item-langgraph:cogni"),
+		).toHaveTextContent("Cogni");
+		expect(
+			screen.getByTestId("agent-item-langgraph:work-prioritizer"),
+		).toHaveTextContent("Work Prioritizer");
+		expect(
+			screen.getByTestId("agent-item-langgraph:work-closeout"),
+		).toHaveTextContent("Work Closeout");
+		expect(
+			screen.queryByTestId("agent-item-antigravity:agent"),
+		).not.toBeInTheDocument();
+		expect(
+			screen.queryByTestId("agent-item-codex:agent"),
+		).not.toBeInTheDocument();
 	});
 
 	it("renders ProfileView AI providers from SSR props with zero status fetches and crisp OAuth copy", async () => {

@@ -160,7 +160,8 @@ export const POST = wrapRouteHandlerWithLogging(
 			if (principalClass === "external") {
 				actingPrincipalId = sessionUser.id;
 			} else if (principalClass === "human") {
-				actingPrincipalId = await authority.resolvePrincipal(NODE_AI_PRINCIPAL);
+				const slug = sandboxPayload.principalSlug ?? NODE_AI_PRINCIPAL;
+				actingPrincipalId = await authority.resolvePrincipal(slug);
 			}
 		} catch (err) {
 			ctx.log.warn(
@@ -178,6 +179,9 @@ export const POST = wrapRouteHandlerWithLogging(
 			{
 				user: sessionUser,
 				graphId: sandboxPayload.graphId,
+				...(sandboxPayload.principalSlug
+					? { principalSlug: sandboxPayload.principalSlug }
+					: {}),
 				runId: sandboxPayload.runId,
 				...(sandboxPayload.runKind ? { runKind: sandboxPayload.runKind } : {}),
 				principalClass,

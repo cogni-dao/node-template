@@ -66,10 +66,6 @@ export {
 export { LiteLlmAdapter } from "./ai/litellm.adapter";
 export { RedisRunStreamAdapter } from "./ai/redis-run-stream.adapter";
 export {
-	SANDBOX_AGENT_CATALOG_PROVIDER_ID,
-	SandboxAgentCatalogProvider,
-} from "./ai/sandbox-agent-catalog.provider";
-export {
 	TavilyWebSearchAdapter,
 	type TavilyWebSearchConfig,
 } from "./ai/tavily-web-search.adapter";

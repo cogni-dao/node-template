@@ -3,15 +3,15 @@
 
 /**
  * Module: `@bootstrap/capabilities/sandbox-schedule`
- * Purpose: Shared validation and connection resolution for scheduling `antigravity:agent`
- *   and `codex:agent` via both `POST /api/v1/schedules` and `core__schedule_manage`.
+ * Purpose: Shared validation and connection resolution for scheduling sandbox CLI runtimes
+ *   (`antigravity`, `codex`) via both `POST /api/v1/schedules` and `core__schedule_manage`.
  * Scope: Checks sandbox/broker availability, cohort authorization, explicit `connectionId`
  *   ownership/provider/unrevoked status, and auto-resolves the user's active connection
- *   when `core__schedule_manage` omits a matching sandbox `modelRef`.
+ *   when `core__schedule_manage` targets a sandbox runtime without an explicit connectionId.
  * Invariants:
  *   - ONE_SCHEDULE_GATE: HTTP route and AI tool enforce identical rules.
- *   - NO_PLATFORM_FALLBACK: never lets `core__schedule_manage` fall back to `getExecutionScope().modelRef`
- *     when targeting `antigravity:agent` or `codex:agent`.
+ *   - NO_PLATFORM_FALLBACK: never lets `core__schedule_manage` fall back to a platform modelRef
+ *     when scheduling with the `antigravity` runtime.
  *   - TENANT_SCOPED_CONNECTION: reads `connections` strictly within `userActor(userId)` + `billingAccountId`.
  * Side-effects: IO (DB read, cohort authorizer check)
  * Links: https://node-template.cognidao.org/knowledge/sandbox-cli-agent-sessions
@@ -38,16 +38,33 @@ export class SandboxScheduleError extends Error {
 	}
 }
 
-export function isSandboxAgentGraphId(graphId: string): boolean {
-	return graphId === "antigravity:agent" || graphId === "codex:agent";
+export type SandboxRuntimeProviderKey = "antigravity" | "codex";
+
+export function sandboxProviderForModelRef(
+	modelRef: unknown,
+): SandboxRuntimeProviderKey | null {
+	if (
+		modelRef === null ||
+		typeof modelRef !== "object" ||
+		Array.isArray(modelRef)
+	) {
+		return null;
+	}
+	const key = (modelRef as { providerKey?: unknown }).providerKey;
+	if (key === "antigravity" || key === "codex") return key;
+	return null;
 }
 
-function expectedProvidersForGraph(graphId: string): {
-	readonly providerKey: "antigravity" | "codex";
+export function isAntigravityModelRef(modelRef: unknown): boolean {
+	return sandboxProviderForModelRef(modelRef) === "antigravity";
+}
+
+function expectedProviderConfig(providerKey: SandboxRuntimeProviderKey): {
+	readonly providerKey: SandboxRuntimeProviderKey;
 	readonly dbProvider: "google-antigravity" | "openai-chatgpt";
 	readonly defaultModelId: string;
 } {
-	if (graphId.startsWith("antigravity:")) {
+	if (providerKey === "antigravity") {
 		return {
 			providerKey: "antigravity",
 			dbProvider: "google-antigravity",
@@ -71,9 +88,9 @@ export async function validateAndResolveSandboxScheduleModelRef(
 	params: {
 		readonly userId: string;
 		readonly getBillingAccountId: () => Promise<string>;
-		readonly graphId: string;
+		readonly providerKey: SandboxRuntimeProviderKey;
 		readonly requestedModelRef?: unknown;
-		/** When true, omit/mismatched requestedModelRef is auto-resolved from the user's active connection. */
+		/** When true, omitted connectionId is auto-resolved from the user's active connection. */
 		readonly allowAutoResolve?: boolean;
 	},
 	deps: ValidateSandboxScheduleDeps,
@@ -81,7 +98,7 @@ export async function validateAndResolveSandboxScheduleModelRef(
 	if (!deps.sandboxConfigured) {
 		throw new SandboxScheduleError(
 			503,
-			"Sandbox CLI agents are not configured on this node",
+			"Sandbox CLI runtimes are not configured on this node",
 		);
 	}
 	const authz = await deps.authorizer.authorize(params.userId);
@@ -89,7 +106,7 @@ export async function validateAndResolveSandboxScheduleModelRef(
 		throw new SandboxScheduleError(403, "Sandbox CLI access denied");
 	}
 
-	const expected = expectedProvidersForGraph(params.graphId);
+	const expected = expectedProviderConfig(params.providerKey);
 	let rawRef:
 		| {
 				providerKey?: unknown;
@@ -117,7 +134,7 @@ export async function validateAndResolveSandboxScheduleModelRef(
 		) {
 			throw new SandboxScheduleError(
 				400,
-				`Agent "${params.graphId}" requires providerKey "${expected.providerKey}", got "${String(rawRef.providerKey)}".`,
+				`Scheduling with "${expected.providerKey}" requires providerKey "${expected.providerKey}", got "${String(rawRef.providerKey)}".`,
 			);
 		}
 		if (
@@ -138,7 +155,7 @@ export async function validateAndResolveSandboxScheduleModelRef(
 	) {
 		throw new SandboxScheduleError(
 			400,
-			`Agent "${params.graphId}" requires a connected "${expected.providerKey}" model and connectionId.`,
+			`Scheduling with "${expected.providerKey}" requires a connected "${expected.providerKey}" model and connectionId.`,
 		);
 	}
 
@@ -201,7 +218,7 @@ export async function validateAndResolveSandboxScheduleModelRef(
 	if (!connectionId) {
 		throw new SandboxScheduleError(
 			400,
-			`No active "${expected.providerKey}" connection found. Connect it in /profile before scheduling "${params.graphId}".`,
+			`No active "${expected.providerKey}" connection found. Connect it in /profile before scheduling with "${expected.providerKey}".`,
 		);
 	}
 	const modelId =

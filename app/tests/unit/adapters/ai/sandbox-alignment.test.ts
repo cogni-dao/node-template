@@ -123,8 +123,9 @@ import {
 	verifySandboxMcpToken,
 } from "@/app/_lib/auth/sandbox-mcp-token";
 import {
-	isSandboxAgentGraphId,
+	isAntigravityModelRef,
 	SandboxScheduleError,
+	sandboxProviderForModelRef,
 	validateAndResolveSandboxScheduleModelRef,
 } from "@/bootstrap/capabilities/sandbox-schedule";
 import { createScheduleCapability } from "@/bootstrap/capabilities/schedule";
@@ -185,7 +186,8 @@ describe("sandbox-mcp-token and ROUTE_PINNED_SANDBOX_MCP", () => {
 		const runId = randomUUID();
 		const token = issueSandboxMcpToken({
 			userId: "user-1",
-			graphId: "antigravity:agent",
+			graphId: "langgraph:work-prioritizer",
+			principalSlug: "prioritizer",
 			runId,
 			runKind: "system_scheduled",
 			ttlSeconds: 9999,
@@ -193,7 +195,8 @@ describe("sandbox-mcp-token and ROUTE_PINNED_SANDBOX_MCP", () => {
 		const verified = verifySandboxMcpToken(token);
 		expect(verified).toMatchObject({
 			sub: "user-1",
-			graphId: "antigravity:agent",
+			graphId: "langgraph:work-prioritizer",
+			principalSlug: "prioritizer",
 			runId,
 			runKind: "system_scheduled",
 			aud: "mcp",
@@ -203,7 +206,8 @@ describe("sandbox-mcp-token and ROUTE_PINNED_SANDBOX_MCP", () => {
 		expect(
 			issueSandboxMcpToken({
 				userId: "user-1",
-				graphId: "codex:agent",
+				graphId: "langgraph:cogni",
+				principalSlug: "node-ai",
 				runId,
 				ttlSeconds: 5,
 			}),
@@ -211,7 +215,7 @@ describe("sandbox-mcp-token and ROUTE_PINNED_SANDBOX_MCP", () => {
 		expect(() =>
 			issueSandboxMcpToken({
 				userId: "user-1",
-				graphId: "langgraph:cogni",
+				graphId: "invalid graph id!",
 				runId,
 				ttlSeconds: 120,
 			}),
@@ -219,7 +223,16 @@ describe("sandbox-mcp-token and ROUTE_PINNED_SANDBOX_MCP", () => {
 		expect(() =>
 			issueSandboxMcpToken({
 				userId: "user-1",
-				graphId: "antigravity:agent",
+				graphId: "langgraph:cogni",
+				principalSlug: "BAD SLUG!",
+				runId,
+				ttlSeconds: 120,
+			}),
+		).toThrow();
+		expect(() =>
+			issueSandboxMcpToken({
+				userId: "user-1",
+				graphId: "langgraph:cogni",
 				runId,
 				ttlSeconds: Number.NaN,
 			}),
@@ -227,7 +240,7 @@ describe("sandbox-mcp-token and ROUTE_PINNED_SANDBOX_MCP", () => {
 		expect(() =>
 			issueSandboxMcpToken({
 				userId: "user-1",
-				graphId: "antigravity:agent",
+				graphId: "langgraph:cogni",
 				runId,
 				ttlSeconds: Number.POSITIVE_INFINITY,
 			}),
@@ -235,7 +248,7 @@ describe("sandbox-mcp-token and ROUTE_PINNED_SANDBOX_MCP", () => {
 
 		const shortToken = issueSandboxMcpToken({
 			userId: "user-1",
-			graphId: "antigravity:agent",
+			graphId: "langgraph:cogni",
 			runId,
 			ttlSeconds: 60,
 		});
@@ -251,7 +264,7 @@ describe("sandbox-mcp-token and ROUTE_PINNED_SANDBOX_MCP", () => {
 	it("rejects cogni_sb_mcp_v1_ in resolveRequestIdentity() outside sandboxMcpSessionStore", async () => {
 		const token = issueSandboxMcpToken({
 			userId: "user-1",
-			graphId: "antigravity:agent",
+			graphId: "langgraph:cogni",
 			runId: randomUUID(),
 			ttlSeconds: 120,
 		});
@@ -273,7 +286,8 @@ describe("sandbox-mcp-token and ROUTE_PINNED_SANDBOX_MCP", () => {
 		const inside = await sandboxMcpSessionStore.run(
 			{
 				user: pinnedUser,
-				graphId: "antigravity:agent",
+				graphId: "langgraph:cogni",
+				principalSlug: "node-ai",
 				runId: randomUUID(),
 				principalClass: "human",
 				actingPrincipalId: "node-ai-id",
@@ -301,7 +315,7 @@ describe("createNodeMcpServer sandbox RBAC and runAttribution", () => {
 					avatarColor: null,
 					via: "bearer",
 				},
-				graphId: "codex:agent",
+				graphId: "langgraph:cogni",
 				runId: session.runId,
 				...(session.runKind ? { runKind: session.runKind } : {}),
 				principalClass: session.principalClass,
@@ -414,7 +428,7 @@ describe("createNodeMcpServer sandbox RBAC and runAttribution", () => {
 						avatarColor: null,
 						via: "bearer",
 					},
-					graphId: "antigravity:agent",
+					graphId: "langgraph:cogni",
 					runId: randomUUID(),
 					principalClass: "human",
 					actingPrincipalId,
@@ -503,7 +517,7 @@ describe("createNodeMcpServer sandbox RBAC and runAttribution", () => {
 						avatarColor: null,
 						via: "bearer",
 					},
-					graphId: "antigravity:agent",
+					graphId: "langgraph:cogni",
 					runId: randomUUID(),
 					principalClass: "human",
 					actingPrincipalId,
@@ -630,17 +644,23 @@ describe("sandbox-schedule and core__schedule_manage parity", () => {
 		const userId = randomUUID();
 		const getBillingAccountId = vi.fn(async () => "ba-1");
 
-		expect(isSandboxAgentGraphId("antigravity:agent")).toBe(true);
-		expect(isSandboxAgentGraphId("codex:agent")).toBe(true);
-		expect(isSandboxAgentGraphId("antigravity:bogus")).toBe(false);
-		expect(isSandboxAgentGraphId("codex:typo")).toBe(false);
+		expect(
+			isAntigravityModelRef({ providerKey: "antigravity", modelId: "default" }),
+		).toBe(true);
+		expect(
+			isAntigravityModelRef({ providerKey: "platform", modelId: "free" }),
+		).toBe(false);
+		expect(
+			sandboxProviderForModelRef({ providerKey: "codex", modelId: "gpt-5.4" }),
+		).toBe("codex");
+		expect(sandboxProviderForModelRef(null)).toBeNull();
 
 		await expect(
 			validateAndResolveSandboxScheduleModelRef(
 				{
 					userId,
 					getBillingAccountId,
-					graphId: "antigravity:agent",
+					providerKey: "antigravity",
 					allowAutoResolve: true,
 				},
 				{
@@ -656,7 +676,7 @@ describe("sandbox-schedule and core__schedule_manage parity", () => {
 				{
 					userId,
 					getBillingAccountId,
-					graphId: "antigravity:agent",
+					providerKey: "antigravity",
 					allowAutoResolve: true,
 				},
 				{
@@ -674,7 +694,7 @@ describe("sandbox-schedule and core__schedule_manage parity", () => {
 				{
 					userId,
 					getBillingAccountId,
-					graphId: "antigravity:agent",
+					providerKey: "antigravity",
 					requestedModelRef: null,
 					allowAutoResolve: true,
 				},
@@ -691,7 +711,7 @@ describe("sandbox-schedule and core__schedule_manage parity", () => {
 				{
 					userId,
 					getBillingAccountId,
-					graphId: "antigravity:agent",
+					providerKey: "antigravity",
 					requestedModelRef: {
 						providerKey: "antigravity",
 						connectionId: "not-a-uuid",
@@ -714,7 +734,7 @@ describe("sandbox-schedule and core__schedule_manage parity", () => {
 				{
 					userId,
 					getBillingAccountId,
-					graphId: "antigravity:agent",
+					providerKey: "antigravity",
 					allowAutoResolve: true,
 				},
 				{
@@ -766,11 +786,12 @@ describe("sandbox-schedule and core__schedule_manage parity", () => {
 			},
 			() =>
 				cap.create({
-					graphId: "antigravity:agent",
+					graphId: "langgraph:work-prioritizer",
 					cron: "0 9 * * *",
 					timezone: "UTC",
 					input: {
 						messages: [{ role: "user", content: "Daily check" }],
+						modelRef: { providerKey: "antigravity", modelId: "default" },
 						_meta: { purpose: "daily-agy-check" },
 					},
 				}),

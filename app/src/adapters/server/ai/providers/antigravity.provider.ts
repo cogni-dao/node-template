@@ -7,7 +7,7 @@
  * Scope: Lists Antigravity model refs (`requiresPlatformCredits: false`, `requiresConnection: true`)
  *   and fails closed in `createLlmService()` to enforce Antigravity ToS (no raw LLM proxy in LangGraph).
  * Invariants:
- *   - TOS_NO_RAW_PROXY: Antigravity executes only via `antigravity:agent` (unmodified `agy` CLI in sandbox).
+ *   - TOS_NO_RAW_PROXY: Antigravity executes only via the unmodified `agy` CLI sandbox runtime.
  *   - USER_FUNDED: requiresPlatformCredits always returns false.
  *   - CONNECTION_REQUIRED: requiresConnection always true (`google-antigravity` connection).
  * Side-effects: none
@@ -37,7 +37,7 @@ export function createAntigravityNoProxyLlmService(): LlmService {
 		async completionStream() {
 			throw new AiExecutionError(
 				"invalid_request",
-				"Antigravity models cannot run as a LangGraph LLM proxy. Select the Antigravity agent (antigravity:agent).",
+				"Antigravity models execute via the Antigravity CLI sandbox runtime, never as a raw LangGraph LLM proxy.",
 			);
 		},
 	};

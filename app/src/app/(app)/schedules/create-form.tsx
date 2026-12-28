@@ -24,7 +24,6 @@ import {
 	SelectValue,
 } from "@/components";
 import {
-	CHATGPT_MODELS,
 	type LlmBackend,
 	ModelPicker,
 } from "@/features/ai/components/ModelPicker";
@@ -32,14 +31,6 @@ import { useAgents } from "@/features/ai/hooks/useAgents";
 import { useModels } from "@/features/ai/hooks/useModels";
 import { createSchedule } from "./_api/createSchedule";
 import { SCHEDULE_PRESETS, TIMEZONES } from "./presentation";
-
-function allowedProvidersForAgent(graphId: string): readonly LlmBackend[] {
-	if (graphId.startsWith("antigravity:")) return ["antigravity"];
-	if (graphId.startsWith("codex:")) return ["chatgpt"];
-	if (graphId.startsWith("langgraph:"))
-		return ["openrouter", "chatgpt", "local"];
-	return ["openrouter", "chatgpt", "antigravity", "local"];
-}
 
 export function CreateScheduleForm({
 	onClose,
@@ -60,13 +51,6 @@ export function CreateScheduleForm({
 	const selectedModel = modelRef ?? models.data?.defaultRef;
 	const handleModelChange = (nextRef: ModelRef) => {
 		setModelRef(nextRef);
-		if (
-			!agent &&
-			nextRef.providerKey === "antigravity" &&
-			availableAgents.some((item) => item.graphId === "antigravity:agent")
-		) {
-			setAgent("antigravity:agent");
-		}
 	};
 	const create = useMutation({
 		mutationFn: createSchedule,
@@ -78,9 +62,15 @@ export function CreateScheduleForm({
 		onSettled: () => onPendingChange(false),
 	});
 	const catalogError = agents.error ?? models.error;
-	const allowedProviders = allowedProvidersForAgent(agent);
+	const hasAntigravityModels = Boolean(
+		models.data?.models.some((m) => m.ref.providerKey === "antigravity"),
+	);
+	const allowedProviders: readonly LlmBackend[] = hasAntigravityModels
+		? ["openrouter", "chatgpt", "antigravity", "local"]
+		: ["openrouter", "chatgpt", "local"];
 	const needsConnection =
-		(agent.startsWith("antigravity:") || agent.startsWith("codex:")) &&
+		(selectedModel?.providerKey === "antigravity" ||
+			selectedModel?.providerKey === "codex") &&
 		!selectedModel?.connectionId;
 	const canCreate =
 		prompt.trim() &&
@@ -147,28 +137,7 @@ export function CreateScheduleForm({
 					<label htmlFor="schedule-agent" className="font-medium text-sm">
 						Agent
 					</label>
-					<Select
-						value={agent}
-						onValueChange={(nextAgent) => {
-							setAgent(nextAgent);
-							if (nextAgent.startsWith("antigravity:")) {
-								const agModel = models.data?.models.find(
-									(m) => m.ref.providerKey === "antigravity",
-								);
-								setModelRef(agModel?.ref ?? null);
-							} else if (nextAgent.startsWith("codex:")) {
-								setModelRef({
-									providerKey: "codex",
-									modelId: CHATGPT_MODELS[0].id,
-								});
-							} else if (
-								modelRef?.providerKey === "antigravity" ||
-								modelRef?.providerKey === "codex"
-							) {
-								setModelRef(models.data?.defaultRef ?? null);
-							}
-						}}
-					>
+					<Select value={agent} onValueChange={setAgent}>
 						<SelectTrigger id="schedule-agent">
 							<SelectValue
 								placeholder={
@@ -203,7 +172,10 @@ export function CreateScheduleForm({
 					{needsConnection && (
 						<p className="text-muted-foreground text-xs">
 							Connect{" "}
-							{agent.startsWith("antigravity:") ? "Antigravity" : "ChatGPT"} in{" "}
+							{selectedModel?.providerKey === "antigravity"
+								? "Antigravity"
+								: "ChatGPT"}{" "}
+							in{" "}
 							<a href="/profile" className="underline">
 								Profile
 							</a>{" "}

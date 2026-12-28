@@ -33,23 +33,25 @@ import type { BillingContext, LlmService } from "@/ports";
  * Shared ExecutionContext (actorUserId, sessionId, etc.) flows via runGraph(req, ctx).
  */
 export interface ExecutionScope {
-  readonly billing: BillingContext;
-  /** The run this scope serves: set by the launcher (`runGraphWithScope`) and bound per tool call by the guard. A tool that needs per-run state (the sandbox folder) reads it here; every run write records it as the run (task.0133). */
-  readonly runId?: string;
-  /** Exact host-selected model, including its connection, for scheduled follow-up work. */
-  readonly modelRef?: ModelRef;
-  /** The acting agent principal's user id (agent_principals.user_id). Bound per tool call by the guard. */
-  readonly principalId?: string;
-  /** The run record's kind (`graph_runs.run_kind`), host-set when the record names one. Absent when the record is missing or unreadable: the write then carries no `Run:` line. */
-  readonly runKind?: WriteRunKind;
-  /** The authenticated caller this run serves (human or bearer agent). Absent for a run with no caller; never the system principal. */
-  readonly subjectUserId?: string;
-  /** Chat-only temporary tech debt — browser disconnect, not durable cancellation. */
-  readonly abortSignal?: AbortSignal;
-  /** Resolved LlmService for this run (from ModelProviderPort.createLlmService). */
-  readonly llmService: LlmService;
-  /** Billing source system for usage attribution (from ModelProviderPort.usageSource). */
-  readonly usageSource: SourceSystem;
+	readonly billing: BillingContext;
+	/** The run this scope serves: set by the launcher (`runGraphWithScope`) and bound per tool call by the guard. A tool that needs per-run state (the sandbox folder) reads it here; every run write records it as the run (task.0133). */
+	readonly runId?: string;
+	/** Exact host-selected model, including its connection, for scheduled follow-up work. */
+	readonly modelRef?: ModelRef;
+	/** The acting agent principal's user id (agent_principals.user_id). Bound per tool call by the guard. */
+	readonly principalId?: string;
+	/** The run record's kind (`graph_runs.run_kind`), host-set when the record names one. Absent when the record is missing or unreadable: the write then carries no `Run:` line. */
+	readonly runKind?: WriteRunKind;
+	/** The authenticated caller this run serves (human or bearer agent). Absent for a run with no caller; never the system principal. */
+	readonly subjectUserId?: string;
+	/** Chat-only temporary tech debt — browser disconnect, not durable cancellation. */
+	readonly abortSignal?: AbortSignal;
+	/** Resolved LlmService for this run (from ModelProviderPort.createLlmService). */
+	readonly llmService: LlmService;
+	/** Billing source system for usage attribution (from ModelProviderPort.usageSource). */
+	readonly usageSource: SourceSystem;
+	/** Non-secret sandbox CLI runtime marker set by createScopedGraphExecutor when routing an agent onto a CLI runtime. */
+	readonly sandboxRuntime?: "antigravity" | "codex";
 }
 
 /**
@@ -57,7 +59,7 @@ export interface ExecutionScope {
  * the subject when there is one, else the principal's own user id. Undefined means no identity.
  */
 export function scopeUserId(scope: ExecutionScope): string | undefined {
-  return scope.subjectUserId ?? scope.principalId;
+	return scope.subjectUserId ?? scope.principalId;
 }
 
 const executionScopeStorage = new AsyncLocalStorage<ExecutionScope>();
@@ -66,18 +68,18 @@ const executionScopeStorage = new AsyncLocalStorage<ExecutionScope>();
  * Get the current execution scope. Throws if called outside runInScope.
  */
 export function getExecutionScope(): ExecutionScope {
-  const scope = executionScopeStorage.getStore();
-  if (!scope) {
-    throw new Error(
-      "getExecutionScope() called outside runInScope — billing context not available",
-    );
-  }
-  return scope;
+	const scope = executionScopeStorage.getStore();
+	if (!scope) {
+		throw new Error(
+			"getExecutionScope() called outside runInScope — billing context not available",
+		);
+	}
+	return scope;
 }
 
 /** The current execution scope, or undefined outside runInScope. For observers that must never throw (story.0061). */
 export function findExecutionScope(): ExecutionScope | undefined {
-  return executionScopeStorage.getStore();
+	return executionScopeStorage.getStore();
 }
 
 /**
@@ -85,5 +87,5 @@ export function findExecutionScope(): ExecutionScope | undefined {
  * Sets billing + abort for the duration of the call (and all async continuations).
  */
 export function runInScope<T>(scope: ExecutionScope, fn: () => T): T {
-  return executionScopeStorage.run(scope, fn);
+	return executionScopeStorage.run(scope, fn);
 }

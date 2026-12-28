@@ -40,6 +40,8 @@ export interface SandboxCommandRequest {
 	/** Command timeout enforced by execd (a safety net over the caller's own limit). */
 	readonly timeoutMs: number;
 	readonly envs?: Readonly<Record<string, string>>;
+	/** Optional character budget override for structured internal captures (defaults to OUTPUT_BUDGET_CHARS). */
+	readonly maxOutputChars?: number;
 }
 
 export interface SandboxCommandResult {
@@ -163,7 +165,7 @@ export class ExecdSandboxClient {
 					null,
 				);
 			}
-			return await this.collect(response.body);
+			return await this.collect(response.body, request.maxOutputChars);
 		} catch (error) {
 			if (error instanceof Error && error.name === "AbortError") {
 				throw new SandboxRequestError(
@@ -253,9 +255,17 @@ export class ExecdSandboxClient {
 						const event = parseEventLine(raw);
 						if (!event) continue;
 						if (event.type === "stdout") {
-							yield { type: "stdout", text: event.text ?? "" };
+							const text = event.text ?? "";
+							yield {
+								type: "stdout",
+								text: text.endsWith("\n") ? text : `${text}\n`,
+							};
 						} else if (event.type === "stderr") {
-							yield { type: "stderr", text: event.text ?? "" };
+							const text = event.text ?? "";
+							yield {
+								type: "stderr",
+								text: text.endsWith("\n") ? text : `${text}\n`,
+							};
 						} else if (event.type === "error") {
 							errorName = event.error?.ename ?? "Error";
 							const parsed = Number.parseInt(event.error?.evalue ?? "", 10);
@@ -298,8 +308,13 @@ export class ExecdSandboxClient {
 
 	private async collect(
 		body: ReadableStream<Uint8Array>,
+		maxOutputChars?: number,
 	): Promise<SandboxCommandResult> {
-		const buffer = new HeadTailBuffer(OUTPUT_BUDGET_CHARS / 2);
+		const budget =
+			maxOutputChars !== undefined && maxOutputChars > 0
+				? maxOutputChars
+				: OUTPUT_BUDGET_CHARS;
+		const buffer = new HeadTailBuffer(Math.max(1, Math.floor(budget / 2)));
 		let wrote = false;
 		let exitCode: number | null = null;
 		let errorName: string | null = null;

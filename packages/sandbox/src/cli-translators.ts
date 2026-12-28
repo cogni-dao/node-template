@@ -43,7 +43,11 @@ export interface SandboxUsageFact {
 }
 
 export type SandboxAiEvent =
-	| { readonly type: "status"; readonly status: string }
+	| {
+			readonly type: "status";
+			readonly phase: "thinking" | "tool_use" | "compacting";
+			readonly label?: string;
+	  }
 	| { readonly type: "text_delta"; readonly delta: string }
 	| {
 			readonly type: "tool_call_start";
@@ -93,6 +97,7 @@ export interface CliTranslatorContext {
 export interface CliTranslatorState {
 	accumulatedText: string;
 	finalText: string | null;
+	sessionId: string | null;
 	startedToolIds: Set<string>;
 	usage: SandboxUsageTotals | null;
 	usageEmitted: boolean;
@@ -104,6 +109,7 @@ export function createCliTranslatorState(): CliTranslatorState {
 	return {
 		accumulatedText: "",
 		finalText: null,
+		sessionId: null,
 		startedToolIds: new Set<string>(),
 		usage: null,
 		usageEmitted: false,
@@ -189,7 +195,17 @@ export function parseAntigravityLine(
 	const kind = parsed.event;
 
 	if (kind === "init") {
-		events.push({ type: "status", status: "Antigravity session active" });
+		if (
+			typeof parsed.conversation_id === "string" &&
+			parsed.conversation_id.length > 0
+		) {
+			state.sessionId = parsed.conversation_id;
+		}
+		events.push({
+			type: "status",
+			phase: "thinking",
+			label: "Antigravity session active",
+		});
 		return events;
 	}
 
@@ -266,10 +282,31 @@ export function parseAntigravityLine(
 			};
 		}
 
+		if (
+			typeof result.conversation_id === "string" &&
+			result.conversation_id.length > 0
+		) {
+			state.sessionId = result.conversation_id;
+		}
+
 		if (result.status === "SUCCESS") {
 			state.sawSuccessResult = true;
 			if (typeof result.response === "string") {
-				state.finalText = scrubSecrets(result.response);
+				const safeFinal = scrubSecrets(result.response);
+				state.finalText = safeFinal;
+				if (safeFinal.length > 0 && state.accumulatedText.length === 0) {
+					state.accumulatedText = safeFinal;
+					events.push({ type: "text_delta", delta: safeFinal });
+				} else if (
+					safeFinal.startsWith(state.accumulatedText) &&
+					safeFinal.length > state.accumulatedText.length
+				) {
+					events.push({
+						type: "text_delta",
+						delta: safeFinal.slice(state.accumulatedText.length),
+					});
+					state.accumulatedText = safeFinal;
+				}
 			}
 			if (!state.usageEmitted && state.usage) {
 				state.usageEmitted = true;
@@ -316,7 +353,18 @@ export function parseCodexLine(
 	const type = parsed.type;
 
 	if (type === "thread.started" || type === "turn.started") {
-		events.push({ type: "status", status: "Codex session active" });
+		if (
+			type === "thread.started" &&
+			typeof parsed.thread_id === "string" &&
+			parsed.thread_id.length > 0
+		) {
+			state.sessionId = parsed.thread_id;
+		}
+		events.push({
+			type: "status",
+			phase: "thinking",
+			label: "Codex session active",
+		});
 		return events;
 	}
 
@@ -369,7 +417,8 @@ export function parseCodexLine(
 		if (itemType === "error" && typeof item.message === "string") {
 			events.push({
 				type: "status",
-				status: `Codex warning: ${scrubSecrets(item.message).slice(0, 200)}`,
+				phase: "thinking",
+				label: `Codex warning: ${scrubSecrets(item.message).slice(0, 200)}`,
 			});
 			return events;
 		}

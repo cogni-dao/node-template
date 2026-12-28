@@ -30,7 +30,8 @@ const MIN_TTL_SECONDS = 60;
 const MAX_TTL_SECONDS = 900;
 const UUID_RE =
 	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const ALLOWED_GRAPH_IDS = new Set(["antigravity:agent", "codex:agent"]);
+const GRAPH_ID_RE = /^[a-z0-9-]+:[a-z0-9-]+$/;
+const PRINCIPAL_SLUG_RE = /^[a-z0-9-]+$/;
 const ALLOWED_RUN_KINDS = new Set<WriteRunKind>([
 	"user_immediate",
 	"system_scheduled",
@@ -39,7 +40,8 @@ const ALLOWED_RUN_KINDS = new Set<WriteRunKind>([
 
 export interface SandboxMcpTokenPayload {
 	readonly sub: string;
-	readonly graphId: "antigravity:agent" | "codex:agent";
+	readonly graphId: string;
+	readonly principalSlug?: string;
 	readonly runId: string;
 	readonly runKind?: WriteRunKind;
 	readonly aud: "mcp";
@@ -49,7 +51,8 @@ export interface SandboxMcpTokenPayload {
 
 export interface SandboxMcpSession {
 	readonly user: SessionUser;
-	readonly graphId: "antigravity:agent" | "codex:agent";
+	readonly graphId: string;
+	readonly principalSlug?: string;
 	readonly runId: string;
 	readonly runKind?: WriteRunKind;
 	readonly principalClass: string;
@@ -80,12 +83,21 @@ export function isSandboxMcpToken(token: string): boolean {
 export function issueSandboxMcpToken(input: {
 	readonly userId: string;
 	readonly graphId: string;
+	readonly principalSlug?: string;
 	readonly runId: string;
 	readonly runKind?: WriteRunKind;
 	readonly ttlSeconds: number;
 }): string {
-	if (!ALLOWED_GRAPH_IDS.has(input.graphId)) {
+	if (!GRAPH_ID_RE.test(input.graphId)) {
 		throw new Error(`Unsupported sandbox MCP graphId: ${input.graphId}`);
+	}
+	if (
+		input.principalSlug !== undefined &&
+		!PRINCIPAL_SLUG_RE.test(input.principalSlug)
+	) {
+		throw new Error(
+			`Unsupported sandbox MCP principalSlug: ${input.principalSlug}`,
+		);
 	}
 	if (!UUID_RE.test(input.runId)) {
 		throw new Error("Sandbox MCP runId must be a UUID");
@@ -103,7 +115,8 @@ export function issueSandboxMcpToken(input: {
 	);
 	const payload: SandboxMcpTokenPayload = {
 		sub: input.userId,
-		graphId: input.graphId as "antigravity:agent" | "codex:agent",
+		graphId: input.graphId,
+		...(input.principalSlug ? { principalSlug: input.principalSlug } : {}),
 		runId: input.runId,
 		...(input.runKind && ALLOWED_RUN_KINDS.has(input.runKind)
 			? { runKind: input.runKind }
@@ -140,7 +153,10 @@ export function verifySandboxMcpToken(
 			typeof parsed.sub !== "string" ||
 			parsed.sub.length === 0 ||
 			typeof parsed.graphId !== "string" ||
-			!ALLOWED_GRAPH_IDS.has(parsed.graphId) ||
+			!GRAPH_ID_RE.test(parsed.graphId) ||
+			(parsed.principalSlug !== undefined &&
+				(typeof parsed.principalSlug !== "string" ||
+					!PRINCIPAL_SLUG_RE.test(parsed.principalSlug))) ||
 			typeof parsed.runId !== "string" ||
 			!UUID_RE.test(parsed.runId) ||
 			typeof parsed.iat !== "number" ||

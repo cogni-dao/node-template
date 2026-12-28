@@ -134,9 +134,6 @@ export function ChatView(): ReactNode {
 				(m) => m.ref.modelId === selected,
 			);
 			const isChatGptModel = CHATGPT_MODELS.some((m) => m.id === selected);
-			if (matchedModel?.ref.providerKey === "antigravity") {
-				setSelectedGraph("antigravity:agent" as GraphId);
-			}
 			setSelectedModelRef(
 				matchedModel?.ref ??
 					(isChatGptModel
