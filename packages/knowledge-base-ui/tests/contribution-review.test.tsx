@@ -289,8 +289,9 @@ describe("ContributionDiffView and ContributionCommitsList", () => {
 		fireEvent.click(screen.getByRole("button", { name: "Expand demo-atom" }));
 		expect(screen.getByText("old line")).toBeTruthy();
 		expect(screen.getByText("new line")).toBeTruthy();
-		expect(screen.getByText("−old")).toBeTruthy();
-		expect(screen.getByText("+new")).toBeTruthy();
+		expect(screen.queryByText(/^Changed:/)).toBeNull();
+		expect(screen.queryByText("−old")).toBeNull();
+		expect(screen.queryByText("+new")).toBeNull();
 		expect(screen.getByText("Old title")).toBeTruthy();
 		expect(screen.getByText("New title")).toBeTruthy();
 		expect(screen.queryByTestId("md-preview")).toBeNull();
@@ -302,12 +303,17 @@ describe("ContributionDiffView and ContributionCommitsList", () => {
 		expect(screen.queryByText("old line")).toBeNull();
 		expect(screen.queryByTestId("md-preview")).toBeNull();
 		expect(screen.getByRole("button", { name: "Expand all" })).toBeTruthy();
+
+		// Clicking the row fill area also expands the entry (preserving selected view mode).
+		fireEvent.click(screen.getAllByText("meta")[0] as HTMLElement);
+		expect(screen.getByTestId("md-preview")).toBeTruthy();
 	});
 
 	it("keeps closedReason and error visible while collapsing metadata and commits without Branch or AGENT badge", () => {
 		const { container, rerender } = render(
 			<ContributionCommitsList
 				audit={{
+					contributionId: "contrib-test-1",
 					branch: "contrib/test-1",
 					baseCommit: "aaa111222333",
 					headCommit: "bbb444555666",
@@ -335,6 +341,7 @@ describe("ContributionDiffView and ContributionCommitsList", () => {
 		);
 		expect(screen.getByText("superseded by newer branch")).toBeTruthy();
 		expect(screen.getByText("Details · 1 commit")).toBeTruthy();
+		expect(screen.getByText("contrib-test-1")).toBeTruthy();
 		expect(screen.queryByText("contrib/test-1")).toBeNull();
 		expect(screen.queryByText(/^agent$/i)).toBeNull();
 		expect(screen.getByText("0be4t6sb66")).toBeTruthy();
