@@ -447,9 +447,67 @@ export function ContributionCommitsList({
 					<summary className="min-h-8 w-fit cursor-pointer select-none px-1 font-medium text-muted-foreground text-xs leading-8 hover:text-foreground">
 						{summaryLabel}
 					</summary>
-					<div className="mt-1 flex min-w-0 flex-col gap-2 rounded-md border border-border/60 bg-muted/20 p-3">
+					<div className="mt-1 flex min-w-0 flex-col gap-2.5 rounded-md border border-border/60 bg-card p-3">
+						{isLoading ? (
+							<p className="text-muted-foreground text-xs" role="status">
+								Loading commits…
+							</p>
+						) : !commits || commits.length === 0 ? (
+							!error && (
+								<p className="text-muted-foreground text-xs">
+									No commits recorded.
+								</p>
+							)
+						) : (
+							<ol
+								aria-label="Contribution commits"
+								className="relative flex min-w-0 flex-col gap-1 pl-4 before:absolute before:top-2.5 before:bottom-2.5 before:left-[7.5px] before:w-px before:bg-border/70"
+							>
+								{commits.map((commit) => (
+									<li
+										key={`${commit.contributionId}:${commit.seq}:${commit.commitHash}`}
+										className="relative flex min-w-0 items-center justify-between gap-3 py-0.5 text-xs"
+									>
+										<div className="flex min-w-0 flex-1 items-center gap-2">
+											<svg
+												aria-hidden="true"
+												viewBox="0 0 16 16"
+												fill="none"
+												stroke="currentColor"
+												strokeWidth="1.5"
+												className="-ml-4 relative z-10 size-4 shrink-0 rounded-full bg-card text-muted-foreground"
+											>
+												<line x1="1" y1="8" x2="5.25" y2="8" />
+												<circle cx="8" cy="8" r="2.75" />
+												<line x1="10.75" y1="8" x2="15" y2="8" />
+											</svg>
+											<span
+												className="min-w-0 truncate text-foreground"
+												title={`${commit.message} (${commit.editCount} edit${commit.editCount === 1 ? "" : "s"})`}
+											>
+												{commit.message}
+											</span>
+										</div>
+										<div className="flex shrink-0 items-center gap-2 text-muted-foreground">
+											<span
+												className="font-mono"
+												title={`${commit.commitHash} · ${commit.principalId}`}
+											>
+												{commit.commitHash.slice(0, 7)}
+											</span>
+											<RelativeTime iso={commit.createdAt} />
+										</div>
+									</li>
+								))}
+							</ol>
+						)}
 						{hasMeta && audit && (
-							<dl className="grid min-w-0 grid-cols-1 gap-x-4 gap-y-1.5 sm:grid-cols-2">
+							<dl
+								className={cn(
+									"grid min-w-0 grid-cols-1 gap-x-4 gap-y-1.5 sm:grid-cols-2",
+									(isLoading || !error) && "border-border/50 border-t pt-2",
+								)}
+							>
 								{audit.contributionId && (
 									<AuditField label="ID" value={audit.contributionId} mono />
 								)}
@@ -484,51 +542,6 @@ export function ContributionCommitsList({
 									/>
 								)}
 							</dl>
-						)}
-						{isLoading ? (
-							<p className="text-muted-foreground text-xs" role="status">
-								Loading commits…
-							</p>
-						) : !commits || commits.length === 0 ? (
-							!error && (
-								<p className="text-muted-foreground text-xs">
-									No commits recorded.
-								</p>
-							)
-						) : (
-							<ol
-								aria-label="Contribution commits"
-								className="flex min-w-0 flex-col divide-y divide-border/50 rounded-md border border-border/60 bg-card"
-							>
-								{commits.map((commit) => (
-									<li
-										key={`${commit.contributionId}:${commit.seq}:${commit.commitHash}`}
-										className="flex min-w-0 flex-col gap-0.5 px-3 py-2 text-xs sm:flex-row sm:items-center sm:justify-between sm:gap-3"
-									>
-										<div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
-											<span className="font-mono text-muted-foreground">
-												#{commit.seq}
-											</span>
-											<span className="break-words font-medium text-foreground">
-												{commit.message}
-											</span>
-											<span className="rounded bg-muted px-1.5 py-0.5 font-mono text-muted-foreground">
-												{commit.editCount} edit
-												{commit.editCount === 1 ? "" : "s"}
-											</span>
-										</div>
-										<div className="flex shrink-0 flex-wrap items-center gap-x-2 text-muted-foreground">
-											<span
-												className="font-mono"
-												title={`${commit.commitHash} · ${commit.principalId}`}
-											>
-												{commit.commitHash.slice(0, 8)}
-											</span>
-											<RelativeTime iso={commit.createdAt} />
-										</div>
-									</li>
-								))}
-							</ol>
 						)}
 					</div>
 				</details>
