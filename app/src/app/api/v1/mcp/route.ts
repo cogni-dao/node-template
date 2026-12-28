@@ -3,11 +3,11 @@
 
 /**
  * Module: `@app/api/v1/mcp/route`
- * Purpose: POST /api/v1/mcp — this node's stateless Streamable HTTP MCP endpoint (`@cogni-dao/node-mcp`): 10 read tools and 4 gated write tools.
+ * Purpose: POST /api/v1/mcp — this node's stateless Streamable HTTP MCP endpoint (`@cogni-dao/node-mcp`): 12 read tools and 7 write tools.
  * Scope: Auth and transport hand-off. A signed-in human or a registered bearer agent; anything else is 401 before MCP runs.
  * Invariants:
  *   - STATELESS_CONTAINERS: no session id, JSON responses; GET and DELETE are not served (405).
- *   - SAME_AUTHORITY_PLANE: route auth verifies the caller; each write tool's `authorizeRoute` (routeId `mcp.<tool>`) decides its write.
+ *   - SAME_AUTHORITY_PLANE: route auth verifies the caller; scope-gated write tools call `authorizeRoute` (routeId `mcp.<tool>`) and service-gated writes (`close`/`merge`) enforce owner-or-admin / `ONE_ADMIN_CHECK` inside `ContributionService`.
  *   - NO_SECRETS_IN_LOGS: `mcp.request` and `mcp.tool_call` carry ids, names, outcomes and durations only.
  * Side-effects: IO (HTTP response; reads and writes through the existing routes and handlers)
  * Links: https://node-template.cognidao.org/knowledge/node-mcp-design
@@ -113,7 +113,7 @@ export const POST = wrapRouteHandlerWithLogging(
 		routeId: "mcp",
 		// One POST carries any MCP method, reads and writes alike, so no single route door fits: reads share POST (KNOWLEDGE_READ_OPEN); each write tool calls authorizeRoute itself (mcp.<tool>).
 		bearerWrite:
-			"per-tool door: reads share POST (KNOWLEDGE_READ_OPEN); every write tool calls agentAuthority.authorizeRoute (routeId mcp.<tool>) before its handler runs",
+			"per-tool door: reads share POST (KNOWLEDGE_READ_OPEN); scope-gated writes call agentAuthority.authorizeRoute (routeId mcp.<tool>) and service-gated writes (close/merge) enforce owner-or-admin / ONE_ADMIN_CHECK inside ContributionService",
 		auth: { mode: "required", getSessionUser: getMcpSessionUser },
 	},
 	async (ctx, request, sessionUser) => {

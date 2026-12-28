@@ -14,6 +14,7 @@
 
 "use client";
 
+import { ContributionCommitsList } from "@cogni/knowledge-base-ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft } from "lucide-react";
 import Link from "next/link";
@@ -22,6 +23,7 @@ import { useState } from "react";
 import { Alert, AlertDescription, AlertTitle } from "@/components";
 import { closeContribution } from "../_api/closeContribution";
 import { fetchContribution } from "../_api/fetchContribution";
+import { fetchContributionCommits } from "../_api/fetchContributionCommits";
 import { mergeContribution } from "../_api/mergeContribution";
 import { ContributionActions } from "./ContributionActions";
 import { ContributionDiff, diffHasHtmlEntry } from "./ContributionDiff";
@@ -31,7 +33,10 @@ import { RelativeTime } from "./RelativeTime";
 
 export function ContributionView({ id }: { readonly id: string }) {
 	const queryClient = useQueryClient();
-	const [actionError, setActionError] = useState<string | null>(null);
+	const [actionError, setActionError] = useState<{
+		readonly kind: "merge" | "reject";
+		readonly message: string;
+	} | null>(null);
 	const [htmlForId, setHtmlForId] = useState<string | null>(null);
 	const hasHtml = htmlForId === id;
 
@@ -42,10 +47,21 @@ export function ContributionView({ id }: { readonly id: string }) {
 		retry: false,
 	});
 
+	const commitsQuery = useQuery({
+		queryKey: ["knowledge", "contribution-commits", id],
+		queryFn: () => fetchContributionCommits(id),
+		enabled: Boolean(query.data),
+		staleTime: 15_000,
+		retry: false,
+	});
+
 	const invalidateContribution = () => {
 		queryClient.invalidateQueries({ queryKey: ["knowledge"] });
 		queryClient.invalidateQueries({
 			queryKey: ["knowledge", "contribution", id],
+		});
+		queryClient.invalidateQueries({
+			queryKey: ["knowledge", "contribution-commits", id],
 		});
 	};
 
@@ -53,7 +69,8 @@ export function ContributionView({ id }: { readonly id: string }) {
 		mutationFn: (contributionId: string) => mergeContribution(contributionId),
 		onMutate: () => setActionError(null),
 		onSuccess: invalidateContribution,
-		onError: (error) => setActionError(errorMessage(error)),
+		onError: (error) =>
+			setActionError({ kind: "merge", message: errorMessage(error) }),
 	});
 
 	const closeMutation = useMutation({
@@ -61,12 +78,13 @@ export function ContributionView({ id }: { readonly id: string }) {
 			closeContribution(vars.contributionId, vars.reason),
 		onMutate: () => setActionError(null),
 		onSuccess: invalidateContribution,
-		onError: (error) => setActionError(errorMessage(error)),
+		onError: (error) =>
+			setActionError({ kind: "reject", message: errorMessage(error) }),
 	});
 
 	return (
 		<div
-			className={`mx-auto flex w-full flex-col gap-4 p-5 md:p-6 ${hasHtml ? "max-w-6xl" : "max-w-3xl"}`}
+			className={`mx-auto flex w-full min-w-0 flex-col gap-4 p-5 md:p-6 ${hasHtml ? "max-w-6xl" : "max-w-4xl"}`}
 		>
 			<Link
 				href="/knowledge?mode=inbox"
@@ -95,7 +113,7 @@ export function ContributionView({ id }: { readonly id: string }) {
 			{query.data && (
 				<>
 					<div className="flex flex-col gap-2">
-						<div className="flex items-center gap-2 text-muted-foreground text-xs">
+						<div className="flex flex-wrap items-center gap-2 text-muted-foreground text-xs">
 							<span
 								className="inline-flex rounded-md bg-muted px-1.5 py-0.5 font-medium uppercase tracking-wider"
 								title={query.data.principalId}
@@ -109,11 +127,11 @@ export function ContributionView({ id }: { readonly id: string }) {
 								{query.data.state}
 							</span>
 						</div>
-						<h1 className="font-semibold text-xl leading-snug tracking-tight md:text-2xl">
+						<h1 className="break-words font-semibold text-xl leading-snug tracking-tight md:text-2xl">
 							{query.data.message}
 						</h1>
 						<div className="flex items-center gap-1.5">
-							<span className="font-mono text-muted-foreground text-xs">
+							<span className="break-all font-mono text-muted-foreground text-xs">
 								{query.data.contributionId}
 							</span>
 							<CopyLinkButton
@@ -128,25 +146,52 @@ export function ContributionView({ id }: { readonly id: string }) {
 						busy={mergeMutation.isPending}
 						rejectBusy={closeMutation.isPending}
 						onMerge={(item) => mergeMutation.mutate(item.contributionId)}
-						onReject={(item, reason) =>
-							closeMutation.mutate({
+						onReject={async (item, reason) => {
+							await closeMutation.mutateAsync({
 								contributionId: item.contributionId,
 								reason,
-							})
-						}
+							});
+						}}
 					/>
 
 					{actionError && (
 						<Alert variant="destructive">
-							<AlertTitle>Couldn't merge</AlertTitle>
+							<AlertTitle>
+								{actionError.kind === "reject"
+									? "Couldn't reject"
+									: "Couldn't merge"}
+							</AlertTitle>
 							<AlertDescription className="flex flex-col items-start gap-2">
-								<span>{actionError}</span>
-								<CopyForAiButton item={query.data} reason={actionError} />
+								<span>{actionError.message}</span>
+								{actionError.kind === "merge" && (
+									<CopyForAiButton
+										item={query.data}
+										reason={actionError.message}
+									/>
+								)}
 							</AlertDescription>
 						</Alert>
 					)}
 
-					<div className="mt-2 flex flex-col gap-1">
+					<div className="mt-2 flex min-w-0 flex-col gap-1">
+						<span className="font-medium text-muted-foreground text-xs uppercase tracking-wider">
+							Audit & commits
+						</span>
+						<ContributionCommitsList
+							audit={query.data}
+							commits={commitsQuery.data?.commits}
+							isLoading={commitsQuery.isLoading}
+							error={
+								commitsQuery.error instanceof Error
+									? commitsQuery.error.message
+									: commitsQuery.error
+										? String(commitsQuery.error)
+										: null
+							}
+						/>
+					</div>
+
+					<div className="mt-2 flex min-w-0 flex-col gap-1">
 						<span className="font-medium text-muted-foreground text-xs uppercase tracking-wider">
 							Entries
 						</span>

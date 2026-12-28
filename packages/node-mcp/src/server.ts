@@ -8,7 +8,7 @@
  * Invariants:
  *   - STATELESS_CONTAINERS: a fresh `McpServer` and `WebStandardStreamableHTTPServerTransport` per request (`sessionIdGenerator: undefined`, JSON responses).
  *   - MCP_EXPLICIT_ALLOWLIST: only `CORE_MCP_TOOL_NAMES` plus non-banned, non-colliding sorted extra tools are registered.
- *   - SAME_AUTHORITY_PLANE: a write tool calls `authorizeRoute({ toolId, routeId: "mcp.<tool>", userId, via })` and runs its port only on allow.
+ *   - SAME_AUTHORITY_PLANE: a scope-gated write tool calls `authorizeRoute({ toolId, routeId: "mcp.<tool>", userId, via })` and runs its port only on allow; service-gated write tools skip `authorizeRoute` and enforce RBAC inside the owning service.
  *   - DIRECT_CALLER_ATTRIBUTION: a write port gets `routeAttribution(caller.userId)`; no requester, no run id.
  *   - STABLE_CONTEXT_ENVELOPE: `>=400` errors normalize additively to `{ status, code, error, retryable, action }` without dropping owner fields like `issues`.
  *   - ORIGIN_CHECK: a present `Origin` must equal the request origin or an allowed origin, else 403 before the protocol runs.
@@ -87,6 +87,7 @@ function defaultAction(
 	status: number,
 	code: string,
 	missing?: string,
+	hasIssues = false,
 ): string | undefined {
 	if (status === 404) {
 		if (tool === "knowledge_read" || tool === "skill_read") {
@@ -99,6 +100,24 @@ function defaultAction(
 		) {
 			return "List valid work item ids with work_item_list.";
 		}
+		if (
+			tool === "knowledge_contribution_read" ||
+			tool === "knowledge_contribution_commit" ||
+			tool === "knowledge_contribution_close" ||
+			tool === "knowledge_contribution_merge"
+		) {
+			return "List valid contribution inbox ids with knowledge_contribution_list(state: 'all').";
+		}
+	}
+	if (status === 403 && code === "authz_denied") {
+		const requirement =
+			tool === "knowledge_contribution_close"
+				? "node admin or inbox owner"
+				: "node admin";
+		return `Caller lacks the required RBAC role (${requirement}). Inspect isAdmin status and grants with node_whoami.`;
+	}
+	if (status === 503 && code === "authz_unavailable") {
+		return "Retry shortly; the authorization store did not answer.";
 	}
 	if (code === "revision_conflict") {
 		return "Re-read the item with work_item_read, reconcile, and retry with the new expectedRevision.";
@@ -108,6 +127,12 @@ function defaultAction(
 	}
 	if (code === "work_item_exists") {
 		return "Item id already exists; read or update the existing work item instead of creating a duplicate.";
+	}
+	if (code === "entry_already_exists") {
+		return "Row id already exists on main or this branch; use op:'update' or op:'patch' instead of op:'insert'.";
+	}
+	if (code === "knowledge_gate_failed") {
+		return "Inspect the failing gate rules in issues, fix the edit content or citations, and retry.";
 	}
 	if (code === "gate_unmet") {
 		switch (missing) {
@@ -130,8 +155,11 @@ function defaultAction(
 				return "Record the required stage exit artifact with work_item_artifact_record before advancing status.";
 		}
 	}
-	if (status === 400 || status === 422)
-		return "Fix the invalid fields in issues and retry.";
+	if (status === 400 || status === 422) {
+		return hasIssues
+			? "Fix the invalid fields in issues and retry."
+			: "Check the error message and input arguments, then retry.";
+	}
 	if (status === 429 || status === 503 || status >= 500)
 		return "Transient backend or rate limit error; retry shortly.";
 	return undefined;
@@ -150,10 +178,11 @@ function normalizeToolError(
 			? base.retryable
 			: result.status === 429 || result.status === 503 || result.status >= 500;
 	const missing = typeof base.missing === "string" ? base.missing : undefined;
+	const hasIssues = Array.isArray(base.issues) && base.issues.length > 0;
 	const action =
 		typeof base.action === "string" && base.action.trim().length > 0
 			? base.action
-			: defaultAction(tool, result.status, code, missing);
+			: defaultAction(tool, result.status, code, missing, hasIssues);
 	return {
 		...base,
 		status: result.status,
@@ -414,6 +443,7 @@ export function createNodeMcpHandler<TAttribution>(
 		const runTool = async (
 			tool: string,
 			authority: string | undefined,
+			isWrite: boolean,
 			run: (
 				attribution: TAttribution | undefined,
 			) => Promise<NodeMcpToolResult>,
@@ -475,10 +505,9 @@ export function createNodeMcpHandler<TAttribution>(
 						});
 					}
 				}
-				const attribution =
-					authority !== undefined
-						? deps.routeAttribution(caller.userId)
-						: undefined;
+				const attribution = isWrite
+					? deps.routeAttribution(caller.userId)
+					: undefined;
 				const result = await run(attribution);
 				const errorCode = errorCodeOf(result);
 				logTool(errorCode ? "error" : "success", result.status, errorCode);
@@ -510,11 +539,18 @@ export function createNodeMcpHandler<TAttribution>(
 					annotations: MCP_TOOL_ANNOTATIONS[name],
 				},
 				async (args: Record<string, unknown>) =>
-					runTool(name, undefined, () => deps.reads[name](args, callContext)),
+					runTool(name, undefined, false, () =>
+						deps.reads[name](args, callContext),
+					),
 			);
 		}
 		if (!readOnlyToolset) {
 			for (const name of CORE_MCP_WRITE_TOOL_NAMES) {
+				const authority = (
+					MCP_WRITE_TOOL_AUTHORITY as Readonly<
+						Record<string, string | undefined>
+					>
+				)[name];
 				server.registerTool(
 					name,
 					{
@@ -524,7 +560,7 @@ export function createNodeMcpHandler<TAttribution>(
 						annotations: MCP_TOOL_ANNOTATIONS[name],
 					},
 					async (args: Record<string, unknown>) =>
-						runTool(name, MCP_WRITE_TOOL_AUTHORITY[name], (attribution) =>
+						runTool(name, authority, true, (attribution) =>
 							deps.writes[name](args, {
 								...callContext,
 								attribution: attribution as TAttribution,
@@ -551,7 +587,7 @@ export function createNodeMcpHandler<TAttribution>(
 					},
 				},
 				async (args: Record<string, unknown>) =>
-					runTool(tool.name, tool.authority, (attribution) =>
+					runTool(tool.name, tool.authority, !readOnly, (attribution) =>
 						tool.run(
 							args,
 							readOnly ? callContext : { ...callContext, attribution },

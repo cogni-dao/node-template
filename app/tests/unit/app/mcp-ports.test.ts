@@ -11,9 +11,31 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockKnowledgeGet = vi.fn();
 const mockHandleWorkItemCreate = vi.fn();
+const mockContributionsList = vi.fn();
+const mockHandleGetById = vi.fn();
+const mockHandleDiff = vi.fn();
+const mockHandleListCommits = vi.fn();
+const mockHandleCreate = vi.fn();
+const mockHandleAppendCommit = vi.fn();
+const mockHandleClose = vi.fn();
+const mockHandleMerge = vi.fn();
 
 vi.mock("@/app/api/v1/knowledge/[id]/route", () => ({
 	GET: (...args: unknown[]) => mockKnowledgeGet(...args),
+}));
+
+vi.mock("@/app/api/v1/knowledge/contributions/route", () => ({
+	GET: (...args: unknown[]) => mockContributionsList(...args),
+}));
+
+vi.mock("@/app/api/v1/knowledge/contributions/_handlers", () => ({
+	handleGetById: (...args: unknown[]) => mockHandleGetById(...args),
+	handleDiff: (...args: unknown[]) => mockHandleDiff(...args),
+	handleListCommits: (...args: unknown[]) => mockHandleListCommits(...args),
+	handleCreate: (...args: unknown[]) => mockHandleCreate(...args),
+	handleAppendCommit: (...args: unknown[]) => mockHandleAppendCommit(...args),
+	handleClose: (...args: unknown[]) => mockHandleClose(...args),
+	handleMerge: (...args: unknown[]) => mockHandleMerge(...args),
 }));
 
 vi.mock("@cogni/work-items", async (importOriginal) => {
@@ -237,6 +259,238 @@ describe("MCP host ports", () => {
 			expect(res).toEqual({
 				status: 409,
 				body: { error: "already exists", errorCode: "work_item_exists" },
+			});
+		});
+	});
+
+	describe("nodeMcpPorts knowledge contribution lifecycle delegation (task.0313)", () => {
+		beforeEach(() => {
+			mockContributionsList.mockReset();
+			mockHandleGetById.mockReset();
+			mockHandleDiff.mockReset();
+			mockHandleListCommits.mockReset();
+			mockHandleCreate.mockReset();
+			mockHandleAppendCommit.mockReset();
+			mockHandleClose.mockReset();
+			mockHandleMerge.mockReset();
+		});
+
+		const sessionUser = { id: "user-1", via: "bearer" } as Parameters<
+			typeof nodeMcpPorts
+		>[0];
+		const ctx = {
+			log: { info: vi.fn(), warn: vi.fn() },
+		} as unknown as Parameters<typeof nodeMcpPorts>[1];
+		const callCtx = {
+			caller: { userId: "user-1", via: "bearer" as const },
+			request: new Request("https://node.internal/api/v1/mcp", {
+				method: "POST",
+				headers: { authorization: "Bearer test-token" },
+			}),
+			attribution: { actorUserId: "user-1", requester: null, runId: null },
+		};
+
+		it("delegates list through GET route with state/principalId/limit", async () => {
+			mockContributionsList.mockResolvedValueOnce(
+				NextResponse.json({ contributions: [{ contributionId: "c1" }] }),
+			);
+			const ports = nodeMcpPorts(sessionUser, ctx);
+			const res = await ports.reads.knowledge_contribution_list(
+				{ state: "all", principalId: "user-1", limit: 5 },
+				callCtx,
+			);
+			expect(res).toEqual({
+				status: 200,
+				body: { contributions: [{ contributionId: "c1" }] },
+			});
+			const reqUrl = new URL(mockContributionsList.mock.calls[0][0].url);
+			expect(reqUrl.pathname).toBe("/api/v1/knowledge/contributions");
+			expect(reqUrl.search).toBe("?state=all&principalId=user-1&limit=5");
+		});
+
+		it("composes read with diff+commits and fails closed on non-200 sub-route errors", async () => {
+			const ports = nodeMcpPorts(sessionUser, ctx);
+			mockHandleGetById.mockResolvedValueOnce(
+				NextResponse.json({ contributionId: "c1", state: "open" }),
+			);
+			mockHandleDiff.mockResolvedValueOnce(
+				NextResponse.json({ entries: [], citations: [], parity: { ok: true } }),
+			);
+			mockHandleListCommits.mockResolvedValueOnce(
+				NextResponse.json({ contributionId: "c1", commits: [{ seq: 1 }] }),
+			);
+			const ok = await ports.reads.knowledge_contribution_read(
+				{ id: "c1", include: ["diff", "commits"] },
+				callCtx,
+			);
+			expect(ok).toEqual({
+				status: 200,
+				body: {
+					contributionId: "c1",
+					state: "open",
+					diff: { entries: [], citations: [], parity: { ok: true } },
+					commits: { contributionId: "c1", commits: [{ seq: 1 }] },
+				},
+			});
+			expect(mockHandleDiff).toHaveBeenCalledWith("c1", sessionUser, ctx.log);
+
+			mockHandleGetById.mockResolvedValueOnce(
+				NextResponse.json({ contributionId: "c1", state: "open" }),
+			);
+			mockHandleDiff.mockResolvedValueOnce(
+				NextResponse.json({ error: "diff failed" }, { status: 503 }),
+			);
+			const failed = await ports.reads.knowledge_contribution_read(
+				{ id: "c1", include: ["diff", "commits"] },
+				callCtx,
+			);
+			expect(failed).toEqual({ status: 503, body: { error: "diff failed" } });
+			expect(mockHandleListCommits).toHaveBeenCalledTimes(1);
+
+			mockHandleGetById.mockResolvedValueOnce(
+				NextResponse.json({ error: "not found" }, { status: 404 }),
+			);
+			const missing = await ports.reads.knowledge_contribution_read(
+				{ id: "missing", include: ["diff", "commits"] },
+				callCtx,
+			);
+			expect(missing).toEqual({ status: 404, body: { error: "not found" } });
+
+			mockHandleGetById.mockResolvedValueOnce(
+				NextResponse.json({ contributionId: "c1", state: "open" }),
+			);
+			mockHandleListCommits.mockResolvedValueOnce(
+				NextResponse.json({ error: "commits failed" }, { status: 502 }),
+			);
+			const commitsFailed = await ports.reads.knowledge_contribution_read(
+				{ id: "c1", include: ["commits"] },
+				callCtx,
+			);
+			expect(commitsFailed).toEqual({
+				status: 502,
+				body: { error: "commits failed" },
+			});
+		});
+
+		it("forwards create, commit, close, and merge with Authorization header intact and unshadows RBAC action slugs", async () => {
+			const ports = nodeMcpPorts(sessionUser, ctx);
+			mockHandleCreate.mockResolvedValueOnce(
+				NextResponse.json({ contributionId: "c1" }, { status: 201 }),
+			);
+			mockHandleAppendCommit.mockResolvedValueOnce(
+				NextResponse.json({ seq: 2 }, { status: 201 }),
+			);
+			mockHandleClose.mockResolvedValueOnce(
+				NextResponse.json(
+					{
+						error: "forbidden",
+						errorCode: "authz_denied",
+						action: "knowledge.contributions.close",
+					},
+					{ status: 403 },
+				),
+			);
+			mockHandleMerge.mockResolvedValueOnce(
+				NextResponse.json(
+					{
+						error: "forbidden",
+						errorCode: "authz_denied",
+						action: "knowledge.contributions.merge",
+					},
+					{ status: 403 },
+				),
+			);
+
+			expect(
+				(
+					await ports.writes.knowledge_contribution_create(
+						{ message: "open", edits: [] },
+						callCtx as Parameters<
+							typeof ports.writes.knowledge_contribution_create
+						>[1],
+					)
+				).status,
+			).toBe(201);
+			expect(
+				(
+					await ports.writes.knowledge_contribution_commit(
+						{ id: "c/1", message: "fix", edits: [] },
+						callCtx as Parameters<
+							typeof ports.writes.knowledge_contribution_commit
+						>[1],
+					)
+				).status,
+			).toBe(201);
+			expect(
+				await ports.writes.knowledge_contribution_close(
+					{ id: "c1", reason: "done" },
+					callCtx as Parameters<
+						typeof ports.writes.knowledge_contribution_close
+					>[1],
+				),
+			).toEqual({
+				status: 403,
+				body: {
+					error: "forbidden",
+					errorCode: "authz_denied",
+					rbacAction: "knowledge.contributions.close",
+				},
+			});
+			expect(
+				await ports.writes.knowledge_contribution_merge(
+					{ id: "c1", confidencePct: 80 },
+					callCtx as Parameters<
+						typeof ports.writes.knowledge_contribution_merge
+					>[1],
+				),
+			).toEqual({
+				status: 403,
+				body: {
+					error: "forbidden",
+					errorCode: "authz_denied",
+					rbacAction: "knowledge.contributions.merge",
+				},
+			});
+
+			for (const mockFn of [
+				mockHandleCreate,
+				mockHandleAppendCommit,
+				mockHandleClose,
+				mockHandleMerge,
+			]) {
+				const req = mockFn.mock.calls[0][0] as Request;
+				expect(req.headers.get("authorization")).toBe("Bearer test-token");
+			}
+			const commitReq = mockHandleAppendCommit.mock.calls[0][0] as Request;
+			expect(new URL(commitReq.url).pathname).toBe(
+				"/api/v1/knowledge/contributions/c%2F1/commits",
+			);
+			expect(await commitReq.json()).toEqual({ message: "fix", edits: [] });
+
+			mockHandleMerge.mockResolvedValueOnce(
+				NextResponse.json(
+					{
+						error: "unavailable",
+						errorCode: "authz_unavailable",
+						action: "knowledge.contributions.merge",
+					},
+					{ status: 503 },
+				),
+			);
+			expect(
+				await ports.writes.knowledge_contribution_merge(
+					{ id: "c1" },
+					callCtx as Parameters<
+						typeof ports.writes.knowledge_contribution_merge
+					>[1],
+				),
+			).toEqual({
+				status: 503,
+				body: {
+					error: "unavailable",
+					errorCode: "authz_unavailable",
+					rbacAction: "knowledge.contributions.merge",
+				},
 			});
 		});
 	});

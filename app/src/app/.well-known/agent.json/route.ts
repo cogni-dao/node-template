@@ -85,6 +85,7 @@ import {
 } from "@cogni/node-contracts";
 import {
 	CORE_MCP_READ_TOOL_NAMES,
+	MCP_SERVICE_GATED_WRITE_TOOLS,
 	MCP_WRITE_TOOL_AUTHORITY,
 	WEBMCP_TOOL_NAMES,
 } from "@cogni-dao/node-mcp";
@@ -491,8 +492,10 @@ export async function GET(request: Request) {
 						stateless: true,
 						auth: { type: "bearer" },
 						readTools: CORE_MCP_READ_TOOL_NAMES,
-						// Each write tool runs authorizeRoute on the capability named here; ask for its scope with requestPermission.
+						// Each scope-gated write tool runs authorizeRoute on the capability named here; ask for its scope with requestPermission.
 						writeTools: MCP_WRITE_TOOL_AUTHORITY,
+						// Service-gated write tools run owner-or-admin / ONE_ADMIN_CHECK RBAC checks inside ContributionService.
+						serviceGatedWriteTools: MCP_SERVICE_GATED_WRITE_TOOLS,
 						browser: {
 							api: "document.modelContext ?? navigator.modelContext",
 							tools: WEBMCP_TOOL_NAMES,

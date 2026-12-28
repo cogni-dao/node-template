@@ -47,6 +47,20 @@ export {
 } from "./citation-links.js";
 export { cn } from "./cn.js";
 export {
+	type ContributionAuditLike,
+	type ContributionCommitLike,
+	ContributionCommitsList,
+	type ContributionCommitsListProps,
+	ContributionDiffView,
+	type ContributionDiffViewProps,
+	ContributionParityBanner,
+	type ContributionParityBannerProps,
+	computeLineDiff,
+	type DiffLine,
+	type ParityIssueLike,
+	type ParityReportLike,
+} from "./contribution-review.js";
+export {
 	DataTable,
 	DataTableColumnsPicker,
 	type DataTableColumnsPickerProps,

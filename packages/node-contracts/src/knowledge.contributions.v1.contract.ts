@@ -22,15 +22,18 @@ import {
   ContributionCitationDiffEntrySchema,
   ContributionCommitRecordSchema,
   ContributionDiffEntrySchema,
+  ContributionMessageSchema,
   ContributionRecordSchema,
   KnowledgeContributionEditSchema,
   WrittenRowConfidenceSchema,
 } from "@cogni/knowledge-store/contribution-schemas";
 import { z } from "zod";
 
+export { ContributionMessageSchema };
+
 export const ContributionsCreateRequestSchema = z.object({
-  message: z.string().min(1).max(512),
-  edits: z.array(KnowledgeContributionEditSchema).min(1).max(50).optional(),
+  message: ContributionMessageSchema,
+  edits: z.array(KnowledgeContributionEditSchema).min(1).max(50),
   idempotencyKey: z.string().min(8).max(64).optional(),
 });
 export type ContributionsCreateRequest = z.infer<
@@ -38,7 +41,7 @@ export type ContributionsCreateRequest = z.infer<
 >;
 
 export const ContributionAppendCommitRequestSchema = z.object({
-  message: z.string().min(1).max(512),
+  message: ContributionMessageSchema,
   edits: z.array(KnowledgeContributionEditSchema).min(1).max(50),
 });
 export type ContributionAppendCommitRequest = z.infer<

@@ -34,11 +34,19 @@ export {
 	NODE_LANGGRAPH_GRAPH_IDS,
 	PRIORITIZER_PRINCIPAL,
 } from "./catalog";
+// Re-export swarm identity core and catalog alignment checklist validator
+export {
+	assertCatalogAlignment,
+	type CatalogAlignmentFinding,
+	type CatalogAlignmentResult,
+	validateCatalogEntryAlignment,
+} from "./graphs/alignment-checklist";
 // Re-export shared host-owned prompt helpers so sandbox CLI executors reuse LangGraph prompts verbatim.
 export {
 	COGNI_SYSTEM_PROMPT,
 	composeCogniPrompt,
 	hostClockPrompt,
+	SWARM_IDENTITY_CORE,
 } from "./graphs/cogni/prompts";
 
 // Re-export inproc runner (all LangChain logic contained in package)

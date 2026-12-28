@@ -8,9 +8,9 @@
  * Invariants:
  *   - BOUNDED_MCP_READS: a route-backed read calls that route's own GET handler (`MCP_READ_ROUTES`), so its page contract, read counter
  *     (`knowledge.get` counts the agent read) and terminal event are the route's. The caller is the same request's caller.
- *   - SAME_AUTHORITY_PLANE: a write port runs only after the package's `authorizeRoute` allowed it. It calls the handler, not the route, so the door runs once.
+ *   - SAME_AUTHORITY_PLANE: a scope-gated write port runs only after the package's `authorizeRoute` allowed it; `knowledge_contribution_close` and `knowledge_contribution_merge` delegate directly to the contribution service's RBAC checks (`owner_or_node_admin` / `ONE_ADMIN_CHECK`).
  *   - DIRECT_CALLER_ATTRIBUTION: a write port uses the attribution the package built from the caller; a tool argument never names the actor.
- *   - KNOWLEDGE_ON_BRANCH: `knowledge_contribution_create` opens a contribution inbox through the contribution service; never a main write.
+ *   - KNOWLEDGE_ON_BRANCH: `knowledge_contribution_{create,commit,close,merge}` act through the contribution service; direct main writes are never exposed.
  * Side-effects: IO (in-process route handler calls, Doltgres reads and writes through the existing facades)
  * Links: https://node-template.cognidao.org/knowledge/node-mcp-design
  * @internal
@@ -58,7 +58,16 @@ import {
 import { GET as agentMe } from "../agent/me/route";
 import { GET as cognition } from "../cognition/route";
 import { GET as knowledgeGet } from "../knowledge/[id]/route";
-import { handleCreate as createContribution } from "../knowledge/contributions/_handlers";
+import {
+	handleAppendCommit as appendContributionCommit,
+	handleClose as closeContribution,
+	handleCreate as createContribution,
+	handleDiff as diffContribution,
+	handleGetById as getContributionById,
+	handleListCommits as listContributionCommits,
+	handleMerge as mergeContribution,
+} from "../knowledge/contributions/_handlers";
+import { GET as contributionsList } from "../knowledge/contributions/route";
 import { GET as knowledgeIndex } from "../knowledge/index/route";
 import { GET as goals } from "../metrics/goals/route";
 import { GET as workItemGet } from "../work/items/[id]/route";
@@ -81,6 +90,7 @@ const READ_ROUTE_HANDLERS: Readonly<Record<RouteBackedReadToolName, RouteGet>> =
 		work_item_list: workSummaries as RouteGet,
 		work_item_read: workItemGet as RouteGet,
 		goal_list: goals as RouteGet,
+		knowledge_contribution_list: contributionsList as RouteGet,
 	};
 
 /** Headers that belong to the outer MCP POST, not to an inner GET. Auth headers stay, so the route sees the same caller. */
@@ -194,6 +204,44 @@ function workItemErrors(e: unknown) {
 	return undefined;
 }
 
+function contributionPostRequest(
+	request: Request,
+	path: string,
+	body: unknown,
+): Request {
+	return new Request(new URL(path, request.url), {
+		method: "POST",
+		headers: innerHeaders(request, "content-type"),
+		body: JSON.stringify(body),
+		signal: request.signal,
+	});
+}
+
+/** Move `NodeAdminRequiredError.action` (an RBAC route slug) to `rbacAction` so `node-mcp`'s `defaultAction` supplies remediation text. */
+function normalizeContributionAuthzError(
+	status: number,
+	body: unknown,
+	rbacAction: "knowledge.contributions.close" | "knowledge.contributions.merge",
+): NodeMcpToolResult {
+	if (
+		(status === 403 || status === 503) &&
+		body &&
+		typeof body === "object" &&
+		!Array.isArray(body)
+	) {
+		const record = body as Record<string, unknown>;
+		if (
+			(record.errorCode === "authz_denied" ||
+				record.errorCode === "authz_unavailable") &&
+			record.action === rbacAction
+		) {
+			const { action: _action, ...rest } = record;
+			return { status, body: { ...rest, rbacAction } };
+		}
+	}
+	return { status, body };
+}
+
 /** This request's ports. Built per request so the contribution write sees the resolved session user. */
 export function nodeMcpPorts(
 	sessionUser: SessionUser,
@@ -240,6 +288,44 @@ export function nodeMcpPorts(
 			work_item_list: viaRoute("work_item_list"),
 			work_item_read: viaRoute("work_item_read"),
 			goal_list: viaRoute("goal_list"),
+			knowledge_contribution_list: viaRoute("knowledge_contribution_list"),
+			knowledge_contribution_read: async (args) => {
+				const contributionId = String(args.id ?? "");
+				const include = Array.isArray(args.include) ? args.include : [];
+				const baseRes = await getContributionById(contributionId, sessionUser);
+				const baseBody = await baseRes.json().catch(() => null);
+				if (baseRes.status !== 200) {
+					return { status: baseRes.status, body: baseBody };
+				}
+				const out: Record<string, unknown> =
+					baseBody && typeof baseBody === "object" && !Array.isArray(baseBody)
+						? { ...(baseBody as Record<string, unknown>) }
+						: { contribution: baseBody };
+				if (include.includes("diff")) {
+					const diffRes = await diffContribution(
+						contributionId,
+						sessionUser,
+						ctx.log,
+					);
+					const diffBody = await diffRes.json().catch(() => null);
+					if (diffRes.status !== 200) {
+						return { status: diffRes.status, body: diffBody };
+					}
+					out.diff = diffBody;
+				}
+				if (include.includes("commits")) {
+					const commitsRes = await listContributionCommits(
+						contributionId,
+						sessionUser,
+					);
+					const commitsBody = await commitsRes.json().catch(() => null);
+					if (commitsRes.status !== 200) {
+						return { status: commitsRes.status, body: commitsBody };
+					}
+					out.commits = commitsBody;
+				}
+				return { status: 200, body: out };
+			},
 		},
 		writes: {
 			work_item_create: async (args, { attribution }) => {
@@ -306,23 +392,70 @@ export function nodeMcpPorts(
 				);
 				return { status: result.status, body: result.body };
 			},
-			// The contribution service attributes the inbox to the session principal (`sessionUserToPrincipal`), the same caller the attribution names.
+			// The contribution service attributes edits to the session principal (`sessionUserToPrincipal`) and enforces RBAC on close/merge.
 			knowledge_contribution_create: async (args, { request }) => {
-				const headers = innerHeaders(request, "content-type");
-				const inner = new Request(
-					new URL("/api/v1/knowledge/contributions", request.url),
-					{
-						method: "POST",
-						headers,
-						body: JSON.stringify(args),
-						signal: request.signal,
-					},
+				const response = await createContribution(
+					contributionPostRequest(
+						request,
+						"/api/v1/knowledge/contributions",
+						args,
+					),
+					sessionUser,
 				);
-				const response = await createContribution(inner, sessionUser);
 				return {
 					status: response.status,
 					body: await response.json().catch(() => null),
 				};
+			},
+			knowledge_contribution_commit: async ({ id, ...body }, { request }) => {
+				const contributionId = String(id ?? "");
+				const response = await appendContributionCommit(
+					contributionPostRequest(
+						request,
+						`/api/v1/knowledge/contributions/${encodeURIComponent(contributionId)}/commits`,
+						body,
+					),
+					contributionId,
+					sessionUser,
+				);
+				return {
+					status: response.status,
+					body: await response.json().catch(() => null),
+				};
+			},
+			knowledge_contribution_close: async ({ id, ...body }, { request }) => {
+				const contributionId = String(id ?? "");
+				const response = await closeContribution(
+					contributionPostRequest(
+						request,
+						`/api/v1/knowledge/contributions/${encodeURIComponent(contributionId)}/close`,
+						body,
+					),
+					contributionId,
+					sessionUser,
+				);
+				return normalizeContributionAuthzError(
+					response.status,
+					await response.json().catch(() => null),
+					"knowledge.contributions.close",
+				);
+			},
+			knowledge_contribution_merge: async ({ id, ...body }, { request }) => {
+				const contributionId = String(id ?? "");
+				const response = await mergeContribution(
+					contributionPostRequest(
+						request,
+						`/api/v1/knowledge/contributions/${encodeURIComponent(contributionId)}/merge`,
+						body,
+					),
+					contributionId,
+					sessionUser,
+				);
+				return normalizeContributionAuthzError(
+					response.status,
+					await response.json().catch(() => null),
+					"knowledge.contributions.merge",
+				);
 			},
 		},
 	};

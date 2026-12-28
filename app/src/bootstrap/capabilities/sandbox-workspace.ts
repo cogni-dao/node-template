@@ -41,9 +41,9 @@ import type { ServerEnv } from "@/shared/env";
 import { EVENT_NAMES, makeLogger } from "@/shared/observability";
 
 const SANDBOX_CLI_INSTRUCTIONS =
-	"You are running inside this node's sandbox with its `cogni` MCP server connected at `/api/v1/mcp` (10 read tools and 4 gated write tools). " +
+	"You are running inside this node's sandbox with its `cogni` MCP server connected at `/api/v1/mcp` (read tools plus gated work-item and branch-only knowledge contribution tools). " +
 	"Load relevant skills or knowledge via `skill_read` / `knowledge_read` before acting, record work-item artifacts before advancing status, " +
-	"propose durable knowledge through `knowledge_contribution_create` (branch only), and never echo secrets or tokens.";
+	"propose durable knowledge through `knowledge_contribution_create` / `knowledge_contribution_commit` (branch only), and never echo secrets or tokens.";
 
 function renderGoverningIndexSection(
 	index:

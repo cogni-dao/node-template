@@ -14,9 +14,8 @@
 "use client";
 
 import {
-	CitationEdgeList,
-	groupContributionChanges,
-	KnowledgeUseWhen,
+	ContributionDiffView,
+	type ParityReportLike,
 } from "@cogni/knowledge-base-ui";
 import { isWorkItemEndpointId } from "@cogni/knowledge-store";
 import type {
@@ -50,11 +49,6 @@ function citationHref(id: string): string {
 		: `/knowledge/${encodeURIComponent(id)}`;
 }
 
-/** A confidence value as "60%", or "—" when that side has none. */
-function percent(value: unknown): string {
-	return value == null ? "—" : `${String(value)}%`;
-}
-
 export function ContributionDiff({
 	contributionId,
 	onLoaded,
@@ -67,6 +61,7 @@ export function ContributionDiff({
 	const [citations, setCitations] = useState<ContributionCitationDiffEntry[]>(
 		[],
 	);
+	const [parity, setParity] = useState<ParityReportLike | null>(null);
 	const [diffError, setDiffError] = useState<string | null>(null);
 	const onLoadedRef = useRef(onLoaded);
 	onLoadedRef.current = onLoaded;
@@ -74,6 +69,7 @@ export function ContributionDiff({
 	useEffect(() => {
 		setDiff(null);
 		setCitations([]);
+		setParity(null);
 		setDiffError(null);
 		let cancelled = false;
 		fetch(
@@ -85,11 +81,13 @@ export function ContributionDiff({
 				return r.json() as Promise<{
 					entries: ContributionDiffEntry[];
 					citations?: ContributionCitationDiffEntry[];
+					parity?: ParityReportLike;
 				}>;
 			})
 			.then((j) => {
 				if (!cancelled) {
 					setCitations(j.citations ?? []);
+					setParity(j.parity ?? null);
 					setDiff(j.entries);
 					onLoadedRef.current?.(j.entries);
 				}
@@ -103,152 +101,17 @@ export function ContributionDiff({
 		};
 	}, [contributionId]);
 
-	if (diffError) return <p className="text-destructive text-xs">{diffError}</p>;
-	if (!diff)
-		return <p className="text-muted-foreground text-xs">Loading diff…</p>;
-	if (diff.length === 0 && citations.length === 0)
-		return (
-			<p className="text-muted-foreground text-xs">No changes detected.</p>
-		);
-
-	// One card per entry: its authored change, its confidence move and the
-	// links it makes. Each edge appears once, under its citing entry.
-	const changes = groupContributionChanges(diff, citations);
-
 	return (
-		<div className="flex flex-col gap-2">
-			{changes.map((change) => {
-				const d = change.entry;
-				const row = (d?.after ?? d?.before ?? null) as {
-					id?: string;
-					title?: string;
-					useWhen?: string | null;
-					content?: string;
-					entryType?: string;
-					domain?: string;
-				} | null;
-				const isHtml = row?.entryType === "html";
-				return (
-					<div
-						key={change.rowId}
-						className="rounded-md border border-border/50 bg-muted/30 px-3 py-2"
-					>
-						<div className="flex flex-wrap items-center gap-2 text-xs">
-							{d && change.authored && (
-								<span
-									className={`inline-flex rounded-md px-1.5 py-0.5 font-mono text-xs uppercase tracking-wider ${
-										d.changeType === "added"
-											? "bg-success/15 text-success"
-											: d.changeType === "removed"
-												? "bg-destructive/15 text-destructive"
-												: "bg-warning/15 text-warning"
-									}`}
-								>
-									{d.changeType}
-								</span>
-							)}
-							<PeekLink
-								href={citationHref(change.rowId)}
-								entityId={change.rowId}
-								className="font-mono text-muted-foreground hover:text-foreground hover:underline"
-							>
-								{change.rowId}
-							</PeekLink>
-							{row?.domain && (
-								<span className="inline-flex rounded-md bg-primary/10 px-1.5 py-0.5 font-mono text-primary text-xs">
-									{row.domain}
-								</span>
-							)}
-							{row?.entryType && (
-								<span className="font-mono text-muted-foreground/70 text-xs">
-									{row.entryType}
-								</span>
-							)}
-							{/* Show confidence only when the served value moved. */}
-							{change.confidence &&
-								change.confidence.from !== change.confidence.to && (
-									<span className="text-muted-foreground tabular-nums">
-										confidence {percent(change.confidence.from)} →{" "}
-										{percent(change.confidence.to)}
-									</span>
-								)}
-						</div>
-						{d?.changeType === "modified" && change.authored && (
-							<p className="mt-1 text-muted-foreground text-xs">
-								Changed:{" "}
-								{(d.changedFields ?? [])
-									.filter((field) => field !== "confidencePct")
-									.join(", ") || "fields not reported"}
-							</p>
-						)}
-						{change.authored && row?.title && (
-							<p className="mt-1 line-clamp-2 font-medium text-sm">
-								{String(row.title)}
-							</p>
-						)}
-						{change.authored && (
-							<KnowledgeUseWhen
-								useWhen={row?.useWhen}
-								className="text-muted-foreground text-sm leading-relaxed [&>span]:font-medium"
-							/>
-						)}
-						{d &&
-							change.authored &&
-							(d.before?.metricSpec != null ||
-								d.after?.metricSpec != null ||
-								d.before?.kpiBindings != null ||
-								d.after?.kpiBindings != null) && (
-							<details className="mt-3 rounded border p-3 text-xs" open>
-								<summary className="font-medium">
-									Metric configuration and KPI targets
-								</summary>
-								<div className="mt-2 grid gap-3 md:grid-cols-2">
-									{[
-										["Before", d.before],
-										["After", d.after],
-									].map(([label, value]) => (
-										<div key={String(label)}>
-											<p>{String(label)}</p>
-											<pre className="overflow-x-auto whitespace-pre-wrap">
-												{JSON.stringify(
-													value && typeof value === "object"
-														? {
-																metricSpec: value.metricSpec ?? null,
-																kpiBindings: value.kpiBindings ?? null,
-															}
-														: null,
-													null,
-													2,
-												)}
-											</pre>
-										</div>
-									))}
-								</div>
-							</details>
-						)}
-						{change.authored && isHtml && row?.content && (
-							<div className="mt-2">
-								<HtmlRenderer
-									html={row.content}
-									title={row.title ?? "preview"}
-								/>
-							</div>
-						)}
-						{change.authored && !isHtml && row?.content && (
-							<div className="mt-2 max-h-96 overflow-y-auto rounded bg-background/60 px-2 py-1.5">
-								<Markdown content={String(row.content)} />
-							</div>
-						)}
-						<CitationEdgeList
-							edges={change.edges}
-							entryId={change.rowId}
-							hrefFor={citationHref}
-							LinkComponent={PeekLink}
-							className="mt-1"
-						/>
-					</div>
-				);
-			})}
-		</div>
+		<ContributionDiffView
+			entries={diff}
+			citations={citations}
+			parity={parity}
+			isLoading={diff === null && diffError === null}
+			error={diffError}
+			hrefFor={citationHref}
+			LinkComponent={PeekLink}
+			renderMarkdown={(content) => <Markdown content={content} />}
+			renderHtml={(html, title) => <HtmlRenderer html={html} title={title} />}
+		/>
 	);
 }

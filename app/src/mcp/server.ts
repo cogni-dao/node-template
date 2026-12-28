@@ -9,7 +9,8 @@
  *   - SAME_AUTHORITY_PLANE: direct callers use `agentAuthority.authorizeRoute`; sandbox CLI callers use
  *     dual-lock `authorize()` for `toolBundle` writes and `authorizeRoute({ via: "session" })` for `routeOnly`
  *     `knowledge.contribute` (after guarding `actingPrincipalId !== null`) for humans, own `agent_roles` for
- *     external agents, and fail-closed denial for system/unclassified principals.
+ *     external agents, and fail-closed denial for system/unclassified principals. Sandbox CLI callers are
+ *     hard-blocked (`403 policy_denied`) from `knowledge_contribution_merge` and `knowledge_contribution_close`.
  *   - DIRECT_CALLER_ATTRIBUTION: `routeAttribution` for direct callers; `runAttribution` for sandbox CLI callers.
  *   - ORIGIN_CHECK: `APP_BASE_URL` is the one origin accepted besides the request URL's own.
  * Side-effects: none at import; the returned handler does IO through the container and the ports.
@@ -42,6 +43,17 @@ import type { RequestContext } from "@/shared/observability";
 const ROUTE_ONLY_CAPABILITIES = composeAgentRoutes(
 	nodeExtensions.routes,
 ).routeOnlyCapabilities;
+
+const SANDBOX_FORBIDDEN_CONTRIB_RESULT = {
+	status: 403,
+	body: {
+		error: "policy_denied",
+		code: "policy_denied",
+		retryable: false,
+		action:
+			"Sandbox CLI sessions cannot merge or close knowledge contributions; a human admin resolves contributions on the hub.",
+	},
+};
 
 export type NodeMcpPorts = Pick<
 	NodeMcpDeps<WriteAttribution>,
@@ -161,12 +173,25 @@ export function createNodeMcpServer(
 				)
 		: routeAttribution;
 
+	const effectivePorts: NodeMcpPorts = sandboxSession
+		? {
+				...ports,
+				writes: {
+					...ports.writes,
+					knowledge_contribution_merge: async () =>
+						SANDBOX_FORBIDDEN_CONTRIB_RESULT,
+					knowledge_contribution_close: async () =>
+						SANDBOX_FORBIDDEN_CONTRIB_RESULT,
+				},
+			}
+		: ports;
+
 	return createNodeMcpHandler<WriteAttribution>({
 		serverInfo: {
 			name: `${getNodeName()}-mcp`,
 			version: env.APP_BUILD_SHA ?? "dev",
 		},
-		...ports,
+		...effectivePorts,
 		authorizeRoute,
 		routeAttribution: buildAttribution,
 		log,

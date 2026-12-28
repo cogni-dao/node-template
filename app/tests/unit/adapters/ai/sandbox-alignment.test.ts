@@ -447,7 +447,16 @@ describe("createNodeMcpServer sandbox RBAC and runAttribution", () => {
 						method: "tools/call",
 						params: {
 							name: "knowledge_contribution_create",
-							arguments: { message: "Add design note", edits: [] },
+							arguments: {
+								message: "Add design note",
+								edits: [
+									{
+										op: "patch",
+										targetRowId: "sandbox-cli-agent-sessions",
+										entry: { useWhen: "testing route-only guard" },
+									},
+								],
+							},
 						},
 					}),
 				},
@@ -466,6 +475,135 @@ describe("createNodeMcpServer sandbox RBAC and runAttribution", () => {
 		mockAuthorizeRoute.mockResolvedValue({ decision: "allow", basis: "role" });
 		const allowed = await callContribute("node-ai-uuid");
 		expect(allowed.result?.isError).not.toBe(true);
+		expect(mockAuthorizeRoute).toHaveBeenCalledWith(
+			expect.objectContaining({ via: "session" }),
+		);
+	});
+
+	it("hard-blocks knowledge_contribution_merge and close for sandbox CLI sessions and gates commit on actingPrincipalId", async () => {
+		const mergeSpy = vi.fn(async () => ({
+			status: 200,
+			body: { merged: true },
+		}));
+		const closeSpy = vi.fn(async () => ({
+			status: 200,
+			body: { closed: true },
+		}));
+		const callTool = async (
+			name: string,
+			args: Record<string, unknown>,
+			actingPrincipalId: string | null,
+		) => {
+			const handler = sandboxMcpSessionStore.run(
+				{
+					user: {
+						id: "caller-1",
+						walletAddress: null,
+						displayName: null,
+						avatarColor: null,
+						via: "bearer",
+					},
+					graphId: "antigravity:agent",
+					runId: randomUUID(),
+					principalClass: "human",
+					actingPrincipalId,
+				},
+				() =>
+					createNodeMcpServer(
+						{
+							reads: {} as never,
+							writes: {
+								knowledge_contribution_merge: mergeSpy,
+								knowledge_contribution_close: closeSpy,
+								knowledge_contribution_commit: async () => ({
+									status: 201,
+									body: { seq: 2 },
+								}),
+							} as never,
+						},
+						noopLog as never,
+					),
+			);
+			const req = new Request(
+				"https://node-template-test.cognidao.org/api/v1/mcp",
+				{
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						accept: "application/json, text/event-stream",
+					},
+					body: JSON.stringify({
+						jsonrpc: "2.0",
+						id: 1,
+						method: "tools/call",
+						params: { name, arguments: args },
+					}),
+				},
+			);
+			const res = await handler(req, {
+				caller: { userId: "caller-1", via: "bearer" },
+				reqId: "req-contrib",
+			});
+			return res.json();
+		};
+
+		const mergeDenied = await callTool(
+			"knowledge_contribution_merge",
+			{ id: "contrib-1" },
+			"node-ai-uuid",
+		);
+		expect(mergeDenied.result?.isError).toBe(true);
+		expect(mergeDenied.result?.structuredContent).toMatchObject({
+			code: "policy_denied",
+		});
+		expect(mergeSpy).not.toHaveBeenCalled();
+
+		const closeDenied = await callTool(
+			"knowledge_contribution_close",
+			{ id: "contrib-1", reason: "nope" },
+			"node-ai-uuid",
+		);
+		expect(closeDenied.result?.isError).toBe(true);
+		expect(closeDenied.result?.structuredContent).toMatchObject({
+			code: "policy_denied",
+		});
+		expect(closeSpy).not.toHaveBeenCalled();
+
+		const commitNoPrincipal = await callTool(
+			"knowledge_contribution_commit",
+			{
+				id: "contrib-1",
+				message: "Update",
+				edits: [
+					{
+						op: "patch",
+						targetRowId: "sandbox-cli-agent-sessions",
+						entry: { useWhen: "testing commit guard" },
+					},
+				],
+			},
+			null,
+		);
+		expect(commitNoPrincipal.result?.isError).toBe(true);
+		expect(mockAuthorizeRoute).not.toHaveBeenCalled();
+
+		mockAuthorizeRoute.mockResolvedValue({ decision: "allow", basis: "role" });
+		const commitAllowed = await callTool(
+			"knowledge_contribution_commit",
+			{
+				id: "contrib-1",
+				message: "Update",
+				edits: [
+					{
+						op: "patch",
+						targetRowId: "sandbox-cli-agent-sessions",
+						entry: { useWhen: "testing commit guard" },
+					},
+				],
+			},
+			"node-ai-uuid",
+		);
+		expect(commitAllowed.result?.isError).not.toBe(true);
 		expect(mockAuthorizeRoute).toHaveBeenCalledWith(
 			expect.objectContaining({ via: "session" }),
 		);

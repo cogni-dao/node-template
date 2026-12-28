@@ -24,6 +24,7 @@ import {
   ContributionStateError,
 } from "../src/port/contribution.port.js";
 import {
+  ContributionMessageSchema,
   KnowledgeContributionEditSchema,
   type Principal,
 } from "../src/domain/contribution-schemas.js";
@@ -1641,7 +1642,7 @@ describe("DoltgresKnowledgeContributionAdapter", () => {
     const fake = new FakeSql();
     const original = fake.conn.unsafe.bind(fake.conn);
     fake.conn.unsafe = async (query: string) => {
-      if (query.includes("entry_type, evaluate_at, resolution_strategy FROM knowledge")) {
+      if (query.includes("entry_type, evaluate_at, resolution_strategy") && query.includes("FROM knowledge")) {
         fake.conn.queries.push(query);
         return [
           {
@@ -1873,5 +1874,275 @@ describe("reviewed metric configuration", () => {
     const cleared = KnowledgeContributionEditSchema.parse({ ...common, entry: { ...common.entry, metricSpec: null, kpiBindings: null } });
     if (omitted.op !== "update" || cleared.op !== "update") throw new Error("fixture");
     expect(Object.keys(omitted.entry)).not.toContain("metricSpec"); expect(cleared.entry.metricSpec).toBeNull(); expect(cleared.entry.kpiBindings).toBeNull();
+  });
+});
+
+describe("contribution adapter hardening (task.0312)", () => {
+  it("preserves omitted tags, useWhen, and entityId on update while clearing explicit tags: []", async () => {
+    const fake = new FakeSql();
+    const original = fake.conn.unsafe.bind(fake.conn);
+    fake.conn.unsafe = async (query) => {
+      if (query.includes("SELECT") && query.includes("FROM knowledge WHERE id =")) {
+        return [
+          {
+            entry_type: "guide",
+            evaluate_at: null,
+            resolution_strategy: null,
+            tags: ["keep-me"],
+            use_when: "existing trigger",
+            entity_id: "ent-1",
+          },
+        ];
+      }
+      if (query.includes("information_schema.columns") && query.includes("use_when")) {
+        return [{ "?column?": 1 }];
+      }
+      return original(query);
+    };
+    await adapterFor(fake).appendCommit({
+      contributionId: record.id,
+      principal: { id: "agent-1", kind: "agent" },
+      message: "update omitting optional metadata",
+      edits: [
+        {
+          op: "update",
+          targetRowId: "row-1",
+          entry: { id: "row-1", domain: "meta", title: "Updated", content: "Body" },
+        },
+      ],
+    });
+    const updateSql = fake.conn.queries.find((q) => q.startsWith("UPDATE knowledge SET "));
+    expect(updateSql).toContain("existing trigger");
+    expect(updateSql).toContain("ent-1");
+    expect(updateSql).toContain("keep-me");
+
+    const fakeClear = new FakeSql();
+    const origClear = fakeClear.conn.unsafe.bind(fakeClear.conn);
+    fakeClear.conn.unsafe = async (query) => {
+      if (query.includes("SELECT") && query.includes("FROM knowledge WHERE id =")) {
+        return [
+          {
+            entry_type: "guide",
+            evaluate_at: null,
+            resolution_strategy: null,
+            tags: ["remove-me"],
+            use_when: "existing trigger",
+            entity_id: "ent-1",
+          },
+        ];
+      }
+      if (query.includes("information_schema.columns") && query.includes("use_when")) {
+        return [{ "?column?": 1 }];
+      }
+      return origClear(query);
+    };
+    await adapterFor(fakeClear).appendCommit({
+      contributionId: record.id,
+      principal: { id: "agent-1", kind: "agent" },
+      message: "clear tags explicitly",
+      edits: [
+        {
+          op: "update",
+          targetRowId: "row-1",
+          entry: { id: "row-1", domain: "meta", title: "Cleared", content: "Body", tags: [] },
+        },
+      ],
+    });
+    const clearSql = fakeClear.conn.queries.find((q) => q.startsWith("UPDATE knowledge SET "));
+    expect(clearSql).toContain("tags = '[]'::jsonb");
+    expect(clearSql).toContain("existing trigger");
+    expect(clearSql).toContain("ent-1");
+  });
+
+  it("omits use_when from SELECT and UPDATE when the column is absent on legacy schemas", async () => {
+    const fake = new FakeSql();
+    const original = fake.conn.unsafe.bind(fake.conn);
+    fake.conn.unsafe = async (query) => {
+      if (query.includes("SELECT") && query.includes("FROM knowledge WHERE id =")) {
+        fake.conn.queries.push(query);
+        return [{ entry_type: "guide", evaluate_at: null, resolution_strategy: null, tags: ["t1"], entity_id: null }];
+      }
+      return original(query);
+    };
+    await adapterFor(fake).appendCommit({
+      contributionId: record.id,
+      principal: { id: "agent-1", kind: "agent" },
+      message: "update without use_when column",
+      edits: [
+        {
+          op: "update",
+          targetRowId: "row-1",
+          entry: { id: "row-1", domain: "meta", title: "No useWhen", content: "Body" },
+        },
+      ],
+    });
+    const selectSql = fake.conn.queries.find((q) => q.includes("FROM knowledge WHERE id ="));
+    const updateSql = fake.conn.queries.find((q) => q.startsWith("UPDATE knowledge SET "));
+    expect(selectSql).not.toContain("use_when");
+    expect(updateSql).not.toContain("use_when =");
+  });
+
+  it("resets dirty fresh branch, proves clean main, and deletes branch on failed create edit", async () => {
+    const fake = new FakeSql();
+    const original = fake.conn.unsafe.bind(fake.conn);
+    let inserts = 0;
+    fake.conn.unsafe = async (query) => {
+      if (query.startsWith("INSERT INTO knowledge (")) {
+        inserts += 1;
+        if (inserts === 2) {
+          const err = new Error("duplicate primary key") as Error & { code: string };
+          err.name = "PostgresError";
+          err.code = "23505";
+          throw err;
+        }
+      }
+      return original(query);
+    };
+    await expect(
+      adapterFor(fake).create({
+        principal: { id: "agent-1", kind: "agent" },
+        message: "partial fail create",
+        edits: [
+          { op: "insert", entry: { id: "ok-1", domain: "meta", title: "OK 1", content: "Body" } },
+          { op: "insert", entry: { id: "dup-2", domain: "meta", title: "Dup 2", content: "Body" } },
+        ],
+      })
+    ).rejects.toMatchObject({ name: "ContributionConflictError", code: "entry_already_exists" });
+    const resetIdx = fake.conn.queries.findIndex((q) => q.includes("dolt_reset('--hard', 'HEAD')"));
+    const checkoutIdx = fake.conn.queries.findIndex(
+      (q, i) => i > resetIdx && q.includes("dolt_checkout('main')")
+    );
+    const deleteIdx = fake.conn.queries.findIndex(
+      (q, i) => i > checkoutIdx && q.includes("dolt_branch('-D'")
+    );
+    expect(resetIdx).toBeGreaterThan(-1);
+    expect(checkoutIdx).toBeGreaterThan(resetIdx);
+    expect(deleteIdx).toBeGreaterThan(checkoutIdx);
+  });
+
+  it("does not reap the branch when owner.metadata fails after dolt_commit", async () => {
+    const fake = new FakeSql();
+    const original = fake.conn.unsafe.bind(fake.conn);
+    fake.conn.unsafe = async (query) => {
+      if (query.startsWith("INSERT INTO knowledge_contributions ")) {
+        const err = new Error("metadata boom") as Error & { code: string };
+        err.name = "PostgresError";
+        err.code = "40001";
+        throw err;
+      }
+      return original(query);
+    };
+    await expect(
+      adapterFor(fake).create({
+        principal: { id: "agent-1", kind: "agent" },
+        message: "metadata fail create",
+        edits: [
+          { op: "insert", entry: { id: "ok-meta", domain: "meta", title: "OK Meta", content: "Body" } },
+        ],
+      })
+    ).rejects.toThrow();
+    expect(fake.conn.queries.some((q) => q.includes("dolt_branch('-D', 'contrib/"))).toBe(false);
+  });
+
+  it("validates ContributionMessageSchema and rejects mismatched update entry.id at Zod wire", () => {
+    expect(ContributionMessageSchema.parse("  Clean title — café 🚀  ")).toBe(
+      "Clean title — café 🚀"
+    );
+    expect(ContributionMessageSchema.safeParse("   ").success).toBe(false);
+    expect(ContributionMessageSchema.safeParse("line1\nline2").success).toBe(false);
+    expect(ContributionMessageSchema.safeParse("bad\u0000char").success).toBe(false);
+    const mismatch = KnowledgeContributionEditSchema.safeParse({
+      op: "update",
+      targetRowId: "row-1",
+      entry: { id: "row-2", domain: "meta", title: "Mismatch", content: "Body" },
+    });
+    expect(mismatch.success).toBe(false);
+  });
+
+  it("maps duplicate primary key on insert to ContributionConflictError with entry_already_exists", async () => {
+    const fake = new FakeSql();
+    const original = fake.conn.unsafe.bind(fake.conn);
+    fake.conn.unsafe = async (query) => {
+      if (query.startsWith("INSERT INTO knowledge (")) {
+        const err = new Error("duplicate primary key found") as Error & { code: string };
+        err.name = "PostgresError";
+        err.code = "23505";
+        throw err;
+      }
+      return original(query);
+    };
+    await expect(
+      adapterFor(fake).appendCommit({
+        contributionId: record.id,
+        principal: { id: "agent-1", kind: "agent" },
+        message: "dup insert",
+        edits: [
+          {
+            op: "insert",
+            entry: { id: "dup-1", domain: "meta", title: "Dup", content: "Body" },
+          },
+        ],
+      })
+    ).rejects.toMatchObject({ name: "ContributionConflictError", code: "entry_already_exists" });
+  });
+
+  it("projects tags, evaluateAt, resolutionStrategy, and entityId in diff and excludes source_* from changedFields", async () => {
+    class HardenedDiffSql extends FakeSql {
+      override async unsafe(query: string) {
+        if (query.includes("dolt_diff")) {
+          return [
+            {
+              diff_type: "modified",
+              from_id: "doc-1",
+              to_id: "doc-1",
+              from_tags: ["old"],
+              to_tags: ["new"],
+              from_evaluate_at: "2026-12-01T00:00:00Z",
+              to_evaluate_at: "2027-01-01T00:00:00Z",
+              from_resolution_strategy: "agent",
+              to_resolution_strategy: "manual",
+              from_entity_id: "e1",
+              to_entity_id: "e2",
+              from_source_type: "agent",
+              to_source_type: "external",
+              from_source_ref: "old-ref",
+              to_source_ref: "contribution:c:1",
+              from_source_node: "old-node",
+              to_source_node: "new-node",
+            },
+          ];
+        }
+        return super.unsafe(query);
+      }
+    }
+    const [entry] = await adapterFor(new HardenedDiffSql()).diff(record.id);
+    expect(entry?.before?.tags).toEqual(["old"]);
+    expect(entry?.after?.tags).toEqual(["new"]);
+    expect(entry?.after?.evaluateAt).toBe("2027-01-01T00:00:00Z");
+    expect(entry?.after?.resolutionStrategy).toBe("manual");
+    expect(entry?.after?.entityId).toBe("e2");
+    expect(entry?.changedFields).toEqual([
+      "entityId",
+      "evaluateAt",
+      "resolutionStrategy",
+      "tags",
+    ]);
+  });
+
+  it("rejects update when entry.id !== targetRowId", async () => {
+    await expect(
+      adapterFor(new FakeSql()).appendCommit({
+        contributionId: record.id,
+        principal: { id: "agent-1", kind: "agent" },
+        message: "mismatched id",
+        edits: [
+          {
+            op: "update",
+            targetRowId: "row-1",
+            entry: { id: "row-2", domain: "meta", title: "Mismatch", content: "Body" },
+          },
+        ],
+      })
+    ).rejects.toThrow(/must match targetRowId/);
   });
 });

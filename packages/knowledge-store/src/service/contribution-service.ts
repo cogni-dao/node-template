@@ -56,7 +56,7 @@ import {
 
 export interface CreateBody {
   message: string;
-  edits?: KnowledgeContributionEdit[];
+  edits: KnowledgeContributionEdit[];
   idempotencyKey?: string;
 }
 
@@ -393,6 +393,16 @@ export function createContributionService(
     async create({ principal, body }) {
       const replayed = await idempotencyReplay(principal, body.idempotencyKey);
       if (replayed) return replayed;
+      if (!Array.isArray(body.edits) || body.edits.length === 0) {
+        throw new KnowledgeGateError([
+          {
+            gate: "shape",
+            field: "edits",
+            code: "edits_required",
+            message: "contribution create requires at least 1 edit",
+          },
+        ]);
+      }
       const gated = await gateEdits(body.edits);
       await preflightBatchTocParity("main", gated);
       return deps.port.create({
@@ -763,12 +773,10 @@ export function createContributionService(
 }
 
 /**
- * v0 merge gate: any session-cookie user can merge.
- *
- * Per `KNOWLEDGE_LOOP_CLOSED_VIA_SIGNED_IN_USER` invariant: routes only mint a
- * `kind: 'user'` Principal when the request arrived on the cookie-session path.
- * Bearer-token agents resolve to `kind: 'agent'` and are rejected here. When
- * per-user RBAC lands, this becomes a real role check.
+ * @deprecated Kind-based v0 merge gate (`p.kind === "user"`). Violates
+ * `AUTHORITY_IS_NOT_KIND` for AI-only nodes and scoped merge roles. Callers
+ * should pass `canMergeKnowledge: () => true` and wire `nodeAdmin`
+ * (`MERGE_IS_NODE_ADMIN`) instead. Retained for backward source compatibility.
  */
 export function defaultCanMergeKnowledge(p: Principal): boolean {
   return p.kind === "user";

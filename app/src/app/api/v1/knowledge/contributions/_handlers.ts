@@ -66,8 +66,8 @@ function service() {
 /**
  * Detect whether the request resolved via Bearer agent token vs NextAuth cookie.
  * `wrapRouteHandlerWithLogging` resolves both paths to a `SessionUser`; this
- * inspection is the only place we re-derive the auth source for the
- * KNOWLEDGE_LOOP_CLOSED_VIA_SIGNED_IN_USER gate.
+ * inspection records the auth source for principal attribution only.
+ * Merge/close authority comes from RBAC (`ONE_ADMIN_CHECK`) regardless of kind.
  */
 function authSource(request: Request): PrincipalAuthSource {
   const authz = request.headers.get("authorization") ?? "";
@@ -121,7 +121,10 @@ function mapError(e: unknown): NextResponse {
   if (e instanceof ContributionStateError)
     return NextResponse.json({ error: e.message }, { status: 409 });
   if (e instanceof ContributionConflictError)
-    return NextResponse.json({ error: e.message }, { status: 409 });
+    return NextResponse.json(
+      { error: e.message, ...(e.code ? { code: e.code } : {}) },
+      { status: 409 }
+    );
   if (e instanceof ContributionQuotaError)
     return NextResponse.json({ error: e.message }, { status: 429 });
   if (e instanceof DomainNotRegisteredError)
@@ -157,7 +160,11 @@ function mapError(e: unknown): NextResponse {
     );
   if (e instanceof KnowledgeGateError)
     return NextResponse.json(
-      { error: "knowledge gate rejected write", issues: e.errors },
+      {
+        error: "knowledge gate rejected write",
+        code: "knowledge_gate_failed",
+        issues: e.errors,
+      },
       { status: 400 }
     );
   throw e;
@@ -189,7 +196,7 @@ export async function handleCreate(
       { status: 400 }
     );
 
-  for (const edit of parsed.data.edits ?? []) {
+  for (const edit of parsed.data.edits) {
     if (edit.op !== "insert" && edit.op !== "update") continue;
     const entry = edit.entry;
     if (entry.metricSpec != null) {
@@ -202,7 +209,7 @@ export async function handleCreate(
   const principal = sessionUserToPrincipal(sessionUser, authSource(request));
   const createBody = {
     message: parsed.data.message,
-    ...(parsed.data.edits ? { edits: parsed.data.edits } : {}),
+    edits: parsed.data.edits,
     ...(parsed.data.idempotencyKey
       ? { idempotencyKey: parsed.data.idempotencyKey }
       : {}),
@@ -314,7 +321,7 @@ export async function handleAppendCommit(
       { status: 400 }
     );
 
-  for (const edit of parsed.data.edits ?? []) {
+  for (const edit of parsed.data.edits) {
     if (edit.op !== "insert" && edit.op !== "update") continue;
     const entry = edit.entry;
     if (entry.metricSpec != null) {
