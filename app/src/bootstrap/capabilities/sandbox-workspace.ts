@@ -14,18 +14,20 @@
  *   - PUSH_TOKEN_PER_CALL: each call gets a 1-hour, one-repo GH_TOKEN minted by the operator; no GitHub key
  *     reaches the sandbox lease (`createSandboxPushTokenEnv` in `@cogni/sandbox`).
  * Side-effects: logs `adapter.sandbox.tick`
- * Links: packages/sandbox, services/sandbox/
+ * Links: packages/sandbox, services/sandbox/, https://node-template.cognidao.org/knowledge/sandbox-cli-agent-sessions
  * @internal
  */
 
+import type { AiEvent, AiExecutionErrorCode } from "@cogni/ai-core";
 import type { SandboxShellCapability } from "@cogni/ai-tools";
+import type {
+	ExecutionContext,
+	GraphExecutorPort,
+	GraphRunRequest,
+	GraphRunResult,
+} from "@cogni/graph-execution-core";
 import type { KnowledgeStorePort } from "@cogni/knowledge-store";
-import {
-	composeCogniPrompt,
-	hostClockPrompt,
-	LANGGRAPH_CATALOG,
-} from "@cogni/langgraph-graphs";
-import { createNodeCatalog } from "@cogni/langgraph-graphs/inproc";
+import { composeCogniPrompt, hostClockPrompt } from "@cogni/langgraph-graphs";
 import {
 	createSandboxShellCapability as composeSandboxShellCapability,
 	createSandboxAgentExecutor,
@@ -34,32 +36,112 @@ import {
 	deriveIsolatedServiceOrigin,
 	ExecdSandboxClient,
 	SANDBOX_SERVICE_NAME,
+	type SandboxAiEvent,
 } from "@cogni/sandbox";
 
 import { getExecutionScope } from "@/adapters/server";
 import { resolveNodeSourceContext } from "@/adapters/server/ai/langgraph/inproc.provider";
 import { issueSandboxMcpToken } from "@/app/_lib/auth/sandbox-mcp-token";
-import { NODE_LOCAL_CATALOG } from "@/bootstrap/ai/secret-probe";
+import { resolveCliAgentEntry } from "@/bootstrap/ai/cli-agent-catalog";
 import type { SandboxActorAuthorizer } from "@/bootstrap/node-admin-gate";
-import type { ConnectionBrokerPort, GraphExecutorPort } from "@/ports";
+import type { ConnectionBrokerPort } from "@/ports";
 import { getNodeName } from "@/shared/config";
 import type { ServerEnv } from "@/shared/env";
 import { EVENT_NAMES, makeLogger } from "@/shared/observability";
 
-const nodeCatalog = createNodeCatalog(LANGGRAPH_CATALOG, {
-	add: NODE_LOCAL_CATALOG,
-});
+function errorRunResult(
+	runId: string,
+	requestId: string,
+	code: AiExecutionErrorCode,
+): GraphRunResult {
+	return {
+		stream: (async function* () {
+			yield { type: "error" as const, error: code };
+			yield { type: "done" as const };
+		})(),
+		final: Promise.resolve({
+			ok: false,
+			runId,
+			requestId,
+			error: code,
+		}),
+	};
+}
 
-export function resolveSandboxCatalogEntry(graphId: string) {
-	if (!graphId.startsWith("langgraph:")) return undefined;
-	const graphName = graphId.slice("langgraph:".length);
-	return Object.hasOwn(nodeCatalog, graphName)
-		? nodeCatalog[graphName]
-		: undefined;
+function toAiEvent(ev: SandboxAiEvent): AiEvent {
+	switch (ev.type) {
+		case "tool_call_result":
+			return {
+				type: "tool_call_result",
+				toolCallId: ev.toolCallId,
+				result: { output: ev.result },
+				...(ev.isError !== undefined ? { isError: ev.isError } : {}),
+			};
+		case "error":
+			return { type: "error", error: ev.error };
+		case "done":
+			return {
+				type: "done",
+				...(ev.usage
+					? {
+							usage: {
+								promptTokens: ev.usage.promptTokens,
+								completionTokens: ev.usage.completionTokens,
+							},
+						}
+					: {}),
+				...(ev.finishReason ? { finishReason: ev.finishReason } : {}),
+			};
+		case "usage_report":
+			return { type: "usage_report", fact: ev.fact };
+		default:
+			return ev;
+	}
+}
+
+function adaptSandboxExecutorToGraphPort(
+	inner: ReturnType<typeof createSandboxAgentExecutor>,
+): GraphExecutorPort {
+	return {
+		runGraph(req: GraphRunRequest, ctx?: ExecutionContext): GraphRunResult {
+			const sandboxResult = inner.runGraph(
+				{
+					runId: req.runId,
+					graphId: req.graphId,
+					messages: req.messages.map((m) => ({
+						role: m.role,
+						content:
+							typeof m.content === "string"
+								? m.content
+								: JSON.stringify(m.content),
+					})),
+					modelRef: {
+						providerKey: req.modelRef.providerKey,
+						modelId: req.modelRef.modelId,
+						...(req.modelRef.connectionId
+							? { connectionId: req.modelRef.connectionId }
+							: {}),
+					},
+				},
+				{
+					...(ctx?.actorUserId ? { actorUserId: ctx.actorUserId } : {}),
+					...(ctx?.requestId ? { requestId: ctx.requestId } : {}),
+				},
+			);
+			return {
+				stream: (async function* () {
+					for await (const ev of sandboxResult.stream) {
+						yield toAiEvent(ev);
+					}
+				})(),
+				final: sandboxResult.final,
+			};
+		},
+	};
 }
 
 const SANDBOX_CLI_INSTRUCTIONS =
-	"You are running inside this node's sandbox with its `cogni-node` MCP server connected at `/api/v1/mcp` (read tools plus gated work-item and branch-only knowledge contribution tools). " +
+	"You are running inside this node's sandbox with its `cogni-node` MCP server connected at `/api/v1/mcp` (12 reads and 5 usable writes; `close` and `merge` are hard-blocked). " +
 	"Load relevant skills or knowledge via `skill_read` / `knowledge_read` before acting, record work-item artifacts before advancing status, " +
 	"propose durable knowledge through `knowledge_contribution_create` / `knowledge_contribution_commit` (branch only), and never echo secrets or tokens.";
 
@@ -158,8 +240,9 @@ export function createSandboxExecdClient(
 }
 
 /**
- * Create standardized GraphExecutorPort runtime executors for `antigravity` and `codex` CLI runtimes.
- * Dispatched orthogonally behind `GraphExecutorPort` for any registered catalog agent.
+ * Create standardized GraphExecutorPort executors for `cli:*` agents running unmodified `agy` or `codex` CLIs.
+ * Only entries registered in `CLI_AGENT_CATALOG` resolve prompts or MCP tokens — guarded `langgraph:*`
+ * duties never receive sandbox CLI execution or MCP tokens.
  * Credentials are resolved inside the executor via ConnectionBrokerPort (never stored on ExecutionScope).
  */
 export function createSandboxAgentExecutors(params: {
@@ -249,7 +332,7 @@ export function createSandboxAgentExecutors(params: {
 							"sandbox.agent.bootstrap_warn",
 						),
 					resolveSystemPrompt: async ({ req: innerReq }) => {
-						const entry = resolveSandboxCatalogEntry(innerReq.graphId);
+						const entry = resolveCliAgentEntry(innerReq.graphId);
 						const sourceContext = params.nodeId
 							? await resolveNodeSourceContext(
 									false,
@@ -292,8 +375,8 @@ export function createSandboxAgentExecutors(params: {
 						timeoutSeconds,
 					}) => {
 						if (!appBaseUrl) return undefined;
-						const entry = resolveSandboxCatalogEntry(innerReq.graphId);
-						// Fail closed: graphs without a declared catalog principal (e.g. read-only probes) never receive an MCP token.
+						const entry = resolveCliAgentEntry(innerReq.graphId);
+						// Fail closed: graphs without a declared CLI catalog principal never receive an MCP token.
 						if (!entry?.principal) return undefined;
 						return {
 							url: new URL("/api/v1/mcp", appBaseUrl).toString(),
@@ -363,7 +446,7 @@ export function createSandboxAgentExecutors(params: {
 						};
 					},
 				});
-				return (inner as unknown as GraphExecutorPort).runGraph(req, ctx);
+				return adaptSandboxExecutorToGraphPort(inner).runGraph(req, ctx);
 			},
 		};
 		return port;
@@ -372,5 +455,37 @@ export function createSandboxAgentExecutors(params: {
 	return {
 		antigravity: wrapScopedExecutor("antigravity"),
 		codex: wrapScopedExecutor("codex"),
+	};
+}
+
+/**
+ * Namespace provider for `cli:*` agents registered with `NamespaceGraphRouter`.
+ * Routes by `modelRef.providerKey` (`antigravity` or `codex`) and fails closed on unknown
+ * `cli:*` IDs or non-CLI model providers.
+ */
+export function createCliHarnessExecutor(params: {
+	readonly env: ServerEnv;
+	readonly client: ExecdSandboxClient;
+	readonly broker: ConnectionBrokerPort;
+	readonly authorizer: SandboxActorAuthorizer;
+	readonly nodeId?: string;
+	readonly mission?: string | null;
+	readonly knowledgeStorePort?: KnowledgeStorePort;
+}): GraphExecutorPort {
+	const executors = createSandboxAgentExecutors(params);
+	return {
+		runGraph(req: GraphRunRequest, ctx?: ExecutionContext): GraphRunResult {
+			const requestId = ctx?.requestId ?? req.runId;
+			if (!resolveCliAgentEntry(req.graphId)) {
+				return errorRunResult(req.runId, requestId, "not_found");
+			}
+			if (req.modelRef.providerKey === "antigravity") {
+				return executors.antigravity.runGraph(req, ctx);
+			}
+			if (req.modelRef.providerKey === "codex") {
+				return executors.codex.runGraph(req, ctx);
+			}
+			return errorRunResult(req.runId, requestId, "invalid_request");
+		},
 	};
 }

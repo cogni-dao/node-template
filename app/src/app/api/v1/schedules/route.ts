@@ -22,9 +22,12 @@ import {
 } from "@cogni/node-contracts";
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/app/_lib/auth/session";
+import { resolveCliAgentEntry } from "@/bootstrap/ai/cli-agent-catalog";
 import {
 	isAntigravityModelRef,
+	isCliGraphId,
 	SandboxScheduleError,
+	sandboxProviderForModelRef,
 	validateAndResolveSandboxScheduleModelRef,
 } from "@/bootstrap/capabilities/sandbox-schedule";
 import { getContainer, resolveAppDb } from "@/bootstrap/container";
@@ -153,16 +156,29 @@ export const POST = wrapRouteHandlerWithLogging(
 			// Credit gating removed from schedule creation — handled at execution time
 			// via PreflightCreditCheckDecorator (same path as chat). Single authority.
 
-			// Shared fail-fast gate for v0 shared-sandbox CLI runtime schedules (same helper as core__schedule_manage).
+			// Shared fail-fast harness + cohort gate (same helper as core__schedule_manage).
 			let scheduleInput = input.input;
-			if (isAntigravityModelRef(input.input.modelRef)) {
+			if (isCliGraphId(input.graphId)) {
+				if (!resolveCliAgentEntry(input.graphId)) {
+					return NextResponse.json(
+						{ error: `Unknown CLI agent: "${input.graphId}".` },
+						{ status: 400 },
+					);
+				}
+				const cliProviderKey = sandboxProviderForModelRef(input.input.modelRef);
+				if (!cliProviderKey) {
+					return NextResponse.json(
+						{ error: "CLI agents require an antigravity or codex model." },
+						{ status: 400 },
+					);
+				}
 				try {
 					const resolvedModelRef =
 						await validateAndResolveSandboxScheduleModelRef(
 							{
 								userId: sessionUser.id,
 								getBillingAccountId: resolveBillingAccountId,
-								providerKey: "antigravity",
+								providerKey: cliProviderKey,
 								requestedModelRef: input.input.modelRef,
 								allowAutoResolve: false,
 							},
@@ -184,6 +200,14 @@ export const POST = wrapRouteHandlerWithLogging(
 					}
 					throw err;
 				}
+			} else if (isAntigravityModelRef(input.input.modelRef)) {
+				return NextResponse.json(
+					{
+						error:
+							"LangGraph agents cannot run on Antigravity CLI; select Contributor (cli:contributor) or a LangGraph model.",
+					},
+					{ status: 400 },
+				);
 			}
 
 			// Create schedule

@@ -122,8 +122,10 @@ import {
 	sandboxMcpSessionStore,
 	verifySandboxMcpToken,
 } from "@/app/_lib/auth/sandbox-mcp-token";
+import { resolveCliAgentEntry } from "@/bootstrap/ai/cli-agent-catalog";
 import {
 	isAntigravityModelRef,
+	isCliGraphId,
 	SandboxScheduleError,
 	sandboxProviderForModelRef,
 	validateAndResolveSandboxScheduleModelRef,
@@ -654,6 +656,12 @@ describe("sandbox-schedule and core__schedule_manage parity", () => {
 			sandboxProviderForModelRef({ providerKey: "codex", modelId: "gpt-5.4" }),
 		).toBe("codex");
 		expect(sandboxProviderForModelRef(null)).toBeNull();
+		expect(isCliGraphId("cli:contributor")).toBe(true);
+		expect(isCliGraphId("langgraph:cogni")).toBe(false);
+		expect(resolveCliAgentEntry("cli:contributor")?.principal).toBe("node-ai");
+		expect(resolveCliAgentEntry("langgraph:cogni")).toBeUndefined();
+		expect(resolveCliAgentEntry("langgraph:work-prioritizer")).toBeUndefined();
+		expect(resolveCliAgentEntry("langgraph:work-closeout")).toBeUndefined();
 
 		await expect(
 			validateAndResolveSandboxScheduleModelRef(
@@ -786,7 +794,7 @@ describe("sandbox-schedule and core__schedule_manage parity", () => {
 			},
 			() =>
 				cap.create({
-					graphId: "langgraph:work-prioritizer",
+					graphId: "cli:contributor",
 					cron: "0 9 * * *",
 					timezone: "UTC",
 					input: {
@@ -803,5 +811,63 @@ describe("sandbox-schedule and core__schedule_manage parity", () => {
 			connectionId: connId,
 		});
 		expect(createSchedule).toHaveBeenCalledTimes(1);
+
+		await expect(
+			runInScope(
+				{
+					billing: { billingAccountId: "ba-1", virtualKeyId: "vk-1" },
+					modelRef: { providerKey: "platform", modelId: "gpt-oss-120b" },
+					llmService: {} as never,
+					usageSource: "litellm",
+					runId: randomUUID(),
+					subjectUserId: userId,
+				},
+				() =>
+					cap.create({
+						graphId: "langgraph:work-prioritizer",
+						cron: "0 9 * * *",
+						timezone: "UTC",
+						input: {
+							messages: [{ role: "user", content: "Triage" }],
+							modelRef: { providerKey: "antigravity", modelId: "default" },
+							_meta: { purpose: "bad-triage" },
+						},
+					}),
+			),
+		).rejects.toBeInstanceOf(SandboxScheduleError);
+
+		await expect(
+			runInScope(
+				{
+					billing: { billingAccountId: "ba-1", virtualKeyId: "vk-1" },
+					modelRef: { providerKey: "platform", modelId: "gpt-oss-120b" },
+					llmService: {} as never,
+					usageSource: "litellm",
+					runId: randomUUID(),
+					subjectUserId: userId,
+				},
+				() =>
+					cap.create({
+						graphId: "cli:contributor",
+						cron: "0 9 * * *",
+						timezone: "UTC",
+						input: {
+							messages: [{ role: "user", content: "Codex check" }],
+							modelRef: { providerKey: "codex", modelId: "gpt-5.4" },
+							_meta: { purpose: "daily-codex-check" },
+						},
+					}),
+			),
+		).resolves.toMatchObject({
+			graphId: "cli:contributor",
+			input: {
+				modelRef: {
+					providerKey: "codex",
+					modelId: "gpt-5.4",
+					connectionId: connId,
+				},
+			},
+		});
+		expect(createSchedule).toHaveBeenCalledTimes(2);
 	});
 });

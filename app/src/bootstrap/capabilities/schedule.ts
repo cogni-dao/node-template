@@ -28,7 +28,10 @@ import type { ScheduleUserPort } from "@cogni/scheduler-core";
 import { z } from "zod";
 
 import { getExecutionScope, scopeUserId } from "@/adapters/server";
+import { resolveCliAgentEntry } from "@/bootstrap/ai/cli-agent-catalog";
 import {
+	isCliGraphId,
+	SandboxScheduleError,
 	sandboxProviderForModelRef,
 	type ValidateSandboxScheduleDeps,
 	validateAndResolveSandboxScheduleModelRef,
@@ -149,10 +152,15 @@ export function createScheduleCapability(
 
 		async create(input: ScheduleCreateParams): Promise<ScheduleInfo> {
 			const userId = resolveUserId();
-			const graphName = input.graphId.startsWith("langgraph:")
-				? input.graphId.slice("langgraph:".length)
-				: "";
-			if (!Object.hasOwn(NODE_LANGGRAPH_CATALOG, graphName)) {
+			const isCli = isCliGraphId(input.graphId);
+			const isRegistered = isCli
+				? Boolean(resolveCliAgentEntry(input.graphId))
+				: input.graphId.startsWith("langgraph:") &&
+					Object.hasOwn(
+						NODE_LANGGRAPH_CATALOG,
+						input.graphId.slice("langgraph:".length),
+					);
+			if (!isRegistered) {
 				throw new Error(
 					"ScheduleCapability: workflow is not registered on this node",
 				);
@@ -199,32 +207,45 @@ export function createScheduleCapability(
 			const requestedModelRef = (input.input as Record<string, unknown>)
 				.modelRef;
 			const requestedProvider = sandboxProviderForModelRef(requestedModelRef);
-			const usesAntigravityRuntime =
-				requestedProvider === "antigravity" ||
-				scopeModelRef?.providerKey === "antigravity";
 			let modelRef = scopeModelRef;
 			let billingAccountId: string | undefined;
 			const resolveBillingAccountId = async () => {
 				billingAccountId ??= await getOrCreateBillingAccountId(userId);
 				return billingAccountId;
 			};
-			if (usesAntigravityRuntime) {
+			if (isCli) {
+				const cliProviderKey =
+					requestedProvider ?? sandboxProviderForModelRef(scopeModelRef);
+				if (!cliProviderKey) {
+					throw new SandboxScheduleError(
+						400,
+						"CLI agents require an antigravity or codex model.",
+					);
+				}
 				const sandboxDeps = deps.getSandboxDeps?.();
 				if (!sandboxDeps) {
 					throw new Error(
 						"ScheduleCapability: sandbox CLI runtimes are not configured on this node",
 					);
 				}
-				// Never skip validation or fall back to an unvalidated scopeModelRef when Antigravity is involved.
 				modelRef = await validateAndResolveSandboxScheduleModelRef(
 					{
 						userId,
 						getBillingAccountId: resolveBillingAccountId,
-						providerKey: "antigravity",
+						providerKey: cliProviderKey,
 						requestedModelRef,
 						allowAutoResolve: true,
 					},
 					sandboxDeps,
+				);
+			} else if (
+				requestedProvider === "antigravity" ||
+				(requestedModelRef === undefined &&
+					scopeModelRef?.providerKey === "antigravity")
+			) {
+				throw new SandboxScheduleError(
+					400,
+					"LangGraph agents cannot run on Antigravity CLI; select Contributor (cli:contributor) or a LangGraph model.",
 				);
 			} else if (!modelRef) {
 				throw new Error(

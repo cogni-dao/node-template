@@ -134,12 +134,15 @@ export function ChatView(): ReactNode {
 				(m) => m.ref.modelId === selected,
 			);
 			const isChatGptModel = CHATGPT_MODELS.some((m) => m.id === selected);
-			setSelectedModelRef(
+			const initialRef: ModelRef =
 				matchedModel?.ref ??
-					(isChatGptModel
-						? { providerKey: "codex", modelId: selected }
-						: { providerKey: "platform", modelId: selected }),
-			);
+				(isChatGptModel
+					? { providerKey: "codex", modelId: selected }
+					: { providerKey: "platform", modelId: selected });
+			setSelectedModelRef(initialRef);
+			if (initialRef.providerKey === "antigravity") {
+				setSelectedGraph("cli:contributor");
+			}
 			setIsBlocked(false);
 		} else {
 			// No valid model: blocked state (zero credits + no free models)

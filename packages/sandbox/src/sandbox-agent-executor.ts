@@ -420,6 +420,7 @@ export function createSandboxAgentExecutor(config: SandboxAgentExecutorConfig) {
 						actorUserId,
 						reason: authz.reason,
 					});
+					// Canonical AiExecutionErrorCode has no `forbidden` member; map denied cohort actors to `invalid_request`.
 					yield {
 						type: "error",
 						error: "invalid_request",
@@ -598,7 +599,7 @@ export function createSandboxAgentExecutor(config: SandboxAgentExecutorConfig) {
 							? parseAntigravityLine
 							: parseCodexLine;
 
-					// Emit cognition_loaded telemetry marker so alignment audits trace prompt hydration.
+					// Records whether AGENTS.md was hydrated from systemPrompt into $AUTH_HOME (not CLI ingestion confirmation).
 					cognitionLoaded = Boolean(systemPrompt);
 					config.onEvent?.({
 						event: "started",

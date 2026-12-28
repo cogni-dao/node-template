@@ -50,8 +50,6 @@ export interface ExecutionScope {
 	readonly llmService: LlmService;
 	/** Billing source system for usage attribution (from ModelProviderPort.usageSource). */
 	readonly usageSource: SourceSystem;
-	/** Non-secret sandbox CLI runtime marker set by createScopedGraphExecutor when routing an agent onto a CLI runtime. */
-	readonly sandboxRuntime?: "antigravity" | "codex";
 }
 
 /**

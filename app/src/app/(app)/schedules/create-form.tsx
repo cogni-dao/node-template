@@ -24,10 +24,16 @@ import {
 	SelectValue,
 } from "@/components";
 import {
+	CHATGPT_MODELS,
 	type LlmBackend,
 	ModelPicker,
 } from "@/features/ai/components/ModelPicker";
+import {
+	agentSupportsProvider,
+	allowedBackendsForAgent,
+} from "@/features/ai/harness-compatibility";
 import { useAgents } from "@/features/ai/hooks/useAgents";
+import { useByoConnectionStatuses } from "@/features/ai/hooks/useByoConnectionStatuses";
 import { useModels } from "@/features/ai/hooks/useModels";
 import { createSchedule } from "./_api/createSchedule";
 import { SCHEDULE_PRESETS, TIMEZONES } from "./presentation";
@@ -47,8 +53,52 @@ export function CreateScheduleForm({
 	const [modelRef, setModelRef] = useState<ModelRef | null>(null);
 	const agents = useAgents();
 	const models = useModels();
+	const byoStatuses = useByoConnectionStatuses();
 	const availableAgents = agents.data?.agents ?? [];
+	const selectedAgent = availableAgents.find((a) => a.graphId === agent);
 	const selectedModel = modelRef ?? models.data?.defaultRef;
+	const handleAgentChange = (nextGraphId: string) => {
+		setAgent(nextGraphId);
+		const nextAgent = availableAgents.find((a) => a.graphId === nextGraphId);
+		if (!nextAgent) return;
+		const currentProvider = selectedModel?.providerKey;
+		if (
+			currentProvider &&
+			agentSupportsProvider(nextAgent.supportedHarnesses, currentProvider)
+		) {
+			return;
+		}
+		const compatible = models.data?.models.find((m) =>
+			agentSupportsProvider(nextAgent.supportedHarnesses, m.ref.providerKey),
+		);
+		if (compatible) {
+			const connectionId =
+				compatible.ref.providerKey === "antigravity"
+					? byoStatuses.data?.antigravityConnectionId
+					: compatible.ref.providerKey === "codex"
+						? byoStatuses.data?.chatGptConnectionId
+						: compatible.ref.providerKey === "openai-compatible"
+							? byoStatuses.data?.localConnectionId
+							: undefined;
+			setModelRef(
+				connectionId ? { ...compatible.ref, connectionId } : compatible.ref,
+			);
+		} else if (nextAgent.supportedHarnesses?.includes("cli")) {
+			const firstCodex = CHATGPT_MODELS[0];
+			if (firstCodex) {
+				const connectionId = byoStatuses.data?.chatGptConnectionId;
+				setModelRef({
+					providerKey: "codex",
+					modelId: firstCodex.id,
+					...(connectionId ? { connectionId } : {}),
+				});
+			} else {
+				setModelRef(null);
+			}
+		} else {
+			setModelRef(null);
+		}
+	};
 	const handleModelChange = (nextRef: ModelRef) => {
 		setModelRef(nextRef);
 	};
@@ -65,9 +115,16 @@ export function CreateScheduleForm({
 	const hasAntigravityModels = Boolean(
 		models.data?.models.some((m) => m.ref.providerKey === "antigravity"),
 	);
-	const allowedProviders: readonly LlmBackend[] = hasAntigravityModels
-		? ["openrouter", "chatgpt", "antigravity", "local"]
-		: ["openrouter", "chatgpt", "local"];
+	const allowedProviders: readonly LlmBackend[] = allowedBackendsForAgent(
+		selectedAgent?.supportedHarnesses,
+		hasAntigravityModels,
+	);
+	const modelCompatible = selectedModel
+		? agentSupportsProvider(
+				selectedAgent?.supportedHarnesses,
+				selectedModel.providerKey,
+			)
+		: false;
 	const needsConnection =
 		(selectedModel?.providerKey === "antigravity" ||
 			selectedModel?.providerKey === "codex") &&
@@ -77,6 +134,7 @@ export function CreateScheduleForm({
 		agent &&
 		cron &&
 		selectedModel &&
+		modelCompatible &&
 		!needsConnection &&
 		!catalogError &&
 		(models.data?.models.length ?? 0) > 0;
@@ -137,7 +195,7 @@ export function CreateScheduleForm({
 					<label htmlFor="schedule-agent" className="font-medium text-sm">
 						Agent
 					</label>
-					<Select value={agent} onValueChange={setAgent}>
+					<Select value={agent} onValueChange={handleAgentChange}>
 						<SelectTrigger id="schedule-agent">
 							<SelectValue
 								placeholder={

@@ -29,6 +29,10 @@ export { UserDrizzleAccountService } from "./accounts/drizzle.adapter";
 export type { AgentCatalogProvider } from "./ai/agent-catalog.provider";
 // Agent discovery infrastructure
 export { AggregatingAgentCatalog } from "./ai/aggregating-agent-catalog";
+export {
+	CliAgentCatalogProvider,
+	type CliCatalogDescriptorInput,
+} from "./ai/cli-agent-catalog.provider";
 export type { ExecutionScope } from "./ai/execution-scope";
 // Execution scope (ALS) — per-run billing + actor context for tools
 export {

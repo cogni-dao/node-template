@@ -15,7 +15,10 @@
  * @internal
  */
 
-import { LANGGRAPH_CATALOG, type LangGraphCatalog } from "@cogni/langgraph-graphs";
+import {
+	LANGGRAPH_CATALOG,
+	type LangGraphCatalog,
+} from "@cogni/langgraph-graphs";
 
 import type { AgentDescriptor } from "@/ports";
 
@@ -40,40 +43,41 @@ export const LANGGRAPH_PROVIDER_ID = "langgraph" as const;
  * for runtime discovery of assistants.
  */
 export class LangGraphInProcAgentCatalogProvider
-  implements AgentCatalogProvider
+	implements AgentCatalogProvider
 {
-  readonly providerId = LANGGRAPH_PROVIDER_ID;
-  private readonly agentDescriptors: readonly AgentDescriptor[];
+	readonly providerId = LANGGRAPH_PROVIDER_ID;
+	private readonly agentDescriptors: readonly AgentDescriptor[];
 
-  /** @param catalog the node's composed catalog (`createNodeCatalog`); a `listed: false` graph is runnable but not advertised. */
-  constructor(private readonly catalog: LangGraphCatalog = LANGGRAPH_CATALOG) {
-    // Build descriptors from catalog at construction time
-    this.agentDescriptors = this.buildDescriptors();
-  }
+	/** @param catalog the node's composed catalog (`createNodeCatalog`); a `listed: false` graph is runnable but not advertised. */
+	constructor(private readonly catalog: LangGraphCatalog = LANGGRAPH_CATALOG) {
+		// Build descriptors from catalog at construction time
+		this.agentDescriptors = this.buildDescriptors();
+	}
 
-  /**
-   * Build agent descriptors from catalog entries.
-   * Per P0_AGENT_GRAPH_IDENTITY: agentId === graphId.
-   * Per LANGGRAPH_SERVER_ALIGNED: uses 'name' field (not displayName).
-   */
-  private buildDescriptors(): readonly AgentDescriptor[] {
-    return Object.entries(this.catalog)
-      .filter(([, entry]) => entry.listed !== false)
-      .map(([graphName, entry]) => {
-      const graphId = `${this.providerId}:${graphName}`;
-      return {
-        agentId: graphId, // P0: agentId === graphId
-        graphId,
-        name: entry.displayName, // LANGGRAPH_SERVER_ALIGNED: maps to 'name'
-        description: entry.description,
-      };
-    });
-  }
+	/**
+	 * Build agent descriptors from catalog entries.
+	 * Per P0_AGENT_GRAPH_IDENTITY: agentId === graphId.
+	 * Per LANGGRAPH_SERVER_ALIGNED: uses 'name' field (not displayName).
+	 */
+	private buildDescriptors(): readonly AgentDescriptor[] {
+		return Object.entries(this.catalog)
+			.filter(([, entry]) => entry.listed !== false)
+			.map(([graphName, entry]) => {
+				const graphId = `${this.providerId}:${graphName}`;
+				return {
+					agentId: graphId, // P0: agentId === graphId
+					graphId,
+					name: entry.displayName, // LANGGRAPH_SERVER_ALIGNED: maps to 'name'
+					description: entry.description,
+					supportedHarnesses: ["langgraph"],
+				};
+			});
+	}
 
-  /**
-   * List all agents from catalog.
-   */
-  listAgents(): readonly AgentDescriptor[] {
-    return this.agentDescriptors;
-  }
+	/**
+	 * List all agents from catalog.
+	 */
+	listAgents(): readonly AgentDescriptor[] {
+		return this.agentDescriptors;
+	}
 }

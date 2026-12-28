@@ -53,17 +53,11 @@ import {
 	LangGraphDevProvider,
 	LangGraphInProcProvider,
 } from "@/adapters/server";
-import {
-	findExecutionScope,
-	runInScope,
-} from "@/adapters/server/ai/execution-scope";
+import { runInScope } from "@/adapters/server/ai/execution-scope";
 import { resolveNodeSourceContext } from "@/adapters/server/ai/langgraph/inproc.provider";
 import { createAntigravityNoProxyLlmService } from "@/adapters/server/ai/providers";
 import { NODE_LOCAL_CATALOG } from "@/bootstrap/ai/secret-probe";
-import {
-	createSandboxAgentExecutors,
-	resolveSandboxCatalogEntry,
-} from "@/bootstrap/capabilities/sandbox-workspace";
+import { createCliHarnessExecutor } from "@/bootstrap/capabilities/sandbox-workspace";
 import type {
 	BillingContext,
 	ConnectionBrokerPort,
@@ -132,78 +126,28 @@ export function createGraphExecutor(
 	]);
 
 	const container = getContainer();
-	const sandboxExecutors =
-		container.sandboxExecdClient && container.connectionBroker
-			? createSandboxAgentExecutors({
-					env: runtimeEnv,
-					client: container.sandboxExecdClient,
-					broker: container.connectionBroker,
-					authorizer: container.sandboxActorAuthorizer,
-					nodeId: container.nodeId,
-					mission: getNodeMission(),
-					...(container.knowledgeStorePort
-						? { knowledgeStorePort: container.knowledgeStorePort }
-						: {}),
-				})
-			: null;
+	if (container.sandboxExecdClient && container.connectionBroker) {
+		providers.set(
+			"cli",
+			createCliHarnessExecutor({
+				env: runtimeEnv,
+				client: container.sandboxExecdClient,
+				broker: container.connectionBroker,
+				authorizer: container.sandboxActorAuthorizer,
+				nodeId: container.nodeId,
+				mission: getNodeMission(),
+				...(container.knowledgeStorePort
+					? { knowledgeStorePort: container.knowledgeStorePort }
+					: {}),
+			}),
+		);
+	}
 
-	// Create namespace router for catalog agent namespaces (e.g. `langgraph:*`)
-	const router = new NamespaceGraphRouter(
+	// Pure namespace routing: `langgraph:*` → LangGraph harness, `cli:*` → sandbox CLI harness.
+	return new NamespaceGraphRouter(
 		providers,
 		makeLogger({ component: "NamespaceGraphRouter" }),
 	);
-
-	// Orthogonal runtime dispatch: any catalog agent runs on LangGraph, Antigravity CLI, or Codex CLI
-	// based on modelRef.providerKey and scope.sandboxRuntime (Agent != Runtime).
-	return {
-		runGraph(req: GraphRunRequest, ctx?: ExecutionContext): GraphRunResult {
-			const isAntigravity = req.modelRef.providerKey === "antigravity";
-			const isSandboxCodex =
-				req.modelRef.providerKey === "codex" &&
-				findExecutionScope()?.sandboxRuntime === "codex" &&
-				sandboxExecutors !== null;
-			if (isAntigravity || isSandboxCodex) {
-				if (!resolveSandboxCatalogEntry(req.graphId)) {
-					return {
-						stream: (async function* () {
-							yield {
-								type: "error" as const,
-								error: "not_found" as const,
-							};
-							yield { type: "done" as const };
-						})(),
-						final: Promise.resolve({
-							ok: false,
-							runId: req.runId,
-							requestId: ctx?.requestId ?? req.runId,
-							error: "not_found" as const,
-						}),
-					};
-				}
-				if (!sandboxExecutors) {
-					return {
-						stream: (async function* () {
-							yield {
-								type: "error" as const,
-								error: "provider_unavailable" as const,
-							};
-							yield { type: "done" as const };
-						})(),
-						final: Promise.resolve({
-							ok: false,
-							runId: req.runId,
-							requestId: ctx?.requestId ?? req.runId,
-							error: "provider_unavailable" as const,
-						}),
-					};
-				}
-				return isAntigravity
-					? sandboxExecutors.antigravity.runGraph(req, ctx)
-					: sandboxExecutors.codex.runGraph(req, ctx);
-			}
-			return router.runGraph(req, ctx);
-		},
-	};
 }
 
 /**
@@ -288,9 +232,30 @@ export function createScopedGraphExecutor(params: {
 				}
 			}
 
-			if (req.modelRef.providerKey === "antigravity") {
+			const isCliGraph = req.graphId.startsWith("cli:");
+			if (isCliGraph) {
+				if (
+					req.modelRef.providerKey !== "antigravity" &&
+					req.modelRef.providerKey !== "codex"
+				) {
+					return {
+						stream: (async function* () {
+							yield {
+								type: "error" as const,
+								error: "invalid_request" as const,
+							};
+							yield { type: "done" as const };
+						})(),
+						final: Promise.resolve({
+							ok: false,
+							runId: req.runId,
+							requestId: ctx?.requestId ?? req.runId,
+							error: "invalid_request" as const,
+						}),
+					};
+				}
 				// AUTH_VIA_CAPABILITY_NOT_CONTEXT: never place raw ResolvedConnection on ExecutionScope.
-				// SandboxAgentExecutor resolves credentials directly via ConnectionBrokerPort inside the run.
+				// SandboxAgentExecutor authorizes cohort once and resolves credentials via ConnectionBrokerPort inside the run.
 				return runGraphWithScope({
 					executor: observed,
 					req,
@@ -299,138 +264,27 @@ export function createScopedGraphExecutor(params: {
 					llmService: createAntigravityNoProxyLlmService(),
 					usageSource: provider.usageSource,
 					runKind: params.runKind,
-					sandboxRuntime: "antigravity",
 					...(params.abortSignal ? { abortSignal: params.abortSignal } : {}),
 				});
 			}
 
-			if (
-				req.modelRef.providerKey === "codex" &&
-				container.sandboxExecdClient &&
-				container.connectionBroker &&
-				req.modelRef.connectionId &&
-				params.broker
-			) {
-				// Cohort-authorized Codex runs execute on the standardized sandbox CLI runtime
-				// (with ConnectionBroker auto-refresh); other users fall through to CodexLlmAdapter.
-				const broker = params.broker;
-				const connectionId = req.modelRef.connectionId;
-				let innerResult: GraphRunResult | undefined;
-				let resolveOuterFinal: ((v: GraphFinal) => void) | undefined;
-				const outerFinal = new Promise<GraphFinal>((r) => {
-					resolveOuterFinal = r;
-				});
-
-				let outerSettled = false;
-				const settleOuter = (value: GraphFinal) => {
-					if (!outerSettled) {
-						outerSettled = true;
-						resolveOuterFinal?.(value);
-					}
-				};
-
-				const stream = (async function* () {
-					try {
-						const sandboxAuthz = await container.sandboxActorAuthorizer
-							.authorize(params.actorId)
-							.catch(() => ({ ok: false as const }));
-						if (sandboxAuthz.ok) {
-							innerResult = runGraphWithScope({
-								executor: observed,
-								req,
-								...(ctx ? { ctx } : {}),
-								billing: params.billing,
-								llmService: createAntigravityNoProxyLlmService(),
-								usageSource: provider.usageSource,
-								runKind: params.runKind,
-								sandboxRuntime: "codex",
-								...(params.abortSignal
-									? { abortSignal: params.abortSignal }
-									: {}),
-							});
-							yield* innerResult.stream;
-							settleOuter(await innerResult.final);
-							return;
-						}
-
-						let llmService: LlmService;
-						try {
-							const connection = await broker.resolve(connectionId, {
-								actorId: params.actorId,
-								tenantId: params.billing.billingAccountId,
-							});
-							llmService = provider.createLlmService(connection);
-						} catch (err) {
-							container.log.error(
-								{
-									connectionId,
-									error: err instanceof Error ? err.message : String(err),
-								},
-								"Connection resolution failed",
-							);
-							yield {
-								type: "error" as const,
-								error:
-									"internal" as import("@cogni/ai-core").AiExecutionErrorCode,
-							};
-							yield { type: "done" as const };
-							settleOuter({
-								ok: false,
-								runId: req.runId,
-								requestId: ctx?.requestId ?? req.runId,
-								error:
-									"internal" as import("@cogni/ai-core").AiExecutionErrorCode,
-							});
-							return;
-						}
-
-						innerResult = runGraphWithScope({
-							executor: observed,
-							req,
-							...(ctx ? { ctx } : {}),
-							billing: params.billing,
-							llmService,
-							usageSource: provider.usageSource,
-							runKind: params.runKind,
-							...(params.abortSignal
-								? { abortSignal: params.abortSignal }
-								: {}),
-						});
-
-						yield* innerResult.stream;
-						settleOuter(await innerResult.final);
-					} catch (err) {
-						container.log.error(
-							{
-								runId: req.runId,
-								error: err instanceof Error ? err.name : "unknown",
-							},
-							"Codex runtime dispatch failed",
-						);
+			if (req.modelRef.providerKey === "antigravity") {
+				// Fail closed: Antigravity CLI is a separate harness and cannot execute guarded langgraph:* graphs.
+				return {
+					stream: (async function* () {
 						yield {
 							type: "error" as const,
-							error:
-								"internal" as import("@cogni/ai-core").AiExecutionErrorCode,
+							error: "invalid_request" as const,
 						};
 						yield { type: "done" as const };
-						settleOuter({
-							ok: false,
-							runId: req.runId,
-							requestId: ctx?.requestId ?? req.runId,
-							error:
-								"internal" as import("@cogni/ai-core").AiExecutionErrorCode,
-						});
-					} finally {
-						settleOuter({
-							ok: false,
-							runId: req.runId,
-							requestId: ctx?.requestId ?? req.runId,
-							error: "aborted" as import("@cogni/ai-core").AiExecutionErrorCode,
-						});
-					}
-				})();
-
-				return { stream, final: outerFinal };
+					})(),
+					final: Promise.resolve({
+						ok: false,
+						runId: req.runId,
+						requestId: ctx?.requestId ?? req.runId,
+						error: "invalid_request" as const,
+					}),
+				};
 			}
 
 			if (
@@ -534,7 +388,6 @@ export function runGraphWithScope(params: {
 	readonly usageSource: SourceSystem;
 	/** The run record's kind, host-set. The scope carries it with the request's run id; without it a write carries no `Run:` line. */
 	readonly runKind?: WriteRunKind | undefined;
-	readonly sandboxRuntime?: "antigravity" | "codex";
 	readonly abortSignal?: AbortSignal;
 }): GraphRunResult {
 	const { executor, req, ctx, billing, llmService, usageSource } = params;
@@ -546,9 +399,6 @@ export function runGraphWithScope(params: {
 			usageSource,
 			runId: req.runId,
 			...(params.runKind ? { runKind: params.runKind } : {}),
-			...(params.sandboxRuntime
-				? { sandboxRuntime: params.sandboxRuntime }
-				: {}),
 			// THREE_IDENTITIES: the authenticated caller is the subject, bearer agents included. The system
 			// principal never acts as a subject; a run with no caller has none.
 			...(ctx?.actorUserId && ctx.actorUserId !== COGNI_SYSTEM_PRINCIPAL_USER_ID

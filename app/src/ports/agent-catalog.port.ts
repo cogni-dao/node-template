@@ -30,22 +30,24 @@
  * For providerId='langgraph', the suffix after ':' maps to LangGraph Server graph_id.
  */
 export interface AgentDescriptor {
-  /**
-   * Stable agent identifier.
-   * P0: equals graphId (one agent per graph).
-   * P1+: stable across assistant variants.
-   */
-  readonly agentId: string;
-  /**
-   * Internal graph reference for routing.
-   * Format: "${providerId}:${graphName}" (e.g., "langgraph:cogni").
-   * For providerId='langgraph', suffix after ':' maps to LangGraph Server graph_id.
-   */
-  readonly graphId: string;
-  /** Human-readable name (matches LangGraph Server 'name' field) */
-  readonly name: string;
-  /** Description of what this agent does (nullable per LangGraph Server) */
-  readonly description: string | null;
+	/**
+	 * Stable agent identifier.
+	 * P0: equals graphId (one agent per graph).
+	 * P1+: stable across assistant variants.
+	 */
+	readonly agentId: string;
+	/**
+	 * Internal graph reference for routing.
+	 * Format: "${providerId}:${graphName}" (e.g., "langgraph:cogni").
+	 * For providerId='langgraph', suffix after ':' maps to LangGraph Server graph_id.
+	 */
+	readonly graphId: string;
+	/** Human-readable name (matches LangGraph Server 'name' field) */
+	readonly name: string;
+	/** Description of what this agent does (nullable per LangGraph Server) */
+	readonly description: string | null;
+	/** Execution harnesses supported by this agent (orthogonal to placement). */
+	readonly supportedHarnesses?: readonly ("langgraph" | "cli")[];
 }
 
 /**
@@ -57,11 +59,11 @@ export interface AgentDescriptor {
  * Per UI_ONLY_TALKS_TO_PORT: UI calls this port; does not know providers.
  */
 export interface AgentCatalogPort {
-  /**
-   * List all available agents from all providers.
-   * Used for discovery and UI agent selector.
-   *
-   * @returns Array of agent descriptors
-   */
-  listAgents(): readonly AgentDescriptor[];
+	/**
+	 * List all available agents from all providers.
+	 * Used for discovery and UI agent selector.
+	 *
+	 * @returns Array of agent descriptors
+	 */
+	listAgents(): readonly AgentDescriptor[];
 }

@@ -165,22 +165,32 @@ const MODELS_RESPONSE = {
 const AGENTS_RESPONSE = {
 	agents: [
 		{
+			agentId: "cli:contributor",
+			graphId: "cli:contributor",
+			name: "Contributor",
+			description: "Autonomous node contributor",
+			supportedHarnesses: ["cli"],
+		},
+		{
 			agentId: "langgraph:cogni",
 			graphId: "langgraph:cogni",
 			name: "Cogni",
 			description: "Default operator",
+			supportedHarnesses: ["langgraph"],
 		},
 		{
 			agentId: "langgraph:work-prioritizer",
 			graphId: "langgraph:work-prioritizer",
 			name: "Work Prioritizer",
 			description: "Triages open work",
+			supportedHarnesses: ["langgraph"],
 		},
 		{
 			agentId: "langgraph:work-closeout",
 			graphId: "langgraph:work-closeout",
 			name: "Work Closeout",
 			description: "Closes live shipped work",
+			supportedHarnesses: ["langgraph"],
 		},
 	],
 	defaultAgentId: "langgraph:cogni",
@@ -231,7 +241,7 @@ describe("Antigravity live-test UI fixes", () => {
 		vi.unstubAllGlobals();
 	});
 
-	it("shows Antigravity tab in ChatComposerExtras on langgraph:cogni without switching agent", async () => {
+	it("shows Antigravity tab in ChatComposerExtras on langgraph:cogni and selects compatible cli:contributor agent", async () => {
 		vi.stubGlobal("fetch", stubCatalogFetch());
 		const queryClient = new QueryClient({
 			defaultOptions: { queries: { retry: false } },
@@ -254,20 +264,48 @@ describe("Antigravity live-test UI fixes", () => {
 		const agyTab = await screen.findByRole("button", { name: "Antigravity" });
 		expect(agyTab).toBeInTheDocument();
 
-		// Wait for BYO status cache to hydrate so clicking Antigravity selects the model.
+		// Wait for BYO status and agents cache to hydrate so clicking Antigravity selects cli:contributor.
 		await waitFor(() => {
 			expect(queryClient.getQueryData(["ai-byo-statuses"])).toMatchObject({
 				antigravityConnectionId: "conn-agy-1",
 			});
+			expect(queryClient.getQueryData(["ai-agents"])).toEqual(AGENTS_RESPONSE);
 		});
 
 		fireEvent.click(agyTab);
-		expect(onGraphChange).not.toHaveBeenCalled();
+		expect(onGraphChange).toHaveBeenCalledWith("cli:contributor");
 		expect(onModelChange).toHaveBeenCalledWith({
 			providerKey: "antigravity",
 			modelId: "default",
 			connectionId: "conn-agy-1",
 		});
+	});
+
+	it("keeps cli:contributor selected when switching between Antigravity and ChatGPT", async () => {
+		vi.stubGlobal("fetch", stubCatalogFetch());
+		const queryClient = new QueryClient({
+			defaultOptions: { queries: { retry: false } },
+		});
+		const onGraphChange = vi.fn();
+
+		render(
+			<QueryClientProvider client={queryClient}>
+				<ChatComposerExtras
+					selectedModel="default"
+					onModelChange={vi.fn()}
+					defaultModelId="default"
+					selectedGraph="cli:contributor"
+					onGraphChange={onGraphChange}
+				/>
+			</QueryClientProvider>,
+		);
+
+		const chatGptTab = await screen.findByRole("button", { name: "ChatGPT" });
+		await waitFor(() => {
+			expect(queryClient.getQueryData(["ai-agents"])).toEqual(AGENTS_RESPONSE);
+		});
+		fireEvent.click(chatGptTab);
+		expect(onGraphChange).not.toHaveBeenCalled();
 	});
 
 	it("shares QueryClient between ChatComposerExtras and CreateScheduleForm without cache collision or fake runtime agents", async () => {
@@ -299,8 +337,11 @@ describe("Antigravity live-test UI fixes", () => {
 		);
 
 		expect(
-			await screen.findByTestId("agent-item-langgraph:cogni"),
-		).toHaveTextContent("Cogni");
+			await screen.findByTestId("agent-item-cli:contributor"),
+		).toHaveTextContent("Contributor");
+		expect(screen.getByTestId("agent-item-langgraph:cogni")).toHaveTextContent(
+			"Cogni",
+		);
 		expect(
 			screen.getByTestId("agent-item-langgraph:work-prioritizer"),
 		).toHaveTextContent("Work Prioritizer");

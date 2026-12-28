@@ -40,6 +40,10 @@ export class SandboxScheduleError extends Error {
 
 export type SandboxRuntimeProviderKey = "antigravity" | "codex";
 
+export function isCliGraphId(graphId: string): boolean {
+	return graphId.startsWith("cli:");
+}
+
 export function sandboxProviderForModelRef(
 	modelRef: unknown,
 ): SandboxRuntimeProviderKey | null {

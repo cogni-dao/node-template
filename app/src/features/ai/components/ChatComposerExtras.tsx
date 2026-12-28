@@ -25,7 +25,12 @@ import {
 	type LlmBackend,
 	ModelPicker,
 } from "@/features/ai/components/ModelPicker";
+import {
+	agentSupportsProvider,
+	pickCompatibleAgentId,
+} from "@/features/ai/harness-compatibility";
 import { useAgents } from "@/features/ai/hooks/useAgents";
+import { useByoConnectionStatuses } from "@/features/ai/hooks/useByoConnectionStatuses";
 import { useModels } from "@/features/ai/hooks/useModels";
 import {
 	setPreferredModelId,
@@ -69,9 +74,11 @@ export function ChatComposerExtras({
 }: Readonly<ChatComposerExtrasProps>) {
 	const modelsQuery = useModels();
 	const agentsQuery = useAgents();
+	const byoStatuses = useByoConnectionStatuses();
+	const agentList = agentsQuery.data?.agents;
 	const availableGraphs: readonly GraphOption[] =
-		agentsQuery.data?.agents && agentsQuery.data.agents.length > 0
-			? agentsQuery.data.agents.map((a) => ({
+		agentList && agentList.length > 0
+			? agentList.map((a) => ({
 					graphId: a.graphId as GraphId,
 					name: a.name,
 					description: a.description ?? "",
@@ -102,22 +109,94 @@ export function ChatComposerExtras({
 			);
 			if (validated !== localModel) {
 				setLocalModel(validated);
-				onModelChange(
-					matchedModel?.ref ?? { providerKey: "platform", modelId: validated },
-				);
+				const resolvedRef: ModelRef = matchedModel?.ref ?? {
+					providerKey: "platform",
+					modelId: validated,
+				};
+				onModelChange(resolvedRef);
+				if (agentList && agentList.length > 0 && onGraphChange) {
+					const nextGraph = pickCompatibleAgentId(
+						agentList,
+						selectedGraph,
+						resolvedRef.providerKey,
+					) as GraphId;
+					if (nextGraph !== selectedGraph) onGraphChange(nextGraph);
+				}
 			}
 		}
-	}, [modelsQuery.data, defaultModelId, localModel, onModelChange]);
+	}, [
+		modelsQuery.data,
+		defaultModelId,
+		localModel,
+		onModelChange,
+		onGraphChange,
+		agentList,
+		selectedGraph,
+	]);
 
 	const handleModelChange = (ref: ModelRef) => {
 		setLocalModel(ref.modelId);
 		setSelectedConnectionId(ref.connectionId);
 		setPreferredModelId(ref.modelId);
 		onModelChange(ref);
+		if (onGraphChange && agentList && agentList.length > 0) {
+			const nextGraph = pickCompatibleAgentId(
+				agentList,
+				selectedGraph,
+				ref.providerKey,
+			) as GraphId;
+			if (nextGraph !== selectedGraph) onGraphChange(nextGraph);
+		}
 	};
 
 	const handleGraphChange = (graphId: GraphId) => {
 		onGraphChange?.(graphId);
+		const target = agentList?.find((a) => a.graphId === graphId);
+		if (!target) return;
+		const matched = modelsQuery.data?.models.find(
+			(m) => m.ref.modelId === localModel,
+		);
+		const currentProvider =
+			matched?.ref.providerKey ??
+			(CHATGPT_MODELS.some((m) => m.id === localModel) ? "codex" : "platform");
+		if (agentSupportsProvider(target.supportedHarnesses, currentProvider)) {
+			return;
+		}
+		const apiModels = modelsQuery.data?.models ?? [];
+		const nextModel = apiModels.find((m) =>
+			agentSupportsProvider(target.supportedHarnesses, m.ref.providerKey),
+		);
+		if (nextModel) {
+			const connectionId =
+				nextModel.ref.providerKey === "antigravity"
+					? byoStatuses.data?.antigravityConnectionId
+					: nextModel.ref.providerKey === "codex"
+						? byoStatuses.data?.chatGptConnectionId
+						: nextModel.ref.providerKey === "openai-compatible"
+							? byoStatuses.data?.localConnectionId
+							: undefined;
+			const nextRef: ModelRef = connectionId
+				? { ...nextModel.ref, connectionId }
+				: nextModel.ref;
+			setLocalModel(nextRef.modelId);
+			setSelectedConnectionId(nextRef.connectionId);
+			setPreferredModelId(nextRef.modelId);
+			onModelChange(nextRef);
+		} else if (target.supportedHarnesses?.includes("cli")) {
+			const firstCodex = CHATGPT_MODELS[0];
+			if (firstCodex) {
+				const connectionId = byoStatuses.data?.chatGptConnectionId;
+				const nextRef: ModelRef = {
+					providerKey: "codex",
+					modelId: firstCodex.id,
+					...(connectionId ? { connectionId } : {}),
+				};
+				setLocalModel(nextRef.modelId);
+				setSelectedConnectionId(nextRef.connectionId);
+				setPreferredModelId(nextRef.modelId);
+				onModelChange(nextRef);
+			}
+		}
 	};
 
 	return (

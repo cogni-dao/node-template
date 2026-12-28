@@ -14,7 +14,10 @@ import {
 	DrizzleConnectionBrokerAdapter,
 } from "@/adapters/server/connections/drizzle-broker.adapter";
 import { refreshOpenAiCodexToken } from "@/adapters/server/connections/openai-codex-refresh";
-import { createSandboxAgentExecutors } from "@/bootstrap/capabilities/sandbox-workspace";
+import {
+	createCliHarnessExecutor,
+	createSandboxAgentExecutors,
+} from "@/bootstrap/capabilities/sandbox-workspace";
 import { runGraphWithScope } from "@/bootstrap/graph-executor.factory";
 import {
 	createSandboxActorAuthorizer,
@@ -342,7 +345,7 @@ describe("createSandboxAgentExecutors ALS capture", () => {
 			executor: executors.antigravity,
 			req: {
 				runId: "11111111-1111-4111-8111-111111111111",
-				graphId: "langgraph:cogni",
+				graphId: "cli:contributor",
 				messages: [{ role: "user", content: "hello" }],
 				modelRef: {
 					providerKey: "antigravity",
@@ -372,5 +375,36 @@ describe("createSandboxAgentExecutors ALS capture", () => {
 			{ actorId: "u-als", tenantId: "ba-als" },
 		);
 		expect(seenSignal).toBe(abortController.signal);
+	});
+
+	it("createCliHarnessExecutor rejects langgraph:* with not_found and platform modelRef with invalid_request", async () => {
+		const cliExecutor = createCliHarnessExecutor({
+			env: {} as never,
+			client: { streamCommand: vi.fn() } as never,
+			broker: { resolve: vi.fn() } as never,
+			authorizer: { authorize: async () => ({ ok: true as const }) },
+		});
+
+		const badGraph = cliExecutor.runGraph({
+			runId: "11111111-1111-4111-8111-111111111112",
+			graphId: "langgraph:work-prioritizer",
+			messages: [{ role: "user", content: "nope" }],
+			modelRef: { providerKey: "antigravity", modelId: "default" },
+		});
+		expect(await badGraph.final).toMatchObject({
+			ok: false,
+			error: "not_found",
+		});
+
+		const badProvider = cliExecutor.runGraph({
+			runId: "11111111-1111-4111-8111-111111111113",
+			graphId: "cli:contributor",
+			messages: [{ role: "user", content: "nope" }],
+			modelRef: { providerKey: "platform", modelId: "free" },
+		});
+		expect(await badProvider.final).toMatchObject({
+			ok: false,
+			error: "invalid_request",
+		});
 	});
 });

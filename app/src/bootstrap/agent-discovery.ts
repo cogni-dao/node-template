@@ -20,9 +20,11 @@ import { createNodeCatalog } from "@cogni/langgraph-graphs/inproc";
 import {
 	type AgentCatalogProvider,
 	AggregatingAgentCatalog,
+	CliAgentCatalogProvider,
 	LangGraphDevAgentCatalogProvider,
 	LangGraphInProcAgentCatalogProvider,
 } from "@/adapters/server";
+import { listedCliCatalogEntries } from "@/bootstrap/ai/cli-agent-catalog";
 import { NODE_LOCAL_CATALOG } from "@/bootstrap/ai/secret-probe";
 import type { AgentDescriptor } from "@/ports";
 import { serverEnv } from "@/shared/env";
@@ -51,6 +53,24 @@ export function createAgentCatalog(): {
 					createNodeCatalog(LANGGRAPH_CATALOG, { add: NODE_LOCAL_CATALOG }),
 				),
 			];
+
+	const cliConfigured = Boolean(
+		env.SANDBOX_EXECD_TOKEN &&
+			(env.SANDBOX_BASE_URL || env.APP_BASE_URL) &&
+			env.CONNECTIONS_ENCRYPTION_KEY,
+	);
+	if (cliConfigured) {
+		providers.push(
+			new CliAgentCatalogProvider(
+				listedCliCatalogEntries().map(([graphName, entry]) => ({
+					graphName,
+					displayName: entry.displayName,
+					description: entry.description,
+					supportedHarnesses: entry.supportedHarnesses,
+				})),
+			),
+		);
+	}
 
 	return new AggregatingAgentCatalog(providers);
 }
