@@ -51,24 +51,6 @@ interface ContributionDetailProps {
 	) => Promise<void> | void;
 }
 
-function Field({
-	label,
-	children,
-}: {
-	readonly label: string;
-	readonly children: React.ReactNode;
-}): ReactElement | null {
-	if (!children) return null;
-	return (
-		<div className="flex min-w-0 flex-col gap-1">
-			<span className="font-medium text-muted-foreground text-xs uppercase tracking-wider">
-				{label}
-			</span>
-			<div className="min-w-0 text-sm">{children}</div>
-		</div>
-	);
-}
-
 export function ContributionDetail({
 	item,
 	open,
@@ -110,7 +92,7 @@ export function ContributionDetail({
 			>
 				{item && (
 					<>
-						<SheetHeader>
+						<SheetHeader className="gap-2">
 							<div className="flex flex-wrap items-center gap-2 text-muted-foreground text-xs">
 								<RelativeTime iso={item.createdAt} />
 								<span aria-hidden="true">·</span>
@@ -120,30 +102,26 @@ export function ContributionDetail({
 								>
 									{item.commitCount} commit{item.commitCount === 1 ? "" : "s"}
 								</span>
-							</div>
-							<SheetTitle className="break-words text-lg leading-snug">
-								{item.message}
-							</SheetTitle>
-							<div className="flex items-center gap-1.5">
-								<span className="break-all font-mono text-muted-foreground text-xs">
-									{item.contributionId}
-								</span>
 								<CopyLinkButton
 									path={`/knowledge/contributions/${item.contributionId}`}
 									label="Copy contribution link"
 								/>
 							</div>
+							<div className="flex flex-wrap items-start justify-between gap-2">
+								<SheetTitle className="min-w-0 flex-1 break-words text-lg leading-snug">
+									{item.message}
+								</SheetTitle>
+								<ContributionActions
+									item={item}
+									busy={busy}
+									rejectBusy={rejectBusy}
+									onMerge={onMerge}
+									onReject={onReject}
+								/>
+							</div>
 						</SheetHeader>
 
-						<div className="mt-6 flex min-w-0 flex-col gap-5 px-1">
-							<ContributionActions
-								item={item}
-								busy={busy}
-								rejectBusy={rejectBusy}
-								onMerge={onMerge}
-								onReject={onReject}
-							/>
-
+						<div className="mt-4 flex min-w-0 flex-col gap-3 px-1">
 							{actionError && (
 								<Alert variant="destructive">
 									<AlertTitle>
@@ -176,16 +154,14 @@ export function ContributionDetail({
 								}
 							/>
 
-							<Field label="Entries">
-								<ContributionDiff
-									contributionId={item.contributionId}
-									onLoaded={(diff) =>
-										setHtmlForId(
-											diffHasHtmlEntry(diff) ? item.contributionId : null,
-										)
-									}
-								/>
-							</Field>
+							<ContributionDiff
+								contributionId={item.contributionId}
+								onLoaded={(diff) =>
+									setHtmlForId(
+										diffHasHtmlEntry(diff) ? item.contributionId : null,
+									)
+								}
+							/>
 						</div>
 					</>
 				)}
