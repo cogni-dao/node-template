@@ -17,6 +17,7 @@
  * @public
  */
 
+import { createDecipheriv, randomBytes } from "node:crypto";
 import { type ExecdSandboxClient, SandboxRequestError } from "./execd-client";
 import { scrubSecrets } from "./sandbox-shell";
 
@@ -140,37 +141,46 @@ for _ in $(seq 1 120); do
       HOME="$H" XDG_CONFIG_HOME="$H/.config" XDG_DATA_HOME="$H/.local/share" XDG_CACHE_HOME="$H/.cache" \\
         DBUS_SESSION_BUS_ADDRESS="" AGY_CLI_DISABLE_AUTO_UPDATE=1 \\
         timeout -s KILL 10 agy login --status >/dev/null 2>&1 || { echo "AGY_STATUS_FAIL"; exit 0; }
-      python3 -c '
-import base64, json, os, stat
-home = os.environ["AGY_HOME"]
-max_file = int(os.environ["AGY_MAX_FILE"])
-max_total = int(os.environ["AGY_MAX_TOTAL"])
-skip_dirs = {"cache", "logs", "tmp"}
-files = {}
-total = 0
-for root, dirs, names in os.walk(home, followlinks=False):
-    dirs[:] = [d for d in dirs if d.lower() not in skip_dirs and not os.path.islink(os.path.join(root, d))]
-    for name in names:
-        if name.endswith(".log"):
-            continue
-        full = os.path.join(root, name)
-        st = os.lstat(full)
-        if not stat.S_ISREG(st.st_mode):
-            continue
-        if st.st_size > max_file:
-            continue
-        rel = os.path.relpath(full, home).replace(os.sep, "/")
-        if not rel or rel.startswith("/") or ".." in rel.split("/"):
-            continue
-        if total + st.st_size > max_total:
-            raise SystemExit("bundle_too_large")
-        with open(full, "rb") as fh:
-            raw = fh.read()
-        files[rel] = base64.b64encode(raw).decode("ascii")
-        total += len(raw)
-if not files:
-    raise SystemExit("no_auth_files")
-print("AGY_BUNDLE:" + json.dumps({"format": "agy-home-v1", "files": files}))
+      node -e '
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+const home = process.env.AGY_HOME;
+const maxFile = Number(process.env.AGY_MAX_FILE);
+const maxTotal = Number(process.env.AGY_MAX_TOTAL);
+const key = Buffer.from(process.env.AGY_SEAL_KEY_B64, "base64");
+const aad = Buffer.from(process.env.AGY_LOGIN_ID, "utf8");
+const skipDirs = new Set(["cache", "logs", "tmp"]);
+const files = {};
+let total = 0;
+function walk(dir) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    const st = fs.lstatSync(full);
+    if (st.isSymbolicLink()) continue;
+    if (st.isDirectory()) {
+      if (skipDirs.has(entry.name.toLowerCase())) continue;
+      walk(full);
+      continue;
+    }
+    if (!st.isFile() || entry.name.endsWith(".log") || st.size > maxFile) continue;
+    const rel = path.relative(home, full).split(path.sep).join("/");
+    if (!rel || rel.startsWith("/") || rel.split("/").includes("..")) continue;
+    if (total + st.size > maxTotal) throw new Error("bundle_too_large");
+    const raw = fs.readFileSync(full);
+    files[rel] = raw.toString("base64");
+    total += raw.length;
+  }
+}
+walk(home);
+if (Object.keys(files).length === 0) throw new Error("no_auth_files");
+const plaintext = Buffer.from(JSON.stringify({ format: "agy-home-v1", files }), "utf8");
+const iv = crypto.randomBytes(12);
+const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+cipher.setAAD(aad);
+const ct = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+const tag = cipher.getAuthTag();
+process.stdout.write("AGY_SEALED:" + iv.toString("base64") + "." + tag.toString("base64") + "." + ct.toString("base64") + "\\n");
 '
     else
       echo "AGY_ERR:$(tail -c 600 "$OUT" | tr '\\n' ' ')"
@@ -336,6 +346,7 @@ export async function completeAntigravityLogin(
 	}
 
 	const inputB64 = Buffer.from(sanitized, "utf8").toString("base64");
+	const sealKey = randomBytes(32);
 	let result: { exitCode: number; output: string };
 	try {
 		result = await client.runCommand({
@@ -348,6 +359,7 @@ export async function completeAntigravityLogin(
 				AGY_HOME: `/workspace/auth-${params.loginId}/home`,
 				AGY_MAX_FILE: String(AGY_MAX_AUTH_FILE_BYTES),
 				AGY_MAX_TOTAL: String(AGY_MAX_AUTH_TOTAL_BYTES),
+				AGY_SEAL_KEY_B64: sealKey.toString("base64"),
 			},
 		});
 	} catch (err) {
@@ -377,16 +389,35 @@ export async function completeAntigravityLogin(
 	}
 
 	if (state === "exited:0") {
-		const bundleMatch = /^AGY_BUNDLE:(\{.*\})\s*$/m.exec(result.output);
+		const sealedMatch =
+			/^AGY_SEALED:([A-Za-z0-9+/=]+)\.([A-Za-z0-9+/=]+)\.([A-Za-z0-9+/=]+)\s*$/m.exec(
+				result.output,
+			);
 		await cancelAntigravityLogin(client, params.loginId).catch(() => {});
-		if (!bundleMatch?.[1]) {
+		if (!sealedMatch?.[1] || !sealedMatch[2] || !sealedMatch[3]) {
 			return {
 				status: "error",
 				message: "Sign-in succeeded, but credential capture failed.",
 			};
 		}
 		try {
-			const bundle = validateAntigravityAuthBundle(JSON.parse(bundleMatch[1]));
+			const iv = Buffer.from(sealedMatch[1], "base64");
+			const tag = Buffer.from(sealedMatch[2], "base64");
+			const ct = Buffer.from(sealedMatch[3], "base64");
+			if (iv.byteLength !== 12 || tag.byteLength !== 16) {
+				return {
+					status: "error",
+					message: "Captured Antigravity credentials failed validation.",
+				};
+			}
+			const decipher = createDecipheriv("aes-256-gcm", sealKey, iv);
+			decipher.setAAD(Buffer.from(params.loginId, "utf8"));
+			decipher.setAuthTag(tag);
+			const rawJson = Buffer.concat([
+				decipher.update(ct),
+				decipher.final(),
+			]).toString("utf8");
+			const bundle = validateAntigravityAuthBundle(JSON.parse(rawJson));
 			if (!bundle) {
 				return {
 					status: "error",

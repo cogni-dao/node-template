@@ -15,7 +15,6 @@
 "use client";
 
 import type { GraphId, ModelRef } from "@cogni/ai-core";
-import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import {
 	type GraphOption,
@@ -26,6 +25,7 @@ import {
 	type LlmBackend,
 	ModelPicker,
 } from "@/features/ai/components/ModelPicker";
+import { useAgents } from "@/features/ai/hooks/useAgents";
 import { useModels } from "@/features/ai/hooks/useModels";
 import {
 	setPreferredModelId,
@@ -46,12 +46,6 @@ const FALLBACK_GRAPHS: readonly GraphOption[] = [
 			"Triages open work: scores, goal links, status routes and cancels, or changes nothing",
 	},
 ];
-
-function allowedProvidersForGraph(graphId: GraphId): readonly LlmBackend[] {
-	if (graphId.startsWith("antigravity:")) return ["antigravity"];
-	if (graphId.startsWith("codex:")) return ["chatgpt"];
-	return ["openrouter", "chatgpt", "local"];
-}
 
 /** Default graph ID - exported for page initialization */
 export const DEFAULT_GRAPH_ID: GraphId = "langgraph:cogni";
@@ -74,31 +68,21 @@ export function ChatComposerExtras({
 	onGraphChange,
 }: Readonly<ChatComposerExtrasProps>) {
 	const modelsQuery = useModels();
-	const agentsQuery = useQuery({
-		queryKey: ["agents"],
-		staleTime: 60_000,
-		queryFn: async (): Promise<readonly GraphOption[]> => {
-			const res = await fetch("/api/v1/ai/agents");
-			if (!res.ok) return FALLBACK_GRAPHS;
-			const data = (await res.json()) as {
-				agents?: Array<{
-					graphId: string;
-					name: string;
-					description: string | null;
-				}>;
-			};
-			if (!Array.isArray(data.agents) || data.agents.length === 0) {
-				return FALLBACK_GRAPHS;
-			}
-			return data.agents.map((a) => ({
-				graphId: a.graphId as GraphId,
-				name: a.name,
-				description: a.description ?? "",
-			}));
-		},
-	});
-	const availableGraphs = agentsQuery.data ?? FALLBACK_GRAPHS;
-	const allowedProviders = allowedProvidersForGraph(selectedGraph);
+	const agentsQuery = useAgents();
+	const availableGraphs: readonly GraphOption[] =
+		agentsQuery.data?.agents && agentsQuery.data.agents.length > 0
+			? agentsQuery.data.agents.map((a) => ({
+					graphId: a.graphId as GraphId,
+					name: a.name,
+					description: a.description ?? "",
+				}))
+			: FALLBACK_GRAPHS;
+	const hasAntigravityModels = Boolean(
+		modelsQuery.data?.models.some((m) => m.ref.providerKey === "antigravity"),
+	);
+	const allowedProviders: readonly LlmBackend[] = hasAntigravityModels
+		? ["openrouter", "chatgpt", "antigravity", "local"]
+		: ["openrouter", "chatgpt", "local"];
 	const [localModel, setLocalModel] = useState(selectedModel);
 	const [selectedConnectionId, setSelectedConnectionId] = useState<
 		string | undefined
@@ -113,22 +97,53 @@ export function ChatComposerExtras({
 				...CHATGPT_MODELS.map((m) => m.id),
 			];
 			const validated = validatePreferredModel(modelIds, defaultModelId);
+			const matchedModel = modelsQuery.data.models.find(
+				(m) => m.ref.modelId === validated,
+			);
 			if (validated !== localModel) {
 				setLocalModel(validated);
-				const matchedModel = modelsQuery.data.models.find(
-					(m) => m.ref.modelId === validated,
-				);
+				if (
+					matchedModel?.ref.providerKey === "antigravity" &&
+					!selectedGraph.startsWith("antigravity:")
+				) {
+					onGraphChange?.("antigravity:agent" as GraphId);
+				}
 				onModelChange(
 					matchedModel?.ref ?? { providerKey: "platform", modelId: validated },
 				);
 			}
 		}
-	}, [modelsQuery.data, defaultModelId, localModel, onModelChange]);
+	}, [
+		modelsQuery.data,
+		defaultModelId,
+		localModel,
+		selectedGraph,
+		onGraphChange,
+		onModelChange,
+	]);
 
 	const handleModelChange = (ref: ModelRef) => {
 		setLocalModel(ref.modelId);
 		setSelectedConnectionId(ref.connectionId);
 		setPreferredModelId(ref.modelId);
+		if (
+			ref.providerKey === "antigravity" &&
+			!selectedGraph.startsWith("antigravity:")
+		) {
+			onGraphChange?.("antigravity:agent" as GraphId);
+		} else if (
+			(ref.providerKey === "platform" ||
+				ref.providerKey === "openai-compatible") &&
+			(selectedGraph.startsWith("antigravity:") ||
+				selectedGraph.startsWith("codex:"))
+		) {
+			onGraphChange?.(DEFAULT_GRAPH_ID);
+		} else if (
+			ref.providerKey === "codex" &&
+			selectedGraph.startsWith("antigravity:")
+		) {
+			onGraphChange?.(DEFAULT_GRAPH_ID);
+		}
 		onModelChange(ref);
 	};
 

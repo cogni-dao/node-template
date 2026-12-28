@@ -12,7 +12,7 @@
  */
 "use client";
 import type { ModelRef } from "@cogni/ai-core";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import {
 	Button,
@@ -28,15 +28,17 @@ import {
 	type LlmBackend,
 	ModelPicker,
 } from "@/features/ai/components/ModelPicker";
+import { useAgents } from "@/features/ai/hooks/useAgents";
 import { useModels } from "@/features/ai/hooks/useModels";
 import { createSchedule } from "./_api/createSchedule";
-import { fetchAgents } from "./_api/fetchAgents";
 import { SCHEDULE_PRESETS, TIMEZONES } from "./presentation";
 
 function allowedProvidersForAgent(graphId: string): readonly LlmBackend[] {
 	if (graphId.startsWith("antigravity:")) return ["antigravity"];
 	if (graphId.startsWith("codex:")) return ["chatgpt"];
-	return ["openrouter", "chatgpt", "local"];
+	if (graphId.startsWith("langgraph:"))
+		return ["openrouter", "chatgpt", "local"];
+	return ["openrouter", "chatgpt", "antigravity", "local"];
 }
 
 export function CreateScheduleForm({
@@ -52,13 +54,20 @@ export function CreateScheduleForm({
 	const [cron, setCron] = useState("");
 	const [timezone, setTimezone] = useState("UTC");
 	const [modelRef, setModelRef] = useState<ModelRef | null>(null);
-	const agents = useQuery({
-		queryKey: ["agents"],
-		queryFn: fetchAgents,
-		staleTime: 60_000,
-	});
+	const agents = useAgents();
 	const models = useModels();
+	const availableAgents = agents.data?.agents ?? [];
 	const selectedModel = modelRef ?? models.data?.defaultRef;
+	const handleModelChange = (nextRef: ModelRef) => {
+		setModelRef(nextRef);
+		if (
+			!agent &&
+			nextRef.providerKey === "antigravity" &&
+			availableAgents.some((item) => item.graphId === "antigravity:agent")
+		) {
+			setAgent("antigravity:agent");
+		}
+	};
 	const create = useMutation({
 		mutationFn: createSchedule,
 		onSuccess: () => {
@@ -168,14 +177,14 @@ export function CreateScheduleForm({
 							/>
 						</SelectTrigger>
 						<SelectContent>
-							{agents.data?.agents.map((item) => (
+							{availableAgents.map((item) => (
 								<SelectItem key={item.graphId} value={item.graphId}>
 									{item.name}
 								</SelectItem>
 							))}
 						</SelectContent>
 					</Select>
-					{agents.data?.agents.length === 0 && (
+					{agents.isSuccess && availableAgents.length === 0 && (
 						<p className="text-muted-foreground text-sm">
 							No agents are available yet.
 						</p>
@@ -186,7 +195,7 @@ export function CreateScheduleForm({
 					<ModelPicker
 						models={models.data?.models ?? []}
 						value={selectedModel?.modelId ?? ""}
-						onValueChange={setModelRef}
+						onValueChange={handleModelChange}
 						disabled={models.isLoading || !models.data?.models.length}
 						selectedConnectionId={selectedModel?.connectionId}
 						allowedProviders={allowedProviders}

@@ -127,6 +127,15 @@ export const POST = wrapRouteHandlerWithLogging(
 			);
 
 			if (result.status === "select_plan") {
+				ctx.log.info(
+					{
+						event: EVENT_NAMES.BYO_AUTH_ANTIGRAVITY_EXCHANGE,
+						outcome: "select_plan",
+						planCount: result.plans.length,
+						durationMs: performance.now() - startedAt,
+					},
+					EVENT_NAMES.BYO_AUTH_ANTIGRAVITY_EXCHANGE,
+				);
 				return NextResponse.json({
 					status: "select_plan",
 					plans: result.plans,
@@ -203,6 +212,7 @@ export const POST = wrapRouteHandlerWithLogging(
 					connectionId,
 					provider: "google-antigravity",
 					outcome: "success",
+					fileCount: Object.keys(result.bundle.files).length,
 					durationMs: performance.now() - startedAt,
 				},
 				EVENT_NAMES.BYO_AUTH_ANTIGRAVITY_EXCHANGE,

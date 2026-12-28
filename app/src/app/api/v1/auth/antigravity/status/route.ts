@@ -11,15 +11,11 @@
  * @public
  */
 
-import { withTenantScope } from "@cogni/db-client";
-import { connections } from "@cogni/db-schema";
-import { type UserId, userActor } from "@cogni/ids";
-import { and, eq, isNull } from "drizzle-orm";
 import { NextResponse } from "next/server";
+import { readActiveByoConnections } from "@/app/_facades/users/profile.server";
 import { getSessionUser } from "@/app/_lib/auth/session";
-import { getContainer, resolveAppDb } from "@/bootstrap/container";
+import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
-import { getOrCreateBillingAccountForUser } from "@/lib/auth/mapping";
 import { decodeConnectionsEncryptionKey } from "@/shared/crypto/connections-encryption-key";
 import { serverEnv } from "@/shared/env";
 
@@ -45,40 +41,18 @@ export const GET = wrapRouteHandlerWithLogging(
 						serverEnv().CONNECTIONS_ENCRYPTION_KEY,
 					),
 			);
-			const authz = configured
-				? await container.sandboxActorAuthorizer.authorize(sessionUser.id)
-				: { ok: false as const };
-			const available = configured && authz.ok;
-
-			const accountService = container.accountsForUser(
-				sessionUser.id as UserId,
-			);
-			const billingAccount = await getOrCreateBillingAccountForUser(
-				accountService,
-				{ userId: sessionUser.id },
-			);
-			const db = resolveAppDb();
-			const rows = await withTenantScope(
-				db,
-				userActor(sessionUser.id as UserId),
-				async (tx) =>
-					tx
-						.select({ id: connections.id })
-						.from(connections)
-						.where(
-							and(
-								eq(connections.billingAccountId, billingAccount.id),
-								eq(connections.provider, "google-antigravity"),
-								isNull(connections.revokedAt),
-							),
-						)
-						.limit(1),
-			);
+			const [authz, byo] = await Promise.all([
+				configured
+					? container.sandboxActorAuthorizer.authorize(sessionUser.id)
+					: Promise.resolve({ ok: false as const }),
+				readActiveByoConnections(sessionUser.id),
+			]);
+			const connectionId = byo.get("google-antigravity");
 
 			return NextResponse.json({
-				connected: rows.length > 0,
-				available,
-				...(rows[0] ? { connectionId: rows[0].id } : {}),
+				connected: Boolean(connectionId),
+				available: configured && authz.ok,
+				...(connectionId ? { connectionId } : {}),
 			});
 		} catch {
 			return NextResponse.json({ connected: false, available: false });

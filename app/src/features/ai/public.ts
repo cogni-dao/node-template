@@ -19,36 +19,42 @@
 export { pickDefaultModel } from "@cogni/node-core";
 // Thread data hooks
 export {
-  useDeleteThread,
-  useLoadThread,
-  useThreads,
+	useDeleteThread,
+	useLoadThread,
+	useThreads,
 } from "./chat/hooks/useThreads";
 export type { ChatComposerExtrasProps } from "./components/ChatComposerExtras";
 // Model/graph selection components
 export {
-  ChatComposerExtras,
-  DEFAULT_GRAPH_ID,
+	ChatComposerExtras,
+	DEFAULT_GRAPH_ID,
 } from "./components/ChatComposerExtras";
 // Chat error components
 export type { ChatErrorBubbleProps } from "./components/ChatErrorBubble";
 export { ChatErrorBubble } from "./components/ChatErrorBubble";
 export type { ModelPickerProps } from "./components/ModelPicker";
 export { ModelPicker } from "./components/ModelPicker";
-// Model data hooks
+// Model & agent data hooks
+export { AI_AGENTS_QUERY_KEY, useAgents } from "./hooks/useAgents";
+export {
+	BYO_STATUS_QUERY_KEY,
+	type ByoConnectionStatuses,
+	useByoConnectionStatuses,
+} from "./hooks/useByoConnectionStatuses";
 export { useModels } from "./hooks/useModels";
 // Model preferences
 export {
-  clearPreferredModelId,
-  getPreferredModelId,
-  setPreferredModelId,
-  validatePreferredModel,
+	clearPreferredModelId,
+	getPreferredModelId,
+	setPreferredModelId,
+	validatePreferredModel,
 } from "./preferences/model-preference";
 // AiEvent types (for route consumption - types only, no runtime)
 export type {
-  AiEvent,
-  DoneEvent,
-  StreamFinalResult,
-  TextDeltaEvent,
-  ToolCallResultEvent,
-  ToolCallStartEvent,
+	AiEvent,
+	DoneEvent,
+	StreamFinalResult,
+	TextDeltaEvent,
+	ToolCallResultEvent,
+	ToolCallStartEvent,
 } from "./types";

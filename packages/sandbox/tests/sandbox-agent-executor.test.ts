@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
+import { createCipheriv, randomBytes } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import {
 	cancelAntigravityLogin,
@@ -211,7 +212,23 @@ describe("Antigravity headless login helpers", () => {
 		).not.toBeNull();
 	});
 
-	it("starts login, handles select_plan, completes bundle capture, and cancels", async () => {
+	it("starts login, handles select_plan, completes sealed bundle capture, and cancels", async () => {
+		const sealBundle = (
+			envs: Record<string, string>,
+			payload: Record<string, unknown>,
+		): string => {
+			const key = Buffer.from(envs.AGY_SEAL_KEY_B64 ?? "", "base64");
+			const iv = randomBytes(12);
+			const cipher = createCipheriv("aes-256-gcm", key, iv);
+			cipher.setAAD(Buffer.from(envs.AGY_LOGIN_ID ?? "", "utf8"));
+			const ct = Buffer.concat([
+				cipher.update(Buffer.from(JSON.stringify(payload), "utf8")),
+				cipher.final(),
+			]);
+			const tag = cipher.getAuthTag();
+			return `AGY_SEALED:${iv.toString("base64")}.${tag.toString("base64")}.${ct.toString("base64")}`;
+		};
+
 		const runCommand = vi
 			.fn()
 			.mockResolvedValueOnce({
@@ -228,15 +245,17 @@ describe("Antigravity headless login helpers", () => {
 				truncated: false,
 				errorName: null,
 			})
-			.mockResolvedValueOnce({
-				exitCode: 0,
-				output: `AGY_STATE:exited:0\nAGY_BUNDLE:${JSON.stringify({
-					format: "agy-home-v1",
-					files: { ".gemini/auth": Buffer.from("ok").toString("base64") },
-				})}\n`,
-				truncated: false,
-				errorName: null,
-			})
+			.mockImplementationOnce(
+				async (req: { envs: Record<string, string> }) => ({
+					exitCode: 0,
+					output: `AGY_STATE:exited:0\n${sealBundle(req.envs, {
+						format: "agy-home-v1",
+						files: { ".gemini/auth": Buffer.from("ok").toString("base64") },
+					})}\n`,
+					truncated: false,
+					errorName: null,
+				}),
+			)
 			.mockResolvedValueOnce({
 				exitCode: 0,
 				output: "",
@@ -268,9 +287,62 @@ describe("Antigravity headless login helpers", () => {
 			{ runCommand },
 			{ loginId: LOGIN_ID, input: "1" },
 		);
-		expect(done.status).toBe("connected");
+		expect(done).toEqual({
+			status: "connected",
+			bundle: {
+				format: "agy-home-v1",
+				files: { ".gemini/auth": Buffer.from("ok").toString("base64") },
+			},
+		});
 		await cancelAntigravityLogin({ runCommand }, LOGIN_ID);
 		expect(MAINTENANCE_COMMAND).toContain("name 'auth-*' -mmin +15");
+	});
+
+	it("rejects tampered sealed bundles and wrong auth tags", async () => {
+		const runCommand = vi
+			.fn()
+			.mockImplementationOnce(async (req: { envs: Record<string, string> }) => {
+				const key = Buffer.from(req.envs.AGY_SEAL_KEY_B64 ?? "", "base64");
+				const iv = randomBytes(12);
+				const cipher = createCipheriv("aes-256-gcm", key, iv);
+				cipher.setAAD(Buffer.from(req.envs.AGY_LOGIN_ID ?? "", "utf8"));
+				const ct = Buffer.concat([
+					cipher.update(
+						Buffer.from(
+							JSON.stringify({
+								format: "agy-home-v1",
+								files: { ".gemini/auth": Buffer.from("ok").toString("base64") },
+							}),
+							"utf8",
+						),
+					),
+					cipher.final(),
+				]);
+				const tag = cipher.getAuthTag();
+				// Flip a byte in the auth tag to simulate tampering.
+				tag[0] = (tag[0] ?? 0) ^ 0xff;
+				return {
+					exitCode: 0,
+					output: `AGY_STATE:exited:0\nAGY_SEALED:${iv.toString("base64")}.${tag.toString("base64")}.${ct.toString("base64")}\n`,
+					truncated: false,
+					errorName: null,
+				};
+			})
+			.mockResolvedValueOnce({
+				exitCode: 0,
+				output: "",
+				truncated: false,
+				errorName: null,
+			});
+
+		const res = await completeAntigravityLogin(
+			{ runCommand },
+			{ loginId: LOGIN_ID, input: "fake-code" },
+		);
+		expect(res).toEqual({
+			status: "error",
+			message: "Captured Antigravity credentials could not be parsed.",
+		});
 	});
 });
 

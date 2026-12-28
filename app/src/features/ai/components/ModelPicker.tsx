@@ -28,6 +28,7 @@ import {
 	DialogTrigger,
 } from "@/components/kit/overlays/Dialog";
 import { resolveModelIcon } from "@/features/ai/config/provider-icons";
+import { useByoConnectionStatuses } from "@/features/ai/hooks/useByoConnectionStatuses";
 import { OpenAIIcon } from "@/features/ai/icons/providers/OpenAIIcon";
 
 export type LlmBackend = "openrouter" | "chatgpt" | "antigravity" | "local";
@@ -124,15 +125,10 @@ export function ModelPicker({
 			? initialBackend
 			: (visibleBackends[0] ?? "openrouter"),
 	);
-	const [connectionId, setConnectionId] = useState<string | undefined>(
-		undefined,
-	);
-	const [antigravityConnectionId, setAntigravityConnectionId] = useState<
-		string | undefined
-	>(undefined);
-	const [localConnectionId, setLocalConnectionId] = useState<
-		string | undefined
-	>(undefined);
+	const byoStatuses = useByoConnectionStatuses();
+	const connectionId = byoStatuses.data?.chatGptConnectionId;
+	const antigravityConnectionId = byoStatuses.data?.antigravityConnectionId;
+	const localConnectionId = byoStatuses.data?.localConnectionId;
 
 	useEffect(() => {
 		if (!visibleBackends.includes(backend)) {
@@ -140,37 +136,25 @@ export function ModelPicker({
 		}
 	}, [backend, visibleBackends]);
 
-	// Fetch connection statuses once on mount.
-	// If current model is ChatGPT or Antigravity but missing connectionId (page reload),
-	// propagate it via onValueChange when the fetch completes.
+	const prevValueRef = useRef(value);
 	useEffect(() => {
-		fetch("/api/v1/auth/openai-codex/status")
-			.then((res) => (res.ok ? res.json() : null))
-			.then((data: { connected: boolean; connectionId?: string } | null) => {
-				if (data?.connected && data.connectionId) {
-					setConnectionId(data.connectionId);
-				}
-			})
-			.catch(() => {});
-
-		fetch("/api/v1/auth/antigravity/status")
-			.then((res) => (res.ok ? res.json() : null))
-			.then((data: { connected: boolean; connectionId?: string } | null) => {
-				if (data?.connected && data.connectionId) {
-					setAntigravityConnectionId(data.connectionId);
-				}
-			})
-			.catch(() => {});
-
-		fetch("/api/v1/auth/openai-compatible/status")
-			.then((res) => (res.ok ? res.json() : null))
-			.then((data: { connected: boolean; connectionId?: string } | null) => {
-				if (data?.connected && data.connectionId) {
-					setLocalConnectionId(data.connectionId);
-				}
-			})
-			.catch(() => {});
-	}, []);
+		if (prevValueRef.current === value) return;
+		prevValueRef.current = value;
+		const nextBackend: LlmBackend = CHATGPT_MODELS.some((m) => m.id === value)
+			? "chatgpt"
+			: antigravityModels.some((m) => m.ref.modelId === value)
+				? "antigravity"
+				: models.some(
+							(m) =>
+								m.ref.providerKey === "openai-compatible" &&
+								m.ref.modelId === value,
+						)
+					? "local"
+					: "openrouter";
+		if (visibleBackends.includes(nextBackend)) {
+			setBackend(nextBackend);
+		}
+	}, [value, antigravityModels, models, visibleBackends]);
 
 	const onValueChangeRef = useRef(onValueChange);
 	onValueChangeRef.current = onValueChange;
@@ -225,41 +209,43 @@ export function ModelPicker({
 		setBackend(b);
 		if (b === "chatgpt") {
 			setLastOpenRouterModel(value);
-			onValueChange({
-				providerKey: "codex",
-				modelId: CHATGPT_MODELS[0].id,
-				connectionId,
-			});
+			if (connectionId) {
+				onValueChange({
+					providerKey: "codex",
+					modelId: CHATGPT_MODELS[0].id,
+					connectionId,
+				});
+			}
 		} else if (b === "antigravity") {
 			setLastOpenRouterModel(value);
 			const firstAg = antigravityModels[0];
-			if (firstAg) {
+			if (antigravityConnectionId && firstAg) {
 				onValueChange({
 					...firstAg.ref,
-					...(antigravityConnectionId
-						? { connectionId: antigravityConnectionId }
-						: {}),
+					connectionId: antigravityConnectionId,
 				});
 			}
 		} else if (b === "local") {
 			setLastOpenRouterModel(value);
 			const firstLocal = localModels[0];
-			if (firstLocal) {
+			if (localConnectionId && firstLocal) {
 				onValueChange(firstLocal.ref);
 			}
 		} else {
-			// Restore last OpenRouter model — find its ref from models list
-			const orModel = models.find((m) => m.ref.modelId === lastOpenRouterModel);
-			onValueChange(
-				orModel?.ref ?? {
-					providerKey: "platform",
-					modelId: lastOpenRouterModel,
-				},
-			);
+			// Restore last OpenRouter model — fall back to first platform model when coming from BYO
+			const orModel =
+				platformModels.find((m) => m.ref.modelId === lastOpenRouterModel) ??
+				platformModels[0];
+			if (orModel) {
+				onValueChange(orModel.ref);
+			}
 		}
 	};
 
 	const isChatGptModel = CHATGPT_MODELS.some((m) => m.id === value);
+	const selectedAntigravityModel = antigravityModels.find(
+		(m) => m.ref.modelId === value,
+	);
 	const selectedOpenRouterModel = models.find((m) => m.ref.modelId === value);
 	const selectedChatGptModel = CHATGPT_MODELS.find((m) => m.id === value);
 	const filteredModels = platformModels.filter((model) => {
@@ -270,12 +256,12 @@ export function ModelPicker({
 		);
 	});
 
-	const displayName =
-		backend === "chatgpt" && isChatGptModel
-			? selectedChatGptModel?.name
-			: selectedOpenRouterModel?.label ||
-				selectedOpenRouterModel?.ref.modelId ||
-				"Select model";
+	const displayName = isChatGptModel
+		? (selectedChatGptModel?.name ?? value)
+		: selectedAntigravityModel?.label ||
+			selectedOpenRouterModel?.label ||
+			selectedOpenRouterModel?.ref.modelId ||
+			"Select model";
 
 	return (
 		<Dialog open={open} onOpenChange={setOpen}>

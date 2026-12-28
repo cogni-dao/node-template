@@ -15,12 +15,14 @@
 
 import { Spinner } from "@cogni/node-ui-kit/shadcn/spinner";
 import { useConnectModal } from "@rainbow-me/rainbowkit";
+import { QueryClientContext } from "@tanstack/react-query";
 import { ArrowRight, Check, Server as ServerIcon } from "lucide-react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { signIn, useSession } from "next-auth/react";
 import type { ReactElement, ReactNode } from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useRef, useState } from "react";
+import type { AiProviderStatuses } from "@/app/_facades/users/profile.server";
 import {
 	Avatar,
 	AvatarFallback,
@@ -31,6 +33,7 @@ import {
 	GoogleIcon,
 	PageContainer,
 } from "@/components";
+import { BYO_STATUS_QUERY_KEY } from "@/features/ai/hooks/useByoConnectionStatuses";
 import { OpenAIIcon } from "@/features/ai/icons/providers/OpenAIIcon";
 
 import { AiAccessProfile } from "./AiAccessProfile.client";
@@ -726,13 +729,13 @@ function AntigravityConnectFlow({
 					htmlFor="antigravity-auth-code"
 					className="block font-medium text-muted-foreground text-xs uppercase tracking-wider"
 				>
-					Step 2 — Paste the authorization code or callback URL
+					Step 2 — Paste your authentication code
 				</label>
 				<input
 					id="antigravity-auth-code"
 					type="password"
 					autoComplete="off"
-					placeholder="Paste code from antigravity.google/oauth-callback"
+					placeholder="Paste the code from Google Antigravity"
 					value={codeInput}
 					onChange={(e) => setCodeInput(e.target.value)}
 					className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm placeholder:text-muted-foreground focus:outline-none focus:ring-ring/50"
@@ -776,15 +779,19 @@ function AccountsUnknown({
 export function ProfileView({
 	initialProfile = null,
 	initialProviders = null,
+	initialAiProviders = null,
 }: {
 	/** Read on the server for this request, so linked accounts render correct on first paint. */
 	initialProfile?: ProfileData | null;
 	/** Configured OAuth provider ids (excluding SIWE credentials), also server-read. */
 	initialProviders?: readonly string[] | null;
+	/** BYO-AI provider connection and availability states, server-read for FIRST_PAINT_IS_TRUE. */
+	initialAiProviders?: AiProviderStatuses | null;
 } = {}): ReactElement {
 	const { data: session, update: updateSession } = useSession();
 	const { openConnectModal } = useConnectModal();
 	const searchParams = useSearchParams();
+	const queryClient = useContext(QueryClientContext);
 
 	const [profile, setProfile] = useState<ProfileData | null>(initialProfile);
 	// Linked accounts are unknown until /users/me answers; never render "Link" for them before then.
@@ -800,16 +807,23 @@ export function ProfileView({
 	const [providersLoaded, setProvidersLoaded] = useState(
 		initialProviders !== null,
 	);
-	const [chatGptConnected, setChatGptConnected] = useState(false);
+	const [chatGptConnected, setChatGptConnected] = useState(
+		initialAiProviders?.chatGptConnected ?? false,
+	);
 	const [chatGptLoading, setChatGptLoading] = useState(false);
-	const [antigravityConnected, setAntigravityConnected] = useState(false);
-	const [antigravityAvailable, setAntigravityAvailable] = useState(false);
-	const [antigravityLoaded, setAntigravityLoaded] = useState(false);
+	const [antigravityConnected, setAntigravityConnected] = useState(
+		initialAiProviders?.antigravityConnected ?? false,
+	);
+	const [antigravityAvailable, setAntigravityAvailable] = useState(
+		initialAiProviders?.antigravityAvailable ?? false,
+	);
 	const [antigravityExpanded, setAntigravityExpanded] = useState(false);
 	const [antigravityDisconnecting, setAntigravityDisconnecting] =
 		useState(false);
 	const [antigravityError, setAntigravityError] = useState("");
-	const [ollamaConnected, setOllamaConnected] = useState(false);
+	const [ollamaConnected, setOllamaConnected] = useState(
+		initialAiProviders?.localConnected ?? false,
+	);
 	const [ollamaLoading, setOllamaLoading] = useState(false);
 	const [ollamaExpanded, setOllamaExpanded] = useState(false);
 	const [ollamaUrl, setOllamaUrl] = useState("");
@@ -929,36 +943,35 @@ export function ProfileView({
 				});
 		}
 
-		// Check BYO-AI ChatGPT connection status
-		fetch("/api/v1/auth/openai-codex/status")
-			.then((res) => (res.ok ? res.json() : null))
-			.then((data: { connected: boolean } | null) => {
-				if (data) setChatGptConnected(data.connected);
-			})
-			.catch(() => {});
+		if (initialAiProviders === null) {
+			// Fallback client fetches only when SSR did not supply initialAiProviders.
+			fetch("/api/v1/auth/openai-codex/status")
+				.then((res) => (res.ok ? res.json() : null))
+				.then((data: { connected: boolean } | null) => {
+					if (data) setChatGptConnected(data.connected);
+				})
+				.catch(() => {});
 
-		// Check BYO-AI Antigravity connection status
-		fetch("/api/v1/auth/antigravity/status")
-			.then((res) => (res.ok ? res.json() : null))
-			.then((data: { connected: boolean; available?: boolean } | null) => {
-				if (data) {
-					setAntigravityConnected(data.connected);
-					setAntigravityAvailable(Boolean(data.available));
-				}
-			})
-			.catch(() => {
-				setAntigravityError("Couldn't check Antigravity status.");
-			})
-			.finally(() => setAntigravityLoaded(true));
+			fetch("/api/v1/auth/antigravity/status")
+				.then((res) => (res.ok ? res.json() : null))
+				.then((data: { connected: boolean; available?: boolean } | null) => {
+					if (data) {
+						setAntigravityConnected(data.connected);
+						setAntigravityAvailable(Boolean(data.available));
+					}
+				})
+				.catch(() => {
+					setAntigravityError("Couldn't check Antigravity status.");
+				});
 
-		// Check OpenAI-compatible endpoint connection status
-		fetch("/api/v1/auth/openai-compatible/status")
-			.then((res) => (res.ok ? res.json() : null))
-			.then((data: { connected: boolean } | null) => {
-				if (data) setOllamaConnected(data.connected);
-			})
-			.catch(() => {});
-	}, [refetchProfile, initialProfile, initialProviders]);
+			fetch("/api/v1/auth/openai-compatible/status")
+				.then((res) => (res.ok ? res.json() : null))
+				.then((data: { connected: boolean } | null) => {
+					if (data) setOllamaConnected(data.connected);
+				})
+				.catch(() => {});
+		}
+	}, [refetchProfile, initialProfile, initialProviders, initialAiProviders]);
 
 	const walletAddress = session?.user?.walletAddress ?? null;
 	const displayName =
@@ -1196,6 +1209,9 @@ export function ProfileView({
 									);
 									if (res.ok) {
 										setChatGptConnected(false);
+										void queryClient?.invalidateQueries({
+											queryKey: BYO_STATUS_QUERY_KEY,
+										});
 									}
 								} finally {
 									setChatGptLoading(false);
@@ -1222,6 +1238,9 @@ export function ProfileView({
 					onComplete={() => {
 						setChatGptConnected(true);
 						setChatGptLoading(false);
+						void queryClient?.invalidateQueries({
+							queryKey: BYO_STATUS_QUERY_KEY,
+						});
 					}}
 					onCancel={() => setChatGptLoading(false)}
 				/>
@@ -1233,11 +1252,9 @@ export function ProfileView({
 				description={
 					antigravityConnected
 						? "Your Google Antigravity account is linked."
-						: !antigravityLoaded
-							? "Loading sandbox sign-in availability…"
-							: antigravityAvailable
-								? "Connect your Google Antigravity account to run headless CLI sessions."
-								: "Sandbox access is required to connect Antigravity."
+						: antigravityAvailable
+							? "Connect your Google Antigravity account to run headless CLI sessions."
+							: "Sandbox access is required to connect Antigravity."
 				}
 				note={
 					antigravityError ? (
@@ -1264,6 +1281,9 @@ export function ProfileView({
 									);
 									if (res.ok) {
 										setAntigravityConnected(false);
+										void queryClient?.invalidateQueries({
+											queryKey: BYO_STATUS_QUERY_KEY,
+										});
 									} else {
 										setAntigravityError("Failed to disconnect Antigravity.");
 									}
@@ -1277,8 +1297,6 @@ export function ProfileView({
 							Disconnect
 						</Button>
 					</div>
-				) : !antigravityLoaded ? (
-					<span className="text-muted-foreground text-sm">Loading…</span>
 				) : antigravityAvailable && !antigravityExpanded ? (
 					<Button
 						variant="outline"
@@ -1300,6 +1318,9 @@ export function ProfileView({
 					onComplete={() => {
 						setAntigravityConnected(true);
 						setAntigravityExpanded(false);
+						void queryClient?.invalidateQueries({
+							queryKey: BYO_STATUS_QUERY_KEY,
+						});
 					}}
 					onCancel={() => setAntigravityExpanded(false)}
 				/>
@@ -1330,6 +1351,9 @@ export function ProfileView({
 									);
 									if (res.ok) {
 										setOllamaConnected(false);
+										void queryClient?.invalidateQueries({
+											queryKey: BYO_STATUS_QUERY_KEY,
+										});
 									}
 								} finally {
 									setOllamaLoading(false);
@@ -1439,6 +1463,9 @@ export function ProfileView({
 										setOllamaExpanded(false);
 										setOllamaUrl("");
 										setOllamaApiKey("");
+										void queryClient?.invalidateQueries({
+											queryKey: BYO_STATUS_QUERY_KEY,
+										});
 									} else {
 										setOllamaError(data.error ?? "Connection failed");
 									}
