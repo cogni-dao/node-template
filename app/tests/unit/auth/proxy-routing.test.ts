@@ -11,12 +11,20 @@
  * @public
  */
 
+import type { GeoPolicyConfig } from "@cogni/geo-perimeter";
 import { NextRequest } from "next/server";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // --- Mocks ---
 
 const mockGetToken = vi.fn();
+let mockNodeGeoPolicy: GeoPolicyConfig | null = null;
+
+vi.mock("@/node-geo-policy", () => ({
+	get nodeGeoPolicy() {
+		return mockNodeGeoPolicy;
+	},
+}));
 
 vi.mock("next-auth/jwt", () => ({
 	getToken: (...args: unknown[]) => mockGetToken(...args),
@@ -31,7 +39,11 @@ vi.mock("@/auth", () => ({
 // capture the denial event the proxy emits before any route handler runs.
 const mockLoggerInfo = vi.fn();
 vi.mock("@/shared/observability", () => ({
-	EVENT_NAMES: { AUTH_PERIMETER_DENIED: "auth.perimeter.denied" },
+	EVENT_NAMES: {
+		AUTH_PERIMETER_DENIED: "auth.perimeter.denied",
+		GEO_SELF_TEST: "geo.perimeter.self_test",
+		GEO_ACCESS: "geo.perimeter.access",
+	},
 	makeLogger: () => ({ info: mockLoggerInfo }),
 }));
 vi.mock("@/shared/config", () => ({
@@ -468,5 +480,116 @@ describe("proxy — unmatched routes", () => {
 		expect(res.status).toBe(200);
 		// getToken should not be called for non-auth routes
 		expect(mockGetToken).not.toHaveBeenCalled();
+	});
+});
+
+describe("proxy — opt-in geo perimeter", () => {
+	const origBaseUrl = process.env.APP_BASE_URL;
+	const origAliasHosts = process.env.APP_ALIAS_HOSTS;
+
+	beforeEach(() => {
+		mockGetToken.mockReset();
+		mockLoggerInfo.mockReset();
+		mockNodeGeoPolicy = null;
+		process.env.APP_BASE_URL = "https://example.cognidao.org";
+		process.env.APP_ALIAS_HOSTS = "example-us.cognidao.org";
+	});
+
+	afterEach(() => {
+		mockNodeGeoPolicy = null;
+		if (origBaseUrl === undefined) delete process.env.APP_BASE_URL;
+		else process.env.APP_BASE_URL = origBaseUrl;
+		if (origAliasHosts === undefined) delete process.env.APP_ALIAS_HOSTS;
+		else process.env.APP_ALIAS_HOSTS = origAliasHosts;
+	});
+
+	it("adds no geo headers and skips geo lookups when nodeGeoPolicy is null", async () => {
+		mockGetToken.mockResolvedValue(null);
+
+		const res = await proxy(
+			new NextRequest("https://example.cognidao.org/", {
+				headers: {
+					host: "example.cognidao.org",
+					"x-real-ip": "8.8.8.8",
+				},
+			}),
+		);
+
+		expect(res.status).toBe(200);
+		expect(res.headers.get("x-cogni-geo-site-jurisdiction")).toBeNull();
+		expect(mockLoggerInfo).not.toHaveBeenCalled();
+	});
+
+	it("enforces 307 redirect, 451 open_write, header stripping, and qualification infra bypass when opted in", async () => {
+		mockGetToken.mockResolvedValue(null);
+		mockNodeGeoPolicy = {
+			aliasTargetCountries: ["US"],
+			aliasLabel: "us",
+			primaryJurisdiction: "global",
+			aliasJurisdiction: "us",
+			redirectEnabled: true,
+			classifyRoute: ({ pathname, method }) => {
+				if (pathname === "/api/v1/deploy/qualification") return "infra";
+				if (pathname === "/api/v1/public/open" && method === "POST")
+					return "open_write";
+				return "page_read";
+			},
+		};
+
+		// US visitor on primary page_read redirects 307 to paired alias host.
+		const redirectRes = await proxy(
+			new NextRequest("https://example.cognidao.org/?tab=home", {
+				headers: {
+					host: "example.cognidao.org",
+					"x-real-ip": "8.8.8.8",
+				},
+			}),
+		);
+		expect(redirectRes.status).toBe(307);
+		expect(redirectRes.headers.get("location")).toBe(
+			"https://example-us.cognidao.org/?tab=home",
+		);
+		expect(redirectRes.headers.get("x-cogni-geo-site-jurisdiction")).toBe(
+			"global",
+		);
+
+		// 451 beats 307 on open_write even on public API routes.
+		const blockedRes = await proxy(
+			new NextRequest("https://example.cognidao.org/api/v1/public/open", {
+				method: "POST",
+				headers: {
+					host: "example.cognidao.org",
+					"x-real-ip": "8.8.8.8",
+				},
+			}),
+		);
+		expect(blockedRes.status).toBe(451);
+		expect(await blockedRes.json()).toMatchObject({
+			error: "region_restricted",
+			country: "US",
+			siteJurisdiction: "global",
+		});
+
+		// Qualification route bypasses geo blocking as infra.
+		const infraRes = await proxy(
+			new NextRequest(
+				"https://example.cognidao.org/api/v1/deploy/qualification",
+				{
+					method: "POST",
+					headers: {
+						host: "example.cognidao.org",
+						"x-real-ip": "8.8.8.8",
+						"x-cogni-geo-visitor-country": "CA",
+					},
+				},
+			),
+		);
+		expect(infraRes.status).toBe(200);
+		expect(infraRes.headers.get("x-cogni-geo-site-jurisdiction")).toBe(
+			"global",
+		);
+		expect(
+			infraRes.headers.get("x-middleware-request-x-cogni-geo-visitor-country"),
+		).toBeNull();
 	});
 });

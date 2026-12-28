@@ -18,6 +18,9 @@ const nextConfig: NextConfig = {
 		// Native addons / build-tool incompatible
 		"tigerbeetle-node",
 		"@cogni/financial-ledger",
+		// Geo-perimeter lazy-loads geoip-country via createRequire; keep both external under standalone tracing.
+		"geoip-country",
+		"@cogni/geo-perimeter",
 		// Codex: subprocess spawns native binary — standalone tracing prunes platform optional deps
 		"@openai/codex-sdk",
 		"@openai/codex",
@@ -54,6 +57,7 @@ const nextConfig: NextConfig = {
 		"/**": [
 			"**/node_modules/drizzle-orm/**/*",
 			"**/node_modules/postgres/**/*",
+			"**/node_modules/geoip-country/**/*",
 		],
 	},
 	// Temporary containment (bug.0157): WalletConnect pulls pino@7 → thread-stream
