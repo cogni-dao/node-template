@@ -114,13 +114,6 @@ export function ContributionView({ id }: { readonly id: string }) {
 				<>
 					<div className="flex flex-col gap-2">
 						<div className="flex flex-wrap items-center gap-2 text-muted-foreground text-xs">
-							<span
-								className="inline-flex rounded-md bg-muted px-1.5 py-0.5 font-medium uppercase tracking-wider"
-								title={query.data.principalId}
-							>
-								{query.data.principalKind}
-							</span>
-							<span aria-hidden="true">·</span>
 							<RelativeTime iso={query.data.createdAt} />
 							<span aria-hidden="true">·</span>
 							<span className="font-mono uppercase tracking-wider">
@@ -173,23 +166,18 @@ export function ContributionView({ id }: { readonly id: string }) {
 						</Alert>
 					)}
 
-					<div className="mt-2 flex min-w-0 flex-col gap-1">
-						<span className="font-medium text-muted-foreground text-xs uppercase tracking-wider">
-							Audit & commits
-						</span>
-						<ContributionCommitsList
-							audit={query.data}
-							commits={commitsQuery.data?.commits}
-							isLoading={commitsQuery.isLoading}
-							error={
-								commitsQuery.error instanceof Error
-									? commitsQuery.error.message
-									: commitsQuery.error
-										? String(commitsQuery.error)
-										: null
-							}
-						/>
-					</div>
+					<ContributionCommitsList
+						audit={query.data}
+						commits={commitsQuery.data?.commits}
+						isLoading={commitsQuery.isLoading}
+						error={
+							commitsQuery.error instanceof Error
+								? commitsQuery.error.message
+								: commitsQuery.error
+									? String(commitsQuery.error)
+									: null
+						}
+					/>
 
 					<div className="mt-2 flex min-w-0 flex-col gap-1">
 						<span className="font-medium text-muted-foreground text-xs uppercase tracking-wider">

@@ -12,7 +12,7 @@
  * @internal
  */
 
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ContributionDiff } from "@/app/(app)/knowledge/_components/ContributionDiff";
@@ -68,6 +68,13 @@ describe("ContributionDiff citations", () => {
       ],
     });
     render(<ContributionDiff contributionId="contrib-1" />);
+
+    // Collapsed by default: summary bar counts 1 entry and 2 link changes; edges expand on demand.
+    expect(await screen.findByText("1 entry")).toBeTruthy();
+    expect(screen.getByText("2 link changes")).toBeTruthy();
+    expect(screen.queryByRole("list", { name: "Link changes for a-entry" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Expand a-entry" }));
 
     // One card for the citing entry; both edges inside it.
     const section = await screen.findByRole("list", {
@@ -157,7 +164,16 @@ describe("ContributionDiff citations", () => {
     });
     render(<ContributionDiff contributionId="c" />);
 
-    // Each entry appears once; its confidence move sits in its own header.
+    // Collapsed by default with summary bar and row diffstat.
+    expect(await screen.findByText("3 entries")).toBeTruthy();
+    expect(screen.getByText("1 link change")).toBeTruthy();
+    expect(screen.queryByText("Tagged body")).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Expand agent-development" }),
+    ).toBeNull();
+
+    // Expand all reveals unified diff, metadata, and link changes.
+    fireEvent.click(screen.getByRole("button", { name: "Expand all" }));
     await screen.findByText("Tagged body");
     // Its card header, plus the one link row that cites it.
     expect(screen.getAllByText("agent-development")).toHaveLength(2);
@@ -181,7 +197,36 @@ describe("ContributionDiff citations", () => {
     ).toBeTruthy();
   });
 
-  it("renders parity banner issues forwarded from the diff endpoint", async () => {
+  it("hides the clean static link check banner and labels failures plainly", async () => {
+    respond({
+      contributionId: "c-clean",
+      branch: "contrib/c-clean",
+      entries: [],
+      citations: [
+        {
+          changeType: "added",
+          citingId: "a-entry",
+          citedId: "b-entry",
+          citationType: "supports",
+          context: null,
+        },
+      ],
+      parity: {
+        ok: true,
+        checkedEntries: 1,
+        sameHubLinks: 1,
+        missingCitations: 0,
+        missingTargets: 0,
+        unlinkedCitations: 0,
+        issues: [],
+      },
+    });
+    const { unmount } = render(<ContributionDiff contributionId="c-clean" />);
+    await screen.findByText("1 entry");
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByText(/parity clean/i)).toBeNull();
+    unmount();
+
     respond({
       contributionId: "c-parity",
       branch: "contrib/c-parity",
@@ -216,8 +261,10 @@ describe("ContributionDiff citations", () => {
       },
     });
     render(<ContributionDiff contributionId="c-parity" />);
-    await screen.findByText(/new citation parity error introduced by this diff/);
-    expect(screen.getByText(/c-entry/)).toBeTruthy();
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toMatch(/static link check/i);
+    expect(alert.textContent).toMatch(/not a quality review/i);
+    expect(alert.textContent).toContain("c-entry");
   });
 
   it("says no changes only when neither rows nor edges changed", async () => {

@@ -112,13 +112,6 @@ export function ContributionDetail({
 					<>
 						<SheetHeader>
 							<div className="flex flex-wrap items-center gap-2 text-muted-foreground text-xs">
-								<span
-									className="inline-flex rounded-md bg-muted px-1.5 py-0.5 font-medium uppercase tracking-wider"
-									title={item.principalId}
-								>
-									{item.principalKind}
-								</span>
-								<span aria-hidden="true">·</span>
 								<RelativeTime iso={item.createdAt} />
 								<span aria-hidden="true">·</span>
 								<span
@@ -170,20 +163,18 @@ export function ContributionDetail({
 								</Alert>
 							)}
 
-							<Field label="Audit & commits">
-								<ContributionCommitsList
-									audit={item}
-									commits={commitsQuery.data?.commits}
-									isLoading={commitsQuery.isLoading}
-									error={
-										commitsQuery.error instanceof Error
-											? commitsQuery.error.message
-											: commitsQuery.error
-												? String(commitsQuery.error)
-												: null
-									}
-								/>
-							</Field>
+							<ContributionCommitsList
+								audit={item}
+								commits={commitsQuery.data?.commits}
+								isLoading={commitsQuery.isLoading}
+								error={
+									commitsQuery.error instanceof Error
+										? commitsQuery.error.message
+										: commitsQuery.error
+											? String(commitsQuery.error)
+											: null
+								}
+							/>
 
 							<Field label="Entries">
 								<ContributionDiff
