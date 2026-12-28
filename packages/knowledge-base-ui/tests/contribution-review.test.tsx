@@ -417,8 +417,12 @@ describe("ContributionDiffView and ContributionCommitsList", () => {
 		expect(screen.getByText("0be4t6sb66")).toBeTruthy();
 		const details = container.querySelector("details");
 		expect(details?.open).toBe(false);
-		expect(screen.getByText("Initial commit")).toBeTruthy();
-		expect(screen.getByText("2 edits")).toBeTruthy();
+		expect(screen.getByText("Initial commit").getAttribute("title")).toBe(
+			"Initial commit (2 edits)",
+		);
+		expect(screen.getByText("bbb4445")).toBeTruthy();
+		expect(screen.queryByText("#1")).toBeNull();
+		expect(screen.queryByText("2 edits")).toBeNull();
 
 		rerender(<ContributionCommitsList commits={[]} />);
 		expect(screen.getByText("Details")).toBeTruthy();
