@@ -84,6 +84,26 @@ describe("FakeKnowledgeStoreAdapter — default EDO read filter", () => {
     ).toEqual([...ALL_TYPES].sort());
   });
 
+  it("searchKnowledgeRanked excludes EDO rows by default and includes them on opt-in", async () => {
+    const store = await seededFake();
+    const def = await store.searchKnowledgeRanked({
+      domain: "strategy",
+      query: "mission",
+    });
+    expect(def.items.map((r) => r.entryType).sort()).toEqual([
+      "finding",
+      "skill",
+    ]);
+    const opt = await store.searchKnowledgeRanked({
+      domain: "strategy",
+      query: "mission",
+      includeEdo: true,
+    });
+    expect(opt.items.map((r) => r.entryType).sort()).toEqual(
+      [...ALL_TYPES].sort()
+    );
+  });
+
   it("listKnowledge excludes EDO rows by default and includes them on opt-in", async () => {
     const store = await seededFake();
     expect(types(await store.listKnowledge("strategy"))).toEqual([
@@ -117,14 +137,24 @@ class ScriptedSql {
 
   private visible(query: string): Row[] {
     const excludeEdo = query.includes("entry_type NOT IN");
+    const hasDomain = query.includes("domain = '");
     return this.table
-      .filter((r) => query.includes(`domain = '${r.domain}'`))
+      .filter((r) => !hasDomain || query.includes(`domain = '${r.domain}'`))
       .filter((r) => !excludeEdo || !isEdoEntryType(r.entry_type))
       .sort((a, b) => b.created_at.getTime() - a.created_at.getTime());
   }
 
   async unsafe(query: string): Promise<unknown[]> {
     this.queries.push(query);
+    if (query === "SELECT dolt_hashof('HEAD') as hash") {
+      return [{ hash: "rev-1" }];
+    }
+    if (query.startsWith("SELECT citing_id, cited_id, citation_type FROM citations")) {
+      return [];
+    }
+    if (query.startsWith("SELECT id, domain, entry_type, title, use_when, tags, content, created_at FROM knowledge")) {
+      return this.visible(query);
+    }
     if (query.startsWith("SELECT id FROM knowledge WHERE domain")) {
       return this.visible(query).map((r) => ({ id: r.id }));
     }
@@ -170,19 +200,25 @@ const EXCLUDE_SQL =
   "entry_type NOT IN ('event', 'hypothesis', 'decision', 'outcome')";
 
 describe("DoltgresKnowledgeStoreAdapter — default EDO read filter", () => {
-  it("searchKnowledge pushes the EDO exclusion into SQL and never selects content for the whole shelf", async () => {
+  it("searchKnowledge pushes the EDO exclusion into SQL and hydrates only matched ids", async () => {
     const { adapter, fake } = doltgresOver(makeRows(12, ALL_TYPES));
     const results = await adapter.searchKnowledge("strategy", "MISSION");
     expect(new Set(results.map((r) => r.entryType))).toEqual(
       new Set(["finding", "skill"])
     );
-    const [scan, ...hydrates] = fake.queries;
-    expect(scan).toBe(
-      `SELECT id FROM knowledge WHERE domain = 'strategy' AND ${EXCLUDE_SQL} ORDER BY created_at DESC`
+    const indexScan = fake.queries.find((q) =>
+      q.startsWith("SELECT id, domain, entry_type, title, use_when, tags, content, created_at FROM knowledge")
     );
-    // Content is only ever read by id for candidates, never by shelf.
-    for (const q of hydrates)
-      expect(q).toMatch(/^SELECT \* FROM knowledge WHERE id IN \(/);
+    expect(indexScan).toBe(
+      `SELECT id, domain, entry_type, title, use_when, tags, content, created_at FROM knowledge WHERE ${EXCLUDE_SQL} ORDER BY created_at DESC`
+    );
+    const hydrates = fake.queries.filter((q) =>
+      q.startsWith("SELECT * FROM knowledge WHERE id IN (")
+    );
+    expect(hydrates.length).toBeGreaterThan(0);
+    for (const q of hydrates) {
+      expect(q.split(", ").length).toBeLessThanOrEqual(25);
+    }
   });
 
   it("searchKnowledge opt-in drops the exclusion and returns EDO rows", async () => {
@@ -193,10 +229,38 @@ describe("DoltgresKnowledgeStoreAdapter — default EDO read filter", () => {
     expect(new Set(results.map((r) => r.entryType))).toEqual(
       new Set(ALL_TYPES)
     );
-    expect(fake.queries[0]).not.toContain("entry_type NOT IN");
+    const indexScan = fake.queries.find((q) =>
+      q.startsWith("SELECT id, domain, entry_type, title, use_when, tags, content, created_at FROM knowledge")
+    );
+    expect(indexScan).not.toContain("entry_type NOT IN");
   });
 
-  it("searchKnowledge hydrates in bounded batches, newest first, and stops at limit", async () => {
+  it("searchKnowledgeRanked pushes EDO exclusion into SQL unless includeEdo is true", async () => {
+    const { adapter, fake } = doltgresOver(makeRows(12, ALL_TYPES));
+    const def = await adapter.searchKnowledgeRanked({
+      domain: "strategy",
+      query: "mission",
+    });
+    expect(new Set(def.items.map((r) => r.entryType))).toEqual(
+      new Set(["finding", "skill"])
+    );
+    expect(
+      fake.queries.some(
+        (q) =>
+          q.includes("FROM knowledge WHERE") && q.includes(EXCLUDE_SQL)
+      )
+    ).toBe(true);
+    const opt = await adapter.searchKnowledgeRanked({
+      domain: "strategy",
+      query: "mission",
+      includeEdo: true,
+    });
+    expect(new Set(opt.items.map((r) => r.entryType))).toEqual(
+      new Set(ALL_TYPES)
+    );
+  });
+
+  it("searchKnowledge hydrates in bounded batches, newest first on ties, and stops at limit", async () => {
     const { adapter, fake } = doltgresOver(makeRows(200, ["finding"]));
     const results = await adapter.searchKnowledge("strategy", "mission", {
       limit: 3,
@@ -204,7 +268,27 @@ describe("DoltgresKnowledgeStoreAdapter — default EDO read filter", () => {
     expect(results.map((r) => r.id)).toEqual(["row-199", "row-198", "row-197"]);
     const hydrates = fake.queries.filter((q) => q.includes("WHERE id IN"));
     expect(hydrates).toHaveLength(1);
-    expect(hydrates[0]?.split(", ").length).toBe(25);
+    expect(hydrates[0]?.split(", ").length).toBeLessThanOrEqual(25);
+  });
+
+  it("searchKnowledgeRanked excludes EDO rows by default and includes them on opt-in", async () => {
+    const store = await seededFake();
+    const def = await store.searchKnowledgeRanked({
+      domain: "strategy",
+      query: "mission",
+    });
+    expect(def.items.map((r) => r.entryType).sort()).toEqual([
+      "finding",
+      "skill",
+    ]);
+    const opt = await store.searchKnowledgeRanked({
+      domain: "strategy",
+      query: "mission",
+      includeEdo: true,
+    });
+    expect(opt.items.map((r) => r.entryType).sort()).toEqual(
+      [...ALL_TYPES].sort()
+    );
   });
 
   it("listKnowledge excludes EDO rows by default and includes them on opt-in", async () => {

@@ -8,7 +8,7 @@
  * Scope: Uses in-memory fixtures and fake `postgres.Sql` / `KnowledgeContributionPort`; no real DB.
  * Invariants: ZERO_CODE_LINK_FALSE_POSITIVES, CROSS_HUB_SAFE, UNDIRECTED_NON_TRACKS, BOUNDED_REPORT.
  * Side-effects: none
- * Links: https://node-template.cognidao.org/knowledge/knowledge-citation-read-design
+ * Links: https://node-template.cognidao.org/knowledge/knowledge-recall-path
  * @internal
  */
 

@@ -202,6 +202,8 @@ export {
   isGoverningEntryType,
   selectGoverningIndex,
 } from "./domain/governing.js";
+// Bounded depth 1-2 cycle-safe neighborhood traversal (task.0307)
+export { readKnowledgeNeighborhoodFromSnapshot } from "./domain/graph-neighborhood.js";
 // Whole-graph route handler (task.0059): ETag/304, one pinned read per revision, budget log
 export {
   KNOWLEDGE_GRAPH_CACHE_CONTROL,
@@ -212,6 +214,19 @@ export {
   knowledgeGraphBudgetBytes,
   readKnowledgeGraph,
 } from "./domain/graph-read.js";
+// Pure revision-cacheable 5-field BM25F search + 1-hop related + didYouMean (task.0307)
+export {
+  buildKnowledgeSearchIndex,
+  extractSearchSnippet,
+  filterKnowledgeIndexRows,
+  KNOWLEDGE_SEARCH_EVENT,
+  type KnowledgeSearchCitationEdge,
+  type KnowledgeSearchDocument,
+  type KnowledgeSearchIndex,
+  searchKnowledgeIndex,
+  suggestKnowledgeIdsFromIndex,
+  tokenizeSearchText,
+} from "./domain/search-index.js";
 export type { KnowledgeHistoryEntry } from "./domain/history.js";
 export { shapeKnowledgeHistory } from "./domain/history.js";
 export type {

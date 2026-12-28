@@ -18,7 +18,15 @@
  */
 
 import type { KnowledgeHistoryEntry } from "../domain/history.js";
-import type { KnowledgeBrowsePage, KnowledgeBrowseQuery } from "../contracts.js";
+import type {
+  KnowledgeBrowsePage,
+  KnowledgeBrowseQuery,
+  KnowledgeIndexEntry,
+  KnowledgeNeighborhoodInput,
+  KnowledgeNeighborhoodResponse,
+  KnowledgeSearchInput,
+  KnowledgeSearchResponse,
+} from "../contracts.js";
 import type { ActiveGoal } from "../domain/dao-goals.js";
 import type { GoverningIndexRow } from "../domain/governing.js";
 import type { KnowledgeGraphNode, KnowledgeGraphSnapshot } from "../domain/knowledge-graph.js";
@@ -323,6 +331,34 @@ export interface KnowledgeStorePort {
     query: string,
     opts?: { limit?: number; includeEdo?: boolean },
   ): Promise<Knowledge[]>;
+  /**
+   * Optional revision-cached 5-field BM25F search with separate degree-normalized 1-hop `related`
+   * neighbors (`task.0307`). Supports omitted `domain` for cross-domain search, `entryTypes`, and
+   * `includeSuperseded`.
+   */
+  searchKnowledgeRanked?(input: KnowledgeSearchInput): Promise<KnowledgeSearchResponse>;
+  /**
+   * Optional threshold-gated near-match ID suggestions for 404 recovery (`id`, `title`, and
+   * `useWhen` only; never `content`). Returns `[]` for unrelated/foreign IDs.
+   */
+  suggestKnowledgeIds?(missingId: string, opts?: { limit?: number }): Promise<string[]>;
+  /**
+   * Optional projected metadata index (`id`, `domain`, `entry_type`, `title`, `use_when`; never
+   * `content`). Defaults `useWhenOnly: true` for `GET /api/v1/knowledge/index` compatibility.
+   */
+  listKnowledgeIndex?(opts?: {
+    domain?: string;
+    q?: string;
+    limit?: number;
+    useWhenOnly?: boolean;
+  }): Promise<KnowledgeIndexEntry[]>;
+  /**
+   * Optional bounded depth 1–2 cycle-safe neighborhood traversal over the projected graph
+   * snapshot (metadata only, zero bodies).
+   */
+  readKnowledgeNeighborhood?(
+    input: KnowledgeNeighborhoodInput
+  ): Promise<KnowledgeNeighborhoodResponse>;
   /**
    * The approved DAO goals (ONE_GOAL_LIST): merged `entry_type = 'goal'` rows
    * with id prefix `goal-`, not deprecated or superseded, sorted by id. Returns
