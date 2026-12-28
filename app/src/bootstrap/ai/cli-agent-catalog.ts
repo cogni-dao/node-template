@@ -67,11 +67,15 @@ export function listedCliCatalogEntries(
 	return Object.entries(catalog).filter(([, entry]) => entry.listed !== false);
 }
 
+export function isCliGraphId(graphId: string): boolean {
+	return graphId.startsWith(`${CLI_PROVIDER_ID}:`);
+}
+
 export function resolveCliAgentEntry(
 	graphId: string,
 	catalog: Readonly<Record<string, CliAgentCatalogEntry>> = CLI_AGENT_CATALOG,
 ): CliAgentCatalogEntry | undefined {
-	if (!graphId.startsWith(`${CLI_PROVIDER_ID}:`)) return undefined;
+	if (!isCliGraphId(graphId)) return undefined;
 	const name = graphId.slice(CLI_PROVIDER_ID.length + 1);
 	return Object.hasOwn(catalog, name) ? catalog[name] : undefined;
 }

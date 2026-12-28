@@ -15,6 +15,8 @@
  * @public
  */
 
+import type { AgentHarness } from "@cogni/graph-execution-core";
+
 /**
  * Agent descriptor for discovery and UI display.
  * Returned by AgentCatalogPort.listAgents().
@@ -47,7 +49,7 @@ export interface AgentDescriptor {
 	/** Description of what this agent does (nullable per LangGraph Server) */
 	readonly description: string | null;
 	/** Execution harnesses supported by this agent (orthogonal to placement). */
-	readonly supportedHarnesses?: readonly ("langgraph" | "cli")[];
+	readonly supportedHarnesses?: readonly AgentHarness[];
 }
 
 /**

@@ -13,7 +13,7 @@
 "use client";
 import type { ModelRef } from "@cogni/ai-core";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
 	Button,
 	Input,
@@ -31,6 +31,8 @@ import {
 import {
 	agentSupportsProvider,
 	allowedBackendsForAgent,
+	hasCliAgent,
+	pickCompatibleModelRef,
 } from "@/features/ai/harness-compatibility";
 import { useAgents } from "@/features/ai/hooks/useAgents";
 import { useByoConnectionStatuses } from "@/features/ai/hooks/useByoConnectionStatuses";
@@ -68,36 +70,14 @@ export function CreateScheduleForm({
 		) {
 			return;
 		}
-		const compatible = models.data?.models.find((m) =>
-			agentSupportsProvider(nextAgent.supportedHarnesses, m.ref.providerKey),
+		setModelRef(
+			pickCompatibleModelRef({
+				supportedHarnesses: nextAgent.supportedHarnesses,
+				apiModels: models.data?.models ?? [],
+				connections: byoStatuses.data,
+				chatGptModels: CHATGPT_MODELS,
+			}),
 		);
-		if (compatible) {
-			const connectionId =
-				compatible.ref.providerKey === "antigravity"
-					? byoStatuses.data?.antigravityConnectionId
-					: compatible.ref.providerKey === "codex"
-						? byoStatuses.data?.chatGptConnectionId
-						: compatible.ref.providerKey === "openai-compatible"
-							? byoStatuses.data?.localConnectionId
-							: undefined;
-			setModelRef(
-				connectionId ? { ...compatible.ref, connectionId } : compatible.ref,
-			);
-		} else if (nextAgent.supportedHarnesses?.includes("cli")) {
-			const firstCodex = CHATGPT_MODELS[0];
-			if (firstCodex) {
-				const connectionId = byoStatuses.data?.chatGptConnectionId;
-				setModelRef({
-					providerKey: "codex",
-					modelId: firstCodex.id,
-					...(connectionId ? { connectionId } : {}),
-				});
-			} else {
-				setModelRef(null);
-			}
-		} else {
-			setModelRef(null);
-		}
 	};
 	const handleModelChange = (nextRef: ModelRef) => {
 		setModelRef(nextRef);
@@ -112,12 +92,21 @@ export function CreateScheduleForm({
 		onSettled: () => onPendingChange(false),
 	});
 	const catalogError = agents.error ?? models.error;
+	const cliAgentAvailable = hasCliAgent(availableAgents);
 	const hasAntigravityModels = Boolean(
 		models.data?.models.some((m) => m.ref.providerKey === "antigravity"),
 	);
-	const allowedProviders: readonly LlmBackend[] = allowedBackendsForAgent(
-		selectedAgent?.supportedHarnesses,
-		hasAntigravityModels,
+	const allowedProviders = useMemo<readonly LlmBackend[]>(
+		() =>
+			allowedBackendsForAgent(
+				selectedAgent?.supportedHarnesses,
+				hasAntigravityModels && cliAgentAvailable,
+			),
+		[
+			selectedAgent?.supportedHarnesses,
+			hasAntigravityModels,
+			cliAgentAvailable,
+		],
 	);
 	const modelCompatible = selectedModel
 		? agentSupportsProvider(

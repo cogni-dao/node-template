@@ -140,9 +140,6 @@ export function ChatView(): ReactNode {
 					? { providerKey: "codex", modelId: selected }
 					: { providerKey: "platform", modelId: selected });
 			setSelectedModelRef(initialRef);
-			if (initialRef.providerKey === "antigravity") {
-				setSelectedGraph("cli:contributor");
-			}
 			setIsBlocked(false);
 		} else {
 			// No valid model: blocked state (zero credits + no free models)

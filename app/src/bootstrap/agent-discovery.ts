@@ -26,7 +26,10 @@ import {
 } from "@/adapters/server";
 import { listedCliCatalogEntries } from "@/bootstrap/ai/cli-agent-catalog";
 import { NODE_LOCAL_CATALOG } from "@/bootstrap/ai/secret-probe";
+import { resolveSandboxWorkspaceOrigin } from "@/bootstrap/capabilities/sandbox-origin";
 import type { AgentDescriptor } from "@/ports";
+import { getNodeName } from "@/shared/config";
+import { decodeConnectionsEncryptionKey } from "@/shared/crypto/connections-encryption-key";
 import { serverEnv } from "@/shared/env";
 
 /**
@@ -56,8 +59,8 @@ export function createAgentCatalog(): {
 
 	const cliConfigured = Boolean(
 		env.SANDBOX_EXECD_TOKEN &&
-			(env.SANDBOX_BASE_URL || env.APP_BASE_URL) &&
-			env.CONNECTIONS_ENCRYPTION_KEY,
+			resolveSandboxWorkspaceOrigin(env, getNodeName()) &&
+			decodeConnectionsEncryptionKey(env.CONNECTIONS_ENCRYPTION_KEY),
 	);
 	if (cliConfigured) {
 		providers.push(

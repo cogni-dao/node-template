@@ -240,8 +240,7 @@ export function createScheduleCapability(
 				);
 			} else if (
 				requestedProvider === "antigravity" ||
-				(requestedModelRef === undefined &&
-					scopeModelRef?.providerKey === "antigravity")
+				scopeModelRef?.providerKey === "antigravity"
 			) {
 				throw new SandboxScheduleError(
 					400,

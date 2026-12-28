@@ -840,6 +840,30 @@ describe("sandbox-schedule and core__schedule_manage parity", () => {
 			runInScope(
 				{
 					billing: { billingAccountId: "ba-1", virtualKeyId: "vk-1" },
+					modelRef: { providerKey: "antigravity", modelId: "default" },
+					llmService: {} as never,
+					usageSource: "litellm",
+					runId: randomUUID(),
+					subjectUserId: userId,
+				},
+				() =>
+					cap.create({
+						graphId: "langgraph:work-prioritizer",
+						cron: "0 9 * * *",
+						timezone: "UTC",
+						input: {
+							messages: [{ role: "user", content: "Triage" }],
+							modelRef: { providerKey: "platform", modelId: "gpt-oss-120b" },
+							_meta: { purpose: "bad-agy-scope-override" },
+						},
+					}),
+			),
+		).rejects.toBeInstanceOf(SandboxScheduleError);
+
+		await expect(
+			runInScope(
+				{
+					billing: { billingAccountId: "ba-1", virtualKeyId: "vk-1" },
 					modelRef: { providerKey: "platform", modelId: "gpt-oss-120b" },
 					llmService: {} as never,
 					usageSource: "litellm",

@@ -56,8 +56,12 @@ import {
 import { runInScope } from "@/adapters/server/ai/execution-scope";
 import { resolveNodeSourceContext } from "@/adapters/server/ai/langgraph/inproc.provider";
 import { createAntigravityNoProxyLlmService } from "@/adapters/server/ai/providers";
+import { isCliGraphId } from "@/bootstrap/ai/cli-agent-catalog";
 import { NODE_LOCAL_CATALOG } from "@/bootstrap/ai/secret-probe";
-import { createCliHarnessExecutor } from "@/bootstrap/capabilities/sandbox-workspace";
+import {
+	createCliHarnessExecutor,
+	graphErrorRunResult,
+} from "@/bootstrap/capabilities/sandbox-workspace";
 import type {
 	BillingContext,
 	ConnectionBrokerPort,
@@ -232,27 +236,16 @@ export function createScopedGraphExecutor(params: {
 				}
 			}
 
-			const isCliGraph = req.graphId.startsWith("cli:");
-			if (isCliGraph) {
+			if (isCliGraphId(req.graphId)) {
 				if (
 					req.modelRef.providerKey !== "antigravity" &&
 					req.modelRef.providerKey !== "codex"
 				) {
-					return {
-						stream: (async function* () {
-							yield {
-								type: "error" as const,
-								error: "invalid_request" as const,
-							};
-							yield { type: "done" as const };
-						})(),
-						final: Promise.resolve({
-							ok: false,
-							runId: req.runId,
-							requestId: ctx?.requestId ?? req.runId,
-							error: "invalid_request" as const,
-						}),
-					};
+					return graphErrorRunResult(
+						req.runId,
+						ctx?.requestId ?? req.runId,
+						"invalid_request",
+					);
 				}
 				// AUTH_VIA_CAPABILITY_NOT_CONTEXT: never place raw ResolvedConnection on ExecutionScope.
 				// SandboxAgentExecutor authorizes cohort once and resolves credentials via ConnectionBrokerPort inside the run.
@@ -270,21 +263,11 @@ export function createScopedGraphExecutor(params: {
 
 			if (req.modelRef.providerKey === "antigravity") {
 				// Fail closed: Antigravity CLI is a separate harness and cannot execute guarded langgraph:* graphs.
-				return {
-					stream: (async function* () {
-						yield {
-							type: "error" as const,
-							error: "invalid_request" as const,
-						};
-						yield { type: "done" as const };
-					})(),
-					final: Promise.resolve({
-						ok: false,
-						runId: req.runId,
-						requestId: ctx?.requestId ?? req.runId,
-						error: "invalid_request" as const,
-					}),
-				};
+				return graphErrorRunResult(
+					req.runId,
+					ctx?.requestId ?? req.runId,
+					"invalid_request",
+				);
 			}
 
 			if (

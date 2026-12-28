@@ -23,7 +23,10 @@ import { withTenantScope } from "@cogni/db-client";
 import { connections } from "@cogni/db-schema";
 import { toUserId, userActor } from "@cogni/ids";
 import { and, eq, isNull } from "drizzle-orm";
+import { isCliGraphId } from "@/bootstrap/ai/cli-agent-catalog";
 import type { SandboxActorAuthorizer } from "@/bootstrap/node-admin-gate";
+
+export { isCliGraphId };
 
 const UUID_RE =
 	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -39,10 +42,6 @@ export class SandboxScheduleError extends Error {
 }
 
 export type SandboxRuntimeProviderKey = "antigravity" | "codex";
-
-export function isCliGraphId(graphId: string): boolean {
-	return graphId.startsWith("cli:");
-}
 
 export function sandboxProviderForModelRef(
 	modelRef: unknown,

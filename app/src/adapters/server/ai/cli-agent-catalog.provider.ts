@@ -14,6 +14,7 @@
  * @internal
  */
 
+import type { AgentHarness } from "@cogni/graph-execution-core";
 import type { AgentDescriptor } from "@/ports";
 import type { AgentCatalogProvider } from "./agent-catalog.provider";
 
@@ -21,7 +22,7 @@ export interface CliCatalogDescriptorInput {
 	readonly graphName: string;
 	readonly displayName: string;
 	readonly description: string;
-	readonly supportedHarnesses: readonly ("langgraph" | "cli")[];
+	readonly supportedHarnesses: readonly AgentHarness[];
 }
 
 export class CliAgentCatalogProvider implements AgentCatalogProvider {

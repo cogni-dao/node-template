@@ -5,8 +5,9 @@
  * Module: `@tests/unit/app/antigravity-ui-fixes.spec`
  * Purpose: Regression tests for Derek's candidate-a Antigravity UI findings.
  * Scope:
- *   1. ChatComposerExtras shows the Antigravity tab on langgraph:cogni
- *      and keeps the selected agent orthogonal when selecting an Antigravity model.
+ *   1. ChatComposerExtras shows the Antigravity tab when a `cli` agent is advertised,
+ *      switches to a compatible `cli` agent (`cli:contributor`) when selecting Antigravity,
+ *      and hides Antigravity when no `cli` agent is advertised.
  *   2. Sharing one QueryClient between ChatComposerExtras and CreateScheduleForm
  *      never collides on agent cache shape and renders only real agents (no runtimes).
  *   3. ProfileView with initialAiProviders renders final provider states on first
@@ -124,6 +125,9 @@ vi.mock("@/app/(app)/profile/AiAccessProfile.client", () => ({
 import { ProfileView } from "@/app/(app)/profile/view";
 import { CreateScheduleForm } from "@/app/(app)/schedules/create-form";
 import { ChatComposerExtras } from "@/features/ai/components/ChatComposerExtras";
+import { CHATGPT_MODELS } from "@/features/ai/components/ModelPicker";
+import { pickCompatibleModelRef } from "@/features/ai/harness-compatibility";
+import { setPreferredModelId } from "@/features/ai/preferences/model-preference";
 
 function json(body: unknown, status = 200): Response {
 	return new Response(JSON.stringify(body), {
@@ -409,5 +413,147 @@ describe("Antigravity live-test UI fixes", () => {
 			await screen.findByLabelText("Step 2 — Paste your authentication code"),
 		).toBeInTheDocument();
 		expect(screen.queryByText(/callback URL/i)).not.toBeInTheDocument();
+	});
+
+	it("pickCompatibleModelRef prefers connected codex over disconnected antigravity on cli agents and keeps platform on langgraph", () => {
+		const apiModels = MODELS_RESPONSE.models.map((m) => ({
+			ref: m.ref,
+		}));
+		expect(
+			pickCompatibleModelRef({
+				supportedHarnesses: ["cli"],
+				apiModels,
+				connections: { chatGptConnectionId: "conn-gpt-1" },
+				chatGptModels: CHATGPT_MODELS,
+			}),
+		).toEqual({
+			providerKey: "codex",
+			modelId: CHATGPT_MODELS[0].id,
+			connectionId: "conn-gpt-1",
+		});
+		expect(
+			pickCompatibleModelRef({
+				supportedHarnesses: ["cli"],
+				apiModels,
+				connections: {
+					antigravityConnectionId: "conn-agy-1",
+					chatGptConnectionId: "conn-gpt-1",
+				},
+				chatGptModels: CHATGPT_MODELS,
+			}),
+		).toEqual({
+			providerKey: "antigravity",
+			modelId: "default",
+			connectionId: "conn-agy-1",
+		});
+		expect(
+			pickCompatibleModelRef({
+				supportedHarnesses: ["langgraph"],
+				apiModels,
+				connections: { chatGptConnectionId: "conn-gpt-1" },
+				chatGptModels: CHATGPT_MODELS,
+			}),
+		).toEqual({
+			providerKey: "platform",
+			modelId: "deepseek/free",
+		});
+	});
+
+	it("hides Antigravity tab in ChatComposerExtras when no cli agent is advertised", async () => {
+		const langgraphOnlyAgents = {
+			agents: AGENTS_RESPONSE.agents.filter(
+				(a) => a.graphId !== "cli:contributor",
+			),
+			defaultAgentId: "langgraph:cogni",
+		};
+		vi.stubGlobal(
+			"fetch",
+			vi.fn((input: string) => {
+				if (input === "/api/v1/ai/models") {
+					return Promise.resolve(json(MODELS_RESPONSE));
+				}
+				if (input === "/api/v1/ai/agents") {
+					return Promise.resolve(json(langgraphOnlyAgents));
+				}
+				return Promise.resolve(json({ connected: false }));
+			}),
+		);
+		const queryClient = new QueryClient({
+			defaultOptions: { queries: { retry: false } },
+		});
+
+		render(
+			<QueryClientProvider client={queryClient}>
+				<ChatComposerExtras
+					selectedModel="deepseek/free"
+					onModelChange={vi.fn()}
+					defaultModelId="deepseek/free"
+					selectedGraph="langgraph:cogni"
+					onGraphChange={vi.fn()}
+				/>
+			</QueryClientProvider>,
+		);
+
+		expect(
+			await screen.findByRole("button", { name: "ChatGPT" }),
+		).toBeInTheDocument();
+		await waitFor(() => {
+			expect(queryClient.getQueryData(["ai-agents"])).toEqual(
+				langgraphOnlyAgents,
+			);
+			expect(queryClient.getQueryData(["ai-models"])).toEqual(MODELS_RESPONSE);
+		});
+		expect(
+			screen.queryByRole("button", { name: "Antigravity" }),
+		).not.toBeInTheDocument();
+	});
+
+	it("hydrates a saved ChatGPT preference as codex with connectionId instead of platform", async () => {
+		setPreferredModelId("gpt-5.4");
+		vi.stubGlobal(
+			"fetch",
+			vi.fn((input: string) => {
+				if (input === "/api/v1/ai/models") {
+					return Promise.resolve(json(MODELS_RESPONSE));
+				}
+				if (input === "/api/v1/ai/agents") {
+					return Promise.resolve(json(AGENTS_RESPONSE));
+				}
+				if (input === "/api/v1/auth/openai-codex/status") {
+					return Promise.resolve(
+						json({ connected: true, connectionId: "conn-gpt-1" }),
+					);
+				}
+				return Promise.resolve(json({ connected: false }));
+			}),
+		);
+		const queryClient = new QueryClient({
+			defaultOptions: { queries: { retry: false } },
+		});
+		const onModelChange = vi.fn();
+
+		render(
+			<QueryClientProvider client={queryClient}>
+				<ChatComposerExtras
+					selectedModel="deepseek/free"
+					onModelChange={onModelChange}
+					defaultModelId="deepseek/free"
+					selectedGraph="langgraph:cogni"
+					onGraphChange={vi.fn()}
+				/>
+			</QueryClientProvider>,
+		);
+
+		await waitFor(() => {
+			expect(onModelChange).toHaveBeenCalledWith({
+				providerKey: "codex",
+				modelId: "gpt-5.4",
+				connectionId: "conn-gpt-1",
+			});
+		});
+		expect(onModelChange).not.toHaveBeenCalledWith({
+			providerKey: "platform",
+			modelId: "gpt-5.4",
+		});
 	});
 });

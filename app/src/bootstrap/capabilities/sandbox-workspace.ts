@@ -33,9 +33,7 @@ import {
 	createSandboxAgentExecutor,
 	createSandboxConcurrencyLimiter,
 	createSandboxPushTokenEnv,
-	deriveIsolatedServiceOrigin,
 	ExecdSandboxClient,
-	SANDBOX_SERVICE_NAME,
 	type SandboxAiEvent,
 } from "@cogni/sandbox";
 
@@ -43,13 +41,17 @@ import { getExecutionScope } from "@/adapters/server";
 import { resolveNodeSourceContext } from "@/adapters/server/ai/langgraph/inproc.provider";
 import { issueSandboxMcpToken } from "@/app/_lib/auth/sandbox-mcp-token";
 import { resolveCliAgentEntry } from "@/bootstrap/ai/cli-agent-catalog";
+import { resolveSandboxWorkspaceOrigin } from "@/bootstrap/capabilities/sandbox-origin";
 import type { SandboxActorAuthorizer } from "@/bootstrap/node-admin-gate";
+
+export { resolveSandboxWorkspaceOrigin };
+
 import type { ConnectionBrokerPort } from "@/ports";
 import { getNodeName } from "@/shared/config";
 import type { ServerEnv } from "@/shared/env";
 import { EVENT_NAMES, makeLogger } from "@/shared/observability";
 
-function errorRunResult(
+export function graphErrorRunResult(
 	runId: string,
 	requestId: string,
 	code: AiExecutionErrorCode,
@@ -167,20 +169,6 @@ function renderGoverningIndexSection(
 const logger = makeLogger({ component: "SandboxShell" });
 const agentLogger = makeLogger({ component: "SandboxAgentExecutor" });
 const sharedSandboxAgentLimiter = createSandboxConcurrencyLimiter(6);
-
-/** Resolve the sandbox origin this node's app should call, or null when unknown. */
-export function resolveSandboxWorkspaceOrigin(
-	env: Pick<ServerEnv, "SANDBOX_BASE_URL" | "APP_BASE_URL">,
-	nodeSlug: string,
-): string | null {
-	if (env.SANDBOX_BASE_URL) return env.SANDBOX_BASE_URL;
-	if (!env.APP_BASE_URL) return null;
-	return deriveIsolatedServiceOrigin({
-		appBaseUrl: env.APP_BASE_URL,
-		nodeSlug,
-		service: SANDBOX_SERVICE_NAME,
-	});
-}
 
 /** Create the sandbox shell capability, or null when the token or origin is not configured. */
 export function createSandboxShellCapability(
@@ -355,12 +343,8 @@ export function createSandboxAgentExecutors(params: {
 						const governingSection = renderGoverningIndexSection(
 							sourceContext?.governingIndex,
 						);
-						const agentBasePrompt = [
-							entry?.systemPrompt,
-							SANDBOX_CLI_INSTRUCTIONS,
-						]
-							.filter(Boolean)
-							.join("\n\n");
+						const agentBasePrompt =
+							entry?.systemPrompt ?? SANDBOX_CLI_INSTRUCTIONS;
 						return [
 							composeCogniPrompt(agentBasePrompt, sourceContext?.mission),
 							hostClockPrompt(new Date().toISOString()),
@@ -477,7 +461,7 @@ export function createCliHarnessExecutor(params: {
 		runGraph(req: GraphRunRequest, ctx?: ExecutionContext): GraphRunResult {
 			const requestId = ctx?.requestId ?? req.runId;
 			if (!resolveCliAgentEntry(req.graphId)) {
-				return errorRunResult(req.runId, requestId, "not_found");
+				return graphErrorRunResult(req.runId, requestId, "not_found");
 			}
 			if (req.modelRef.providerKey === "antigravity") {
 				return executors.antigravity.runGraph(req, ctx);
@@ -485,7 +469,7 @@ export function createCliHarnessExecutor(params: {
 			if (req.modelRef.providerKey === "codex") {
 				return executors.codex.runGraph(req, ctx);
 			}
-			return errorRunResult(req.runId, requestId, "invalid_request");
+			return graphErrorRunResult(req.runId, requestId, "invalid_request");
 		},
 	};
 }

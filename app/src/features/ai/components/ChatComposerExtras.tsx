@@ -15,7 +15,7 @@
 "use client";
 
 import type { GraphId, ModelRef } from "@cogni/ai-core";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
 	type GraphOption,
 	GraphPicker,
@@ -27,7 +27,10 @@ import {
 } from "@/features/ai/components/ModelPicker";
 import {
 	agentSupportsProvider,
+	connectionIdForProvider,
+	hasCliAgent,
 	pickCompatibleAgentId,
+	pickCompatibleModelRef,
 } from "@/features/ai/harness-compatibility";
 import { useAgents } from "@/features/ai/hooks/useAgents";
 import { useByoConnectionStatuses } from "@/features/ai/hooks/useByoConnectionStatuses";
@@ -84,48 +87,80 @@ export function ChatComposerExtras({
 					description: a.description ?? "",
 				}))
 			: FALLBACK_GRAPHS;
+	const cliAgentAvailable = hasCliAgent(agentList);
 	const hasAntigravityModels = Boolean(
 		modelsQuery.data?.models.some((m) => m.ref.providerKey === "antigravity"),
 	);
-	const allowedProviders: readonly LlmBackend[] = hasAntigravityModels
-		? ["openrouter", "chatgpt", "antigravity", "local"]
-		: ["openrouter", "chatgpt", "local"];
+	const allowedProviders = useMemo<readonly LlmBackend[]>(
+		() =>
+			hasAntigravityModels && cliAgentAvailable
+				? ["openrouter", "chatgpt", "antigravity", "local"]
+				: ["openrouter", "chatgpt", "local"],
+		[hasAntigravityModels, cliAgentAvailable],
+	);
 	const [localModel, setLocalModel] = useState(selectedModel);
 	const [selectedConnectionId, setSelectedConnectionId] = useState<
 		string | undefined
 	>(undefined);
 
-	// Initialize from localStorage on mount, validate against API models
+	// Initialize from localStorage on mount, validate against API models and loaded agents
 	useEffect(() => {
-		if (modelsQuery.data) {
-			// Valid model IDs = API models (platform, antigravity, local) + ChatGPT subscription models
-			const modelIds = [
-				...modelsQuery.data.models.map((m) => m.ref.modelId),
-				...CHATGPT_MODELS.map((m) => m.id),
-			];
-			const validated = validatePreferredModel(modelIds, defaultModelId);
-			const matchedModel = modelsQuery.data.models.find(
-				(m) => m.ref.modelId === validated,
-			);
-			if (validated !== localModel) {
-				setLocalModel(validated);
-				const resolvedRef: ModelRef = matchedModel?.ref ?? {
-					providerKey: "platform",
-					modelId: validated,
-				};
-				onModelChange(resolvedRef);
-				if (agentList && agentList.length > 0 && onGraphChange) {
-					const nextGraph = pickCompatibleAgentId(
-						agentList,
-						selectedGraph,
-						resolvedRef.providerKey,
-					) as GraphId;
-					if (nextGraph !== selectedGraph) onGraphChange(nextGraph);
-				}
+		if (!modelsQuery.data) return;
+		const allowSavedAntigravity = !agentsQuery.isSuccess || cliAgentAvailable;
+		const eligibleApiModels = allowSavedAntigravity
+			? modelsQuery.data.models
+			: modelsQuery.data.models.filter(
+					(m) => m.ref.providerKey !== "antigravity",
+				);
+		// Valid model IDs = eligible API models + ChatGPT subscription models
+		const modelIds = [
+			...eligibleApiModels.map((m) => m.ref.modelId),
+			...CHATGPT_MODELS.map((m) => m.id),
+		];
+		const validated = validatePreferredModel(modelIds, defaultModelId);
+		const matchedModel = eligibleApiModels.find(
+			(m) => m.ref.modelId === validated,
+		);
+		const isChatGptModel = CHATGPT_MODELS.some((m) => m.id === validated);
+		if (validated !== localModel) {
+			setLocalModel(validated);
+			const baseRef: ModelRef =
+				matchedModel?.ref ??
+				(isChatGptModel
+					? { providerKey: "codex", modelId: validated }
+					: { providerKey: "platform", modelId: validated });
+			const hydratedConnectionId =
+				baseRef.connectionId ??
+				connectionIdForProvider(baseRef.providerKey, byoStatuses.data);
+			const resolvedRef: ModelRef = hydratedConnectionId
+				? { ...baseRef, connectionId: hydratedConnectionId }
+				: baseRef;
+			setSelectedConnectionId(resolvedRef.connectionId);
+			onModelChange(resolvedRef);
+			if (agentList && agentList.length > 0 && onGraphChange) {
+				const nextGraph = pickCompatibleAgentId(
+					agentList,
+					selectedGraph,
+					resolvedRef.providerKey,
+				) as GraphId;
+				if (nextGraph !== selectedGraph) onGraphChange(nextGraph);
 			}
+		} else if (agentList && agentList.length > 0 && onGraphChange) {
+			const currentProvider =
+				matchedModel?.ref.providerKey ??
+				(isChatGptModel ? "codex" : "platform");
+			const nextGraph = pickCompatibleAgentId(
+				agentList,
+				selectedGraph,
+				currentProvider,
+			) as GraphId;
+			if (nextGraph !== selectedGraph) onGraphChange(nextGraph);
 		}
 	}, [
 		modelsQuery.data,
+		agentsQuery.isSuccess,
+		cliAgentAvailable,
+		byoStatuses.data,
 		defaultModelId,
 		localModel,
 		onModelChange,
@@ -162,40 +197,17 @@ export function ChatComposerExtras({
 		if (agentSupportsProvider(target.supportedHarnesses, currentProvider)) {
 			return;
 		}
-		const apiModels = modelsQuery.data?.models ?? [];
-		const nextModel = apiModels.find((m) =>
-			agentSupportsProvider(target.supportedHarnesses, m.ref.providerKey),
-		);
-		if (nextModel) {
-			const connectionId =
-				nextModel.ref.providerKey === "antigravity"
-					? byoStatuses.data?.antigravityConnectionId
-					: nextModel.ref.providerKey === "codex"
-						? byoStatuses.data?.chatGptConnectionId
-						: nextModel.ref.providerKey === "openai-compatible"
-							? byoStatuses.data?.localConnectionId
-							: undefined;
-			const nextRef: ModelRef = connectionId
-				? { ...nextModel.ref, connectionId }
-				: nextModel.ref;
+		const nextRef = pickCompatibleModelRef({
+			supportedHarnesses: target.supportedHarnesses,
+			apiModels: modelsQuery.data?.models ?? [],
+			connections: byoStatuses.data,
+			chatGptModels: CHATGPT_MODELS,
+		});
+		if (nextRef) {
 			setLocalModel(nextRef.modelId);
 			setSelectedConnectionId(nextRef.connectionId);
 			setPreferredModelId(nextRef.modelId);
 			onModelChange(nextRef);
-		} else if (target.supportedHarnesses?.includes("cli")) {
-			const firstCodex = CHATGPT_MODELS[0];
-			if (firstCodex) {
-				const connectionId = byoStatuses.data?.chatGptConnectionId;
-				const nextRef: ModelRef = {
-					providerKey: "codex",
-					modelId: firstCodex.id,
-					...(connectionId ? { connectionId } : {}),
-				};
-				setLocalModel(nextRef.modelId);
-				setSelectedConnectionId(nextRef.connectionId);
-				setPreferredModelId(nextRef.modelId);
-				onModelChange(nextRef);
-			}
 		}
 	};
 
