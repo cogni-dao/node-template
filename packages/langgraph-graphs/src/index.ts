@@ -35,13 +35,7 @@ export {
 	PRIORITIZER_PRINCIPAL,
 } from "./catalog";
 
-// Re-export swarm identity core and catalog alignment checklist validator
-export {
-	assertCatalogAlignment,
-	type CatalogAlignmentFinding,
-	type CatalogAlignmentResult,
-	validateCatalogEntryAlignment,
-} from "./graphs/alignment-checklist";
+// Re-export swarm identity core
 export { SWARM_IDENTITY_CORE } from "./graphs/cogni/prompts";
 
 // Re-export inproc runner (all LangChain logic contained in package)
