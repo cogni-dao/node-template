@@ -282,11 +282,16 @@ export function parseAntigravityLine(
 			};
 		}
 
-		if (
+		const convId =
 			typeof result.conversation_id === "string" &&
 			result.conversation_id.length > 0
-		) {
-			state.sessionId = result.conversation_id;
+				? result.conversation_id
+				: typeof parsed.conversation_id === "string" &&
+						parsed.conversation_id.length > 0
+					? parsed.conversation_id
+					: null;
+		if (convId) {
+			state.sessionId = convId;
 		}
 
 		if (result.status === "SUCCESS") {
@@ -294,10 +299,7 @@ export function parseAntigravityLine(
 			if (typeof result.response === "string") {
 				const safeFinal = scrubSecrets(result.response);
 				state.finalText = safeFinal;
-				if (safeFinal.length > 0 && state.accumulatedText.length === 0) {
-					state.accumulatedText = safeFinal;
-					events.push({ type: "text_delta", delta: safeFinal });
-				} else if (
+				if (
 					safeFinal.startsWith(state.accumulatedText) &&
 					safeFinal.length > state.accumulatedText.length
 				) {

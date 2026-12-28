@@ -15,7 +15,6 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { NODE_AI_PRINCIPAL } from "@cogni/langgraph-graphs";
 import type { SessionUser } from "@cogni/node-shared";
 import { headers } from "next/headers";
 import { NextResponse } from "next/server";
@@ -160,8 +159,10 @@ export const POST = wrapRouteHandlerWithLogging(
 			if (principalClass === "external") {
 				actingPrincipalId = sessionUser.id;
 			} else if (principalClass === "human") {
-				const slug = sandboxPayload.principalSlug ?? NODE_AI_PRINCIPAL;
-				actingPrincipalId = await authority.resolvePrincipal(slug);
+				// Fail closed: never default a missing principalSlug to NODE_AI_PRINCIPAL.
+				actingPrincipalId = sandboxPayload.principalSlug
+					? await authority.resolvePrincipal(sandboxPayload.principalSlug)
+					: null;
 			}
 		} catch (err) {
 			ctx.log.warn(

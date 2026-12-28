@@ -60,7 +60,10 @@ import {
 import { resolveNodeSourceContext } from "@/adapters/server/ai/langgraph/inproc.provider";
 import { createAntigravityNoProxyLlmService } from "@/adapters/server/ai/providers";
 import { NODE_LOCAL_CATALOG } from "@/bootstrap/ai/secret-probe";
-import { createSandboxAgentExecutors } from "@/bootstrap/capabilities/sandbox-workspace";
+import {
+	createSandboxAgentExecutors,
+	resolveSandboxCatalogEntry,
+} from "@/bootstrap/capabilities/sandbox-workspace";
 import type {
 	BillingContext,
 	ConnectionBrokerPort,
@@ -154,7 +157,29 @@ export function createGraphExecutor(
 	// based on modelRef.providerKey and scope.sandboxRuntime (Agent != Runtime).
 	return {
 		runGraph(req: GraphRunRequest, ctx?: ExecutionContext): GraphRunResult {
-			if (req.modelRef.providerKey === "antigravity") {
+			const isAntigravity = req.modelRef.providerKey === "antigravity";
+			const isSandboxCodex =
+				req.modelRef.providerKey === "codex" &&
+				findExecutionScope()?.sandboxRuntime === "codex" &&
+				sandboxExecutors !== null;
+			if (isAntigravity || isSandboxCodex) {
+				if (!resolveSandboxCatalogEntry(req.graphId)) {
+					return {
+						stream: (async function* () {
+							yield {
+								type: "error" as const,
+								error: "not_found" as const,
+							};
+							yield { type: "done" as const };
+						})(),
+						final: Promise.resolve({
+							ok: false,
+							runId: req.runId,
+							requestId: ctx?.requestId ?? req.runId,
+							error: "not_found" as const,
+						}),
+					};
+				}
 				if (!sandboxExecutors) {
 					return {
 						stream: (async function* () {
@@ -172,14 +197,9 @@ export function createGraphExecutor(
 						}),
 					};
 				}
-				return sandboxExecutors.antigravity.runGraph(req, ctx);
-			}
-			if (
-				req.modelRef.providerKey === "codex" &&
-				findExecutionScope()?.sandboxRuntime === "codex" &&
-				sandboxExecutors
-			) {
-				return sandboxExecutors.codex.runGraph(req, ctx);
+				return isAntigravity
+					? sandboxExecutors.antigravity.runGraph(req, ctx)
+					: sandboxExecutors.codex.runGraph(req, ctx);
 			}
 			return router.runGraph(req, ctx);
 		},
@@ -301,45 +321,91 @@ export function createScopedGraphExecutor(params: {
 					resolveOuterFinal = r;
 				});
 
+				let outerSettled = false;
+				const settleOuter = (value: GraphFinal) => {
+					if (!outerSettled) {
+						outerSettled = true;
+						resolveOuterFinal?.(value);
+					}
+				};
+
 				const stream = (async function* () {
-					const sandboxAuthz = await container.sandboxActorAuthorizer
-						.authorize(params.actorId)
-						.catch(() => ({ ok: false as const }));
-					if (sandboxAuthz.ok) {
+					try {
+						const sandboxAuthz = await container.sandboxActorAuthorizer
+							.authorize(params.actorId)
+							.catch(() => ({ ok: false as const }));
+						if (sandboxAuthz.ok) {
+							innerResult = runGraphWithScope({
+								executor: observed,
+								req,
+								...(ctx ? { ctx } : {}),
+								billing: params.billing,
+								llmService: createAntigravityNoProxyLlmService(),
+								usageSource: provider.usageSource,
+								runKind: params.runKind,
+								sandboxRuntime: "codex",
+								...(params.abortSignal
+									? { abortSignal: params.abortSignal }
+									: {}),
+							});
+							yield* innerResult.stream;
+							settleOuter(await innerResult.final);
+							return;
+						}
+
+						let llmService: LlmService;
+						try {
+							const connection = await broker.resolve(connectionId, {
+								actorId: params.actorId,
+								tenantId: params.billing.billingAccountId,
+							});
+							llmService = provider.createLlmService(connection);
+						} catch (err) {
+							container.log.error(
+								{
+									connectionId,
+									error: err instanceof Error ? err.message : String(err),
+								},
+								"Connection resolution failed",
+							);
+							yield {
+								type: "error" as const,
+								error:
+									"internal" as import("@cogni/ai-core").AiExecutionErrorCode,
+							};
+							yield { type: "done" as const };
+							settleOuter({
+								ok: false,
+								runId: req.runId,
+								requestId: ctx?.requestId ?? req.runId,
+								error:
+									"internal" as import("@cogni/ai-core").AiExecutionErrorCode,
+							});
+							return;
+						}
+
 						innerResult = runGraphWithScope({
 							executor: observed,
 							req,
 							...(ctx ? { ctx } : {}),
 							billing: params.billing,
-							llmService: createAntigravityNoProxyLlmService(),
+							llmService,
 							usageSource: provider.usageSource,
 							runKind: params.runKind,
-							sandboxRuntime: "codex",
 							...(params.abortSignal
 								? { abortSignal: params.abortSignal }
 								: {}),
 						});
-						yield* innerResult.stream;
-						const f = await innerResult.final;
-						// biome-ignore lint/style/noNonNullAssertion: assigned synchronously in Promise constructor
-						resolveOuterFinal!(f);
-						return;
-					}
 
-					let llmService: LlmService;
-					try {
-						const connection = await broker.resolve(connectionId, {
-							actorId: params.actorId,
-							tenantId: params.billing.billingAccountId,
-						});
-						llmService = provider.createLlmService(connection);
+						yield* innerResult.stream;
+						settleOuter(await innerResult.final);
 					} catch (err) {
 						container.log.error(
 							{
-								connectionId,
-								error: err instanceof Error ? err.message : String(err),
+								runId: req.runId,
+								error: err instanceof Error ? err.name : "unknown",
 							},
-							"Connection resolution failed",
+							"Codex runtime dispatch failed",
 						);
 						yield {
 							type: "error" as const,
@@ -347,32 +413,21 @@ export function createScopedGraphExecutor(params: {
 								"internal" as import("@cogni/ai-core").AiExecutionErrorCode,
 						};
 						yield { type: "done" as const };
-						// biome-ignore lint/style/noNonNullAssertion: assigned synchronously in Promise constructor
-						resolveOuterFinal!({
+						settleOuter({
 							ok: false,
 							runId: req.runId,
 							requestId: ctx?.requestId ?? req.runId,
 							error:
 								"internal" as import("@cogni/ai-core").AiExecutionErrorCode,
 						});
-						return;
+					} finally {
+						settleOuter({
+							ok: false,
+							runId: req.runId,
+							requestId: ctx?.requestId ?? req.runId,
+							error: "aborted" as import("@cogni/ai-core").AiExecutionErrorCode,
+						});
 					}
-
-					innerResult = runGraphWithScope({
-						executor: observed,
-						req,
-						...(ctx ? { ctx } : {}),
-						billing: params.billing,
-						llmService,
-						usageSource: provider.usageSource,
-						runKind: params.runKind,
-						...(params.abortSignal ? { abortSignal: params.abortSignal } : {}),
-					});
-
-					yield* innerResult.stream;
-					const f = await innerResult.final;
-					// biome-ignore lint/style/noNonNullAssertion: assigned synchronously in Promise constructor
-					resolveOuterFinal!(f);
 				})();
 
 				return { stream, final: outerFinal };

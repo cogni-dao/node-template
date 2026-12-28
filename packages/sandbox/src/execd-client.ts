@@ -256,16 +256,22 @@ export class ExecdSandboxClient {
 						if (!event) continue;
 						if (event.type === "stdout") {
 							const text = event.text ?? "";
-							yield {
-								type: "stdout",
-								text: text.endsWith("\n") ? text : `${text}\n`,
-							};
+							if (text.length > 0) {
+								// OpenSandbox execd emits complete line-delimited SSE events (Go bufio.Scanner)
+								// with trailing "\n" stripped; match collect()'s line-framing invariant.
+								yield {
+									type: "stdout",
+									text: text.endsWith("\n") ? text : `${text}\n`,
+								};
+							}
 						} else if (event.type === "stderr") {
 							const text = event.text ?? "";
-							yield {
-								type: "stderr",
-								text: text.endsWith("\n") ? text : `${text}\n`,
-							};
+							if (text.length > 0) {
+								yield {
+									type: "stderr",
+									text: text.endsWith("\n") ? text : `${text}\n`,
+								};
+							}
 						} else if (event.type === "error") {
 							errorName = event.error?.ename ?? "Error";
 							const parsed = Number.parseInt(event.error?.evalue ?? "", 10);
@@ -311,8 +317,10 @@ export class ExecdSandboxClient {
 		maxOutputChars?: number,
 	): Promise<SandboxCommandResult> {
 		const budget =
-			maxOutputChars !== undefined && maxOutputChars > 0
-				? maxOutputChars
+			maxOutputChars !== undefined &&
+			Number.isFinite(maxOutputChars) &&
+			maxOutputChars > 0
+				? Math.floor(maxOutputChars)
 				: OUTPUT_BUDGET_CHARS;
 		const buffer = new HeadTailBuffer(Math.max(1, Math.floor(budget / 2)));
 		let wrote = false;

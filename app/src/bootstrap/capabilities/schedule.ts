@@ -201,8 +201,7 @@ export function createScheduleCapability(
 			const requestedProvider = sandboxProviderForModelRef(requestedModelRef);
 			const usesAntigravityRuntime =
 				requestedProvider === "antigravity" ||
-				(requestedModelRef === undefined &&
-					scopeModelRef?.providerKey === "antigravity");
+				scopeModelRef?.providerKey === "antigravity";
 			let modelRef = scopeModelRef;
 			let billingAccountId: string | undefined;
 			const resolveBillingAccountId = async () => {
@@ -216,16 +215,13 @@ export function createScheduleCapability(
 						"ScheduleCapability: sandbox CLI runtimes are not configured on this node",
 					);
 				}
-				// Never fall back to a platform modelRef when scheduling on the Antigravity runtime.
+				// Never skip validation or fall back to an unvalidated scopeModelRef when Antigravity is involved.
 				modelRef = await validateAndResolveSandboxScheduleModelRef(
 					{
 						userId,
 						getBillingAccountId: resolveBillingAccountId,
 						providerKey: "antigravity",
-						requestedModelRef:
-							requestedProvider === "antigravity"
-								? requestedModelRef
-								: undefined,
+						requestedModelRef,
 						allowAutoResolve: true,
 					},
 					sandboxDeps,

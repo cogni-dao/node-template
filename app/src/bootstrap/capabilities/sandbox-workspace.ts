@@ -50,7 +50,7 @@ const nodeCatalog = createNodeCatalog(LANGGRAPH_CATALOG, {
 	add: NODE_LOCAL_CATALOG,
 });
 
-function resolveCatalogEntry(graphId: string) {
+export function resolveSandboxCatalogEntry(graphId: string) {
 	if (!graphId.startsWith("langgraph:")) return undefined;
 	const graphName = graphId.slice("langgraph:".length);
 	return Object.hasOwn(nodeCatalog, graphName)
@@ -71,7 +71,7 @@ function renderGoverningIndexSection(
 	if (!index || index.length === 0) return undefined;
 	const lines = [
 		"## Node Governing Index",
-		"Use the `cogni` MCP tools (`skill_read` or `knowledge_read`) to load full bodies before acting:",
+		"Use the `cogni-node` MCP tools (`skill_read` or `knowledge_read`) to load full bodies before acting:",
 		"| id | useWhen |",
 		"| --- | --- |",
 		...index.map(
@@ -249,7 +249,7 @@ export function createSandboxAgentExecutors(params: {
 							"sandbox.agent.bootstrap_warn",
 						),
 					resolveSystemPrompt: async ({ req: innerReq }) => {
-						const entry = resolveCatalogEntry(innerReq.graphId);
+						const entry = resolveSandboxCatalogEntry(innerReq.graphId);
 						const sourceContext = params.nodeId
 							? await resolveNodeSourceContext(
 									false,
@@ -292,13 +292,15 @@ export function createSandboxAgentExecutors(params: {
 						timeoutSeconds,
 					}) => {
 						if (!appBaseUrl) return undefined;
-						const entry = resolveCatalogEntry(innerReq.graphId);
+						const entry = resolveSandboxCatalogEntry(innerReq.graphId);
+						// Fail closed: graphs without a declared catalog principal (e.g. read-only probes) never receive an MCP token.
+						if (!entry?.principal) return undefined;
 						return {
 							url: new URL("/api/v1/mcp", appBaseUrl).toString(),
 							token: issueSandboxMcpToken({
 								userId: actorUserId,
 								graphId: innerReq.graphId,
-								...(entry?.principal ? { principalSlug: entry.principal } : {}),
+								principalSlug: entry.principal,
 								runId: innerReq.runId,
 								...(runKind ? { runKind } : {}),
 								ttlSeconds: timeoutSeconds + 60,

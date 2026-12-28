@@ -256,7 +256,7 @@ fi
 unset SB_AUTH_B64 SB_PROMPT_B64 SB_SYSTEM_PROMPT_B64 SB_MCP_URL SB_MCP_TOKEN SB_AUTH_HOME SB_PROMPT_FILE SB_PROMPT_JSONL_FILE
 
 if [ "$SB_ENGINE" = "antigravity" ]; then
-  if agy --help 2>/dev/null | grep -q -- '--input-format'; then
+  if HOME="$AUTH_HOME" AGY_CLI_DISABLE_AUTO_UPDATE=1 agy --help 2>&1 | grep -q -- '--input-format'; then
     if [ -n "$SB_MODEL" ] && [ "$SB_MODEL" != "default" ]; then
       HOME="$AUTH_HOME" XDG_CONFIG_HOME="$AUTH_HOME/.config" XDG_DATA_HOME="$AUTH_HOME/.local/share" XDG_CACHE_HOME="$AUTH_HOME/.cache" \\
         DBUS_SESSION_BUS_ADDRESS="" AGY_CLI_DISABLE_AUTO_UPDATE=1 \\
@@ -267,6 +267,10 @@ if [ "$SB_ENGINE" = "antigravity" ]; then
         timeout -s KILL "$SB_SECS" agy --input-format stream-json --output-format stream-json --no-server --dangerously-skip-permissions < "$PROMPT_JSONL_FILE" &
     fi
   else
+    if [ "$(wc -c < "$PROMPT_FILE")" -gt 102400 ]; then
+      echo "[sandbox] prompt exceeds legacy agy argv limit" >&2
+      exit 124
+    fi
     PROMPT="$(cat "$PROMPT_FILE")"
     if [ -n "$SB_MODEL" ] && [ "$SB_MODEL" != "default" ]; then
       HOME="$AUTH_HOME" XDG_CONFIG_HOME="$AUTH_HOME/.config" XDG_DATA_HOME="$AUTH_HOME/.local/share" XDG_CACHE_HOME="$AUTH_HOME/.cache" \\
@@ -301,21 +305,18 @@ exit $rc`;
 
 function escapeEnvelopeTags(content: string): string {
 	return content.replace(
-		/<\/?(?:system|conversation_history|turn)(?=\s|>)/gi,
+		/<\/?(?:system|conversation_history|turn)(?=\s|>|\/)/gi,
 		(tag) => tag.replace("<", "&lt;"),
 	);
 }
 
 /**
- * Wrap multi-turn messages in a delimited XML role envelope so host AGENTS.md
+ * Wrap messages in a delimited XML role envelope so host AGENTS.md
  * instructions stay distinct from untrusted conversation turns (agent-identity-axioms A2).
  */
 export function buildRoleSeparatedPrompt(
 	messages: readonly SandboxGraphMessage[],
 ): string {
-	if (messages.length === 1 && messages[0]?.role === "user") {
-		return messages[0].content;
-	}
 	const turns = messages
 		.map(
 			(msg) =>
@@ -459,6 +460,8 @@ export function createSandboxAgentExecutor(config: SandboxAgentExecutorConfig) {
 				}
 
 				let resolved = false;
+				let cognitionLoaded: boolean | undefined;
+				let activeSessionId: string | null = null;
 				const finishError = (
 					code:
 						| "invalid_request"
@@ -480,6 +483,8 @@ export function createSandboxAgentExecutor(config: SandboxAgentExecutorConfig) {
 						reason: code,
 						...(exitCode !== undefined ? { exitCode } : {}),
 						...(errorDetail ? { error: errorDetail } : {}),
+						...(cognitionLoaded !== undefined ? { cognitionLoaded } : {}),
+						...(activeSessionId ? { sessionId: activeSessionId } : {}),
 						durationMs: Date.now() - startedAt,
 					});
 					resolveFinal({
@@ -594,7 +599,7 @@ export function createSandboxAgentExecutor(config: SandboxAgentExecutorConfig) {
 							: parseCodexLine;
 
 					// Emit cognition_loaded telemetry marker so alignment audits trace prompt hydration.
-					const cognitionLoaded = Boolean(systemPrompt);
+					cognitionLoaded = Boolean(systemPrompt);
 					config.onEvent?.({
 						event: "started",
 						engine: config.engine,
@@ -668,6 +673,7 @@ export function createSandboxAgentExecutor(config: SandboxAgentExecutorConfig) {
 							yield ev;
 						}
 					}
+					activeSessionId = state.sessionId;
 
 					if (exitCode !== 0 || state.fatalError) {
 						const elapsedMs = Date.now() - startedAt;
