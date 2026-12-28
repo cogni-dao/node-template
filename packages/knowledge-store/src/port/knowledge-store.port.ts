@@ -310,9 +310,19 @@ export interface KnowledgeStorePort {
    */
   listKnowledge(
     domain: string,
-    opts?: { tags?: string[]; limit?: number; q?: string },
+    opts?: {
+      tags?: string[];
+      limit?: number;
+      q?: string;
+      /** Show EDO machinery rows when the adapter hides them by default. */
+      includeEdo?: boolean;
+    },
   ): Promise<Knowledge[]>;
-  searchKnowledge(domain: string, query: string, opts?: { limit?: number }): Promise<Knowledge[]>;
+  searchKnowledge(
+    domain: string,
+    query: string,
+    opts?: { limit?: number; includeEdo?: boolean },
+  ): Promise<Knowledge[]>;
   /**
    * The approved DAO goals (ONE_GOAL_LIST): merged `entry_type = 'goal'` rows
    * with id prefix `goal-`, not deprecated or superseded, sorted by id. Returns

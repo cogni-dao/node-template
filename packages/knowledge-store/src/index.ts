@@ -95,6 +95,8 @@ export {
   type ContributionCommitRecord,
   ContributionCommitRecordSchema,
   type ContributionDiffEntry,
+  type ContributionMergePreview,
+  ContributionMergePreviewSchema,
   ContributionDiffEntrySchema,
   ContributionMessageSchema,
   type ContributionRecord,
@@ -277,8 +279,10 @@ export {
   describeCitation,
   type EntryType,
   EntryTypeSchema,
+  EDO_ENTRY_TYPES,
   EVALUATE_AT_REQUIRED_ENTRY_TYPES,
   HYPOTHESIS_TARGETED_EDGES,
+  isEdoEntryType,
   isWorkItemEndpointId,
   type Knowledge,
   KnowledgeSchema,
@@ -312,6 +316,7 @@ export {
   type UncommittedParityOverlayResult,
 } from "./domain/toc-citation-parity.js";
 export { KnowledgeWriteConflictError } from "./domain/write-replay.js";
+export { stripDangerousControlChars } from "./domain/sanitize.js";
 export { bindEdoToolCapability, createEdoCapability } from "./edo-capability.js";
 export {
   type ContributionAppendResult,

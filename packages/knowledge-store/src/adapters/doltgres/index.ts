@@ -43,6 +43,7 @@ import {
   sortValue,
 } from "../../domain/browse.js";
 import { initializeConfidence } from "../../domain/confidence-policy.js";
+import { stripDangerousControlChars } from "../../domain/sanitize.js";
 import {
   type ActiveGoal,
   GOAL_ENTRY_TYPE,
@@ -69,6 +70,7 @@ import type {
 } from "../../domain/schemas.js";
 import {
   citedEntryTypesFor,
+  EDO_ENTRY_TYPES,
   HYPOTHESIS_TARGETED_EDGES,
   isWorkItemEndpointId,
   requiresEvaluateAt,
@@ -107,6 +109,18 @@ import {
   type SqlColumnValue,
   updateSetSql,
 } from "./util.js";
+
+/**
+ * SCHEMA_REFINED_BY_READ_FILTER: with `edoReads: "hidden"`, default reads hide EDO
+ * machinery. Plain equality on the short `entry_type` column, no LOWER()/ILIKE,
+ * so it is safe on Doltgres.
+ */
+const EXCLUDE_EDO_SQL = `entry_type NOT IN (${EDO_ENTRY_TYPES.map((t) =>
+  escapeValue(t)
+).join(", ")})`;
+
+/** Ids hydrated per round-trip by `searchKnowledge` (bounds memory per batch). */
+const SEARCH_HYDRATE_BATCH = 25;
 
 // ---------------------------------------------------------------------------
 // Row mapping
@@ -245,9 +259,14 @@ function knowledgeInsertColumns(entry: NewKnowledge): SqlColumnValue[] {
     { column: "id", value: entry.id },
     { column: "domain", value: entry.domain },
     { column: "entity_id", value: entry.entityId ?? undefined },
-    { column: "title", value: entry.title },
-    { column: "content", value: entry.content },
-    { column: "use_when", value: entry.useWhen ?? undefined },
+    { column: "title", value: stripDangerousControlChars(entry.title) },
+    { column: "content", value: stripDangerousControlChars(entry.content) },
+    {
+      column: "use_when",
+      value: entry.useWhen
+        ? stripDangerousControlChars(entry.useWhen)
+        : (entry.useWhen ?? undefined),
+    },
     { column: "entry_type", value: entry.entryType ?? undefined },
     { column: "confidence_pct", value: confidence },
     { column: "source_type", value: entry.sourceType },
@@ -272,7 +291,15 @@ function knowledgeUpdateColumns(
     // NO_NULL_CONFIDENCE_WRITES: never write confidence_pct = NULL. A nullish
     // value on update preserves the row's policy-managed confidence.
     if (key === "confidencePct" && entry[key] == null) return;
-    columns.push({ column, value: entry[key] });
+    const raw = entry[key];
+    // PRESERVE_MARKDOWN_WHITESPACE: strip dangerous control chars from the
+    // free-text fields on write (bug.5062), same as the insert path.
+    const value =
+      (key === "title" || key === "content" || key === "useWhen") &&
+      typeof raw === "string"
+        ? stripDangerousControlChars(raw)
+        : raw;
+    columns.push({ column, value });
   };
 
   push("domain", "domain");
@@ -343,6 +370,12 @@ export interface DoltgresAdapterConfig {
   browseTimeoutMs?: number;
   /** One whole-graph snapshot deadline, including admission and every native read. Default 30s. */
   graphTimeoutMs?: number;
+  /**
+   * SCHEMA_REFINED_BY_READ_FILTER. `visible` (default) keeps every row in list
+   * and search reads. `hidden` excludes EDO machinery rows (event, hypothesis,
+   * decision, outcome) from them unless the call passes `includeEdo: true`.
+   */
+  edoReads?: "visible" | "hidden";
 }
 
 /** Exact browse totals remembered per (revision, filters); Next windows never recount. */
@@ -362,8 +395,10 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
   private readonly browseTimeoutMs: number;
   private readonly graphTimeoutMs: number;
   private readonly browseTotals = new Map<string, number>();
+  private readonly hideEdoReads: boolean;
 
   constructor(config: DoltgresAdapterConfig) {
+    this.hideEdoReads = config.edoReads === "hidden";
     this.browseTimeoutMs = config.browseTimeoutMs ?? 15_000;
     if (!Number.isFinite(this.browseTimeoutMs) || this.browseTimeoutMs <= 0)
       throw new Error("browseTimeoutMs must be finite and positive");
@@ -628,9 +663,15 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
 
   async listKnowledge(
     domain: string,
-    opts?: { tags?: string[]; limit?: number; q?: string }
+    opts?: {
+      tags?: string[];
+      limit?: number;
+      q?: string;
+      includeEdo?: boolean;
+    }
   ): Promise<Knowledge[]> {
     const conditions = [`domain = ${escapeValue(domain)}`];
+    if (this.hideEdoReads && !opts?.includeEdo) conditions.push(EXCLUDE_EDO_SQL);
 
     if (opts?.tags && opts.tags.length > 0) {
       // Doltgres doesn't support JSONB @> operator yet.
@@ -679,27 +720,52 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
   async searchKnowledge(
     domain: string,
     query: string,
-    opts?: { limit?: number }
+    opts?: { limit?: number; includeEdo?: boolean }
   ): Promise<Knowledge[]> {
     const limit = opts?.limit ?? 20;
     // Case-insensitive match runs in the app layer, NOT via Doltgres SQL:
     // Doltgres has no ILIKE, and LOWER() panics on out-of-line TEXT storage
-    // (*val.TextStorage) — fatal on the large `content` column. Fetch the
-    // domain's rows (domain is indexed) and filter here. Replaced by the
-    // derived pgvector search index (DOLT_IS_SOURCE_OF_TRUTH) when it lands.
+    // (*val.TextStorage) — fatal on the large `content` column. What SQL CAN
+    // safely do is narrow the candidate set: domain (indexed) + the EDO
+    // exclusion (plain equality on `entry_type`). Phase 1 reads only `id`
+    // for those candidates, newest first — no `content`. Phase 2
+    // hydrates full rows in bounded id batches in that order and stops as soon
+    // as `limit` matches are found, so memory is one batch, never the whole
+    // shelf (bug.5518: the strategy shelf held ~680KB of decision rows).
+    // Replaced by the derived pgvector search index (DOLT_IS_SOURCE_OF_TRUTH)
+    // when it lands.
     const needle = query.toLowerCase();
-    const rows = await this.sql.unsafe(
-      `SELECT * FROM knowledge WHERE domain = ${escapeValue(domain)} ORDER BY created_at DESC`
+    const conditions = [`domain = ${escapeValue(domain)}`];
+    if (this.hideEdoReads && !opts?.includeEdo)
+      conditions.push(EXCLUDE_EDO_SQL);
+    const heads = await this.sql.unsafe(
+      `SELECT id FROM knowledge WHERE ${conditions.join(" AND ")} ORDER BY created_at DESC`
     );
+    const ids = heads.map((r) => (r as Record<string, unknown>).id as string);
     const matched: Knowledge[] = [];
-    for (const r of rows) {
-      const entry = rowToKnowledge(r as Record<string, unknown>);
-      if (
-        entry.title.toLowerCase().includes(needle) ||
-        entry.content.toLowerCase().includes(needle)
-      ) {
-        matched.push(entry);
-        if (matched.length >= limit) break;
+    for (
+      let i = 0;
+      i < ids.length && matched.length < limit;
+      i += SEARCH_HYDRATE_BATCH
+    ) {
+      const batch = ids.slice(i, i + SEARCH_HYDRATE_BATCH);
+      const rows = await this.sql.unsafe(
+        `SELECT * FROM knowledge WHERE id IN (${batch.map((id) => escapeValue(id)).join(", ")})`
+      );
+      const byId = new Map(
+        rows.map((r) => [(r as Record<string, unknown>).id as string, r])
+      );
+      for (const id of batch) {
+        const row = byId.get(id);
+        if (!row) continue; // deleted between phases
+        const entry = rowToKnowledge(row as Record<string, unknown>);
+        if (
+          entry.title.toLowerCase().includes(needle) ||
+          entry.content.toLowerCase().includes(needle)
+        ) {
+          matched.push(entry);
+          if (matched.length >= limit) break;
+        }
       }
     }
     return matched;
