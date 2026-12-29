@@ -479,7 +479,12 @@ export async function handleChainGet(
   const edo = getContainer().edoCapability;
   const log = getContainer().log;
   try {
-    const result = await edo.getChain({ rootId, direction, maxDepth });
+    const result = await edo.getChain({
+      rootId,
+      direction,
+      maxDepth,
+      signal: request.signal,
+    });
     log.info(
       {
         route: "edo.chain",
