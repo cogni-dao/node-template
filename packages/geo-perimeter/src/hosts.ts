@@ -3,16 +3,17 @@
 
 /**
  * Module: `@cogni-dao/geo-perimeter/hosts`
- * Purpose: Pure hostname sanitization, untrusted forwarded-host defense, `APP_ALIAS_HOSTS` parsing, and dynamic alias host pairing.
+ * Purpose: Pure hostname sanitization, untrusted forwarded-host defense, `APP_ALIAS_HOSTS` parsing, and single- or multi-alias host pairing.
  * Scope: Client/server safe; zero Node.js or IO imports.
  * Invariants:
  *   - CLOSED_REDIRECT_HOSTS: never echoes untrusted `X-Forwarded-Host` values when `allowedHosts` is given.
  *   - NO_HARDCODED_ENV_TABLES: derives pairs strictly from `baseUrl` and `aliasHosts`, handling `-test`/`-preview`/`-dev` dynamically.
+ *   - UNRESOLVED_RULE_NO_REDIRECT: a redirect rule naming a host or suffix that is not deployed resolves to null.
  * Side-effects: none
  * @public
  */
 
-import type { AliasHostPairs } from "./types";
+import type { AliasHostPairs, GeoRedirectRule } from "./types";
 
 const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const PORT_RE = /^[0-9]{1,5}$/;
@@ -211,57 +212,83 @@ function matchAliasForLabel(
 }
 
 /**
- * Derive closed `primary <-> alias` redirect pairs strictly from operator-injected
- * `APP_BASE_URL` and `APP_ALIAS_HOSTS`. Zero hardcoded environment tables.
+ * Derive closed redirect host pairs strictly from operator-injected `APP_BASE_URL` and `APP_ALIAS_HOSTS`.
+ * Zero hardcoded environment tables.
  *
- * When `aliasLabel` is supplied (e.g. `"us"`), matches the alias whose first DNS label
- * carries `-<aliasLabel>`, preserving `-test`, `-preview`, or `-dev` suffixes automatically.
- * Fails closed to empty maps if no alias matches `aliasLabel`.
+ * - `defaultAliasHost`: the alias whose first DNS label carries `-<aliasLabel>` (preserving `-test`/`-preview`/`-dev`),
+ *   else `aliasHosts[0]` when no `aliasLabel` is given, else null.
+ * - `ruleAliasHosts[i]`: `redirectRules[i].aliasHost` when it is a listed alias; else its `-<aliasSuffix>` match;
+ *   else `defaultAliasHost` only when the rule names neither. A named host or suffix that does not resolve stays null.
+ * - Alias-role hosts (`aliasToPrimary` keys): the default alias and every resolved rule alias; with no `aliasLabel`
+ *   and no rules, every parsed alias.
  */
 export function createAliasHostPairs(input: {
   readonly baseUrl?: string | undefined;
   readonly aliasHosts?: readonly string[] | string | undefined;
   readonly aliasLabel?: string | undefined;
+  readonly redirectRules?: readonly GeoRedirectRule[] | undefined;
 }): AliasHostPairs {
   const primaryHost = extractPrimaryHost(input.baseUrl);
   const parsedAliases = parseHostnameList(input.aliasHosts).filter((h) => h !== primaryHost);
+  const rules = input.redirectRules ?? [];
 
   if (!primaryHost || parsedAliases.length === 0) {
     return {
       primaryHost,
       aliasHosts: parsedAliases,
+      defaultAliasHost: null,
+      ruleAliasHosts: rules.map(() => null),
       primaryToAlias: {},
       aliasToPrimary: {},
+      aliasJurisdictions: {},
     };
   }
 
-  if (input.aliasLabel !== undefined && input.aliasLabel.trim().length > 0) {
-    const matched = matchAliasForLabel(primaryHost, parsedAliases, input.aliasLabel);
-    if (!matched) {
-      return {
-        primaryHost,
-        aliasHosts: parsedAliases,
-        primaryToAlias: {},
-        aliasToPrimary: {},
-      };
+  const hasAliasLabel = input.aliasLabel !== undefined && input.aliasLabel.trim().length > 0;
+  const defaultAliasHost = hasAliasLabel
+    ? matchAliasForLabel(primaryHost, parsedAliases, input.aliasLabel as string)
+    : (parsedAliases[0] ?? null);
+
+  const aliasJurisdictions: Record<string, string> = {};
+  const ruleAliasHosts = rules.map((rule): string | null => {
+    let host: string | null;
+    if (rule.aliasHost !== undefined) {
+      const clean = sanitizeHostname(rule.aliasHost);
+      host = clean !== null && parsedAliases.includes(clean) ? clean : null;
+    } else if (rule.aliasSuffix !== undefined) {
+      host = matchAliasForLabel(primaryHost, parsedAliases, rule.aliasSuffix.replace(/^-+/, ""));
+    } else {
+      host = defaultAliasHost;
     }
-    return {
-      primaryHost,
-      aliasHosts: parsedAliases,
-      primaryToAlias: { [primaryHost]: matched },
-      aliasToPrimary: { [matched]: primaryHost },
-    };
-  }
+    const label = rule.jurisdiction?.trim();
+    if (host !== null && label && !hasOwnKey(aliasJurisdictions, host)) {
+      aliasJurisdictions[host] = label;
+    }
+    return host;
+  });
 
-  const firstAlias = parsedAliases[0] as string;
-  const aliasToPrimary: Record<string, string> = {};
-  for (const alias of parsedAliases) {
-    aliasToPrimary[alias] = primaryHost;
+  const aliasRoleHosts = new Set<string>();
+  if (!hasAliasLabel && rules.length === 0) {
+    for (const alias of parsedAliases) aliasRoleHosts.add(alias);
   }
+  if (defaultAliasHost) aliasRoleHosts.add(defaultAliasHost);
+  for (const host of ruleAliasHosts) if (host) aliasRoleHosts.add(host);
+
+  const aliasToPrimary: Record<string, string> = {};
+  for (const alias of aliasRoleHosts) aliasToPrimary[alias] = primaryHost;
+
   return {
     primaryHost,
     aliasHosts: parsedAliases,
-    primaryToAlias: { [primaryHost]: firstAlias },
+    defaultAliasHost,
+    ruleAliasHosts,
+    primaryToAlias: defaultAliasHost ? { [primaryHost]: defaultAliasHost } : {},
     aliasToPrimary,
+    aliasJurisdictions,
   };
+}
+
+function hasOwnKey(record: Readonly<Record<string, string>>, key: string): boolean {
+  // biome-ignore lint/suspicious/noPrototypeBuiltins: ES2020 lib has no Object.hasOwn
+  return Object.prototype.hasOwnProperty.call(record, key);
 }

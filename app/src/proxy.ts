@@ -21,16 +21,12 @@ import {
 	isWellFormedRevocableKey,
 	REVOCABLE_KEY_PREFIX,
 } from "@cogni/agent-grants/credentials";
-import {
-	createNextGeoProxyHelper,
-	type GeoPerimeterEvent,
-	type NextGeoProxyHelper,
-} from "@cogni/geo-perimeter/server";
+import type { GeoPerimeterEvent } from "@cogni/geo-perimeter";
 import { type NextRequest, NextResponse } from "next/server";
 import { getToken } from "next-auth/jwt";
 
 import { authOptions, authSecret } from "@/auth";
-import { nodeGeoPolicy } from "@/node-geo-policy";
+import { applyGeoPerimeter, geoPassNext } from "@/bootstrap/http/geo-proxy";
 import { getNodeId } from "@/shared/config";
 import { EVENT_NAMES, makeLogger } from "@/shared/observability";
 
@@ -170,43 +166,12 @@ function logPerimeterDenial(
 	}
 }
 
-let cachedGeoHelper:
-	| {
-			readonly policy: typeof nodeGeoPolicy;
-			readonly baseUrl: string | undefined;
-			readonly aliasHosts: string | undefined;
-			readonly helper: NextGeoProxyHelper;
-	  }
-	| undefined;
-
-function getGeoProxyHelper(): NextGeoProxyHelper | null {
-	if (nodeGeoPolicy === null) {
-		return null;
+function logGeoEvent(ev: GeoPerimeterEvent): void {
+	try {
+		perimeterLog().info(ev, ev.event);
+	} catch {
+		// Never let geo observability break request handling.
 	}
-	const baseUrl = process.env.APP_BASE_URL;
-	const aliasHosts = process.env.APP_ALIAS_HOSTS;
-	if (
-		cachedGeoHelper &&
-		cachedGeoHelper.policy === nodeGeoPolicy &&
-		cachedGeoHelper.baseUrl === baseUrl &&
-		cachedGeoHelper.aliasHosts === aliasHosts
-	) {
-		return cachedGeoHelper.helper;
-	}
-	const helper = createNextGeoProxyHelper({
-		policy: nodeGeoPolicy,
-		baseUrl,
-		aliasHosts,
-		onEvent: (ev: GeoPerimeterEvent) => {
-			try {
-				perimeterLog().info(ev, ev.event);
-			} catch {
-				// Never let geo observability break request handling.
-			}
-		},
-	});
-	cachedGeoHelper = { policy: nodeGeoPolicy, baseUrl, aliasHosts, helper };
-	return helper;
 }
 
 export async function proxy(req: NextRequest): Promise<NextResponse> {
@@ -214,53 +179,14 @@ export async function proxy(req: NextRequest): Promise<NextResponse> {
 	const isPublicApi = isPublicApiRoute(pathname, req.method);
 	const isAgentBearerRequest = isAgentApiRoute(pathname) && hasAgentBearer(req);
 
-	// --- Opt-in geo perimeter (zero lookup or header work when nodeGeoPolicy === null) ---
-	let passThroughGeo:
-		| {
-				readonly requestHeaders: Headers;
-				readonly responseHeaders: Readonly<Record<string, string>>;
-		  }
-		| undefined;
-	const geoHelper = getGeoProxyHelper();
-	if (geoHelper !== null) {
-		const geoOutcome = geoHelper.evaluate({
-			method: req.method,
-			pathname,
-			search: req.nextUrl.search,
-			host: req.nextUrl.host,
-			headers: req.headers,
-			hasAgentBearerSyntax: isAgentBearerRequest,
-		});
-		if (geoOutcome.action === "block_451") {
-			return NextResponse.json(geoOutcome.body, {
-				status: 451,
-				headers: geoOutcome.responseHeaders,
-			});
-		}
-		if (geoOutcome.action === "redirect_307") {
-			return NextResponse.redirect(geoOutcome.location, {
-				status: 307,
-				headers: geoOutcome.responseHeaders,
-			});
-		}
-		passThroughGeo = {
-			requestHeaders: geoOutcome.requestHeaders,
-			responseHeaders: geoOutcome.responseHeaders,
-		};
-	}
-
-	const passNext = (): NextResponse => {
-		if (!passThroughGeo) {
-			return NextResponse.next();
-		}
-		const res = NextResponse.next({
-			request: { headers: passThroughGeo.requestHeaders },
-		});
-		for (const [name, value] of Object.entries(passThroughGeo.responseHeaders)) {
-			res.headers.set(name, value);
-		}
-		return res;
-	};
+	// Opt-in geo perimeter (node-geo-policy.ts; null = no work). Runs before every auth exit.
+	const geo = applyGeoPerimeter(req, {
+		hasAgentBearerSyntax: isAgentBearerRequest,
+		onEvent: logGeoEvent,
+	});
+	if (geo && "response" in geo) return geo.response;
+	const geoPass = geo?.pass;
+	const passNext = (): NextResponse => geoPassNext(geoPass);
 
 	// Allow public namespace without authentication
 	if (isPublicApi) {

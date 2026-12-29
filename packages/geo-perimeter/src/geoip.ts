@@ -3,12 +3,15 @@
 
 /**
  * Module: `@cogni-dao/geo-perimeter/geoip`
- * Purpose: Lazy OSS `geoip-country` loader and startup self-test (`8.8.8.8 -> "US"`).
- * Scope: Node.js server-only.
+ * Purpose: Opt-in offline country lookup backed by the optional peer `geoip-country`, plus a startup self-test (`8.8.8.8 -> "US"`).
+ * Scope: Node.js server-only. Nothing here runs unless a consumer calls `createGeoIpCountryLookup()`.
  * Invariants:
- *   - LAZY_GEOIP_LOAD: `geoip-country` is never imported or loaded until the first lookup or self-test.
+ *   - ZERO_MANDATORY_GEOIP: `geoip-country` is an optional peer; no module-scope import or `createRequire` call.
+ *   - LAZY_GEOIP_LOAD: the module (and its 8.6 MB of `.dat` files) loads on the first lookup, never at creation.
  *   - NO_FS_WATCHER: never invokes `geoip-country`'s `startWatchingDataUpdate()`.
- * Side-effects: lazy synchronous read of `geoip-country/data/*.dat` on first lookup per process.
+ * Side-effects: synchronous read of `geoip-country/data/*.dat` on the first lookup per process.
+ * Notes: a Next.js consumer must keep `@cogni/geo-perimeter` and `geoip-country` in `serverExternalPackages`
+ *   and trace `**\/node_modules/geoip-country/**\/*`; a bundled `createRequire` cannot resolve the peer.
  * @public
  */
 
@@ -26,37 +29,55 @@ export interface GeoIpSelfTestResult {
   readonly error?: string | undefined;
 }
 
-const ISO2_RE = /^[A-Z]{2}$/;
-const requireFromHere = createRequire(import.meta.url);
+/** Thrown by `createGeoIpCountryLookup()` when the optional peer `geoip-country` is not installed. */
+export class GeoIpModuleUnavailableError extends Error {
+  readonly code = "GEOIP_MODULE_UNAVAILABLE" as const;
 
-let cachedModule: GeoIpCountryModule | null = null;
-let cachedSelfTest: GeoIpSelfTestResult | null = null;
-
-function loadGeoIpCountry(): GeoIpCountryModule {
-  if (cachedModule === null) {
-    cachedModule = requireFromHere("geoip-country") as GeoIpCountryModule;
+  constructor(cause?: unknown) {
+    super(
+      "geoip-country is not installed. Add it to the consuming app's dependencies to enable offline GeoIP lookup, or omit lookupCountry to resolve from verified cf-ipcountry.",
+    );
+    this.name = "GeoIpModuleUnavailableError";
+    if (cause !== undefined) {
+      (this as { cause?: unknown }).cause = cause;
+    }
   }
-  return cachedModule;
 }
 
-/** Lazy default lookup backed by `geoip-country` (zero `fsWatcher`). */
-export const defaultGeoCountryLookup: GeoCountryLookupFn = (ip: string) => {
-  const hit = loadGeoIpCountry().lookup(ip);
-  const code = hit?.country?.trim().toUpperCase();
-  if (!code || !ISO2_RE.test(code)) return null;
-  return code;
-};
+const GEOIP_MODULE_ID = "geoip-country";
+const ISO2_RE = /^[A-Z]{2}$/;
 
 /**
- * Verify that `geoip-country` loaded its binary `.dat` files and resolves `8.8.8.8 -> "US"`.
- * Cached lazily per process for `defaultGeoCountryLookup`. Never throws.
+ * Create a lookup backed by the optional peer `geoip-country`.
+ * Resolves the module path now (cheap, no data load) and throws `GeoIpModuleUnavailableError` when it is missing.
+ * The module and its binary data load on the first call of the returned function.
  */
-export function runGeoIpSelfTest(
-  lookupCountry: GeoCountryLookupFn = defaultGeoCountryLookup,
-): GeoIpSelfTestResult {
-  if (lookupCountry === defaultGeoCountryLookup && cachedSelfTest !== null) {
-    return cachedSelfTest;
+export function createGeoIpCountryLookup(): GeoCountryLookupFn {
+  const requireFromHere = createRequire(import.meta.url);
+  try {
+    requireFromHere.resolve(GEOIP_MODULE_ID);
+  } catch (error) {
+    throw new GeoIpModuleUnavailableError(error);
   }
+  let loaded: GeoIpCountryModule | null = null;
+  return (ip: string) => {
+    if (loaded === null) {
+      loaded = requireFromHere(GEOIP_MODULE_ID) as GeoIpCountryModule;
+    }
+    const code = loaded.lookup(ip)?.country?.trim().toUpperCase();
+    if (!code || !ISO2_RE.test(code)) return null;
+    return code;
+  };
+}
+
+const selfTestCache = new WeakMap<GeoCountryLookupFn, GeoIpSelfTestResult>();
+
+/**
+ * Verify a lookup resolves `8.8.8.8 -> "US"`. Cached per lookup function. Never throws.
+ */
+export function runGeoIpSelfTest(lookupCountry: GeoCountryLookupFn): GeoIpSelfTestResult {
+  const cached = selfTestCache.get(lookupCountry);
+  if (cached) return cached;
   let result: GeoIpSelfTestResult;
   try {
     const sampleCountry = lookupCountry("8.8.8.8");
@@ -72,13 +93,6 @@ export function runGeoIpSelfTest(
       error: error instanceof Error ? error.name : "geoip_load_error",
     };
   }
-  if (lookupCountry === defaultGeoCountryLookup) {
-    cachedSelfTest = result;
-  }
+  selfTestCache.set(lookupCountry, result);
   return result;
-}
-
-/** Reset the cached self-test result (tests only). */
-export function _resetGeoIpSelfTestCacheForTest(): void {
-  cachedSelfTest = null;
 }

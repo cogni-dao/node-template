@@ -226,6 +226,11 @@ describe("credential-lookup limiter inputs (task.0070 B2)", () => {
     expect(key("1:2:3")).toBe("unknown");
     expect(key("1::2::3")).toBe("unknown");
     expect(key("12345::1")).toBe("unknown");
+    // Shared normalizeIp (task.0330): a bracketed literal keys like the bare address; a zone id stays unknown.
+    expect(key("[2001:db8:1:2::1]")).toBe("2001:db8:1:2::/64");
+    expect(key("fe80::1%eth0")).toBe("unknown");
+    expect(key(" 203.0.113.7 ")).toBe("203.0.113.7");
+    expect(key("0:0::ffff:203.0.113.7")).toBe("203.0.113.7");
   });
 });
 

@@ -24,6 +24,8 @@ describe("parseAppAliasHosts", () => {
   });
 });
 
+const EMPTY_EXTRAS = { defaultAliasHost: null, ruleAliasHosts: [], aliasJurisdictions: {} };
+
 describe("createAliasHostPairs", () => {
   it("pairs production hosts dynamically with aliasLabel", () => {
     expect(
@@ -35,8 +37,11 @@ describe("createAliasHostPairs", () => {
     ).toEqual({
       primaryHost: "app.cognidao.org",
       aliasHosts: ["app-us.cognidao.org"],
+      defaultAliasHost: "app-us.cognidao.org",
+      ruleAliasHosts: [],
       primaryToAlias: { "app.cognidao.org": "app-us.cognidao.org" },
       aliasToPrimary: { "app-us.cognidao.org": "app.cognidao.org" },
+      aliasJurisdictions: {},
     });
   });
 
@@ -50,9 +55,9 @@ describe("createAliasHostPairs", () => {
           aliasHosts: [`app-eu${suffix}.cognidao.org`, alias],
           aliasLabel: "us",
         }),
-      ).toEqual({
+      ).toMatchObject({
         primaryHost: primary,
-        aliasHosts: [`app-eu${suffix}.cognidao.org`, alias],
+        defaultAliasHost: alias,
         primaryToAlias: { [primary]: alias },
         aliasToPrimary: { [alias]: primary },
       });
@@ -71,6 +76,7 @@ describe("createAliasHostPairs", () => {
       aliasHosts: ["app-australia.cognidao.org", "app-eu.cognidao.org"],
       primaryToAlias: {},
       aliasToPrimary: {},
+      ...EMPTY_EXTRAS,
     });
     expect(
       createAliasHostPairs({
@@ -78,12 +84,7 @@ describe("createAliasHostPairs", () => {
         aliasHosts: ["app-us.cognidao.org"],
         aliasLabel: "us",
       }),
-    ).toEqual({
-      primaryHost: "app-test.cognidao.org",
-      aliasHosts: ["app-us.cognidao.org"],
-      primaryToAlias: {},
-      aliasToPrimary: {},
-    });
+    ).toMatchObject({ defaultAliasHost: null, primaryToAlias: {}, aliasToPrimary: {} });
   });
 
   it("maps first alias when aliasLabel is omitted and all aliases back to primary", () => {
@@ -95,12 +96,52 @@ describe("createAliasHostPairs", () => {
     ).toEqual({
       primaryHost: "app.cognidao.org",
       aliasHosts: ["app-us.cognidao.org", "app-eu.cognidao.org"],
+      defaultAliasHost: "app-us.cognidao.org",
+      ruleAliasHosts: [],
       primaryToAlias: { "app.cognidao.org": "app-us.cognidao.org" },
       aliasToPrimary: {
         "app-us.cognidao.org": "app.cognidao.org",
         "app-eu.cognidao.org": "app.cognidao.org",
       },
+      aliasJurisdictions: {},
     });
+  });
+
+  it("resolves two redirect rules to two aliases, keeping env suffixes and rule jurisdictions", () => {
+    for (const suffix of ["", "-test", "-preview"]) {
+      const primary = `app${suffix}.cognidao.org`;
+      const aliasA = `app-aa${suffix}.cognidao.org`;
+      const aliasB = `app-bb${suffix}.cognidao.org`;
+      const pairs = createAliasHostPairs({
+        baseUrl: `https://${primary}`,
+        aliasHosts: [aliasA, aliasB, `app-cc${suffix}.cognidao.org`],
+        redirectRules: [
+          { countries: ["US"], aliasSuffix: "aa", jurisdiction: "region-a" },
+          { countries: ["DE"], aliasSuffix: "-bb" },
+        ],
+      });
+      expect(pairs.ruleAliasHosts).toEqual([aliasA, aliasB]);
+      expect(pairs.defaultAliasHost).toBe(`app-aa${suffix}.cognidao.org`);
+      expect(pairs.aliasJurisdictions).toEqual({ [aliasA]: "region-a" });
+      // Rules present: only targeted aliases take the alias role; the untargeted cc alias acts as primary.
+      expect(pairs.aliasToPrimary).toEqual({ [aliasA]: primary, [aliasB]: primary });
+    }
+  });
+
+  it("leaves a rule unresolved (null) when its host or suffix is not deployed, never falling back to the default alias", () => {
+    const pairs = createAliasHostPairs({
+      baseUrl: "https://app.cognidao.org",
+      aliasHosts: ["app-aa.cognidao.org"],
+      aliasLabel: "aa",
+      redirectRules: [
+        { countries: ["US"], aliasSuffix: "zz" },
+        { countries: ["DE"], aliasHost: "evil.example.org" },
+        { countries: ["FR"], aliasHost: "APP-AA.cognidao.org:443" },
+        { countries: ["JP"] },
+      ],
+    });
+    expect(pairs.ruleAliasHosts).toEqual([null, null, "app-aa.cognidao.org", "app-aa.cognidao.org"]);
+    expect(pairs.aliasToPrimary).toEqual({ "app-aa.cognidao.org": "app.cognidao.org" });
   });
 
   it("handles single-host and empty configurations cleanly", () => {
@@ -109,12 +150,15 @@ describe("createAliasHostPairs", () => {
       aliasHosts: [],
       primaryToAlias: {},
       aliasToPrimary: {},
+      ...EMPTY_EXTRAS,
     });
-    expect(createAliasHostPairs({})).toEqual({
+    expect(createAliasHostPairs({ redirectRules: [{ countries: ["US"] }] })).toEqual({
       primaryHost: null,
       aliasHosts: [],
       primaryToAlias: {},
       aliasToPrimary: {},
+      ...EMPTY_EXTRAS,
+      ruleAliasHosts: [null],
     });
   });
 
@@ -124,7 +168,7 @@ describe("createAliasHostPairs", () => {
         baseUrl: "https://app.cognidao.org",
         aliasHosts: "app.cognidao.org, app-us.cognidao.org",
       }),
-    ).toEqual({
+    ).toMatchObject({
       primaryHost: "app.cognidao.org",
       aliasHosts: ["app-us.cognidao.org"],
       primaryToAlias: { "app.cognidao.org": "app-us.cognidao.org" },

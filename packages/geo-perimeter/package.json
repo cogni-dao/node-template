@@ -1,7 +1,7 @@
 {
   "name": "@cogni-dao/geo-perimeter",
-  "version": "0.1.0",
-  "description": "Node-agnostic geo-perimeter package: APP_ALIAS_HOSTS redirect pairing, hostname sanitization, configurable geo headers, verified Cloudflare CIDR checks, lazy OSS geoip-country lookup, and Next.js proxy helper.",
+  "version": "0.2.0",
+  "description": "Node-agnostic geo-perimeter for Cogni nodes: single- or multi-alias host pairing, domain-neutral country tiers and route kinds, a node-local custom policy hook, verified trusted-proxy CIDR checks, Cloudflare country headers by default, optional offline geoip-country lookup, and a Next.js proxy helper.",
   "license": "LicenseRef-PolyForm-Shield-1.0.0",
   "repository": {
     "type": "git",
@@ -33,11 +33,17 @@
     "typecheck": "tsc --noEmit --emitDeclarationOnly false",
     "test": "vitest run --config vitest.config.ts"
   },
-  "dependencies": {
-    "geoip-country": "5.0.202612260319"
+  "peerDependencies": {
+    "geoip-country": "^5.0.0"
+  },
+  "peerDependenciesMeta": {
+    "geoip-country": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@types/node": "^22",
+    "geoip-country": "5.0.202612260319",
     "tsup": "^8.5.1",
     "typescript": "^5",
     "vitest": "^4.0.9"

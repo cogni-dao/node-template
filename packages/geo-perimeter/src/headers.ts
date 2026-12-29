@@ -37,7 +37,7 @@ export function createGeoHeaderNames(
       overrides?.effectiveJurisdiction ?? `${prefix}effective-jurisdiction`
     ).toLowerCase(),
     visitorCountry: (overrides?.visitorCountry ?? `${prefix}visitor-country`).toLowerCase(),
-    countryClass: (overrides?.countryClass ?? `${prefix}country-class`).toLowerCase(),
+    countryTier: (overrides?.countryTier ?? `${prefix}country-tier`).toLowerCase(),
     alignment: (overrides?.alignment ?? `${prefix}alignment`).toLowerCase(),
   };
 }
@@ -84,12 +84,12 @@ export function buildSanitizedGeoHeaders(
     headerNames.siteJurisdiction,
     headerNames.effectiveJurisdiction,
     headerNames.visitorCountry,
-    headerNames.countryClass,
+    headerNames.countryTier,
     headerNames.alignment,
   ]);
   sanitized.set(headerNames.siteJurisdiction, decision.siteJurisdiction);
   sanitized.set(headerNames.effectiveJurisdiction, decision.effectiveJurisdiction);
-  sanitized.set(headerNames.countryClass, decision.countryClass);
+  sanitized.set(headerNames.countryTier, decision.countryTier);
   sanitized.set(headerNames.alignment, decision.alignment);
   if (country) {
     const code = country.trim().toUpperCase();
