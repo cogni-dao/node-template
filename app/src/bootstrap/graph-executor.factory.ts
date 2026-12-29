@@ -70,7 +70,10 @@ import type {
 	ModelProviderResolverPort,
 	PreflightCreditCheckFn,
 } from "@/ports";
-import { getNodeMission } from "@/shared/config/repoSpec.server";
+import {
+	getLedgerConfig,
+	getNodeMission,
+} from "@/shared/config/repoSpec.server";
 import { serverEnv } from "@/shared/env";
 import { makeLogger } from "@/shared/observability";
 import {
@@ -131,6 +134,10 @@ export function createGraphExecutor(
 
 	const container = getContainer();
 	if (container.sandboxExecdClient && container.connectionBroker) {
+		const rawNodeRepo =
+			runtimeEnv.WORK_ITEMS_PR_REPO ??
+			getLedgerConfig()?.activitySources?.github?.sourceRefs?.[0] ??
+			null;
 		providers.set(
 			"cli",
 			createCliHarnessExecutor({
@@ -139,6 +146,7 @@ export function createGraphExecutor(
 				broker: container.connectionBroker,
 				authorizer: container.sandboxActorAuthorizer,
 				nodeId: container.nodeId,
+				...(rawNodeRepo ? { nodeRepo: rawNodeRepo } : {}),
 				mission: getNodeMission(),
 				...(container.knowledgeStorePort
 					? { knowledgeStorePort: container.knowledgeStorePort }

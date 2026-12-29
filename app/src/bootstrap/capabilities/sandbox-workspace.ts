@@ -227,6 +227,8 @@ export function createSandboxExecdClient(
 	return new ExecdSandboxClient({ baseUrl, accessToken });
 }
 
+const REPO_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/;
+
 /**
  * Create standardized GraphExecutorPort executors for `cli:*` agents running unmodified `agy` or `codex` CLIs.
  * Only entries registered in `CLI_AGENT_CATALOG` resolve prompts or MCP tokens — guarded `langgraph:*`
@@ -239,6 +241,7 @@ export function createSandboxAgentExecutors(params: {
 	readonly broker: ConnectionBrokerPort;
 	readonly authorizer: SandboxActorAuthorizer;
 	readonly nodeId?: string;
+	readonly nodeRepo?: string | null;
 	readonly mission?: string | null;
 	readonly knowledgeStorePort?: KnowledgeStorePort;
 }): {
@@ -288,6 +291,14 @@ export function createSandboxAgentExecutors(params: {
 		);
 	};
 
+	const readOnlyRepo =
+		params.nodeRepo && REPO_REF_RE.test(params.nodeRepo)
+			? params.nodeRepo
+			: null;
+	const readOnlyCallEnv = readOnlyRepo
+		? async () => ({ GH_REPO: readOnlyRepo })
+		: undefined;
+
 	const wrapScopedExecutor = (
 		engine: "antigravity" | "codex",
 	): GraphExecutorPort => {
@@ -301,6 +312,9 @@ export function createSandboxAgentExecutors(params: {
 				const runKind = scope.runKind;
 				const appBaseUrl = params.env.APP_BASE_URL;
 				const cliEntry = resolveCliAgentEntry(req.graphId);
+				const roleCallEnv = cliEntry?.allowPushToken
+					? callEnv
+					: readOnlyCallEnv;
 				const inner = createSandboxAgentExecutor({
 					engine,
 					client: params.client,
@@ -308,7 +322,7 @@ export function createSandboxAgentExecutors(params: {
 					authorizeActor: (actorUserId) =>
 						params.authorizer.authorize(actorUserId),
 					getAbortSignal: () => abortSignal,
-					...(cliEntry?.allowPushToken ? { callEnv } : {}),
+					...(roleCallEnv ? { callEnv: roleCallEnv } : {}),
 					onEvent,
 					onWarn: ({ phase, runId, error }) =>
 						agentLogger.warn(
@@ -454,6 +468,7 @@ export function createCliHarnessExecutor(params: {
 	readonly broker: ConnectionBrokerPort;
 	readonly authorizer: SandboxActorAuthorizer;
 	readonly nodeId?: string;
+	readonly nodeRepo?: string | null;
 	readonly mission?: string | null;
 	readonly knowledgeStorePort?: KnowledgeStorePort;
 }): GraphExecutorPort {

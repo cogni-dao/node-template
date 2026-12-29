@@ -106,7 +106,7 @@ export function createNodeMcpServer(
 					const mcpToolName = input.routeId.startsWith("mcp.")
 						? input.routeId.slice(4)
 						: null;
-					if (mcpToolName && !isWriteToolAllowedForRole(mcpToolName)) {
+					if (!mcpToolName || !isWriteToolAllowedForRole(mcpToolName)) {
 						return {
 							decision: "deny",
 							code: "policy_denied",

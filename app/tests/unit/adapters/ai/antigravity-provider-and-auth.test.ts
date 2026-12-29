@@ -450,6 +450,7 @@ describe("createSandboxAgentExecutors ALS capture", () => {
 				client: { streamCommand } as never,
 				broker: { resolve: brokerResolve } as never,
 				authorizer: { authorize: async () => ({ ok: true as const }) },
+				nodeRepo: "cogni-dao/node-template",
 			});
 			const runRole = async (graphId: `${string}:${string}`, runId: string) => {
 				const result = runGraphWithScope({
@@ -486,6 +487,7 @@ describe("createSandboxAgentExecutors ALS capture", () => {
 			);
 			expect(fetchSpy).not.toHaveBeenCalled();
 			expect(seenEnvs[0]?.GH_TOKEN).toBeUndefined();
+			expect(seenEnvs[0]?.GH_REPO).toBe("cogni-dao/node-template");
 
 			await runRole("cli:developer", "11111111-1111-4111-8111-111111111122");
 			expect(fetchSpy).toHaveBeenCalledTimes(1);
