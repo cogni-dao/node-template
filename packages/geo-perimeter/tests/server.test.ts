@@ -165,6 +165,30 @@ describe("Cloudflare CIDR verification & IP normalization", () => {
     }
   });
 
+  it("verifies a private-range trusted proxy instead of treating its visitors as internal", () => {
+    const cidrs = ["10.0.0.0/8"];
+    const viaPrivateEdge = new Headers({
+      "x-real-ip": "10.1.2.3",
+      "x-forwarded-for": "203.0.113.50, 10.1.2.3",
+      "cf-connecting-ip": "203.0.113.50",
+    });
+    expect(extractClientIpWithTrust(viaPrivateEdge, { trustedProxyCidrs: cidrs })).toEqual({
+      ip: "203.0.113.50",
+      isCfPeer: true,
+    });
+    // Without the override a private peer is still not a trusted edge.
+    expect(extractClientIpWithTrust(new Headers({ "x-real-ip": "10.1.2.3", "cf-connecting-ip": "203.0.113.50" }))).toEqual({
+      ip: null,
+      isCfPeer: false,
+    });
+    const resolver = createVisitorGeoResolver({ policy: { ...TEST_POLICY, trustedProxyCidrs: cidrs } });
+    expect(resolver.resolve(new Headers({ "x-real-ip": "10.1.2.3", "cf-ipcountry": "ZZ" }))).toMatchObject({
+      country: "ZZ",
+      countryTier: "restricted",
+      source: "cf_header",
+    });
+  });
+
   it("keys IPv6 by /64 prefix and IPv4 as-is via ipv6Prefix64", () => {
     expect(ipv6Prefix64("203.0.113.7")).toBe("203.0.113.7");
     expect(ipv6Prefix64("2001:db8:1:2:aaaa:bbbb:cccc:dddd")).toBe("2001:db8:1:2::/64");

@@ -280,13 +280,15 @@ export function isPublicIp(raw: string | null | undefined): string | null {
   return null;
 }
 
-function extractRightmostPublicXff(headers: Pick<Headers, "get">): string | null {
+type PeerAccept = (raw: string | null | undefined) => string | null;
+
+function extractRightmostPeerXff(headers: Pick<Headers, "get">, accept: PeerAccept): string | null {
   const xff = headers.get("x-forwarded-for");
   if (!xff) return null;
   let end = xff.length;
   for (let hops = 0; hops < MAX_XFF_HOPS && end > 0; hops += 1) {
     const comma = xff.lastIndexOf(",", end - 1);
-    const candidate = isPublicIp(xff.slice(comma + 1, end));
+    const candidate = accept(xff.slice(comma + 1, end));
     if (candidate) return candidate;
     if (comma === -1) break;
     end = comma;
@@ -312,11 +314,20 @@ export function extractClientIpWithTrust(
   const isTrustedPeer = options?.trustedProxyCidrs
     ? createTrustedProxyMatcher(options.trustedProxyCidrs)
     : getCloudflareMatcher();
-  const realIp = isPublicIp(headers.get("x-real-ip"));
-  const xffIp = extractRightmostPublicXff(headers);
   if (!trustCloudflareHeaders) {
-    return { ip: realIp ?? xffIp, isCfPeer: false };
+    const realPublic = isPublicIp(headers.get("x-real-ip"));
+    return { ip: realPublic ?? extractRightmostPeerXff(headers, isPublicIp), isCfPeer: false };
   }
+  // A peer header counts when it is public, or when it sits inside the trusted CIDRs (a fork's private-range proxy),
+  // so a trusted private proxy is verified instead of collapsing every visitor to `internal`.
+  const acceptPeer: PeerAccept = (raw) => {
+    const publicIp = isPublicIp(raw);
+    if (publicIp) return publicIp;
+    const ip = normalizeIp(raw);
+    return ip !== null && isTrustedPeer(ip) ? ip : null;
+  };
+  const realIp = acceptPeer(headers.get("x-real-ip"));
+  const xffIp = extractRightmostPeerXff(headers, acceptPeer);
 
   const realIsCf = realIp !== null && isTrustedPeer(realIp);
   const xffIsCf = xffIp !== null && isTrustedPeer(xffIp);
