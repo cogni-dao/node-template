@@ -70,14 +70,15 @@ System setup installers were moved to `scripts/bootstrap/` and are out of scope 
   - `makeWrapPublicRoute()` - Pure factory for testing (from `http/wrapPublicRoute`)
   - `RateLimitBypassConfig` - Test bypass config type (from `http/wrapPublicRoute`)
   - `TokenBucketRateLimiter`, `publicApiLimiter`, `extractClientIp` - Rate limiting utilities (from `http/`)
+  - `applyGeoPerimeter()`, `geoPassNext()` - Opt-in geo perimeter for `proxy.ts`, a no-op while `nodeGeoPolicy` is `null` (from `http/geo-proxy`)
 - **Env/Config keys:** none (uses `@/shared/env`)
-- **Files considered API:** `agent-authority.ts` (this node's authority object: `createAgentToolAuthority` from `@cogni/agent-grants/host` plus, since task.0181, the org, service-assertion and payer methods and the Bill-to resolver, fed this node's `nodeId`, signer, fleet `directory` (the `.cogni/service-links.yaml` targets) and `orgIdentity`), `org-identity.ts` (this node as an org: its origin and the repo-spec facts its signed statement carries), `run-attribution.ts` (the one binding of `createRunAttribution` to the run scope and logger; the builders live in `@cogni/work-items`), `agent-credentials.ts` (the revocable agent key store over the service-role client), `container.ts`, `graph-executor.factory.ts`, `agent-discovery.ts`, `identity.ts`, `http/index.ts`, `http/wrapPublicRoute.ts`, `http/rateLimiter.ts`
+- **Files considered API:** `agent-authority.ts` (this node's authority object: `createAgentToolAuthority` from `@cogni/agent-grants/host` plus, since task.0181, the org, service-assertion and payer methods and the Bill-to resolver, fed this node's `nodeId`, signer, fleet `directory` (the `.cogni/service-links.yaml` targets) and `orgIdentity`), `org-identity.ts` (this node as an org: its origin and the repo-spec facts its signed statement carries), `run-attribution.ts` (the one binding of `createRunAttribution` to the run scope and logger; the builders live in `@cogni/work-items`), `agent-credentials.ts` (the revocable agent key store over the service-role client), `container.ts`, `graph-executor.factory.ts`, `agent-discovery.ts`, `identity.ts`, `http/index.ts`, `http/wrapPublicRoute.ts`, `http/rateLimiter.ts`, `http/geo-proxy.ts`
 
 **Subdirectories:**
 
 - `ai/` - AI tool bindings and tool source factory
 - `capabilities/` - Capability factories (MetricsCapability, RepoCapability, WebSearchCapability)
-- `http/` - Route wrappers and rate limiting
+- `http/` - Route wrappers, rate limiting, and the proxy's opt-in geo perimeter
 - `jobs/` - Job modules (advisory lock + container wiring for CLI-invoked tasks)
 
 ## Responsibilities

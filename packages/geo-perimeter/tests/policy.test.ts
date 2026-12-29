@@ -10,17 +10,15 @@ import {
   DEFAULT_GEO_HEADER_PREFIX,
   evaluateGeoAccess,
   type GeoPolicyConfig,
+  type GeoRouteKind,
   stripGeoHeaders,
 } from "../src/index";
 
 const TEST_POLICY: GeoPolicyConfig = {
-  fullBlockCountries: ["QQ"],
-  closeOnlyCountries: ["ZZ"],
-  aliasTargetCountries: ["AA"],
-  frontendOnlyCountries: ["FF"],
+  blockedCountries: ["QQ"],
+  restrictedCountries: ["ZZ"],
+  redirectCountries: ["AA"],
   aliasLabel: "alt",
-  primaryJurisdiction: "primary",
-  aliasJurisdiction: "alias",
 };
 
 const TEST_PAIRS = createAliasHostPairs({
@@ -29,164 +27,216 @@ const TEST_PAIRS = createAliasHostPairs({
   aliasLabel: "alt",
 });
 
+const PRIMARY = "app.cognidao.org";
+const ALIAS = "app-alt.cognidao.org";
+
+function decide(
+  country: string | null,
+  routeKind: GeoRouteKind,
+  options: {
+    readonly siteHost?: string;
+    readonly method?: string;
+    readonly policy?: GeoPolicyConfig;
+    readonly redirectEnabled?: boolean;
+    readonly pairs?: ReturnType<typeof createAliasHostPairs>;
+    readonly countryTier?: "internal" | "lookup_unavailable";
+  } = {},
+) {
+  return evaluateGeoAccess({
+    siteHost: options.siteHost ?? PRIMARY,
+    aliasHostPairs: options.pairs ?? TEST_PAIRS,
+    country,
+    countryTier: options.countryTier,
+    policy: options.policy ?? TEST_POLICY,
+    routeKind,
+    method: options.method,
+    redirectEnabled: options.redirectEnabled,
+  });
+}
+
 describe("classifyCountryCode", () => {
-  it("applies exact precedence and handles missing/invalid codes", () => {
-    expect(classifyCountryCode("qq", TEST_POLICY)).toBe("restricted_full");
-    expect(classifyCountryCode("aa", TEST_POLICY)).toBe("alias_target");
-    expect(classifyCountryCode("zz", TEST_POLICY)).toBe("restricted_close_only");
-    expect(classifyCountryCode("ff", TEST_POLICY)).toBe("frontend_only");
-    expect(classifyCountryCode("bb", TEST_POLICY)).toBe("allowed");
-    expect(classifyCountryCode(null, TEST_POLICY)).toBe("internal");
-    expect(classifyCountryCode(null, TEST_POLICY, "lookup_unavailable")).toBe("lookup_unavailable");
-    expect(classifyCountryCode("bad", TEST_POLICY, "lookup_unavailable")).toBe("lookup_unavailable");
+  it("applies blocked > redirect > restricted > allowed precedence and handles missing/invalid codes", () => {
+    const overlap: GeoPolicyConfig = {
+      blockedCountries: ["QQ"],
+      redirectCountries: ["QQ", "AA"],
+      restrictedCountries: new Set(["AA", "ZZ"]),
+      redirectRules: [{ countries: ["RR"] }],
+    };
+    expect(classifyCountryCode("QQ", overlap)).toBe("blocked");
+    expect(classifyCountryCode("aa", overlap)).toBe("redirect");
+    expect(classifyCountryCode("RR", overlap)).toBe("redirect");
+    expect(classifyCountryCode("ZZ", overlap)).toBe("restricted");
+    expect(classifyCountryCode("DE", overlap)).toBe("allowed");
+    expect(classifyCountryCode(null, overlap)).toBe("internal");
+    expect(classifyCountryCode("not-a-code", overlap, "lookup_unavailable")).toBe(
+      "lookup_unavailable",
+    );
   });
 });
 
 describe("classifyDefaultGeoRoute", () => {
-  it("marks infra including deploy qualification and separates public/agent/session/page", () => {
-    expect(
-      classifyDefaultGeoRoute({ pathname: "/readyz", method: "GET", hasAgentBearerSyntax: false }),
-    ).toBe("infra");
-    expect(
-      classifyDefaultGeoRoute({
-        pathname: "/api/v1/deploy/qualification",
-        method: "POST",
-        hasAgentBearerSyntax: false,
-      }),
-    ).toBe("infra");
-    expect(
-      classifyDefaultGeoRoute({
-        pathname: "/api/v1/public/health",
-        method: "GET",
-        hasAgentBearerSyntax: false,
-      }),
-    ).toBe("public_api");
-    expect(
-      classifyDefaultGeoRoute({
-        pathname: "/api/v1/work/items",
-        method: "GET",
-        hasAgentBearerSyntax: true,
-      }),
-    ).toBe("agent_api");
-    expect(
-      classifyDefaultGeoRoute({
-        pathname: "/api/v1/work/items",
-        method: "GET",
-        hasAgentBearerSyntax: false,
-      }),
-    ).toBe("session_api");
-    expect(
-      classifyDefaultGeoRoute({ pathname: "/chat", method: "GET", hasAgentBearerSyntax: false }),
-    ).toBe("page_read");
+  it("marks infra paths, splits /api by bearer and method, and treats the rest as pages", () => {
+    const c = (pathname: string, method = "GET", hasAgentBearerSyntax = false) =>
+      classifyDefaultGeoRoute({ pathname, method, hasAgentBearerSyntax });
+    for (const p of ["/livez", "/readyz", "/version", "/api/metrics", "/api/v1/deploy/qualification"]) {
+      expect(c(p, "POST")).toBe("infra");
+    }
+    expect(c("/api/v1/public/thing")).toBe("read");
+    expect(c("/api/v1/public/thing", "POST")).toBe("write");
+    expect(c("/api/v1/agent/register", "POST")).toBe("write");
+    expect(c("/api/v1/work/items", "patch")).toBe("write");
+    expect(c("/api/v1/work/items", "OPTIONS")).toBe("read");
+    expect(c("/api/v1/work/items", "POST", true)).toBe("api");
+    expect(c("/chat")).toBe("page");
+    expect(c("/")).toBe("page");
   });
 });
 
-describe("evaluateGeoAccess", () => {
-  it("451 beats 307 on open_write even when redirectEnabled is true", () => {
-    for (const country of ["QQ", "AA", "ZZ"]) {
-      const decision = evaluateGeoAccess({
-        siteHost: "app.cognidao.org",
-        aliasHostPairs: TEST_PAIRS,
-        country,
-        policy: TEST_POLICY,
-        routeClass: "open_write",
-        redirectEnabled: true,
-      });
-      expect(decision.status).toBe(451);
-      expect(decision.action).toBe("block_451");
-      expect(decision.redirectHost).toBeNull();
+describe("evaluateGeoAccess default matrix", () => {
+  it("bypasses infra completely with countMetric false, even for blocked visitors", () => {
+    expect(decide("QQ", "infra", { method: "POST" })).toMatchObject({
+      status: 200,
+      action: "pass",
+      alignment: "internal_or_unknown",
+      countMetric: false,
+    });
+  });
+
+  it("blocks every non-infra kind for blocked countries", () => {
+    for (const kind of ["page", "read", "write", "api"] as const) {
+      expect(decide("QQ", kind)).toMatchObject({ status: 451, action: "block_451", countryTier: "blocked" });
     }
-    const unavailable = evaluateGeoAccess({
-      siteHost: "app.cognidao.org",
-      aliasHostPairs: TEST_PAIRS,
-      countryClass: "lookup_unavailable",
-      policy: TEST_POLICY,
-      routeClass: "open_write",
-      redirectEnabled: true,
-    });
-    expect(unavailable.status).toBe(451);
   });
 
-  it("keeps exit_write unwind-safe for close-only and alias_target while blocking restricted_full", () => {
-    expect(
-      evaluateGeoAccess({
-        siteHost: "app.cognidao.org",
-        aliasHostPairs: TEST_PAIRS,
-        country: "ZZ",
-        policy: TEST_POLICY,
-        routeClass: "exit_write",
-      }).status,
-    ).toBe(200);
-    expect(
-      evaluateGeoAccess({
-        siteHost: "app.cognidao.org",
-        aliasHostPairs: TEST_PAIRS,
-        country: "AA",
-        policy: TEST_POLICY,
-        routeClass: "exit_write",
-      }).status,
-    ).toBe(200);
-    expect(
-      evaluateGeoAccess({
-        siteHost: "app.cognidao.org",
-        aliasHostPairs: TEST_PAIRS,
-        country: "QQ",
-        policy: TEST_POLICY,
-        routeClass: "exit_write",
-      }).status,
-    ).toBe(451);
+  it("serves restricted visitors reads and pages but refuses writes and unsafe api calls", () => {
+    expect(decide("ZZ", "page").status).toBe(200);
+    expect(decide("ZZ", "read").status).toBe(200);
+    expect(decide("ZZ", "write", { method: "POST" }).status).toBe(451);
+    expect(decide("ZZ", "api", { method: "GET" }).status).toBe(200);
+    expect(decide("ZZ", "api", { method: "DELETE" }).status).toBe(451);
   });
 
-  it("bypasses infra routes completely with countMetric false", () => {
-    const decision = evaluateGeoAccess({
-      siteHost: "app.cognidao.org",
-      aliasHostPairs: TEST_PAIRS,
-      country: "QQ",
-      policy: TEST_POLICY,
-      routeClass: "infra",
-      redirectEnabled: true,
+  it("fails closed on writes when the country is unknown, but passes internal callers", () => {
+    const unknown = { countryTier: "lookup_unavailable" as const };
+    expect(decide(null, "page", unknown)).toMatchObject({ status: 200, alignment: "internal_or_unknown" });
+    expect(decide(null, "write", { ...unknown, method: "POST" }).status).toBe(451);
+    expect(decide(null, "api", { ...unknown, method: "POST" }).status).toBe(451);
+    expect(decide(null, "write", { countryTier: "internal", method: "POST" })).toMatchObject({
+      status: 200,
+      alignment: "internal_or_unknown",
     });
-    expect(decision.status).toBe(200);
-    expect(decision.action).toBe("pass");
-    expect(decision.countMetric).toBe(false);
   });
 
-  it("redirects misaligned page_read when paired and enabled, else falls back to header mode", () => {
-    const toAlias = evaluateGeoAccess({
-      siteHost: "app.cognidao.org",
-      aliasHostPairs: TEST_PAIRS,
-      country: "AA",
-      policy: TEST_POLICY,
-      routeClass: "page_read",
-      redirectEnabled: true,
+  it("451 beats 307: a redirect-tier write on the wrong host is refused even with redirects enabled", () => {
+    expect(decide("AA", "write", { method: "POST", redirectEnabled: true })).toMatchObject({
+      status: 451,
+      action: "block_451",
+      alignment: "misaligned_blocked",
+      effectiveJurisdiction: "alias",
     });
-    expect(toAlias.status).toBe(307);
-    expect(toAlias.action).toBe("redirect_alias");
-    expect(toAlias.redirectHost).toBe("app-alt.cognidao.org");
+    // Opt-out serves the write with header fallback.
+    expect(
+      decide("AA", "write", {
+        method: "POST",
+        policy: { ...TEST_POLICY, blockMisalignedWrites: false },
+      }),
+    ).toMatchObject({ status: 200, alignment: "misaligned_served", action: "header_alias_fallback" });
+    // Aligned write on the alias host passes.
+    expect(decide("AA", "write", { method: "POST", siteHost: ALIAS })).toMatchObject({
+      status: 200,
+      alignment: "aligned",
+      siteRole: "alias",
+      siteJurisdiction: "alias",
+    });
+  });
 
-    const toPrimary = evaluateGeoAccess({
-      siteHost: "app-alt.cognidao.org",
-      aliasHostPairs: TEST_PAIRS,
-      country: "BB",
-      policy: TEST_POLICY,
-      routeClass: "page_read",
-      redirectEnabled: true,
+  it("redirects misaligned pages on GET/HEAD when enabled, else serves with header fallback", () => {
+    expect(decide("AA", "page", { redirectEnabled: true })).toMatchObject({
+      status: 307,
+      action: "redirect_alias",
+      redirectHost: ALIAS,
     });
-    expect(toPrimary.status).toBe(307);
-    expect(toPrimary.action).toBe("redirect_primary");
-    expect(toPrimary.redirectHost).toBe("app.cognidao.org");
+    expect(decide("DE", "page", { redirectEnabled: true, siteHost: ALIAS, method: "HEAD" })).toMatchObject({
+      status: 307,
+      action: "redirect_primary",
+      redirectHost: PRIMARY,
+      effectiveJurisdiction: "primary",
+    });
+    expect(decide("AA", "page", { redirectEnabled: true, method: "POST" })).toMatchObject({
+      status: 200,
+      alignment: "misaligned_served",
+    });
+    expect(decide("AA", "page")).toMatchObject({
+      status: 200,
+      alignment: "misaligned_served",
+      action: "header_alias_fallback",
+    });
+    expect(decide("AA", "read", { redirectEnabled: true })).toMatchObject({
+      status: 200,
+      alignment: "misaligned_served",
+    });
+  });
 
-    const spoofedHost = evaluateGeoAccess({
-      siteHost: "evil.org",
-      aliasHostPairs: TEST_PAIRS,
-      country: "AA",
-      policy: TEST_POLICY,
-      routeClass: "page_read",
-      redirectEnabled: true,
+  it("keeps api traffic host-agnostic for redirect-tier visitors", () => {
+    expect(decide("AA", "api", { method: "POST", redirectEnabled: true })).toMatchObject({
+      status: 200,
+      alignment: "internal_or_unknown",
+      effectiveJurisdiction: "alias",
     });
-    expect(spoofedHost.status).toBe(200);
-    expect(spoofedHost.action).toBe("header_alias_fallback");
-    expect(spoofedHost.redirectHost).toBeNull();
+  });
+
+  it("routes two redirect rules to two aliases, sends a rule-B visitor on alias A straight to B, and never redirects an unresolved rule", () => {
+    const policy: GeoPolicyConfig = {
+      redirectRules: [
+        { countries: ["US"], aliasSuffix: "aa", jurisdiction: "region-a" },
+        { countries: ["DE"], aliasSuffix: "bb", jurisdiction: "region-b" },
+        { countries: ["JP"], aliasSuffix: "zz" },
+      ],
+      primaryJurisdiction: "home",
+      redirectEnabled: true,
+    };
+    const pairs = createAliasHostPairs({
+      baseUrl: "https://app-test.cognidao.org",
+      aliasHosts: "app-aa-test.cognidao.org, app-bb-test.cognidao.org",
+      redirectRules: policy.redirectRules,
+    });
+    const run = (country: string, siteHost: string, method = "GET") =>
+      decide(country, "page", { policy, pairs, siteHost, method });
+
+    expect(run("US", "app-test.cognidao.org")).toMatchObject({
+      status: 307,
+      redirectHost: "app-aa-test.cognidao.org",
+      effectiveJurisdiction: "region-a",
+      siteJurisdiction: "home",
+    });
+    expect(run("DE", "app-test.cognidao.org").redirectHost).toBe("app-bb-test.cognidao.org");
+    expect(run("DE", "app-aa-test.cognidao.org")).toMatchObject({
+      status: 307,
+      action: "redirect_alias",
+      redirectHost: "app-bb-test.cognidao.org",
+      siteRole: "alias",
+      siteJurisdiction: "region-a",
+    });
+    expect(run("US", "app-aa-test.cognidao.org")).toMatchObject({ status: 200, alignment: "aligned" });
+    expect(run("FR", "app-bb-test.cognidao.org")).toMatchObject({
+      status: 307,
+      action: "redirect_primary",
+      redirectHost: "app-test.cognidao.org",
+    });
+    expect(run("JP", "app-test.cognidao.org")).toMatchObject({
+      status: 200,
+      alignment: "misaligned_served",
+      redirectHost: null,
+    });
+    expect(decide("JP", "write", { policy, pairs, method: "POST", siteHost: "app-test.cognidao.org" }).status).toBe(451);
+  });
+
+  it("never redirects to a host outside the closed pair set", () => {
+    const forgedPairs = { ...TEST_PAIRS, aliasToPrimary: {}, defaultAliasHost: "evil.example.org" };
+    expect(decide("AA", "page", { redirectEnabled: true, pairs: forgedPairs })).toMatchObject({
+      status: 200,
+      redirectHost: null,
+    });
   });
 });
 
@@ -205,13 +255,7 @@ describe("stripGeoHeaders & buildSanitizedGeoHeaders", () => {
   });
 
   it("supports custom headerPrefix and headerOverrides", () => {
-    const decision = evaluateGeoAccess({
-      siteHost: "app.cognidao.org",
-      aliasHostPairs: TEST_PAIRS,
-      country: "AA",
-      policy: TEST_POLICY,
-      routeClass: "public_api",
-    });
+    const decision = decide("AA", "read");
     const incoming = new Headers({
       "x-custom-visitor-country": "BB",
       "x-custom-geo-alignment": "aligned",
@@ -223,7 +267,7 @@ describe("stripGeoHeaders & buildSanitizedGeoHeaders", () => {
     expect(headers.get("x-custom-site-jurisdiction")).toBe("primary");
     expect(headers.get("x-custom-effective-jurisdiction")).toBe("alias");
     expect(headers.get("x-custom-visitor-country")).toBe("AA");
-    expect(headers.get("x-custom-country-class")).toBe("alias_target");
+    expect(headers.get("x-custom-country-tier")).toBe("redirect");
     expect(headers.get("x-custom-geo-alignment")).toBe("misaligned_served");
   });
 });

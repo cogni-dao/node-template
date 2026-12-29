@@ -3,7 +3,7 @@
 
 /**
  * Module: `@cogni-dao/geo-perimeter/cloudflare`
- * Purpose: Official Cloudflare IPv4/IPv6 proxy CIDR verifier, IPv4-mapped IPv6 normalizer, and fail-closed client IP extractor.
+ * Purpose: Official Cloudflare IPv4/IPv6 proxy CIDRs (overridable via `trustedProxyCidrs`), IP normalizers, and fail-closed client IP extractor.
  * Scope: Node.js server-only (uses `node:net`).
  * Invariants:
  *   - TRUST_GATE: `cf-connecting-ip` and `cf-ipcountry` are trusted only when `trustCloudflareHeaders` is true (default), at least one public peer header is present, and every present public peer header matches Cloudflare CIDRs. Missing peer headers fail closed.
@@ -119,29 +119,67 @@ function ipv6ToBigInt(ip: string): bigint | null {
   return value;
 }
 
-const PARSED_CF_V4: readonly { readonly network: number; readonly mask: number }[] =
-  CLOUDFLARE_IPV4_CIDRS.map((cidr) => {
-    const [addr = "", prefixRaw = ""] = cidr.split("/");
-    const prefix = Number.parseInt(prefixRaw, 10);
-    const ipNum = ipv4ToUint32(addr);
-    if (ipNum === null || !Number.isInteger(prefix) || prefix < 0 || prefix > 32) {
-      throw new Error(`invalid_cf_ipv4_cidr:${cidr}`);
-    }
-    const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
-    return { network: (ipNum & mask) >>> 0, mask };
-  });
+/** Predicate over normalized IP literals built from a fixed CIDR list. */
+export type TrustedProxyMatcher = (ip: string | null | undefined) => boolean;
 
-const PARSED_CF_V6: readonly { readonly network: bigint; readonly mask: bigint }[] =
-  CLOUDFLARE_IPV6_CIDRS.map((cidr) => {
-    const [addr = "", prefixRaw = ""] = cidr.split("/");
-    const prefix = Number.parseInt(prefixRaw, 10);
-    const ipNum = ipv6ToBigInt(addr);
-    if (ipNum === null || !Number.isInteger(prefix) || prefix < 0 || prefix > 128) {
-      throw new Error(`invalid_cf_ipv6_cidr:${cidr}`);
+const matcherCache = new WeakMap<readonly string[], TrustedProxyMatcher>();
+
+/**
+ * Compile IPv4 and/or IPv6 CIDRs (e.g. `"203.0.113.0/24"`, `"2001:db8::/32"`) into a matcher.
+ * Throws `TypeError("invalid_trusted_proxy_cidr:<cidr>")` on a malformed entry so a bad config fails at construction.
+ * Cached per array instance.
+ */
+export function createTrustedProxyMatcher(cidrs: readonly string[]): TrustedProxyMatcher {
+  const cached = matcherCache.get(cidrs);
+  if (cached) return cached;
+  const v4: { readonly network: number; readonly mask: number }[] = [];
+  const v6: { readonly network: bigint; readonly mask: bigint }[] = [];
+  for (const raw of cidrs) {
+    const cidr = raw.trim();
+    const slash = cidr.indexOf("/");
+    const addr = slash === -1 ? "" : cidr.slice(0, slash);
+    const prefixRaw = slash === -1 ? "" : cidr.slice(slash + 1);
+    const prefix = /^[0-9]{1,3}$/.test(prefixRaw) ? Number.parseInt(prefixRaw, 10) : Number.NaN;
+    const family = isIP(addr);
+    if (family === 4 && prefix >= 0 && prefix <= 32) {
+      const ipNum = ipv4ToUint32(addr) as number;
+      const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+      v4.push({ network: (ipNum & mask) >>> 0, mask });
+      continue;
     }
-    const mask = prefix === 0 ? 0n : ((1n << BigInt(prefix)) - 1n) << BigInt(128 - prefix);
-    return { network: ipNum & mask, mask };
-  });
+    const ipNum = family === 6 ? ipv6ToBigInt(addr) : null;
+    if (ipNum !== null && prefix >= 0 && prefix <= 128) {
+      const mask = prefix === 0 ? 0n : ((1n << BigInt(prefix)) - 1n) << BigInt(128 - prefix);
+      v6.push({ network: ipNum & mask, mask });
+      continue;
+    }
+    throw new TypeError(`invalid_trusted_proxy_cidr:${cidr}`);
+  }
+  const matcher: TrustedProxyMatcher = (raw) => {
+    const ip = normalizeIp(raw);
+    if (!ip) return false;
+    const family = isIP(ip);
+    if (family === 4) {
+      const num = ipv4ToUint32(ip);
+      return num !== null && v4.some(({ network, mask }) => (num & mask) >>> 0 === network);
+    }
+    if (family === 6) {
+      const num = ipv6ToBigInt(ip);
+      return num !== null && v6.some(({ network, mask }) => (num & mask) === network);
+    }
+    return false;
+  };
+  matcherCache.set(cidrs, matcher);
+  return matcher;
+}
+
+const CLOUDFLARE_CIDRS: readonly string[] = [...CLOUDFLARE_IPV4_CIDRS, ...CLOUDFLARE_IPV6_CIDRS];
+let cloudflareMatcher: TrustedProxyMatcher | null = null;
+
+function getCloudflareMatcher(): TrustedProxyMatcher {
+  if (cloudflareMatcher === null) cloudflareMatcher = createTrustedProxyMatcher(CLOUDFLARE_CIDRS);
+  return cloudflareMatcher;
+}
 
 /**
  * Normalize an IP literal: trim whitespace, strip IPv6 brackets, and unwrap canonical
@@ -194,20 +232,7 @@ export function normalizeIp(raw: string | null | undefined): string | null {
 
 /** Return true iff `raw` normalizes to an address inside Cloudflare's published IPv4 or IPv6 CIDRs. */
 export function isCloudflarePeerIp(raw: string | null | undefined): boolean {
-  const ip = normalizeIp(raw);
-  if (!ip) return false;
-  const family = isIP(ip);
-  if (family === 4) {
-    const num = ipv4ToUint32(ip);
-    if (num === null) return false;
-    return PARSED_CF_V4.some(({ network, mask }) => (num & mask) >>> 0 === network);
-  }
-  if (family === 6) {
-    const num = ipv6ToBigInt(ip);
-    if (num === null) return false;
-    return PARSED_CF_V6.some(({ network, mask }) => (num & mask) === network);
-  }
-  return false;
+  return getCloudflareMatcher()(raw);
 }
 
 function isPrivateOrNonPublicIpv4(ip: string): boolean {
@@ -255,13 +280,15 @@ export function isPublicIp(raw: string | null | undefined): string | null {
   return null;
 }
 
-function extractRightmostPublicXff(headers: Pick<Headers, "get">): string | null {
+type PeerAccept = (raw: string | null | undefined) => string | null;
+
+function extractRightmostPeerXff(headers: Pick<Headers, "get">, accept: PeerAccept): string | null {
   const xff = headers.get("x-forwarded-for");
   if (!xff) return null;
   let end = xff.length;
   for (let hops = 0; hops < MAX_XFF_HOPS && end > 0; hops += 1) {
     const comma = xff.lastIndexOf(",", end - 1);
-    const candidate = isPublicIp(xff.slice(comma + 1, end));
+    const candidate = accept(xff.slice(comma + 1, end));
     if (candidate) return candidate;
     if (comma === -1) break;
     end = comma;
@@ -269,20 +296,41 @@ function extractRightmostPublicXff(headers: Pick<Headers, "get">): string | null
   return null;
 }
 
-/** Internal trust-aware client IP extractor preserving `isCfPeer` for `NO_CF_EDGE_FALLBACK`. */
+export interface ClientIpTrustOptions {
+  readonly trustCloudflareHeaders?: boolean | undefined;
+  /** Replaces the default Cloudflare CIDRs (IPv4 and/or IPv6). */
+  readonly trustedProxyCidrs?: readonly string[] | undefined;
+}
+
+/**
+ * Trust-aware client IP extractor preserving `isCfPeer` for `NO_CF_EDGE_FALLBACK`.
+ * Premise (PEER_HEADERS_FROM_EDGE): the ingress overwrites `x-real-ip` / `x-forwarded-for` with the TCP peer.
+ */
 export function extractClientIpWithTrust(
   headers: Pick<Headers, "get">,
-  options?: { readonly trustCloudflareHeaders?: boolean | undefined },
+  options?: ClientIpTrustOptions,
 ): { readonly ip: string | null; readonly isCfPeer: boolean } {
   const trustCloudflareHeaders = options?.trustCloudflareHeaders ?? true;
-  const realIp = isPublicIp(headers.get("x-real-ip"));
-  const xffIp = extractRightmostPublicXff(headers);
+  const isTrustedPeer = options?.trustedProxyCidrs
+    ? createTrustedProxyMatcher(options.trustedProxyCidrs)
+    : getCloudflareMatcher();
   if (!trustCloudflareHeaders) {
-    return { ip: realIp ?? xffIp, isCfPeer: false };
+    const realPublic = isPublicIp(headers.get("x-real-ip"));
+    return { ip: realPublic ?? extractRightmostPeerXff(headers, isPublicIp), isCfPeer: false };
   }
+  // A peer header counts when it is public, or when it sits inside the trusted CIDRs (a fork's private-range proxy),
+  // so a trusted private proxy is verified instead of collapsing every visitor to `internal`.
+  const acceptPeer: PeerAccept = (raw) => {
+    const publicIp = isPublicIp(raw);
+    if (publicIp) return publicIp;
+    const ip = normalizeIp(raw);
+    return ip !== null && isTrustedPeer(ip) ? ip : null;
+  };
+  const realIp = acceptPeer(headers.get("x-real-ip"));
+  const xffIp = extractRightmostPeerXff(headers, acceptPeer);
 
-  const realIsCf = realIp !== null && isCloudflarePeerIp(realIp);
-  const xffIsCf = xffIp !== null && isCloudflarePeerIp(xffIp);
+  const realIsCf = realIp !== null && isTrustedPeer(realIp);
+  const xffIsCf = xffIp !== null && isTrustedPeer(xffIp);
   // Fail closed when no public peer header is present or any present public peer header is non-CF.
   const isVerifiedCfPeer =
     (realIp !== null || xffIp !== null) &&
@@ -307,7 +355,7 @@ export function extractClientIpWithTrust(
  */
 export function extractPublicClientIp(
   headers: Pick<Headers, "get">,
-  options?: { readonly trustCloudflareHeaders?: boolean | undefined },
+  options?: ClientIpTrustOptions,
 ): string | null {
   return extractClientIpWithTrust(headers, options).ip;
 }
@@ -319,4 +367,23 @@ export function parseCfCountryHeader(raw: string | null | undefined): string | n
   if (!ISO2_RE.test(code)) return null;
   if (IGNORED_CF_COUNTRY_CODES.has(code)) return null;
   return code;
+}
+
+/**
+ * Bucket key for a client IP: an IPv4 literal as-is, an IPv6 literal as its /64 prefix
+ * (`"2001:db8:1:2::/64"`, one subscriber normally holds a whole /64). Pass the output of `normalizeIp`, which
+ * already unwraps IPv4-mapped IPv6. Returns null for anything else, including zone ids (`fe80::1%eth0`).
+ */
+export function ipv6Prefix64(ip: string | null | undefined): string | null {
+  if (!ip) return null;
+  const family = isIP(ip);
+  if (family === 4) return ip;
+  if (family !== 6) return null;
+  const lower = ip.toLowerCase();
+  const hextets = expandIpv6Hextets(lower) ?? expandDottedTailIpv6Hextets(lower)?.hextets ?? null;
+  if (!hextets) return null;
+  return `${hextets
+    .slice(0, 4)
+    .map((h) => h.toString(16))
+    .join(":")}::/64`;
 }

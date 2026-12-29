@@ -3,13 +3,13 @@
 
 /**
  * Module: `@cogni-dao/geo-perimeter/policy`
- * Purpose: Pure country classification, default route classification, and geo-access decision matrix.
+ * Purpose: Pure country tiering, default route classification, and the domain-neutral geo-access decision matrix.
  * Scope: Client/server safe; zero Node.js, FS, or node-specific country lists.
  * Invariants:
- *   - 451_BEATS_307: `open_write` refuses restricted countries with HTTP 451 before any redirect check.
- *   - UNWIND_SAFE: `exit_write` blocks only `restricted_full`, allowing `restricted_close_only` and `alias_target` to unwind.
+ *   - 451_BEATS_307: a `redirect`-tier visitor's write on the wrong host is refused before any redirect.
  *   - INFRA_BYPASS: `infra` routes always pass with `countMetric: false`.
- *   - CLOSED_REDIRECT_HOSTS: redirects read only own keys of `aliasHostPairs` maps.
+ *   - CLOSED_REDIRECT_HOSTS: 307 targets are only the primary host or alias-role hosts from `aliasHostPairs`.
+ *   - FAIL_CLOSED_WRITES: `restricted` and `lookup_unavailable` visitors get 451 on writes.
  * Side-effects: none
  * @public
  */
@@ -17,15 +17,17 @@
 import { sanitizeHostname } from "./hosts";
 import type {
   AliasHostPairs,
-  GeoCountryClass,
+  GeoCountryList,
+  GeoCountryTier,
   GeoDecision,
   GeoPolicyConfig,
-  GeoRouteClass,
   GeoRouteClassifierInput,
-  SiteJurisdiction,
+  GeoRouteKind,
+  SiteRole,
 } from "./types";
 
 const ISO2_RE = /^[A-Z]{2}$/;
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
 const DEFAULT_INFRA_PATHS = new Set([
   "/livez",
@@ -35,19 +37,24 @@ const DEFAULT_INFRA_PATHS = new Set([
   "/api/v1/deploy/qualification",
 ]);
 
-const DEFAULT_PUBLIC_API_EXACT = new Set([
-  "/api/v1/agent/register",
-  "/api/v1/identity/bindings/import/start",
-]);
+/** Marker for "the visitor's redirect rule has no deployed alias host". */
+const UNRESOLVED = "\u0000unresolved";
+
+interface CompiledPolicy {
+  readonly blocked: ReadonlySet<string>;
+  readonly restricted: ReadonlySet<string>;
+  readonly redirectDefault: ReadonlySet<string>;
+  readonly redirectRules: readonly ReadonlySet<string>[];
+}
+
+const compiledCache = new WeakMap<object, CompiledPolicy>();
 
 function hasOwn(record: Readonly<Record<string, string>>, key: string): boolean {
   // biome-ignore lint/suspicious/noPrototypeBuiltins: ES2020 lib has no Object.hasOwn
   return Object.prototype.hasOwnProperty.call(record, key);
 }
 
-function toUpperCountrySet(
-  codes: readonly string[] | ReadonlySet<string> | undefined,
-): ReadonlySet<string> {
+function toUpperCountrySet(codes: GeoCountryList | undefined): ReadonlySet<string> {
   if (!codes) return new Set();
   const out = new Set<string>();
   for (const raw of codes) {
@@ -57,92 +64,103 @@ function toUpperCountrySet(
   return out;
 }
 
+function compilePolicy(policy: GeoPolicyConfig | undefined): CompiledPolicy {
+  if (!policy) {
+    return { blocked: new Set(), restricted: new Set(), redirectDefault: new Set(), redirectRules: [] };
+  }
+  const cached = compiledCache.get(policy);
+  if (cached) return cached;
+  const compiled: CompiledPolicy = {
+    blocked: toUpperCountrySet(policy.blockedCountries),
+    restricted: toUpperCountrySet(policy.restrictedCountries),
+    redirectDefault: toUpperCountrySet(policy.redirectCountries),
+    redirectRules: (policy.redirectRules ?? []).map((rule) => toUpperCountrySet(rule.countries)),
+  };
+  compiledCache.set(policy, compiled);
+  return compiled;
+}
+
+/** Tier plus the matched redirect rule (`index` into `redirectRules`, or `"default"` for `redirectCountries`). */
+function classifyCountry(
+  country: string | null | undefined,
+  policy: GeoPolicyConfig | undefined,
+  availability: "internal" | "lookup_unavailable",
+): { readonly tier: GeoCountryTier; readonly rule: number | "default" | null } {
+  if (!country) return { tier: availability, rule: null };
+  const code = country.trim().toUpperCase();
+  if (!ISO2_RE.test(code)) return { tier: availability, rule: null };
+  const compiled = compilePolicy(policy);
+  if (compiled.blocked.has(code)) return { tier: "blocked", rule: null };
+  const ruleIndex = compiled.redirectRules.findIndex((set) => set.has(code));
+  if (ruleIndex !== -1) return { tier: "redirect", rule: ruleIndex };
+  if (compiled.redirectDefault.has(code)) return { tier: "redirect", rule: "default" };
+  if (compiled.restricted.has(code)) return { tier: "restricted", rule: null };
+  return { tier: "allowed", rule: null };
+}
+
 /**
- * Classify an ISO-3166-1 alpha-2 country code using node-supplied policy sets.
- * Precedence: `restricted_full` > `alias_target` > `restricted_close_only` > `frontend_only` > `allowed`.
+ * Classify an ISO-3166-1 alpha-2 country code using node-supplied policy lists.
+ * Precedence: `blocked` > `redirect` (`redirectRules` in order, then `redirectCountries`) > `restricted` > `allowed`.
  */
 export function classifyCountryCode(
   country: string | null | undefined,
-  policy?:
-    | Pick<
-        GeoPolicyConfig,
-        | "fullBlockCountries"
-        | "closeOnlyCountries"
-        | "aliasTargetCountries"
-        | "frontendOnlyCountries"
-      >
-    | undefined,
+  policy?: GeoPolicyConfig | undefined,
   availability: "internal" | "lookup_unavailable" = "internal",
-): GeoCountryClass {
-  if (!country) return availability;
-  const code = country.trim().toUpperCase();
-  if (!ISO2_RE.test(code)) return availability;
-
-  const fullBlock = toUpperCountrySet(policy?.fullBlockCountries);
-  if (fullBlock.has(code)) return "restricted_full";
-
-  const aliasTarget = toUpperCountrySet(policy?.aliasTargetCountries);
-  if (aliasTarget.has(code)) return "alias_target";
-
-  const closeOnly = toUpperCountrySet(policy?.closeOnlyCountries);
-  if (closeOnly.has(code)) return "restricted_close_only";
-
-  const frontendOnly = toUpperCountrySet(policy?.frontendOnlyCountries);
-  if (frontendOnly.has(code)) return "frontend_only";
-
-  return "allowed";
+): GeoCountryTier {
+  return classifyCountry(country, policy, availability).tier;
 }
 
-/** Default node-agnostic route classifier (`infra` -> `public_api` -> `agent_api`/`session_api` -> `page_read`). */
-export function classifyDefaultGeoRoute(input: GeoRouteClassifierInput): GeoRouteClass {
+/** Default node-agnostic route classifier: `infra` paths, then `/api/*` as `api`/`read`/`write`, else `page`. */
+export function classifyDefaultGeoRoute(input: GeoRouteClassifierInput): GeoRouteKind {
   const { pathname, hasAgentBearerSyntax } = input;
-  if (DEFAULT_INFRA_PATHS.has(pathname)) {
-    return "infra";
+  if (DEFAULT_INFRA_PATHS.has(pathname)) return "infra";
+  if (pathname === "/api" || pathname.startsWith("/api/")) {
+    if (hasAgentBearerSyntax) return "api";
+    return SAFE_METHODS.has(input.method.toUpperCase()) ? "read" : "write";
   }
-  if (pathname.startsWith("/api/v1/public/") || DEFAULT_PUBLIC_API_EXACT.has(pathname)) {
-    return "public_api";
-  }
-  if (pathname.startsWith("/api/v1/")) {
-    return hasAgentBearerSyntax ? "agent_api" : "session_api";
-  }
-  return "page_read";
+  return "page";
 }
 
 /**
- * Evaluate the geo-access decision for a single request.
- * Uses only closed host maps from `aliasHostPairs` for `307` redirect targets.
+ * Evaluate the default geo-access decision for a single request.
+ * Redirect targets come only from the closed host set in `aliasHostPairs`.
  */
 export function evaluateGeoAccess(input: {
   readonly siteHost: string | null | undefined;
   readonly aliasHostPairs?: AliasHostPairs | undefined;
   readonly country?: string | null | undefined;
-  readonly countryClass?: GeoCountryClass | undefined;
+  /** Overrides tiering of `country`; pass `internal` / `lookup_unavailable` from visitor resolution. */
+  readonly countryTier?: GeoCountryTier | undefined;
   readonly policy?: GeoPolicyConfig | undefined;
-  readonly routeClass: GeoRouteClass;
+  readonly routeKind: GeoRouteKind;
+  readonly method?: string | undefined;
   readonly redirectEnabled?: boolean | undefined;
 }): GeoDecision {
-  const { aliasHostPairs, policy, routeClass } = input;
+  const { aliasHostPairs: pairs, policy, routeKind } = input;
+  const method = (input.method ?? "GET").toUpperCase();
   const cleanHost = sanitizeHostname(input.siteHost);
 
-  const primaryJurisdiction: SiteJurisdiction = policy?.primaryJurisdiction ?? "primary";
-  const aliasJurisdiction: SiteJurisdiction = policy?.aliasJurisdiction ?? "alias";
+  const primaryJurisdiction = policy?.primaryJurisdiction ?? "primary";
+  const defaultAliasJurisdiction = policy?.aliasJurisdiction ?? "alias";
+  const jurisdictionOfAlias = (host: string): string =>
+    pairs && hasOwn(pairs.aliasJurisdictions, host)
+      ? (pairs.aliasJurisdictions[host] as string)
+      : defaultAliasJurisdiction;
 
-  const isAliasSite =
-    cleanHost !== null &&
-    aliasHostPairs !== undefined &&
-    hasOwn(aliasHostPairs.aliasToPrimary, cleanHost);
-  const siteRole: "primary" | "alias" = isAliasSite ? "alias" : "primary";
-  const siteJurisdiction: SiteJurisdiction = isAliasSite ? aliasJurisdiction : primaryJurisdiction;
+  const isAliasSite = cleanHost !== null && pairs !== undefined && hasOwn(pairs.aliasToPrimary, cleanHost);
+  const siteRole: SiteRole = isAliasSite ? "alias" : "primary";
+  const siteJurisdiction = isAliasSite ? jurisdictionOfAlias(cleanHost as string) : primaryJurisdiction;
 
-  const countryClass: GeoCountryClass =
-    input.countryClass ?? classifyCountryCode(input.country, policy);
+  const classified = classifyCountry(input.country, policy, "internal");
+  const countryTier: GeoCountryTier = input.countryTier ?? classified.tier;
+  const rule = input.countryTier === undefined || input.countryTier === classified.tier ? classified.rule : null;
 
   const base = (overrides: Partial<GeoDecision>): GeoDecision => ({
-    routeClass,
+    routeKind,
     siteRole,
     siteJurisdiction,
     effectiveJurisdiction: siteJurisdiction,
-    countryClass,
+    countryTier,
     alignment: "aligned",
     action: "pass",
     status: 200,
@@ -150,105 +168,73 @@ export function evaluateGeoAccess(input: {
     countMetric: true,
     ...overrides,
   });
+  const block = (): GeoDecision => base({ alignment: "misaligned_blocked", action: "block_451", status: 451 });
 
-  // Rule 1: infra always bypasses geo blocking and redirects.
-  if (routeClass === "infra") {
+  if (routeKind === "infra") {
     return base({ alignment: "internal_or_unknown", countMetric: false });
   }
+  if (countryTier === "blocked") return block();
 
-  // Rule 2: open_write — 451 beats 307.
-  if (routeClass === "open_write") {
-    const aliasBlocksOpen = policy?.aliasTargetBlocksOpenWrite ?? true;
-    if (
-      countryClass === "restricted_full" ||
-      countryClass === "restricted_close_only" ||
-      countryClass === "lookup_unavailable" ||
-      (countryClass === "alias_target" && aliasBlocksOpen)
-    ) {
-      return base({
-        alignment: "misaligned_blocked",
-        action: "block_451",
-        status: 451,
-      });
-    }
-    if (countryClass === "internal") {
-      return base({ alignment: "internal_or_unknown" });
-    }
+  const isWrite = routeKind === "write" || (routeKind === "api" && !SAFE_METHODS.has(method));
+
+  if (countryTier === "internal") return base({ alignment: "internal_or_unknown" });
+  if (countryTier === "lookup_unavailable") {
+    return isWrite ? block() : base({ alignment: "internal_or_unknown" });
+  }
+  if (countryTier === "restricted" && isWrite) return block();
+
+  // Target host key for this visitor: the primary, a resolved alias host, or UNRESOLVED.
+  let targetKey: string;
+  let targetJurisdiction: string;
+  if (countryTier === "redirect") {
+    const ruleHost =
+      rule === "default" ? (pairs?.defaultAliasHost ?? null) : typeof rule === "number" ? (pairs?.ruleAliasHosts[rule] ?? null) : null;
+    const ruleLabel =
+      typeof rule === "number" ? policy?.redirectRules?.[rule]?.jurisdiction?.trim() || undefined : undefined;
+    targetKey = ruleHost ?? UNRESOLVED;
+    targetJurisdiction = ruleLabel ?? (ruleHost ? jurisdictionOfAlias(ruleHost) : defaultAliasJurisdiction);
+  } else {
+    targetKey = "";
+    targetJurisdiction = primaryJurisdiction;
+  }
+  const currentKey = isAliasSite ? (cleanHost as string) : "";
+
+  if (routeKind === "api") {
+    // Machine traffic is host-agnostic: no redirect, no misalignment accounting.
+    return base({ effectiveJurisdiction: targetJurisdiction, alignment: "internal_or_unknown" });
+  }
+
+  if (currentKey === targetKey) {
     return base({ alignment: "aligned" });
   }
 
-  // Rule 3: exit_write — unwind-safe (blocks only restricted_full).
-  if (routeClass === "exit_write") {
-    if (countryClass === "restricted_full") {
-      return base({
-        alignment: "misaligned_blocked",
-        action: "block_451",
-        status: 451,
-      });
-    }
-    if (countryClass === "internal" || countryClass === "lookup_unavailable") {
-      return base({ alignment: "internal_or_unknown" });
-    }
-    return base({ alignment: "aligned" });
+  const targetIsAlias = targetKey !== "";
+  if (isWrite && countryTier === "redirect" && (policy?.blockMisalignedWrites ?? true)) {
+    return base({ effectiveJurisdiction: targetJurisdiction, alignment: "misaligned_blocked", action: "block_451", status: 451 });
   }
-
-  // Rule 4: non-redirected API pass-throughs (guarded routes enforce policy in-route).
-  if (
-    routeClass === "guarded_write" ||
-    routeClass === "agent_api" ||
-    routeClass === "session_api"
-  ) {
-    const effectiveJurisdiction: SiteJurisdiction =
-      countryClass === "alias_target"
-        ? aliasJurisdiction
-        : countryClass === "internal" || countryClass === "lookup_unavailable"
-          ? siteJurisdiction
-          : primaryJurisdiction;
-    return base({
-      effectiveJurisdiction,
-      alignment: "internal_or_unknown",
-    });
-  }
-
-  // Rule 5: unknown/internal country on public_api or page_read.
-  if (countryClass === "internal" || countryClass === "lookup_unavailable") {
-    return base({ alignment: "internal_or_unknown" });
-  }
-
-  // Rule 6: host/country alignment check on public_api or page_read.
-  const isAliasVisitor = countryClass === "alias_target";
-  const misalignedPrimaryToAlias = siteRole === "primary" && isAliasVisitor;
-  const misalignedAliasToPrimary = siteRole === "alias" && !isAliasVisitor;
-
-  if (!misalignedPrimaryToAlias && !misalignedAliasToPrimary) {
-    return base({ alignment: "aligned" });
-  }
-
-  const targetRole: "primary" | "alias" = misalignedPrimaryToAlias ? "alias" : "primary";
-  const targetJurisdiction: SiteJurisdiction =
-    targetRole === "alias" ? aliasJurisdiction : primaryJurisdiction;
 
   const redirectEnabled = input.redirectEnabled ?? policy?.redirectEnabled ?? false;
-  if (routeClass === "page_read" && redirectEnabled && cleanHost && aliasHostPairs) {
-    const hostMap =
-      targetRole === "alias" ? aliasHostPairs.primaryToAlias : aliasHostPairs.aliasToPrimary;
-    if (hasOwn(hostMap, cleanHost)) {
-      const redirectHost = hostMap[cleanHost] ?? null;
-      if (redirectHost) {
-        return base({
-          effectiveJurisdiction: targetJurisdiction,
-          alignment: "misaligned_blocked",
-          action: targetRole === "alias" ? "redirect_alias" : "redirect_primary",
-          status: 307,
-          redirectHost,
-        });
-      }
+  const safeRedirectMethod = method === "GET" || method === "HEAD";
+  if (routeKind === "page" && redirectEnabled && safeRedirectMethod && pairs && targetKey !== UNRESOLVED) {
+    const redirectHost = targetIsAlias ? targetKey : pairs.primaryHost;
+    const closed =
+      redirectHost !== null &&
+      redirectHost !== cleanHost &&
+      (redirectHost === pairs.primaryHost || hasOwn(pairs.aliasToPrimary, redirectHost));
+    if (closed) {
+      return base({
+        effectiveJurisdiction: targetJurisdiction,
+        alignment: "misaligned_blocked",
+        action: targetIsAlias ? "redirect_alias" : "redirect_primary",
+        status: 307,
+        redirectHost,
+      });
     }
   }
 
   return base({
     effectiveJurisdiction: targetJurisdiction,
     alignment: "misaligned_served",
-    action: targetRole === "alias" ? "header_alias_fallback" : "header_primary_fallback",
+    action: targetIsAlias ? "header_alias_fallback" : "header_primary_fallback",
   });
 }

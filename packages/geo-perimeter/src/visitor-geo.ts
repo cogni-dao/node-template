@@ -3,40 +3,30 @@
 
 /**
  * Module: `@cogni-dao/geo-perimeter/visitor-geo`
- * Purpose: Composable visitor geo resolver pairing verified Cloudflare CIDR trust with lazy `geoip-country` lookup.
+ * Purpose: Visitor country resolution from verified edge headers, with an optional injected GeoIP cross-check.
  * Scope: Node.js server-only.
  * Invariants:
- *   - NO_CF_EDGE_FALLBACK: verified CF peer with missing/non-public `cf-connecting-ip` uses verified `cf-ipcountry` or returns `lookup_unavailable`, never `internal`.
+ *   - CF_HEADER_DEFAULT: without `lookupCountry`, a verified trusted peer resolves from `cf-ipcountry` (`source: "cf_header"`), loading no GeoIP data.
+ *   - TRUST_GATE: `cf-ipcountry` from a non-trusted peer is ignored; a public non-trusted caller without a lookup is `lookup_unavailable`.
+ *   - NO_CF_EDGE_FALLBACK: a verified peer with missing/non-public `cf-connecting-ip` uses verified `cf-ipcountry` or returns `lookup_unavailable`, never `internal`.
  *   - NO_RAW_IP_LOGS: `VisitorGeoResolution` never exposes raw IP addresses.
- *   - TRUST_GATE: `trustCloudflareHeaders` defaults to `true` and fails closed when peer headers do not match Cloudflare CIDRs.
- * Side-effects: lazy binary DB load on first non-internal lookup when using `defaultGeoCountryLookup`.
+ * Side-effects: only those of the injected `lookupCountry`.
  * @public
  */
 
-import { extractClientIpWithTrust, parseCfCountryHeader } from "./cloudflare";
-import {
-  defaultGeoCountryLookup,
-  type GeoCountryLookupFn,
-  type GeoIpSelfTestResult,
-  runGeoIpSelfTest,
-} from "./geoip";
+import { createTrustedProxyMatcher, extractClientIpWithTrust, parseCfCountryHeader } from "./cloudflare";
+import { type GeoCountryLookupFn, type GeoIpSelfTestResult, runGeoIpSelfTest } from "./geoip";
 import { classifyCountryCode } from "./policy";
-import type { GeoCountryClass, GeoPolicyConfig } from "./types";
+import type { GeoCountryTier, GeoPolicyConfig, VisitorGeoResolution } from "./types";
 
 const ISO2_RE = /^[A-Z]{2}$/;
-
-export interface VisitorGeoResolution {
-  readonly country: string | null;
-  readonly countryClass: GeoCountryClass;
-  readonly source: "geoip" | "cf_header" | "geoip_cf_conflict" | "none" | "error";
-  readonly mismatch: boolean;
-  readonly geoipCountry: string | null;
-  readonly cfCountry: string | null;
-}
 
 export interface VisitorGeoResolverOptions {
   readonly policy?: GeoPolicyConfig | undefined;
   readonly trustCloudflareHeaders?: boolean | undefined;
+  /** Replaces the default Cloudflare CIDRs; defaults to `policy.trustedProxyCidrs`. */
+  readonly trustedProxyCidrs?: readonly string[] | undefined;
+  /** Optional offline cross-check, e.g. `createGeoIpCountryLookup()`. Omit to resolve from `cf-ipcountry` only. */
   readonly lookupCountry?: GeoCountryLookupFn | undefined;
 }
 
@@ -45,120 +35,76 @@ export interface VisitorGeoResolver {
     headers: Pick<Headers, "get">,
     override?: { readonly trustCloudflareHeaders?: boolean | undefined },
   ): VisitorGeoResolution;
-  runSelfTest(): GeoIpSelfTestResult;
+  /** Self-test of the configured lookup; null when no lookup is configured. */
+  runSelfTest(): GeoIpSelfTestResult | null;
+}
+
+function resolution(
+  country: string | null,
+  countryTier: GeoCountryTier,
+  source: VisitorGeoResolution["source"],
+  geoipCountry: string | null,
+  cfCountry: string | null,
+  mismatch = false,
+): VisitorGeoResolution {
+  return { country, countryTier, source, mismatch, geoipCountry, cfCountry };
 }
 
 /**
- * Create a reusable visitor geo resolver configured with a node's policy and optional injected lookup function.
+ * Create a reusable visitor geo resolver configured with a node's policy, trusted proxy CIDRs, and optional lookup.
+ * Throws `TypeError` at construction when `trustedProxyCidrs` holds a malformed CIDR.
  */
 export function createVisitorGeoResolver(
   options: VisitorGeoResolverOptions = {},
 ): VisitorGeoResolver {
-  const defaultTrust =
-    options.trustCloudflareHeaders ?? options.policy?.trustCloudflareHeaders ?? true;
-  const lookupCountry = options.lookupCountry ?? defaultGeoCountryLookup;
   const policy = options.policy;
+  const defaultTrust =
+    options.trustCloudflareHeaders ?? policy?.trustCloudflareHeaders ?? true;
+  const trustedProxyCidrs = options.trustedProxyCidrs ?? policy?.trustedProxyCidrs;
+  if (trustedProxyCidrs) createTrustedProxyMatcher(trustedProxyCidrs);
+  const lookupCountry = options.lookupCountry;
+  const tierOf = (country: string) => classifyCountryCode(country, policy);
 
   return {
-    runSelfTest(): GeoIpSelfTestResult {
-      return runGeoIpSelfTest(lookupCountry);
+    runSelfTest(): GeoIpSelfTestResult | null {
+      return lookupCountry ? runGeoIpSelfTest(lookupCountry) : null;
     },
 
-    resolve(
-      headers: Pick<Headers, "get">,
-      override?: { readonly trustCloudflareHeaders?: boolean | undefined },
-    ): VisitorGeoResolution {
+    resolve(headers, override): VisitorGeoResolution {
       const trustCloudflareHeaders = override?.trustCloudflareHeaders ?? defaultTrust;
-      const { ip, isCfPeer } = extractClientIpWithTrust(headers, { trustCloudflareHeaders });
+      const { ip, isCfPeer } = extractClientIpWithTrust(headers, {
+        trustCloudflareHeaders,
+        trustedProxyCidrs,
+      });
       const cfCountry = isCfPeer ? parseCfCountryHeader(headers.get("cf-ipcountry")) : null;
 
-      if (!ip) {
-        if (isCfPeer) {
-          if (cfCountry) {
-            return {
-              country: cfCountry,
-              countryClass: classifyCountryCode(cfCountry, policy),
-              source: "cf_header",
-              mismatch: false,
-              geoipCountry: null,
-              cfCountry,
-            };
-          }
-          return {
-            country: null,
-            countryClass: "lookup_unavailable",
-            source: "none",
-            mismatch: false,
-            geoipCountry: null,
-            cfCountry: null,
-          };
-        }
-        return {
-          country: null,
-          countryClass: "internal",
-          source: "none",
-          mismatch: false,
-          geoipCountry: null,
-          cfCountry: null,
-        };
+      if (!ip && !isCfPeer) {
+        return resolution(null, "internal", "none", null, null);
       }
 
       let geoipCountry: string | null = null;
       let lookupFailed = false;
-      try {
-        const raw = lookupCountry(ip);
-        const upper = raw?.trim().toUpperCase() ?? "";
-        geoipCountry = ISO2_RE.test(upper) ? upper : null;
-      } catch {
-        lookupFailed = true;
+      if (ip && lookupCountry) {
+        try {
+          const upper = lookupCountry(ip)?.trim().toUpperCase() ?? "";
+          geoipCountry = ISO2_RE.test(upper) ? upper : null;
+        } catch {
+          lookupFailed = true;
+        }
       }
 
       if (geoipCountry && cfCountry && geoipCountry !== cfCountry) {
-        // Full-block countries fail closed; otherwise self-hosted geoip beats stale CF tags.
-        const winner =
-          classifyCountryCode(cfCountry, policy) === "restricted_full"
-            ? cfCountry
-            : geoipCountry;
-        return {
-          country: winner,
-          countryClass: classifyCountryCode(winner, policy),
-          source: "geoip_cf_conflict",
-          mismatch: true,
-          geoipCountry,
-          cfCountry,
-        };
+        // Blocked header countries fail closed; otherwise self-hosted GeoIP beats stale edge tags.
+        const winner = tierOf(cfCountry) === "blocked" ? cfCountry : geoipCountry;
+        return resolution(winner, tierOf(winner), "geoip_cf_conflict", geoipCountry, cfCountry, true);
       }
-
       if (geoipCountry) {
-        return {
-          country: geoipCountry,
-          countryClass: classifyCountryCode(geoipCountry, policy),
-          source: "geoip",
-          mismatch: false,
-          geoipCountry,
-          cfCountry,
-        };
+        return resolution(geoipCountry, tierOf(geoipCountry), "geoip", geoipCountry, cfCountry);
       }
-
       if (cfCountry) {
-        return {
-          country: cfCountry,
-          countryClass: classifyCountryCode(cfCountry, policy),
-          source: "cf_header",
-          mismatch: false,
-          geoipCountry: null,
-          cfCountry,
-        };
+        return resolution(cfCountry, tierOf(cfCountry), "cf_header", null, cfCountry);
       }
-
-      return {
-        country: null,
-        countryClass: "lookup_unavailable",
-        source: lookupFailed ? "error" : "none",
-        mismatch: false,
-        geoipCountry: null,
-        cfCountry: null,
-      };
+      return resolution(null, "lookup_unavailable", lookupFailed ? "error" : "none", null, null);
     },
   };
 }

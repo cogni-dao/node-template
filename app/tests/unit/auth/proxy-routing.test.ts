@@ -486,6 +486,13 @@ describe("proxy — unmatched routes", () => {
 	});
 });
 
+// A verified Cloudflare peer (x-real-ip in Cloudflare CIDRs) reporting a US visitor.
+const CF_US_VISITOR = {
+	"x-real-ip": "172.64.1.1",
+	"cf-connecting-ip": "8.8.8.8",
+	"cf-ipcountry": "US",
+} as const;
+
 describe("proxy — opt-in geo perimeter", () => {
 	const origBaseUrl = process.env.APP_BASE_URL;
 	const origAliasHosts = process.env.APP_ALIAS_HOSTS;
@@ -513,7 +520,7 @@ describe("proxy — opt-in geo perimeter", () => {
 			new NextRequest("https://example.cognidao.org/", {
 				headers: {
 					host: "example.cognidao.org",
-					"x-real-ip": "8.8.8.8",
+					...CF_US_VISITOR,
 				},
 			}),
 		);
@@ -523,28 +530,22 @@ describe("proxy — opt-in geo perimeter", () => {
 		expect(mockLoggerInfo).not.toHaveBeenCalled();
 	});
 
-	it("enforces 307 redirect, 451 open_write, header stripping, and qualification infra bypass when opted in", async () => {
+	it("enforces 307 redirect, 451 misaligned write, header stripping, and qualification infra bypass when opted in", async () => {
 		mockGetToken.mockResolvedValue(null);
 		mockNodeGeoPolicy = {
-			aliasTargetCountries: ["US"],
+			redirectCountries: ["US"],
 			aliasLabel: "us",
-			primaryJurisdiction: "global",
-			aliasJurisdiction: "us",
+			primaryJurisdiction: "region-a",
+			aliasJurisdiction: "region-b",
 			redirectEnabled: true,
-			classifyRoute: ({ pathname, method }) => {
-				if (pathname === "/api/v1/deploy/qualification") return "infra";
-				if (pathname === "/api/v1/public/open" && method === "POST")
-					return "open_write";
-				return "page_read";
-			},
 		};
 
-		// US visitor on primary page_read redirects 307 to paired alias host.
+		// US visitor on a primary page redirects 307 to the paired alias host.
 		const redirectRes = await proxy(
 			new NextRequest("https://example.cognidao.org/?tab=home", {
 				headers: {
 					host: "example.cognidao.org",
-					"x-real-ip": "8.8.8.8",
+					...CF_US_VISITOR,
 				},
 			}),
 		);
@@ -554,9 +555,10 @@ describe("proxy — opt-in geo perimeter", () => {
 		);
 		expect(redirectRes.headers.get("cache-control")).toBe("no-store");
 		expect(redirectRes.headers.get("x-cogni-geo-site-jurisdiction")).toBe(
-			"global",
+			"region-a",
 		);
-		expect(mockLoggerInfo).toHaveBeenCalledWith(
+		// No GeoIP lookup is configured, so no self-test event is emitted.
+		expect(mockLoggerInfo).not.toHaveBeenCalledWith(
 			expect.objectContaining({ event: GEO_PERIMETER_EVENTS.GEO_SELF_TEST }),
 			GEO_PERIMETER_EVENTS.GEO_SELF_TEST,
 		);
@@ -569,25 +571,25 @@ describe("proxy — opt-in geo perimeter", () => {
 			GEO_PERIMETER_EVENTS.GEO_ACCESS,
 		);
 
-		// 451 beats 307 on open_write even on public API routes.
+		// 451 beats 307: a misaligned write is refused even on public API routes.
 		const blockedRes = await proxy(
 			new NextRequest("https://example.cognidao.org/api/v1/public/open", {
 				method: "POST",
 				headers: {
 					host: "example.cognidao.org",
-					"x-real-ip": "8.8.8.8",
+					...CF_US_VISITOR,
 				},
 			}),
 		);
 		expect(blockedRes.status).toBe(451);
 		expect(blockedRes.headers.get("cache-control")).toBe("no-store");
 		expect(blockedRes.headers.get("x-cogni-geo-site-jurisdiction")).toBe(
-			"global",
+			"region-a",
 		);
 		expect(await blockedRes.json()).toMatchObject({
 			error: "region_restricted",
 			country: "US",
-			siteJurisdiction: "global",
+			siteJurisdiction: "region-a",
 		});
 		expect(mockLoggerInfo).toHaveBeenCalledWith(
 			expect.objectContaining({
@@ -606,7 +608,7 @@ describe("proxy — opt-in geo perimeter", () => {
 					method: "POST",
 					headers: {
 						host: "example.cognidao.org",
-						"x-real-ip": "8.8.8.8",
+						...CF_US_VISITOR,
 						"x-cogni-geo-visitor-country": "CA",
 					},
 				},
@@ -614,7 +616,7 @@ describe("proxy — opt-in geo perimeter", () => {
 		);
 		expect(infraRes.status).toBe(200);
 		expect(infraRes.headers.get("x-cogni-geo-site-jurisdiction")).toBe(
-			"global",
+			"region-a",
 		);
 		expect(
 			infraRes.headers.get("x-middleware-request-x-cogni-geo-visitor-country"),
@@ -633,10 +635,10 @@ describe("proxy — opt-in geo perimeter", () => {
 		);
 
 		mockNodeGeoPolicy = {
-			aliasTargetCountries: ["US"],
+			redirectCountries: ["US"],
 			aliasLabel: "us",
-			primaryJurisdiction: "global",
-			aliasJurisdiction: "us",
+			primaryJurisdiction: "region-a",
+			aliasJurisdiction: "region-b",
 			redirectEnabled: false,
 		};
 
@@ -646,7 +648,7 @@ describe("proxy — opt-in geo perimeter", () => {
 				headers: {
 					host: "example.cognidao.org",
 					authorization: "Bearer cogni_ag_sk_v1_test.payload.signature",
-					"x-real-ip": "8.8.8.8",
+					...CF_US_VISITOR,
 					"x-cogni-geo-visitor-country": "CA",
 					"x-cogni-geo-spoofed": "1",
 				},
@@ -654,7 +656,7 @@ describe("proxy — opt-in geo perimeter", () => {
 		);
 		expect(agentRes.status).toBe(200);
 		expect(agentRes.headers.get("x-cogni-geo-site-jurisdiction")).toBe(
-			"global",
+			"region-a",
 		);
 		expect(
 			agentRes.headers.get("x-middleware-request-x-cogni-geo-visitor-country"),
@@ -663,8 +665,8 @@ describe("proxy — opt-in geo perimeter", () => {
 			agentRes.headers.get("x-middleware-request-x-cogni-geo-spoofed"),
 		).toBeNull();
 		expect(
-			agentRes.headers.get("x-middleware-request-x-cogni-geo-country-class"),
-		).toBe("alias_target");
+			agentRes.headers.get("x-middleware-request-x-cogni-geo-country-tier"),
+		).toBe("redirect");
 
 		// Final return exit (session authenticated app route passNext).
 		mockGetToken.mockResolvedValue({ id: "user-1" });
@@ -672,7 +674,7 @@ describe("proxy — opt-in geo perimeter", () => {
 			new NextRequest("https://example.cognidao.org/chat", {
 				headers: {
 					host: "example.cognidao.org",
-					"x-real-ip": "8.8.8.8",
+					...CF_US_VISITOR,
 					"x-cogni-geo-visitor-country": "CA",
 					"x-cogni-geo-spoofed": "1",
 				},
@@ -680,7 +682,7 @@ describe("proxy — opt-in geo perimeter", () => {
 		);
 		expect(finalRes.status).toBe(200);
 		expect(finalRes.headers.get("x-cogni-geo-site-jurisdiction")).toBe(
-			"global",
+			"region-a",
 		);
 		expect(
 			finalRes.headers.get("x-middleware-request-x-cogni-geo-visitor-country"),
@@ -692,6 +694,6 @@ describe("proxy — opt-in geo perimeter", () => {
 			finalRes.headers.get(
 				"x-middleware-request-x-cogni-geo-effective-jurisdiction",
 			),
-		).toBe("us");
+		).toBe("region-b");
 	});
 });

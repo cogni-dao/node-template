@@ -16,6 +16,7 @@
  * @public
  */
 
+import { ipv6Prefix64, normalizeIp } from "@cogni/geo-perimeter/server";
 import type { NextRequest } from "next/server";
 
 interface BucketState {
@@ -207,33 +208,13 @@ export function extractClientIp(request: { headers: { get(name: string): string 
  * a valid key never spends a token and a client with no bucket always passes `hasTokens`, so the flood cannot throttle legitimate agents through
  * this limiter. The real fix is an origin that accepts only Cloudflare (an edge change, not this node's); until then the cost of such a flood
  * is the indexed lookups themselves on the service pool.
+ * Not gated on Cloudflare peer CIDRs (`extractClientIpWithTrust` in `@cogni/geo-perimeter/server`): the provider ingress is not proven
+ * to write `x-real-ip` / `x-forwarded-for`, and failing closed there would put every agent in one "unknown" bucket.
  */
 export function extractEdgeClientIp(request: { headers: { get(name: string): string | null } }): string {
-  const ip = request.headers.get("cf-connecting-ip")?.trim();
-  if (!ip || ip.length > 45 || !/^[0-9a-fA-F:.]+$/.test(ip)) return "unknown";
-  return ip.includes(":") ? ipv6Prefix64(ip) : ip;
-}
-
-/**
- * An IPv6 client is keyed by its /64 prefix (one subscriber normally holds a whole /64, so keying on the full address would hand it unlimited
- * buckets). An IPv4-mapped address (`::ffff:a.b.c.d`) is keyed as that IPv4 address. A shape that does not parse is "unknown".
- */
-function ipv6Prefix64(ip: string): string {
-  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(ip);
-  if (mapped?.[1]) return mapped[1];
-  const halves = ip.split("::");
-  if (halves.length > 2) return "unknown";
-  const side = (text: string | undefined) => (text ? text.split(":") : []);
-  const head = side(halves[0]);
-  const tail = side(halves[1]);
-  const missing = 8 - head.length - tail.length;
-  if (halves.length === 1 ? head.length !== 8 : missing < 1) return "unknown";
-  const groups = halves.length === 1 ? head : [...head, ...Array<string>(missing).fill("0"), ...tail];
-  if (!groups.every((g) => /^[0-9a-fA-F]{1,4}$/.test(g))) return "unknown";
-  return `${groups
-    .slice(0, 4)
-    .map((g) => Number.parseInt(g, 16).toString(16))
-    .join(":")}::/64`;
+  // Shared parser (task.0330): normalizeIp validates the literal, strips brackets and unwraps IPv4-mapped IPv6;
+  // ipv6Prefix64 keys IPv6 by its /64 and rejects zone ids. Anything else is "unknown".
+  return ipv6Prefix64(normalizeIp(request.headers.get("cf-connecting-ip"))) ?? "unknown";
 }
 
 /**

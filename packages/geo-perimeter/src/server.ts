@@ -3,9 +3,9 @@
 
 /**
  * Module: `@cogni-dao/geo-perimeter/server`
- * Purpose: Node.js server-only surface for Cloudflare CIDR verification, lazy `geoip-country` lookup, visitor geo resolution, and Next.js proxy helper composition.
+ * Purpose: Node.js server-only surface for trusted-proxy CIDR verification, IP normalization, opt-in `geoip-country` lookup, visitor geo resolution, and Next.js proxy helper composition.
  * Scope: Server-only (imports `node:net` and `node:module`). Never import from client components.
- * Side-effects: lazy binary DB load on first non-internal lookup.
+ * Side-effects: none at import; GeoIP data loads only through `createGeoIpCountryLookup()`.
  * @public
  */
 
@@ -13,19 +13,23 @@ export {
   CLOUDFLARE_CIDRS_VERIFIED_AT,
   CLOUDFLARE_IPV4_CIDRS,
   CLOUDFLARE_IPV6_CIDRS,
+  type ClientIpTrustOptions,
+  createTrustedProxyMatcher,
   extractClientIpWithTrust,
   extractPublicClientIp,
+  ipv6Prefix64,
   isCloudflarePeerIp,
   isPublicIp,
   normalizeIp,
   parseCfCountryHeader,
+  type TrustedProxyMatcher,
 } from "./cloudflare";
 export {
-  _resetGeoIpSelfTestCacheForTest,
-  defaultGeoCountryLookup,
-  runGeoIpSelfTest,
+  createGeoIpCountryLookup,
   type GeoCountryLookupFn,
+  GeoIpModuleUnavailableError,
   type GeoIpSelfTestResult,
+  runGeoIpSelfTest,
 } from "./geoip";
 export {
   createNextGeoProxyHelper,
@@ -36,7 +40,6 @@ export {
 } from "./proxy-helper";
 export {
   createVisitorGeoResolver,
-  type VisitorGeoResolution,
   type VisitorGeoResolver,
   type VisitorGeoResolverOptions,
 } from "./visitor-geo";
