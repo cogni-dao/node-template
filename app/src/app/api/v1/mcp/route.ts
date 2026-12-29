@@ -3,7 +3,7 @@
 
 /**
  * Module: `@app/api/v1/mcp/route`
- * Purpose: POST /api/v1/mcp — this node's stateless Streamable HTTP MCP endpoint (`@cogni-dao/node-mcp`): 12 read tools and 7 write tools.
+ * Purpose: POST /api/v1/mcp — this node's stateless Streamable HTTP MCP endpoint (`@cogni-dao/node-mcp`): 13 read tools and 7 write tools.
  * Scope: Auth and transport hand-off. A signed-in human or a registered bearer agent; anything else is 401 before MCP runs.
  * Invariants:
  *   - STATELESS_CONTAINERS: no session id, JSON responses; GET and DELETE are not served (405).

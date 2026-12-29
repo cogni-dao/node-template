@@ -24,6 +24,7 @@
     "@cogni/ai-core": "workspace:*",
     "@cogni/ai-tools": "https://github.com/cogni-dao/node-template/releases/download/ai-tools-v0.43.0/cogni-dao-ai-tools-0.43.0.tgz",
     "@cogni/extension-kit": "workspace:@cogni-dao/extension-kit@*",
+    "@cogni/geo-perimeter": "workspace:@cogni-dao/geo-perimeter@*",
     "@cogni/aragon-osx": "workspace:*",
     "@cogni/attribution-collect": "workspace:*",
     "@cogni/attribution-ledger": "https://github.com/cogni-dao/node-template/releases/download/attribution-v0.2.0/cogni-dao-attribution-0.2.0.tgz",

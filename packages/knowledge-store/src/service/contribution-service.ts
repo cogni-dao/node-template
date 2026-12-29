@@ -13,6 +13,7 @@
 
 import type { TocCitationParityReport } from "../contracts.js";
 import type {
+  ContributionMergePreview,
   ContributionCitationDiffEntry,
   ContributionCommitRecord,
   ContributionDiffEntry,
@@ -174,6 +175,8 @@ export interface ContributionService {
   getById(contributionId: string): Promise<ContributionRecord | null>;
   listCommits(contributionId: string): Promise<ContributionCommitRecord[]>;
   diff(contributionId: string): Promise<ContributionDiffEntry[]>;
+  /** Native check of the immutable pair (main, branch head); `unavailable` when the port has none. */
+  previewMerge(contributionId: string): Promise<ContributionMergePreview>;
   diffCitations(
     contributionId: string
   ): Promise<ContributionCitationDiffEntry[]>;
@@ -526,6 +529,19 @@ export function createContributionService(
 
     async diff(contributionId) {
       return deps.port.diff(contributionId);
+    },
+
+    async previewMerge(contributionId) {
+      if (deps.port.previewMerge) return deps.port.previewMerge(contributionId);
+      return {
+        contributionId,
+        status: "unavailable",
+        mainCommit: null,
+        contributionCommit: null,
+        checkedAt: new Date().toISOString(),
+        reason: "native_unavailable",
+        conflicts: [],
+      };
     },
 
     async diffCitations(contributionId) {

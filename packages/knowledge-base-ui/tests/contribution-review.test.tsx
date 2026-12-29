@@ -285,12 +285,16 @@ describe("ContributionDiffView and ContributionCommitsList", () => {
 		expect(
 			screen.queryByRole("button", { name: "Expand conf-only" }),
 		).toBeNull();
+		expect(screen.getAllByRole("button", { name: /Expand/ })).toHaveLength(2);
+		expect(screen.queryByText("guide")).toBeNull();
 
 		fireEvent.click(screen.getByRole("button", { name: "Expand demo-atom" }));
+		expect(screen.getByText("guide")).toBeTruthy();
 		expect(screen.getByText("old line")).toBeTruthy();
 		expect(screen.getByText("new line")).toBeTruthy();
-		expect(screen.getByText("−old")).toBeTruthy();
-		expect(screen.getByText("+new")).toBeTruthy();
+		expect(screen.queryByText(/^Changed:/)).toBeNull();
+		expect(screen.queryByText("−old")).toBeNull();
+		expect(screen.queryByText("+new")).toBeNull();
 		expect(screen.getByText("Old title")).toBeTruthy();
 		expect(screen.getByText("New title")).toBeTruthy();
 		expect(screen.queryByTestId("md-preview")).toBeNull();
@@ -302,12 +306,84 @@ describe("ContributionDiffView and ContributionCommitsList", () => {
 		expect(screen.queryByText("old line")).toBeNull();
 		expect(screen.queryByTestId("md-preview")).toBeNull();
 		expect(screen.getByRole("button", { name: "Expand all" })).toBeTruthy();
+
+		// Clicking the stretched toggle button expands the row (preserving selected view mode).
+		fireEvent.click(screen.getByRole("button", { name: "Expand demo-atom" }));
+		expect(screen.getByTestId("md-preview")).toBeTruthy();
+	});
+
+	it("omits confidence on added rows, excludes content/tags from metaOnlyHint, and omits ID when absent", () => {
+		const { rerender } = render(
+			<ContributionDiffView
+				entries={[
+					{
+						changeType: "added",
+						rowId: "brand-new",
+						before: null,
+						after: {
+							id: "brand-new",
+							title: "New atom",
+							content: "hello",
+							domain: "meta",
+							entryType: "finding",
+							confidencePct: 50,
+						},
+						changedFields: ["content", "confidencePct"],
+					},
+					{
+						changeType: "modified",
+						rowId: "meta-edit",
+						before: {
+							id: "meta-edit",
+							title: "Meta",
+							content: "same",
+							useWhen: "old",
+							domain: "meta",
+							entryType: "guide",
+							tags: ["a"],
+						},
+						after: {
+							id: "meta-edit",
+							title: "Meta",
+							content: "same",
+							useWhen: "new",
+							domain: "meta",
+							entryType: "guide",
+							tags: ["b"],
+						},
+						changedFields: ["content", "tags", "useWhen"],
+					},
+				]}
+				hrefFor={(id) => `/knowledge/${id}`}
+				renderMarkdown={(c) => <p>{c}</p>}
+				renderHtml={(h) => <p>{h}</p>}
+			/>,
+		);
+		expect(screen.queryByText(/confidence 50%/)).toBeNull();
+		expect(screen.getByText("useWhen")).toBeTruthy();
+		rerender(
+			<ContributionCommitsList
+				audit={{
+					branch: "contrib/no-id",
+					baseCommit: "aaa111222333",
+					headCommit: null,
+					mergedCommit: null,
+					closedReason: null,
+					resolvedAt: null,
+					resolvedBy: null,
+				}}
+				commits={[]}
+			/>,
+		);
+		expect(screen.queryByText("ID")).toBeNull();
+		expect(screen.getByText("aaa1112223")).toBeTruthy();
 	});
 
 	it("keeps closedReason and error visible while collapsing metadata and commits without Branch or AGENT badge", () => {
 		const { container, rerender } = render(
 			<ContributionCommitsList
 				audit={{
+					contributionId: "contrib-test-1",
 					branch: "contrib/test-1",
 					baseCommit: "aaa111222333",
 					headCommit: "bbb444555666",
@@ -335,13 +411,18 @@ describe("ContributionDiffView and ContributionCommitsList", () => {
 		);
 		expect(screen.getByText("superseded by newer branch")).toBeTruthy();
 		expect(screen.getByText("Details · 1 commit")).toBeTruthy();
+		expect(screen.getByText("contrib-test-1")).toBeTruthy();
 		expect(screen.queryByText("contrib/test-1")).toBeNull();
 		expect(screen.queryByText(/^agent$/i)).toBeNull();
 		expect(screen.getByText("0be4t6sb66")).toBeTruthy();
 		const details = container.querySelector("details");
 		expect(details?.open).toBe(false);
-		expect(screen.getByText("Initial commit")).toBeTruthy();
-		expect(screen.getByText("2 edits")).toBeTruthy();
+		expect(screen.getByText("Initial commit").getAttribute("title")).toBe(
+			"Initial commit (2 edits)",
+		);
+		expect(screen.getByText("bbb4445")).toBeTruthy();
+		expect(screen.queryByText("#1")).toBeNull();
+		expect(screen.queryByText("2 edits")).toBeNull();
 
 		rerender(<ContributionCommitsList commits={[]} />);
 		expect(screen.getByText("Details")).toBeTruthy();

@@ -7,7 +7,7 @@
  * Scope: Uses in-memory `FakeKnowledgeStoreAdapter` and test doubles; no database or HTTP server.
  * Invariants: ONE_LINKS_READ, LINKS_BOUNDED, UNAVAILABLE_NOT_EMPTY, UNKNOWN_INCLUDE_REFUSED.
  * Side-effects: none
- * Links: https://node-template.cognidao.org/knowledge/knowledge-citation-read-design
+ * Links: https://node-template.cognidao.org/knowledge/knowledge-recall-path
  * @internal
  */
 

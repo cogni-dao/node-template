@@ -10,6 +10,7 @@ import { NextResponse } from "next/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockKnowledgeGet = vi.fn();
+const mockCitationsGet = vi.fn();
 const mockHandleWorkItemCreate = vi.fn();
 const mockContributionsList = vi.fn();
 const mockHandleGetById = vi.fn();
@@ -19,9 +20,20 @@ const mockHandleCreate = vi.fn();
 const mockHandleAppendCommit = vi.fn();
 const mockHandleClose = vi.fn();
 const mockHandleMerge = vi.fn();
+const mockContainer = vi.hoisted(() => ({
+	knowledgeStorePort: undefined as unknown,
+}));
+
+vi.mock("@/bootstrap/container", () => ({
+	getContainer: () => mockContainer,
+}));
 
 vi.mock("@/app/api/v1/knowledge/[id]/route", () => ({
 	GET: (...args: unknown[]) => mockKnowledgeGet(...args),
+}));
+
+vi.mock("@/app/api/v1/citations/[id]/route", () => ({
+	GET: (...args: unknown[]) => mockCitationsGet(...args),
 }));
 
 vi.mock("@/app/api/v1/knowledge/contributions/route", () => ({
@@ -56,7 +68,15 @@ import {
 import { DELETE, GET } from "@/app/api/v1/mcp/route";
 
 describe("MCP host ports", () => {
-	it("KnowledgeSearchArgsSchema defaults limit to 20 and rejects 0 or >20", () => {
+	it("KnowledgeSearchArgsSchema accepts omitted domain, defaults limit to 20, and rejects 0 or >20", () => {
+		const cross = KnowledgeSearchArgsSchema.safeParse({
+			query: "review",
+		});
+		expect(cross.success).toBe(true);
+		if (cross.success) {
+			expect(cross.data.domain).toBeUndefined();
+			expect(cross.data.limit).toBe(20);
+		}
 		const def = KnowledgeSearchArgsSchema.safeParse({
 			domain: "meta",
 			query: "review",
@@ -176,6 +196,7 @@ describe("MCP host ports", () => {
 		beforeEach(() => {
 			mockKnowledgeGet.mockReset();
 			mockHandleWorkItemCreate.mockReset();
+			mockContainer.knowledgeStorePort = undefined;
 		});
 
 		const sessionUser = { id: "user-1", via: "bearer" } as Parameters<
@@ -533,6 +554,285 @@ describe("MCP host ports", () => {
 					error: "unavailable",
 					errorCode: "authz_unavailable",
 					rbacAction: "knowledge.contributions.merge",
+				},
+			});
+		});
+
+		it("routes knowledge_citations through /api/v1/citations/{id} with knowledge: stripping and preserves work-item IDs", async () => {
+			mockCitationsGet.mockReset();
+			mockCitationsGet.mockImplementation(
+				async (req: Request, context: { params: Promise<{ id: string }> }) => {
+					const params = await context.params;
+					return NextResponse.json({
+						links: [],
+						nextCursor: null,
+						paramId: params.id,
+						url: new URL(req.url).pathname + new URL(req.url).search,
+					});
+				},
+			);
+			const ports = nodeMcpPorts(sessionUser, ctx);
+			const req = new Request("https://node.internal/api/v1/mcp", {
+				method: "POST",
+			});
+			const atomRes = await ports.reads.knowledge_citations(
+				{ id: "knowledge:node-template-architect", cursor: "c1" },
+				{ caller: { userId: "user-1", via: "bearer" }, request: req },
+			);
+			expect(atomRes.status).toBe(200);
+			expect(atomRes.body).toMatchObject({
+				paramId: "node-template-architect",
+				url: "/api/v1/citations/node-template-architect?cursor=c1",
+			});
+			const wiRes = await ports.reads.knowledge_citations(
+				{ id: "task.0307" },
+				{ caller: { userId: "user-1", via: "bearer" }, request: req },
+			);
+			expect(wiRes.body).toMatchObject({
+				paramId: "task.0307",
+				url: "/api/v1/citations/task.0307",
+			});
+		});
+
+		it("falls back cross-domain with bounded pLimit(2), dedups, sorts, reports truthful hasMore, and logs knowledge.search without query text", async () => {
+			const logInfo = vi.fn();
+			const localCtx = {
+				reqId: "req-search-1",
+				routeId: "mcp",
+				log: { info: logInfo, warn: vi.fn() },
+			} as unknown as Parameters<typeof nodeMcpPorts>[1];
+
+			let active = 0;
+			let maxActive = 0;
+			const searchKnowledge = vi.fn(async (domain: string) => {
+				active += 1;
+				if (active > maxActive) maxActive = active;
+				await new Promise((resolve) => setTimeout(resolve, 10));
+				active -= 1;
+				if (domain === "d1") {
+					return [
+						{
+							id: "shared-id",
+							domain: "d1",
+							entryType: "guide",
+							title: "General note",
+							useWhen: null,
+						},
+						{
+							id: "alpha-title",
+							domain: "d1",
+							entryType: "reference",
+							title: "Contains secret-query phrase",
+							useWhen: null,
+						},
+					];
+				}
+				if (domain === "d2") {
+					return [
+						{
+							id: "shared-id",
+							domain: "d2",
+							entryType: "guide",
+							title: "Duplicate skipped",
+							useWhen: null,
+						},
+						{
+							id: "secret-query",
+							domain: "d2",
+							entryType: "rule",
+							title: "Exact id hit",
+							useWhen: null,
+						},
+					];
+				}
+				return [];
+			});
+			mockContainer.knowledgeStorePort = {
+				listDomains: vi.fn(async () => ["d1", "d2", "d3", "d4"]),
+				searchKnowledge,
+			};
+
+			const ports = nodeMcpPorts(sessionUser, localCtx);
+			const callCtx = {
+				caller: { userId: "user-1", via: "bearer" as const },
+				request: new Request("https://node.internal/api/v1/mcp", {
+					method: "POST",
+				}),
+			};
+			const res = await ports.reads.knowledge_search(
+				{ query: "secret-query", limit: 3 },
+				callCtx,
+			);
+			expect(res.status).toBe(200);
+			expect(maxActive).toBe(2);
+			const body = res.body as {
+				items: Array<{ id: string }>;
+				hasMore: boolean;
+			};
+			// Dedup collapses duplicate `shared-id` across d1/d2 so total unique is 3 (hasMore: false).
+			expect(body.items.map((i) => i.id)).toEqual([
+				"secret-query",
+				"alpha-title",
+				"shared-id",
+			]);
+			expect(body.hasMore).toBe(false);
+			expect(logInfo).toHaveBeenCalledTimes(1);
+			const [fields, eventName] = logInfo.mock.calls[0];
+			expect(eventName).toBe("knowledge.search");
+			expect(fields).toMatchObject({
+				reqId: "req-search-1",
+				routeId: "mcp.knowledge_search",
+				domainScoped: false,
+				resultCount: 3,
+				zeroResults: false,
+			});
+			expect(JSON.stringify(fields)).not.toContain("secret-query");
+
+			// Validation failure (400) does not emit knowledge.search.
+			logInfo.mockReset();
+			const bad = await ports.reads.knowledge_search({ query: "" }, callCtx);
+			expect(bad.status).toBe(400);
+			expect(logInfo).not.toHaveBeenCalled();
+
+			// Missing store (503) does not emit knowledge.search.
+			mockContainer.knowledgeStorePort = undefined;
+			const unconf = await ports.reads.knowledge_search(
+				{ query: "alpha" },
+				callCtx,
+			);
+			expect(unconf.status).toBe(503);
+			expect(logInfo).not.toHaveBeenCalled();
+		});
+
+		it("feature-detects searchKnowledgeRanked for both scoped and omitted domain", async () => {
+			const logInfo = vi.fn();
+			const localCtx = {
+				reqId: "req-ranked",
+				routeId: "mcp",
+				log: { info: logInfo, warn: vi.fn() },
+			} as unknown as Parameters<typeof nodeMcpPorts>[1];
+			const searchKnowledgeRanked = vi.fn(async () => ({
+				items: [],
+				related: [{ id: "rel-1" }],
+				hasMore: false,
+			}));
+			mockContainer.knowledgeStorePort = { searchKnowledgeRanked };
+			const ports = nodeMcpPorts(sessionUser, localCtx);
+			const callCtx = {
+				caller: { userId: "user-1", via: "bearer" as const },
+				request: new Request("https://node.internal/api/v1/mcp", {
+					method: "POST",
+				}),
+			};
+			const scoped = await ports.reads.knowledge_search(
+				{ domain: "meta", query: "nothing", limit: 5 },
+				callCtx,
+			);
+			expect(scoped).toEqual({
+				status: 200,
+				body: { items: [], related: [{ id: "rel-1" }], hasMore: false },
+			});
+			expect(searchKnowledgeRanked).toHaveBeenCalledWith({
+				domain: "meta",
+				query: "nothing",
+				limit: 5,
+			});
+			expect(logInfo.mock.calls[0][0]).toMatchObject({
+				domainScoped: true,
+				resultCount: 0,
+				zeroResults: true,
+			});
+
+			// Omitted domain also routes through searchKnowledgeRanked without a `domain` key.
+			searchKnowledgeRanked.mockClear();
+			logInfo.mockClear();
+			await ports.reads.knowledge_search(
+				{ query: "cross", limit: 10 },
+				callCtx,
+			);
+			expect(searchKnowledgeRanked).toHaveBeenCalledWith({
+				query: "cross",
+				limit: 10,
+			});
+			expect(logInfo.mock.calls[0][0]).toMatchObject({
+				domainScoped: false,
+				resultCount: 0,
+				zeroResults: true,
+			});
+		});
+
+		it("attaches validated didYouMean fail-open on knowledge_read 404 and skill_read true-404 (not not_a_skill)", async () => {
+			const suggestKnowledgeIds = vi
+				.fn()
+				.mockResolvedValueOnce([
+					"agent-contract-design-basis",
+					"BAD SLUG!!",
+					"knowledge-confidence-policy",
+				])
+				.mockRejectedValueOnce(new Error("store down"))
+				.mockResolvedValueOnce(["node-template-architect"]);
+			mockContainer.knowledgeStorePort = { suggestKnowledgeIds };
+
+			mockKnowledgeGet
+				.mockResolvedValueOnce(
+					NextResponse.json({ error: "not found" }, { status: 404 }),
+				)
+				.mockResolvedValueOnce(
+					NextResponse.json({ error: "not found" }, { status: 404 }),
+				)
+				.mockResolvedValueOnce(
+					NextResponse.json({ entryType: "guide", id: "not-skill" }),
+				)
+				.mockResolvedValueOnce(
+					NextResponse.json({ error: "not found" }, { status: 404 }),
+				);
+
+			const ports = nodeMcpPorts(sessionUser, ctx);
+			const callCtx = {
+				caller: { userId: "user-1", via: "bearer" as const },
+				request: new Request("https://node.internal/api/v1/mcp", {
+					method: "POST",
+				}),
+			};
+
+			const k1 = await ports.reads.knowledge_read(
+				{ id: "knowledge:agent-contract" },
+				callCtx,
+			);
+			expect(k1).toEqual({
+				status: 404,
+				body: {
+					error: "not found",
+					didYouMean: [
+						"agent-contract-design-basis",
+						"knowledge-confidence-policy",
+					],
+				},
+			});
+			expect(suggestKnowledgeIds).toHaveBeenCalledWith("agent-contract", {
+				limit: 3,
+			});
+
+			// Fail open when suggestKnowledgeIds throws.
+			const k2 = await ports.reads.knowledge_read({ id: "missing-2" }, callCtx);
+			expect(k2).toEqual({ status: 404, body: { error: "not found" } });
+
+			// not_a_skill does NOT call suggestKnowledgeIds.
+			const callsBefore = suggestKnowledgeIds.mock.calls.length;
+			const sNot = await ports.reads.skill_read({ id: "not-skill" }, callCtx);
+			expect(sNot.body).toMatchObject({ error: "not_a_skill" });
+			expect(suggestKnowledgeIds).toHaveBeenCalledTimes(callsBefore);
+
+			// True skill_read 404 attaches didYouMean.
+			const s404 = await ports.reads.skill_read(
+				{ id: "knowledge:node-template-arch" },
+				callCtx,
+			);
+			expect(s404).toEqual({
+				status: 404,
+				body: {
+					error: "not found",
+					didYouMean: ["node-template-architect"],
 				},
 			});
 		});

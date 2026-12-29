@@ -17,13 +17,14 @@
 
 import { z } from "zod";
 
-/** Remote read tools (12). */
+/** Remote read tools (13). */
 export const CORE_MCP_READ_TOOL_NAMES = [
 	"node_whoami",
 	"node_cognition_read",
 	"knowledge_index",
 	"knowledge_search",
 	"knowledge_read",
+	"knowledge_citations",
 	"skill_list",
 	"skill_read",
 	"work_item_list",
@@ -50,11 +51,12 @@ export const CORE_MCP_TOOL_NAMES = [
 	...CORE_MCP_WRITE_TOOL_NAMES,
 ] as const;
 
-/** Browser WebMCP read tools (7), a subset of the remote reads. */
+/** Browser WebMCP read tools (8), a subset of the remote reads. */
 export const WEBMCP_TOOL_NAMES = [
 	"node_whoami",
 	"knowledge_index",
 	"knowledge_read",
+	"knowledge_citations",
 	"skill_list",
 	"work_item_list",
 	"work_item_read",
@@ -149,7 +151,7 @@ export type ScopeGatedMcpWriteToolName = Exclude<
 /** Concise, stable server instructions returned from `initialize`. */
 export const NODE_MCP_INSTRUCTIONS = [
 	"Session start: if <agent-contract> was not already injected by a session hook, call node_cognition_read once for mission, agent contract, goals, and domains; skip it when <agent-contract> is already in context.",
-	"Knowledge: call knowledge_index(domain) or knowledge_search(domain, query) before knowledge_read(id); never guess atom ids.",
+	"Knowledge: call knowledge_search(query) (domain optional) or knowledge_index(domain) before knowledge_read(id); paginate past 5 links with knowledge_citations(id, cursor); never guess atom ids.",
 	"Work items: page with work_item_list + cursor, then read details with work_item_read(id, include, artifact). Record stage exit artifacts (work_item_artifact_record) before advancing status (work_item_update).",
 	"Contributions: open a branch inbox with knowledge_contribution_create, iterate with knowledge_contribution_commit, inspect with knowledge_contribution_list / knowledge_contribution_read(include: ['diff', 'commits']), close with knowledge_contribution_close, and merge with knowledge_contribution_merge (RBAC-authorized node admin only; never main directly).",
 	"Writes & auth: on policy_denied or authz_denied, call node_whoami to inspect isAdmin status and grants.",
@@ -190,8 +192,9 @@ export const MCP_TOOL_TITLES: Readonly<Record<NodeMcpToolName, string>> = {
 	node_whoami: "Who Am I",
 	node_cognition_read: "Read Session Cognition",
 	knowledge_index: "Knowledge Routing Index",
-	knowledge_search: "Search Knowledge Domain",
+	knowledge_search: "Search Knowledge",
 	knowledge_read: "Read Knowledge Atom",
+	knowledge_citations: "Paginate Citation Links",
 	skill_list: "List Skills",
 	skill_read: "Read Skill Atom",
 	work_item_list: "List Work Items",
@@ -238,6 +241,7 @@ export const MCP_TOOL_ANNOTATIONS: Readonly<
 	knowledge_index: READ_ANNOTATION,
 	knowledge_search: READ_ANNOTATION,
 	knowledge_read: READ_ANNOTATION,
+	knowledge_citations: READ_ANNOTATION,
 	skill_list: READ_ANNOTATION,
 	skill_read: READ_ANNOTATION,
 	work_item_list: READ_ANNOTATION,
@@ -278,6 +282,20 @@ const knowledgeId = z
 	}, "id must not be empty or a dot segment")
 	.describe(
 		"Exact atom id or `knowledge:<atom-id>` specRef (lowercase prefix only).",
+	);
+const citationEndpointId = z
+	.string()
+	.min(1)
+	.refine(
+		(v) => !/^knowledge:/i.test(v) || v.startsWith("knowledge:"),
+		"use exact lowercase `knowledge:` prefix",
+	)
+	.refine((v) => {
+		const normalized = normalizeKnowledgeId(v);
+		return normalized.length > 0 && normalized !== "." && normalized !== "..";
+	}, "id must not be empty or a dot segment")
+	.describe(
+		"Exact atom id, `knowledge:<atom-id>` specRef (lowercase prefix only), or work-item id (e.g. `task.0307`).",
 	);
 const limit = z
 	.number()
@@ -523,11 +541,16 @@ export const MCP_TOOL_INPUT_SCHEMAS = {
 		domain: z
 			.string()
 			.min(1)
-			.describe("Domain to search. List domains with `knowledge_index`."),
+			.optional()
+			.describe(
+				"Optional domain to scope search. Omit to search across all domains; list domains with `knowledge_index`.",
+			),
 		query: z
 			.string()
 			.min(1)
-			.describe("Case-insensitive text matched against title and body."),
+			.describe(
+				"Search text matched across titles, bodies, and metadata when ranked search is enabled.",
+			),
 		limit: limit
 			.optional()
 			.describe(
@@ -535,6 +558,17 @@ export const MCP_TOOL_INPUT_SCHEMAS = {
 			),
 	}),
 	knowledge_read: z.object({ id: knowledgeId }),
+	knowledge_citations: z.object({
+		id: citationEndpointId,
+		cursor: z
+			.string()
+			.min(1)
+			.max(2000)
+			.optional()
+			.describe(
+				"Pagination cursor from knowledge_read `links.nextCursor` or a prior knowledge_citations page.",
+			),
+	}),
 	skill_list: z.object({}),
 	skill_read: z.object({ id: knowledgeId }),
 	work_item_list: z.object({
@@ -780,9 +814,11 @@ export const MCP_TOOL_DESCRIPTIONS: Readonly<Record<NodeMcpToolName, string>> =
 		knowledge_index:
 			"Route to knowledge: id, domain, entryType, useWhen (no bodies). Pass `domain` for fast lookup; avoid unscoped `q` across all domains. Then call knowledge_read(id).",
 		knowledge_search:
-			"Case-insensitive title/body search in one domain. Returns ids and routing fields (no bodies), limit 1-20 (default 20), hasMore (no total/cursor). Then call knowledge_read(id).",
+			"Search node knowledge across all domains (or pass `domain` to narrow to one shelf). Returns ids and routing fields (no bodies), limit 1-20 (default 20), hasMore. When ranked search is enabled on the node, also returns snippets and up to 5 1-hop related neighbors. Then call knowledge_read(id).",
 		knowledge_read:
-			"One knowledge atom (accepts `id` or `knowledge:<atom-id>`) with its full body and depth-1 citations. Counts as a read.",
+			"One knowledge atom (accepts `id` or `knowledge:<atom-id>`) with its full body and first 5 depth-1 citations. Paginate further edges with knowledge_citations(id, cursor). Counts as a read.",
+		knowledge_citations:
+			"Paginate depth-1 citation edges (5 per page + nextCursor) for an atom id, `knowledge:<atom-id>`, or work-item id (e.g. `task.0307`). Empty or unknown IDs return `200 { links: [], nextCursor: null }` (never `404`); verify ids with knowledge_search(query) or knowledge_index(domain).",
 		skill_list:
 			"Every skill atom on this node: id, domain, useWhen. Then call skill_read(id).",
 		skill_read:
@@ -859,6 +895,8 @@ export const MCP_READ_ROUTES = {
 		`/api/v1/knowledge/index${query(args, ["domain", "q", "limit"])}`,
 	knowledge_read: (args: Record<string, unknown>) =>
 		`/api/v1/knowledge/${segment(normalizeKnowledgeId(String(args.id ?? "")))}?include=links`,
+	knowledge_citations: (args: Record<string, unknown>) =>
+		`/api/v1/citations/${segment(normalizeKnowledgeId(String(args.id ?? "")))}${query(args, ["cursor"])}`,
 	skill_list: () => "/api/v1/cognition",
 	skill_read: (args: Record<string, unknown>) =>
 		`/api/v1/knowledge/${segment(normalizeKnowledgeId(String(args.id ?? "")))}`,

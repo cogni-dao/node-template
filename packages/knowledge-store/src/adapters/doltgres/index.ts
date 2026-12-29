@@ -32,6 +32,11 @@ import {
   KNOWLEDGE_BROWSE_PAGE_SIZE,
   type KnowledgeBrowsePage,
   type KnowledgeBrowseQuery,
+  type KnowledgeIndexEntry,
+  type KnowledgeNeighborhoodInput,
+  type KnowledgeNeighborhoodResponse,
+  type KnowledgeSearchInput,
+  type KnowledgeSearchResponse,
   type KnowledgeSummary,
 } from "../../contracts.js";
 import { readBrowseWithinBudget } from "./browse-budget.js";
@@ -43,6 +48,7 @@ import {
   sortValue,
 } from "../../domain/browse.js";
 import { initializeConfidence } from "../../domain/confidence-policy.js";
+import { stripDangerousControlChars } from "../../domain/sanitize.js";
 import {
   type ActiveGoal,
   GOAL_ENTRY_TYPE,
@@ -54,10 +60,21 @@ import {
   type GoverningIndexRow,
   selectGoverningIndex,
 } from "../../domain/governing.js";
+import { readKnowledgeNeighborhoodFromSnapshot } from "../../domain/graph-neighborhood.js";
 import type {
   KnowledgeGraphNode,
   KnowledgeGraphSnapshot,
 } from "../../domain/knowledge-graph.js";
+import {
+  buildKnowledgeSearchIndex,
+  filterKnowledgeIndexRows,
+  type KnowledgeSearchCitationEdge,
+  type KnowledgeSearchDocument,
+  type KnowledgeSearchIndex,
+  rankKnowledgeIndex,
+  searchKnowledgeIndex,
+  suggestKnowledgeIdsFromIndex,
+} from "../../domain/search-index.js";
 import type {
   Citation,
   CitationType,
@@ -69,6 +86,7 @@ import type {
 } from "../../domain/schemas.js";
 import {
   citedEntryTypesFor,
+  EDO_ENTRY_TYPES,
   HYPOTHESIS_TARGETED_EDGES,
   isWorkItemEndpointId,
   requiresEvaluateAt,
@@ -108,9 +126,38 @@ import {
   updateSetSql,
 } from "./util.js";
 
+/**
+ * SCHEMA_REFINED_BY_READ_FILTER: with `edoReads: "hidden"`, default reads hide EDO
+ * machinery. Plain equality on the short `entry_type` column, no LOWER()/ILIKE,
+ * so it is safe on Doltgres.
+ */
+const EXCLUDE_EDO_SQL = `entry_type NOT IN (${EDO_ENTRY_TYPES.map((t) =>
+  escapeValue(t)
+).join(", ")})`;
+
+/** Ids hydrated per round-trip by `searchKnowledge` (bounds memory per batch). */
+const SEARCH_HYDRATE_BATCH = 25;
+
 // ---------------------------------------------------------------------------
 // Row mapping
 // ---------------------------------------------------------------------------
+
+function parseTagsColumn(raw: unknown): string[] | null {
+  if (Array.isArray(raw)) {
+    return raw.filter((v): v is string => typeof v === "string");
+  }
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.filter((v): v is string => typeof v === "string")
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
 
 function rowToKnowledge(row: Record<string, unknown>): Knowledge {
   return {
@@ -245,9 +292,14 @@ function knowledgeInsertColumns(entry: NewKnowledge): SqlColumnValue[] {
     { column: "id", value: entry.id },
     { column: "domain", value: entry.domain },
     { column: "entity_id", value: entry.entityId ?? undefined },
-    { column: "title", value: entry.title },
-    { column: "content", value: entry.content },
-    { column: "use_when", value: entry.useWhen ?? undefined },
+    { column: "title", value: stripDangerousControlChars(entry.title) },
+    { column: "content", value: stripDangerousControlChars(entry.content) },
+    {
+      column: "use_when",
+      value: entry.useWhen
+        ? stripDangerousControlChars(entry.useWhen)
+        : (entry.useWhen ?? undefined),
+    },
     { column: "entry_type", value: entry.entryType ?? undefined },
     { column: "confidence_pct", value: confidence },
     { column: "source_type", value: entry.sourceType },
@@ -272,7 +324,15 @@ function knowledgeUpdateColumns(
     // NO_NULL_CONFIDENCE_WRITES: never write confidence_pct = NULL. A nullish
     // value on update preserves the row's policy-managed confidence.
     if (key === "confidencePct" && entry[key] == null) return;
-    columns.push({ column, value: entry[key] });
+    const raw = entry[key];
+    // PRESERVE_MARKDOWN_WHITESPACE: strip dangerous control chars from the
+    // free-text fields on write (bug.5062), same as the insert path.
+    const value =
+      (key === "title" || key === "content" || key === "useWhen") &&
+      typeof raw === "string"
+        ? stripDangerousControlChars(raw)
+        : raw;
+    columns.push({ column, value });
   };
 
   push("domain", "domain");
@@ -343,6 +403,12 @@ export interface DoltgresAdapterConfig {
   browseTimeoutMs?: number;
   /** One whole-graph snapshot deadline, including admission and every native read. Default 30s. */
   graphTimeoutMs?: number;
+  /**
+   * SCHEMA_REFINED_BY_READ_FILTER. `visible` (default) keeps every row in list
+   * and search reads. `hidden` excludes EDO machinery rows (event, hypothesis,
+   * decision, outcome) from them unless the call passes `includeEdo: true`.
+   */
+  edoReads?: "visible" | "hidden";
 }
 
 /** Exact browse totals remembered per (revision, filters); Next windows never recount. */
@@ -362,8 +428,25 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
   private readonly browseTimeoutMs: number;
   private readonly graphTimeoutMs: number;
   private readonly browseTotals = new Map<string, number>();
+  private readonly hideEdoReads: boolean;
+  private readonly searchIndexCache: {
+    memo: { revision: string; value: KnowledgeSearchIndex; gen: number } | null;
+    inFlight: { revision: string; promise: Promise<KnowledgeSearchIndex> } | null;
+    nextGen: number;
+  } = { memo: null, inFlight: null, nextGen: 0 };
+  private readonly searchIndexNonEdoCache: {
+    memo: { revision: string; value: KnowledgeSearchIndex; gen: number } | null;
+    inFlight: { revision: string; promise: Promise<KnowledgeSearchIndex> } | null;
+    nextGen: number;
+  } = { memo: null, inFlight: null, nextGen: 0 };
+  private readonly indexRowsCache: {
+    memo: { revision: string; value: KnowledgeIndexEntry[]; gen: number } | null;
+    inFlight: { revision: string; promise: Promise<KnowledgeIndexEntry[]> } | null;
+    nextGen: number;
+  } = { memo: null, inFlight: null, nextGen: 0 };
 
   constructor(config: DoltgresAdapterConfig) {
+    this.hideEdoReads = config.edoReads === "hidden";
     this.browseTimeoutMs = config.browseTimeoutMs ?? 15_000;
     if (!Number.isFinite(this.browseTimeoutMs) || this.browseTimeoutMs <= 0)
       throw new Error("browseTimeoutMs must be finite and positive");
@@ -628,9 +711,15 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
 
   async listKnowledge(
     domain: string,
-    opts?: { tags?: string[]; limit?: number; q?: string }
+    opts?: {
+      tags?: string[];
+      limit?: number;
+      q?: string;
+      includeEdo?: boolean;
+    }
   ): Promise<Knowledge[]> {
     const conditions = [`domain = ${escapeValue(domain)}`];
+    if (this.hideEdoReads && !opts?.includeEdo) conditions.push(EXCLUDE_EDO_SQL);
 
     if (opts?.tags && opts.tags.length > 0) {
       // Doltgres doesn't support JSONB @> operator yet.
@@ -676,33 +765,220 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
     return rows.map((r) => rowToKnowledge(r as Record<string, unknown>));
   }
 
+  private async readHeadRevision(
+    read: (text: string) => Promise<readonly Record<string, unknown>[]>
+  ): Promise<string> {
+    const rows = await read("SELECT dolt_hashof('HEAD') as hash");
+    const hash = rows[0]?.hash;
+    if (typeof hash !== "string" || !hash) {
+      throw new KnowledgeBusyError(
+        "Knowledge revision unavailable; retry shortly"
+      );
+    }
+    return hash;
+  }
+
+  private async getRevisionMemo<T>(
+    cache: {
+      memo: { revision: string; value: T; gen: number } | null;
+      inFlight: { revision: string; promise: Promise<T> } | null;
+      nextGen: number;
+    },
+    load: (
+      read: (text: string) => Promise<readonly Record<string, unknown>[]>
+    ) => Promise<T>
+  ): Promise<T> {
+    if (this.scopeOpen) {
+      return load(
+        async (text) =>
+          (await this.sql.unsafe(text)) as readonly Record<string, unknown>[]
+      );
+    }
+    const head = await readBrowseWithinBudget(
+      this.readSql,
+      this.graphTimeoutMs,
+      undefined,
+      async (read) => this.readHeadRevision(read)
+    );
+    if (cache.memo && cache.memo.revision === head) return cache.memo.value;
+    if (cache.inFlight && cache.inFlight.revision === head) {
+      return cache.inFlight.promise;
+    }
+
+    const gen = ++cache.nextGen;
+    let inflightEntry: { revision: string; promise: Promise<T> } | null = null;
+    const promise = (async (): Promise<T> => {
+      try {
+        const loaded = await readBrowseWithinBudget(
+          this.readSql,
+          this.graphTimeoutMs,
+          undefined,
+          async (read) => {
+            for (let attempt = 0; attempt < GRAPH_SNAPSHOT_ATTEMPTS; attempt++) {
+              const before =
+                attempt === 0 ? head : await this.readHeadRevision(read);
+              const value = await load(read);
+              if ((await this.readHeadRevision(read)) === before) {
+                return { revision: before, value };
+              }
+            }
+            throw new KnowledgeBusyError(
+              "Knowledge changed during search index read; retry shortly"
+            );
+          }
+        );
+        if (!cache.memo || gen > cache.memo.gen) {
+          cache.memo = { ...loaded, gen };
+        }
+        return loaded.value;
+      } finally {
+        if (cache.inFlight === inflightEntry) {
+          cache.inFlight = null;
+        }
+      }
+    })();
+
+    inflightEntry = { revision: head, promise };
+    cache.inFlight = inflightEntry;
+    return promise;
+  }
+
+  private async getSearchIndex(
+    includeEdo?: boolean
+  ): Promise<KnowledgeSearchIndex> {
+    const excludeEdo = this.hideEdoReads && !includeEdo;
+    const cache = excludeEdo
+      ? this.searchIndexNonEdoCache
+      : this.searchIndexCache;
+    return this.getRevisionMemo(cache, async (read) => {
+      // Projected SQL with no ILIKE/LOWER() on TEXT (Doltgres panics on *val.TextStorage).
+      // When `edoReads: "hidden"` and `!includeEdo`, push plain `entry_type NOT IN` into SQL
+      // so EDO machinery content is never read into the index.
+      const whereClause = excludeEdo ? ` WHERE ${EXCLUDE_EDO_SQL}` : "";
+      const docRows = await read(
+        `SELECT id, domain, entry_type, title, use_when, tags, content, created_at FROM knowledge${whereClause} ORDER BY created_at DESC`
+      );
+      const citationRows = await read(
+        "SELECT citing_id, cited_id, citation_type FROM citations ORDER BY citing_id, cited_id, citation_type"
+      );
+      const docs: KnowledgeSearchDocument[] = docRows.map((row) => {
+        const parsedTime = row.created_at
+          ? new Date(String(row.created_at)).getTime()
+          : 0;
+        return {
+          id: String(row.id),
+          domain: String(row.domain),
+          title: String(row.title),
+          content: String(row.content ?? ""),
+          useWhen: (row.use_when as string | null) ?? null,
+          entryType: (row.entry_type as string | null) ?? "finding",
+          tags: parseTagsColumn(row.tags),
+          createdAtMs: Number.isFinite(parsedTime) ? parsedTime : 0,
+        };
+      });
+      const citations: KnowledgeSearchCitationEdge[] = citationRows.map(
+        (row) => ({
+          citingId: String(row.citing_id),
+          citedId: String(row.cited_id),
+          citationType: String(row.citation_type),
+        })
+      );
+      return buildKnowledgeSearchIndex(docs, citations);
+    });
+  }
+
+  private async getIndexRows(): Promise<KnowledgeIndexEntry[]> {
+    return this.getRevisionMemo(this.indexRowsCache, async (read) => {
+      // Projected metadata columns only; never SELECT * or content (INDEX_BUILT_BY_OWN_QUERY).
+      const rows = await read(
+        "SELECT id, domain, entry_type, title, use_when FROM knowledge ORDER BY created_at DESC"
+      );
+      return rows.map((row) => ({
+        id: String(row.id),
+        domain: String(row.domain),
+        entryType: (row.entry_type as string | null) ?? "finding",
+        title: String(row.title),
+        useWhen: (row.use_when as string | null) ?? null,
+      }));
+    });
+  }
+
+  async searchKnowledgeRanked(
+    input: KnowledgeSearchInput
+  ): Promise<KnowledgeSearchResponse> {
+    return searchKnowledgeIndex(
+      await this.getSearchIndex(input.includeEdo),
+      input
+    );
+  }
+
+  async suggestKnowledgeIds(
+    missingId: string,
+    opts?: { limit?: number }
+  ): Promise<string[]> {
+    // Exact-ID reads can target EDO rows directly, so suggestions search the full index.
+    return suggestKnowledgeIdsFromIndex(
+      await this.getSearchIndex(true),
+      missingId,
+      opts
+    );
+  }
+
+  async listKnowledgeIndex(opts?: {
+    domain?: string;
+    q?: string;
+    limit?: number;
+    useWhenOnly?: boolean;
+  }): Promise<KnowledgeIndexEntry[]> {
+    return filterKnowledgeIndexRows(await this.getIndexRows(), opts);
+  }
+
+  async readKnowledgeNeighborhood(
+    input: KnowledgeNeighborhoodInput
+  ): Promise<KnowledgeNeighborhoodResponse> {
+    const snapshot = await this.readKnowledgeGraphSnapshot();
+    return readKnowledgeNeighborhoodFromSnapshot(snapshot, input);
+  }
+
   async searchKnowledge(
     domain: string,
     query: string,
-    opts?: { limit?: number }
+    opts?: { limit?: number; includeEdo?: boolean }
   ): Promise<Knowledge[]> {
     const limit = opts?.limit ?? 20;
-    // Case-insensitive match runs in the app layer, NOT via Doltgres SQL:
-    // Doltgres has no ILIKE, and LOWER() panics on out-of-line TEXT storage
-    // (*val.TextStorage) — fatal on the large `content` column. Fetch the
-    // domain's rows (domain is indexed) and filter here. Replaced by the
-    // derived pgvector search index (DOLT_IS_SOURCE_OF_TRUTH) when it lands.
-    const needle = query.toLowerCase();
-    const rows = await this.sql.unsafe(
-      `SELECT * FROM knowledge WHERE domain = ${escapeValue(domain)} ORDER BY created_at DESC`
+    if (!Number.isFinite(limit) || limit <= 0) return [];
+    // Use `rankKnowledgeIndex` directly with unbounded maxLimit so caller `limit + 1`
+    // pagination sentinels (e.g. MCP `limit: 21`) never get silently clamped at 20.
+    const ranked = rankKnowledgeIndex(
+      await this.getSearchIndex(opts?.includeEdo),
+      {
+        domain,
+        query,
+        limit: Math.floor(limit),
+        includeRelated: false,
+      },
+      Number.POSITIVE_INFINITY
     );
-    const matched: Knowledge[] = [];
-    for (const r of rows) {
-      const entry = rowToKnowledge(r as Record<string, unknown>);
-      if (
-        entry.title.toLowerCase().includes(needle) ||
-        entry.content.toLowerCase().includes(needle)
-      ) {
-        matched.push(entry);
-        if (matched.length >= limit) break;
+    if (ranked.items.length === 0) return [];
+    const ids = ranked.items.map((item) => item.id);
+    const byId = new Map<string, Knowledge>();
+    for (let i = 0; i < ids.length; i += SEARCH_HYDRATE_BATCH) {
+      const batch = ids.slice(i, i + SEARCH_HYDRATE_BATCH);
+      const escaped = batch.map((id) => escapeValue(id)).join(", ");
+      const rows = await this.sql.unsafe(
+        `SELECT * FROM knowledge WHERE id IN (${escaped})`
+      );
+      for (const r of rows) {
+        const entry = rowToKnowledge(r as Record<string, unknown>);
+        if (entry.domain === domain) byId.set(entry.id, entry);
       }
     }
-    return matched;
+    const ordered: Knowledge[] = [];
+    for (const id of ids) {
+      const entry = byId.get(id);
+      if (entry) ordered.push(entry);
+    }
+    return ordered;
   }
 
   async listGoverningIndex(): Promise<GoverningIndexRow[]> {

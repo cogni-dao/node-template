@@ -1,0 +1,45 @@
+{
+  "name": "@cogni-dao/geo-perimeter",
+  "version": "0.1.0",
+  "description": "Node-agnostic geo-perimeter package: APP_ALIAS_HOSTS redirect pairing, hostname sanitization, configurable geo headers, verified Cloudflare CIDR checks, lazy OSS geoip-country lookup, and Next.js proxy helper.",
+  "license": "LicenseRef-PolyForm-Shield-1.0.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cogni-dao/node-template.git",
+    "directory": "packages/geo-perimeter"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "import": "./dist/server.js",
+      "default": "./dist/server.js"
+    }
+  },
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsup && tsc -b --force",
+    "postbuild": "node -e \"const fs=require('node:fs');for(const f of['dist/index.js','dist/index.d.ts','dist/server.js','dist/server.d.ts']){if(!fs.existsSync(f)){console.error('missing',f);process.exit(1)}}\"",
+    "typecheck": "tsc --noEmit --emitDeclarationOnly false",
+    "test": "vitest run --config vitest.config.ts"
+  },
+  "dependencies": {
+    "geoip-country": "5.0.202612260319"
+  },
+  "devDependencies": {
+    "@types/node": "^22",
+    "tsup": "^8.5.1",
+    "typescript": "^5",
+    "vitest": "^4.0.9"
+  }
+}

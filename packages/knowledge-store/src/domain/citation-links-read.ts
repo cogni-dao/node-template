@@ -11,7 +11,7 @@
  *   - UNAVAILABLE_NOT_EMPTY: failed or timed-out link reads return `UNAVAILABLE_KNOWLEDGE_LINKS` and log once via `onLinksDegraded` unless suppressed for 404 cancellation.
  *   - UNKNOWN_INCLUDE_REFUSED: unknown `include` query tokens return HTTP 400 `invalid_input`.
  * Side-effects: none (delegates I/O to callbacks)
- * Links: https://node-template.cognidao.org/knowledge/knowledge-citation-read-design, https://node-template.cognidao.org/knowledge/bounded-data-reads
+ * Links: https://node-template.cognidao.org/knowledge/knowledge-recall-path, https://node-template.cognidao.org/knowledge/bounded-data-reads
  * @public
  */
 

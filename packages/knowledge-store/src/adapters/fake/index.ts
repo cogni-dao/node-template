@@ -16,6 +16,11 @@ import {
   KNOWLEDGE_BROWSE_PAGE_SIZE,
   type KnowledgeBrowsePage,
   type KnowledgeBrowseQuery,
+  type KnowledgeIndexEntry,
+  type KnowledgeNeighborhoodInput,
+  type KnowledgeNeighborhoodResponse,
+  type KnowledgeSearchInput,
+  type KnowledgeSearchResponse,
 } from "../../contracts.js";
 import {
   browseQuery,
@@ -39,10 +44,20 @@ import {
   type GoverningIndexRow,
   selectGoverningIndex,
 } from "../../domain/governing.js";
+import { readKnowledgeNeighborhoodFromSnapshot } from "../../domain/graph-neighborhood.js";
 import type {
   KnowledgeGraphNode,
   KnowledgeGraphSnapshot,
 } from "../../domain/knowledge-graph.js";
+import { stripDangerousControlChars } from "../../domain/sanitize.js";
+import {
+  buildKnowledgeSearchIndex,
+  filterKnowledgeIndexRows,
+  type KnowledgeSearchIndex,
+  rankKnowledgeIndex,
+  searchKnowledgeIndex,
+  suggestKnowledgeIdsFromIndex,
+} from "../../domain/search-index.js";
 import type {
   Citation,
   CitationType,
@@ -55,6 +70,7 @@ import type {
 import {
   citedEntryTypesFor,
   HYPOTHESIS_TARGETED_EDGES,
+  isEdoEntryType,
   isWorkItemEndpointId,
   requiresEvaluateAt,
 } from "../../domain/schemas.js";
@@ -118,7 +134,13 @@ export class FakeKnowledgeStoreAdapter implements KnowledgeStorePort {
   readonly commitLog: Array<{ hash: string; message: string; at: Date }> = [];
   private commitCounter = 0;
   private scopeOpen = false;
+  private readonly hideEdoReads: boolean;
   private tail: Promise<void> = Promise.resolve();
+
+  /** `edoReads: "hidden"` mirrors the Doltgres adapter option of the same name. */
+  constructor(private readonly options: { edoReads?: "visible" | "hidden" } = {}) {
+    this.hideEdoReads = options.edoReads === "hidden";
+  }
 
   private assertWriteScope(): void {
     if (!this.scopeOpen) throw new KnowledgeWriteScopeRequiredError();
@@ -135,7 +157,7 @@ export class FakeKnowledgeStoreAdapter implements KnowledgeStorePort {
       leave = resolve;
     });
     await before;
-    const scoped = new FakeKnowledgeStoreAdapter();
+    const scoped = new FakeKnowledgeStoreAdapter(this.options);
     for (const [id, row] of this.rows) scoped.rows.set(id, row);
     for (const [id, row] of this.edges) scoped.edges.set(id, row);
     for (const [id, row] of this.domainsMap) scoped.domainsMap.set(id, row);
@@ -257,9 +279,18 @@ export class FakeKnowledgeStoreAdapter implements KnowledgeStorePort {
 
   async listKnowledge(
     domain: string,
-    opts?: { tags?: string[]; limit?: number; q?: string }
+    opts?: {
+      tags?: string[];
+      limit?: number;
+      q?: string;
+      includeEdo?: boolean;
+    }
   ): Promise<Knowledge[]> {
-    let out = Array.from(this.rows.values()).filter((r) => r.domain === domain);
+    let out = Array.from(this.rows.values()).filter(
+      (r) =>
+        r.domain === domain &&
+        (!this.hideEdoReads || opts?.includeEdo || !isEdoEntryType(r.entryType))
+    );
     if (opts?.tags?.length) {
       const wanted = new Set(opts.tags);
       out = out.filter((r) => (r.tags ?? []).some((t) => wanted.has(t)));
@@ -338,19 +369,95 @@ export class FakeKnowledgeStoreAdapter implements KnowledgeStorePort {
     );
   }
 
+  private buildSearchIndex(includeEdo?: boolean): KnowledgeSearchIndex {
+    const excludeEdo = this.hideEdoReads && !includeEdo;
+    const docs = Array.from(this.rows.values())
+      .filter((r) => !excludeEdo || !isEdoEntryType(r.entryType))
+      .map((r) => ({
+        id: r.id,
+        domain: r.domain,
+        title: r.title,
+        content: r.content,
+        useWhen: r.useWhen ?? null,
+        entryType: r.entryType ?? "finding",
+        tags: r.tags ?? null,
+        createdAtMs: r.createdAt?.getTime() ?? 0,
+      }));
+    const citations = Array.from(this.edges.values()).map((e) => ({
+      citingId: e.citingId,
+      citedId: e.citedId,
+      citationType: e.citationType,
+    }));
+    return buildKnowledgeSearchIndex(docs, citations);
+  }
+
+  async searchKnowledgeRanked(
+    input: KnowledgeSearchInput
+  ): Promise<KnowledgeSearchResponse> {
+    return searchKnowledgeIndex(this.buildSearchIndex(input.includeEdo), input);
+  }
+
+  async suggestKnowledgeIds(
+    missingId: string,
+    opts?: { limit?: number }
+  ): Promise<string[]> {
+    return suggestKnowledgeIdsFromIndex(
+      this.buildSearchIndex(true),
+      missingId,
+      opts
+    );
+  }
+
+  async listKnowledgeIndex(opts?: {
+    domain?: string;
+    q?: string;
+    limit?: number;
+    useWhenOnly?: boolean;
+  }): Promise<KnowledgeIndexEntry[]> {
+    const rows: KnowledgeIndexEntry[] = Array.from(this.rows.values())
+      .sort(
+        (a, b) => (b.createdAt?.getTime() ?? 0) - (a.createdAt?.getTime() ?? 0)
+      )
+      .map((r) => ({
+        id: r.id,
+        domain: r.domain,
+        entryType: r.entryType ?? "finding",
+        title: r.title,
+        useWhen: r.useWhen ?? null,
+      }));
+    return filterKnowledgeIndexRows(rows, opts);
+  }
+
+  async readKnowledgeNeighborhood(
+    input: KnowledgeNeighborhoodInput
+  ): Promise<KnowledgeNeighborhoodResponse> {
+    const snapshot = await this.readKnowledgeGraphSnapshot();
+    return readKnowledgeNeighborhoodFromSnapshot(snapshot, input);
+  }
+
   async searchKnowledge(
     domain: string,
     query: string,
-    opts?: { limit?: number }
+    opts?: { limit?: number; includeEdo?: boolean }
   ): Promise<Knowledge[]> {
-    const q = query.toLowerCase();
-    const out = Array.from(this.rows.values()).filter(
-      (r) =>
-        r.domain === domain &&
-        (r.title.toLowerCase().includes(q) ||
-          r.content.toLowerCase().includes(q))
+    const limit = opts?.limit ?? 20;
+    if (!Number.isFinite(limit) || limit <= 0) return [];
+    const ranked = rankKnowledgeIndex(
+      this.buildSearchIndex(opts?.includeEdo),
+      {
+        domain,
+        query,
+        limit: Math.floor(limit),
+        includeRelated: false,
+      },
+      Number.POSITIVE_INFINITY
     );
-    return opts?.limit ? out.slice(0, opts.limit) : out;
+    const out: Knowledge[] = [];
+    for (const hit of ranked.items) {
+      const row = this.rows.get(hit.id);
+      if (row) out.push(row);
+    }
+    return out;
   }
 
   async listDomains(): Promise<string[]> {
@@ -475,9 +582,9 @@ export class FakeKnowledgeStoreAdapter implements KnowledgeStorePort {
       id: entry.id,
       domain: entry.domain,
       entityId: entry.entityId ?? null,
-      title: entry.title,
-      content: entry.content,
-      useWhen: entry.useWhen ?? null,
+      title: stripDangerousControlChars(entry.title),
+      content: stripDangerousControlChars(entry.content),
+      useWhen: entry.useWhen ? stripDangerousControlChars(entry.useWhen) : null,
       entryType: entry.entryType ?? "finding",
       confidencePct: initializeConfidence(entry).confidencePct,
       sourceType: entry.sourceType,
@@ -520,8 +627,12 @@ export class FakeKnowledgeStoreAdapter implements KnowledgeStorePort {
       ...existing,
       ...(update.domain !== undefined && { domain: update.domain }),
       ...(update.entityId !== undefined && { entityId: update.entityId }),
-      ...(update.title !== undefined && { title: update.title }),
-      ...(update.content !== undefined && { content: update.content }),
+      ...(update.title !== undefined && {
+        title: stripDangerousControlChars(update.title),
+      }),
+      ...(update.content !== undefined && {
+        content: stripDangerousControlChars(update.content),
+      }),
       ...(update.entryType !== undefined && { entryType: update.entryType }),
       ...(update.confidencePct !== undefined && {
         confidencePct: update.confidencePct,

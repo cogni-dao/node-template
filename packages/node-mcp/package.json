@@ -1,6 +1,6 @@
 {
   "name": "@cogni-dao/node-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "One stateless Streamable HTTP MCP server and one read-only browser WebMCP provider for every Cogni node: an explicit tool allowlist over the node's existing handlers, per-call authorizeRoute on writes.",
   "license": "LicenseRef-PolyForm-Shield-1.0.0",
   "repository": {

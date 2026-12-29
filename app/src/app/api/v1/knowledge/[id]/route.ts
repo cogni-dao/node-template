@@ -10,7 +10,7 @@ import { KpiBindingsSchema } from "@cogni-dao/metrics/contracts";
  *   Delegates query validation, bounded depth-1 link reads, and terminal events to `handleKnowledgeGet`.
  * Invariants: VALIDATE_IO, AUTH_VIA_GETSESSIONUSER, KNOWLEDGE_READ_OPEN, LINKS_BOUNDED.
  * Side-effects: IO (HTTP response, Doltgres read via container port)
- * Links: https://node-template.cognidao.org/knowledge/knowledge-write-contract, https://node-template.cognidao.org/knowledge/knowledge-citation-read-design
+ * Links: https://node-template.cognidao.org/knowledge/knowledge-write-contract, https://node-template.cognidao.org/knowledge/knowledge-recall-path
  * @public
  */
 
