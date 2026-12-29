@@ -12,6 +12,18 @@
  */
 
 export { NODE_MCP_EVENTS } from "./events";
+export {
+	attachDidYouMean,
+	createKnowledgeSearchPort,
+	KnowledgeSearchArgsSchema,
+	type KnowledgeSearchPortDeps,
+	type KnowledgeSearchRankedResultLike,
+	type KnowledgeSearchRowLike,
+	type KnowledgeSearchStoreLike,
+	normalizeContributionAuthzError,
+	OUTER_ONLY_MCP_HEADERS,
+	stripOuterMcpHeaders,
+} from "./knowledge-ports";
 export { createNodeMcpHandler } from "./server";
 export {
 	COGNITION_EXCLUDED_FIELDS,

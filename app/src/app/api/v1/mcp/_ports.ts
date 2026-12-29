@@ -17,7 +17,6 @@
  */
 
 import {
-	KnowledgeIndexQuerySchema,
 	workItemsCreateOperation,
 	workItemsPatchOperation,
 } from "@cogni/node-contracts";
@@ -30,18 +29,21 @@ import {
 	recordWorkItemArtifact,
 } from "@cogni/work-items";
 import {
+	attachDidYouMean,
+	createKnowledgeSearchPort,
 	isSkillEntry,
+	KnowledgeSearchArgsSchema,
 	MCP_READ_ROUTES,
 	type NodeMcpReadPort,
 	type NodeMcpToolResult,
 	narrowToSkills,
+	normalizeContributionAuthzError,
 	normalizeKnowledgeId,
 	projectCognitionEnvelope,
 	type RouteBackedReadToolName,
+	stripOuterMcpHeaders,
 } from "@cogni-dao/node-mcp";
 import { NextRequest, type NextResponse } from "next/server";
-import pLimit from "p-limit";
-import { z } from "zod";
 import {
 	createWorkItem,
 	NodeAdminRequiredError,
@@ -96,29 +98,6 @@ const READ_ROUTE_HANDLERS: Readonly<Record<RouteBackedReadToolName, RouteGet>> =
 		knowledge_contribution_list: contributionsList as RouteGet,
 	};
 
-/** Headers that belong to the outer MCP POST, not to an inner GET. Auth headers stay, so the route sees the same caller. */
-const OUTER_ONLY_HEADERS = [
-	"content-type",
-	"content-length",
-	"content-encoding",
-	"transfer-encoding",
-	"if-none-match",
-	"if-modified-since",
-	"mcp-protocol-version",
-	"mcp-session-id",
-];
-
-/** The outer request's caller headers for an inner request: auth and cookies stay, the outer POST's body and MCP headers go. */
-function innerHeaders(
-	request: Request,
-	json: "accept" | "content-type",
-): Headers {
-	const headers = new Headers(request.headers);
-	for (const header of OUTER_ONLY_HEADERS) headers.delete(header);
-	headers.set(json, "application/json");
-	return headers;
-}
-
 async function readThroughRoute(
 	name: RouteBackedReadToolName,
 	args: Record<string, unknown>,
@@ -141,7 +120,7 @@ async function readThroughRoute(
 				? `/api/v1/knowledge/${encodeURIComponent(id ?? "")}`
 				: MCP_READ_ROUTES[name](args);
 	const url = new URL(routePath, request.url);
-	const headers = innerHeaders(request, "accept");
+	const headers = stripOuterMcpHeaders(request, "accept");
 	const response = await READ_ROUTE_HANDLERS[name](
 		new NextRequest(url, { method: "GET", headers, signal: request.signal }),
 		id === undefined ? undefined : { params: Promise.resolve({ id }) },
@@ -156,225 +135,9 @@ const viaRoute =
 	(args, { request }) =>
 		readThroughRoute(name, args, request);
 
-/**
- * `knowledge_search`: optional `domain` (omitted searches across all domains), capped at `1..20` (default `20`).
- * Feature-detects `@cogni-dao/knowledge-store` `searchKnowledgeRanked` (BM25F + snippets + 1-hop `related`).
- * Falls back on older pinned stores via bounded `pLimit(2)` fan-out with truthful `hasMore`.
- * Emits `EVENT_NAMES.KNOWLEDGE_SEARCH` on executed `200` searches only (zero query text).
- */
-export const KnowledgeSearchArgsSchema = z.object({
-	domain: KnowledgeIndexQuerySchema.shape.domain,
-	query: z.string().min(1).max(320),
-	limit: z.number().int().min(1).max(20).optional().default(20),
-});
+export { KnowledgeSearchArgsSchema };
 
-const VALID_DID_YOU_MEAN_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+){0,7}$/;
-const MAX_DID_YOU_MEAN = 3;
-const FALLBACK_DOMAIN_CONCURRENCY = 2;
-
-type RankedSearchCapablePort = {
-	searchKnowledgeRanked?: (input: {
-		query: string;
-		domain?: string;
-		limit?: number;
-	}) => Promise<{
-		items: unknown[];
-		related?: unknown[];
-		hasMore: boolean;
-		totalMatches?: number;
-	}>;
-	suggestKnowledgeIds?: (
-		missingId: string,
-		opts?: { limit?: number },
-	) => Promise<string[]>;
-};
-
-async function attachDidYouMean(
-	result: NodeMcpToolResult,
-	rawId: unknown,
-): Promise<NodeMcpToolResult> {
-	if (result.status !== 404 || typeof rawId !== "string") return result;
-	if (/^knowledge:/i.test(rawId) && !rawId.startsWith("knowledge:")) {
-		return result;
-	}
-	const normalized = normalizeKnowledgeId(rawId);
-	if (!normalized || normalized === "." || normalized === "..") return result;
-	try {
-		const port = getContainer().knowledgeStorePort as unknown as
-			| RankedSearchCapablePort
-			| undefined;
-		if (typeof port?.suggestKnowledgeIds !== "function") return result;
-		const rawSuggestions = await port.suggestKnowledgeIds(normalized, {
-			limit: MAX_DID_YOU_MEAN,
-		});
-		if (!Array.isArray(rawSuggestions)) return result;
-		const valid: string[] = [];
-		for (const slug of rawSuggestions) {
-			if (
-				typeof slug === "string" &&
-				slug.length <= 64 &&
-				VALID_DID_YOU_MEAN_SLUG.test(slug) &&
-				!valid.includes(slug)
-			) {
-				valid.push(slug);
-				if (valid.length >= MAX_DID_YOU_MEAN) break;
-			}
-		}
-		if (valid.length === 0) return result;
-		const body =
-			result.body &&
-			typeof result.body === "object" &&
-			!Array.isArray(result.body)
-				? { ...(result.body as Record<string, unknown>), didYouMean: valid }
-				: { error: "not_found", didYouMean: valid };
-		return { status: result.status, body };
-	} catch {
-		// Fail open: preserve original 404 if suggestion lookup fails.
-		return result;
-	}
-}
-
-function compareFallbackMatch(
-	a: { id: string; domain: string; title: string },
-	b: { id: string; domain: string; title: string },
-	queryLower: string,
-): number {
-	const rank = (row: { id: string; title: string }): number => {
-		const idLower = row.id.toLowerCase();
-		if (idLower === queryLower) return 0;
-		if (idLower.startsWith(queryLower)) return 1;
-		if (row.title.toLowerCase().includes(queryLower)) return 2;
-		return 3;
-	};
-	const ra = rank(a);
-	const rb = rank(b);
-	if (ra !== rb) return ra - rb;
-	if (a.domain !== b.domain) return a.domain < b.domain ? -1 : 1;
-	return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-}
-
-function makeKnowledgeSearch(ctx: RequestContext): NodeMcpReadPort {
-	return async (args) => {
-		const parsed = KnowledgeSearchArgsSchema.safeParse({
-			domain: args.domain,
-			query: args.query,
-			limit: args.limit,
-		});
-		if (!parsed.success) {
-			return {
-				status: 400,
-				body: { error: "invalid query", issues: parsed.error.issues },
-			};
-		}
-		const port = getContainer().knowledgeStorePort;
-		if (!port) {
-			return {
-				status: 503,
-				body: { error: "knowledge store not configured", retryable: true },
-			};
-		}
-		const { domain, query, limit } = parsed.data;
-		const startedAt = Date.now();
-		const rankedPort = port as unknown as RankedSearchCapablePort;
-
-		if (typeof rankedPort.searchKnowledgeRanked === "function") {
-			const res = await rankedPort.searchKnowledgeRanked({
-				query,
-				...(domain !== undefined ? { domain } : {}),
-				limit,
-			});
-			const items = Array.isArray(res.items) ? res.items : [];
-			logEvent(ctx.log, EVENT_NAMES.KNOWLEDGE_SEARCH, {
-				reqId: ctx.reqId,
-				routeId: "mcp.knowledge_search",
-				domainScoped: domain !== undefined,
-				resultCount: items.length,
-				zeroResults: items.length === 0,
-				durationMs: Date.now() - startedAt,
-			});
-			return {
-				status: 200,
-				body: {
-					items,
-					...(Array.isArray(res.related) ? { related: res.related } : {}),
-					hasMore: Boolean(res.hasMore),
-				},
-			};
-		}
-
-		let items: Array<{
-			id: string;
-			domain: string;
-			entryType: string;
-			title: string;
-			useWhen: string | null;
-		}>;
-		let hasMore = false;
-
-		if (domain !== undefined) {
-			const rows = await port.searchKnowledge(domain, query, {
-				limit: limit + 1,
-			});
-			items = rows.slice(0, limit).map((r) => ({
-				id: r.id,
-				domain: r.domain,
-				entryType: r.entryType ?? "finding",
-				title: r.title,
-				useWhen: r.useWhen ?? null,
-			}));
-			hasMore = rows.length > limit;
-		} else {
-			const domains = await port.listDomains();
-			const run = pLimit(FALLBACK_DOMAIN_CONCURRENCY);
-			const perDomain = await Promise.all(
-				domains.map((d) =>
-					run(() => port.searchKnowledge(d, query, { limit: limit + 1 })),
-				),
-			);
-			let anyDomainHasMore = false;
-			const deduped = new Map<
-				string,
-				{
-					id: string;
-					domain: string;
-					entryType: string;
-					title: string;
-					useWhen: string | null;
-				}
-			>();
-			for (const rows of perDomain) {
-				if (rows.length > limit) anyDomainHasMore = true;
-				for (const r of rows) {
-					if (!deduped.has(r.id)) {
-						deduped.set(r.id, {
-							id: r.id,
-							domain: r.domain,
-							entryType: r.entryType ?? "finding",
-							title: r.title,
-							useWhen: r.useWhen ?? null,
-						});
-					}
-				}
-			}
-			const queryLower = query.trim().toLowerCase();
-			const sorted = [...deduped.values()].sort((a, b) =>
-				compareFallbackMatch(a, b, queryLower),
-			);
-			items = sorted.slice(0, limit);
-			hasMore = sorted.length > limit || anyDomainHasMore;
-		}
-
-		logEvent(ctx.log, EVENT_NAMES.KNOWLEDGE_SEARCH, {
-			reqId: ctx.reqId,
-			routeId: "mcp.knowledge_search",
-			domainScoped: domain !== undefined,
-			resultCount: items.length,
-			zeroResults: items.length === 0,
-			durationMs: Date.now() - startedAt,
-		});
-		return { status: 200, body: { items, hasMore } };
-	};
-}
+const getKnowledgeStore = () => getContainer().knowledgeStorePort;
 
 function workItemErrors(e: unknown) {
 	if (e instanceof WorkItemNotFoundError)
@@ -397,35 +160,10 @@ function contributionPostRequest(
 ): Request {
 	return new Request(new URL(path, request.url), {
 		method: "POST",
-		headers: innerHeaders(request, "content-type"),
+		headers: stripOuterMcpHeaders(request, "content-type"),
 		body: JSON.stringify(body),
 		signal: request.signal,
 	});
-}
-
-/** Move `NodeAdminRequiredError.action` (an RBAC route slug) to `rbacAction` so `node-mcp`'s `defaultAction` supplies remediation text. */
-function normalizeContributionAuthzError(
-	status: number,
-	body: unknown,
-	rbacAction: "knowledge.contributions.close" | "knowledge.contributions.merge",
-): NodeMcpToolResult {
-	if (
-		(status === 403 || status === 503) &&
-		body &&
-		typeof body === "object" &&
-		!Array.isArray(body)
-	) {
-		const record = body as Record<string, unknown>;
-		if (
-			(record.errorCode === "authz_denied" ||
-				record.errorCode === "authz_unavailable") &&
-			record.action === rbacAction
-		) {
-			const { action: _action, ...rest } = record;
-			return { status, body: { ...rest, rbacAction } };
-		}
-	}
-	return { status, body };
 }
 
 /** This request's ports. Built per request so the contribution write sees the resolved session user. */
@@ -448,11 +186,15 @@ export function nodeMcpPorts(
 					: result;
 			},
 			knowledge_index: viaRoute("knowledge_index"),
-			knowledge_search: makeKnowledgeSearch(ctx),
+			knowledge_search: createKnowledgeSearchPort({
+				getStore: getKnowledgeStore,
+				log: ctx.log,
+				reqId: ctx.reqId,
+			}),
 			knowledge_read: async (args, { request }) => {
 				const result = await readThroughRoute("knowledge_read", args, request);
 				return result.status === 404
-					? attachDidYouMean(result, args.id)
+					? attachDidYouMean(result, args.id, getKnowledgeStore)
 					: result;
 			},
 			knowledge_citations: viaRoute("knowledge_citations"),
@@ -477,7 +219,7 @@ export function nodeMcpPorts(
 					};
 				}
 				return result.status === 404
-					? attachDidYouMean(result, args.id)
+					? attachDidYouMean(result, args.id, getKnowledgeStore)
 					: result;
 			},
 			work_item_list: viaRoute("work_item_list"),
