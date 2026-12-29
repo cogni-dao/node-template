@@ -438,8 +438,8 @@ export async function handleDecide(
 
 const CHAIN_DIRECTIONS = new Set(["out", "in", "both"] as const);
 type ChainDir = "out" | "in" | "both";
-const CHAIN_MAX_DEPTH = 10;
-const CHAIN_DEFAULT_DEPTH = 5;
+const CHAIN_MAX_DEPTH = 5;
+const CHAIN_DEFAULT_DEPTH = 2;
 
 export async function handleChainGet(
   request: Request,

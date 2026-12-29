@@ -299,8 +299,12 @@ export interface GetChainParams {
   rootId: string;
   /** Default `both`. */
   direction?: ChainDirection;
-  /** Default 5; capped at 10 by the underlying port adapter. */
+  /** Default 2; capped at 5 by the underlying port adapter. */
   maxDepth?: number;
+  /** Default 200; capped at 200 by the underlying port adapter. */
+  maxNodes?: number;
+  /** Optional caller abort signal forwarded to the resolver adapter. */
+  signal?: AbortSignal;
 }
 
 /**

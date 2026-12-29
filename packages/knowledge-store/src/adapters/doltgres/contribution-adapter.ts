@@ -113,8 +113,10 @@ import {
   CitationTargetNotFoundError,
   CitationTypeMismatchError,
   HypothesisMissingEvaluateAtError,
+  KnowledgeBusyError,
   KnowledgeWriteOutcomeUnknownError,
 } from "../../port/knowledge-store.port.js";
+import { readBrowseWithinBudget } from "./browse-budget.js";
 import {
   previewContributionMerge,
   previewMainIsClean,
@@ -1001,6 +1003,10 @@ async function applyEdit(input: {
 // Adapter
 // ---------------------------------------------------------------------------
 
+const DEFAULT_READ_TIMEOUT_MS = 15_000;
+const MAX_CONTRIBUTION_LIST_LIMIT = 500;
+const MAX_CONTRIBUTION_COMMITS_LIMIT = 500;
+
 export interface DoltgresKnowledgeContributionAdapterConfig {
   /** Pooled client for ordinary reads. Never used for branch work. */
   sql: Sql;
@@ -1016,6 +1022,8 @@ export interface DoltgresKnowledgeContributionAdapterConfig {
   logger?: BranchSessionLogger;
   /** Escape hatch for tests that need faster deadlines. */
   branchSession?: Omit<BranchSessionOptions, "logger" | "recreateClient">;
+  /** Deadline in ms for bounded contribution read operations. Default 15s. */
+  readTimeoutMs?: number;
 }
 
 export class DoltgresKnowledgeContributionAdapter
@@ -1023,9 +1031,14 @@ export class DoltgresKnowledgeContributionAdapter
 {
   private readonly sql: Sql;
   private readonly session: DoltBranchSessionRunner;
+  private readonly readTimeoutMs: number;
 
   constructor(config: DoltgresKnowledgeContributionAdapterConfig) {
     this.sql = config.sql;
+    this.readTimeoutMs = config.readTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS;
+    if (!Number.isFinite(this.readTimeoutMs) || this.readTimeoutMs <= 0) {
+      throw new Error("readTimeoutMs must be finite and positive");
+    }
     if (
       !config.writerSession &&
       (!config.branchSql || config.branchSql === config.sql)
@@ -1043,6 +1056,21 @@ export class DoltgresKnowledgeContributionAdapter
           : {}),
       });
     this.session.assertIndependentReadClient(config.sql);
+  }
+
+  private readWithinBudget<T>(
+    run: (
+      query: (text: string) => Promise<readonly Record<string, unknown>[]>
+    ) => Promise<T>,
+    opts?: { rethrowQueryErrors?: boolean }
+  ): Promise<T> {
+    return readBrowseWithinBudget(
+      this.sql,
+      this.readTimeoutMs,
+      undefined,
+      run,
+      opts
+    );
   }
 
   /**
@@ -1739,11 +1767,13 @@ export class DoltgresKnowledgeContributionAdapter
   async findOpenForPrincipal(
     principalId: string
   ): Promise<ContributionRecord | null> {
-    const rows = await this.sql.unsafe(
-      `SELECT * FROM knowledge_contributions WHERE state = 'open' AND principal_id = ${escapeValue(principalId)} ORDER BY created_at ASC LIMIT 1`
-    );
-    if (rows.length === 0) return null;
-    return mapRecord(rows[0] as Record<string, unknown>);
+    return this.readWithinBudget(async (query) => {
+      const rows = await query(
+        `SELECT * FROM knowledge_contributions WHERE state = 'open' AND principal_id = ${escapeValue(principalId)} ORDER BY created_at ASC LIMIT 1`
+      );
+      if (rows.length === 0) return null;
+      return mapRecord(rows[0] as Record<string, unknown>);
+    });
   }
 
   async appendEdoHypothesis(
@@ -1959,6 +1989,11 @@ export class DoltgresKnowledgeContributionAdapter
     principalId?: string;
     limit: number;
   }): Promise<ContributionRecord[]> {
+    if (!Number.isFinite(query.limit)) {
+      throw new Error("contribution list limit must be finite");
+    }
+    if (query.limit <= 0) return [];
+    const limit = Math.min(Math.floor(query.limit), MAX_CONTRIBUTION_LIST_LIMIT);
     const conditions: string[] = [];
     if (query.state !== "all") {
       conditions.push(`state = ${escapeValue(query.state)}`);
@@ -1968,28 +2003,34 @@ export class DoltgresKnowledgeContributionAdapter
     }
     const where =
       conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-    const rows = await this.sql.unsafe(
-      `SELECT * FROM knowledge_contributions ${where} ORDER BY created_at DESC LIMIT ${query.limit}`
-    );
-    return rows.map((r) => mapRecord(r as Record<string, unknown>));
+    return this.readWithinBudget(async (read) => {
+      const rows = await read(
+        `SELECT * FROM knowledge_contributions ${where} ORDER BY created_at DESC LIMIT ${limit}`
+      );
+      return rows.map((r) => mapRecord(r as Record<string, unknown>));
+    });
   }
 
   async getById(contributionId: string): Promise<ContributionRecord | null> {
-    const rows = await this.sql.unsafe(
-      `SELECT * FROM knowledge_contributions WHERE id = ${escapeValue(contributionId)} LIMIT 1`
-    );
-    return rows.length > 0
-      ? mapRecord(rows[0] as Record<string, unknown>)
-      : null;
+    return this.readWithinBudget(async (read) => {
+      const rows = await read(
+        `SELECT * FROM knowledge_contributions WHERE id = ${escapeValue(contributionId)} LIMIT 1`
+      );
+      return rows.length > 0
+        ? mapRecord(rows[0] as Record<string, unknown>)
+        : null;
+    });
   }
 
   async listCommits(
     contributionId: string
   ): Promise<ContributionCommitRecord[]> {
-    const rows = await this.sql.unsafe(
-      `SELECT * FROM knowledge_contribution_commits WHERE contribution_id = ${escapeValue(contributionId)} ORDER BY seq ASC`
-    );
-    return rows.map((r) => mapCommitRecord(r as Record<string, unknown>));
+    return this.readWithinBudget(async (read) => {
+      const rows = await read(
+        `SELECT * FROM knowledge_contribution_commits WHERE contribution_id = ${escapeValue(contributionId)} ORDER BY seq ASC LIMIT ${MAX_CONTRIBUTION_COMMITS_LIMIT}`
+      );
+      return rows.map((r) => mapCommitRecord(r as Record<string, unknown>));
+    });
   }
 
   /**
@@ -1997,20 +2038,22 @@ export class DoltgresKnowledgeContributionAdapter
    * recorded base and head commits still exist; only a commit that is gone
    * (collected after its branch was deleted, bug.0107) becomes a typed
    * ContributionStateError (409). Every other failure, including a failed
-   * probe, rethrows the original error so it stays visible.
+   * probe or KnowledgeBusyError, rethrows the original error so it stays visible.
    */
   private async readContributionDiff<T>(
+    query: (text: string) => Promise<readonly Record<string, unknown>[]>,
     rec: ContributionRecord,
     read: () => Promise<T>
   ): Promise<T> {
     try {
       return await read();
     } catch (error) {
+      if (error instanceof KnowledgeBusyError) throw error;
       const refs = new Set([rec.baseCommit, rec.headCommit ?? rec.baseCommit]);
       let missing = false;
       try {
         for (const ref of refs) {
-          const rows = await this.sql.unsafe(
+          const rows = await query(
             `SELECT commit_hash FROM dolt.commits WHERE commit_hash = ${escapeValue(ref)} LIMIT 1`
           );
           if (rows.length === 0) missing = true;
@@ -2048,85 +2091,91 @@ export class DoltgresKnowledgeContributionAdapter
     );
     const edgeIds = dedupe(input.entryIds);
 
-    const readAll = async (): Promise<ParityContext> => {
-      const knownEntryIds = new Set<string>();
-      const entriesById = new Map<string, ParityEntrySnapshot>();
+    return this.readWithinBudget(
+      async (query) => {
+        const readAll = async (): Promise<ParityContext> => {
+          const knownEntryIds = new Set<string>();
+          const entriesById = new Map<string, ParityEntrySnapshot>();
 
-      for (const batch of chunk(contentIds)) {
-        const inSql = batch.map((id) => escapeValue(id)).join(", ");
-        const rows = await this.sql.unsafe(
-          `SELECT id, entry_type, content FROM knowledge AS OF ${refExpr} WHERE id IN (${inSql})`
-        );
-        for (const r of rows) {
-          const row = r as Record<string, unknown>;
-          const id = String(row.id);
-          knownEntryIds.add(id);
-          entriesById.set(id, {
-            id,
-            entryType: String(row.entry_type ?? "finding"),
-            content: String(row.content ?? ""),
-          });
-        }
-      }
+          for (const batch of chunk(contentIds)) {
+            const inSql = batch.map((id) => escapeValue(id)).join(", ");
+            const rows = await query(
+              `SELECT id, entry_type, content FROM knowledge AS OF ${refExpr} WHERE id IN (${inSql})`
+            );
+            for (const r of rows) {
+              const row = r as Record<string, unknown>;
+              const id = String(row.id);
+              knownEntryIds.add(id);
+              entriesById.set(id, {
+                id,
+                entryType: String(row.entry_type ?? "finding"),
+                content: String(row.content ?? ""),
+              });
+            }
+          }
 
-      for (const batch of chunk(existenceOnlyIds)) {
-        const inSql = batch.map((id) => escapeValue(id)).join(", ");
-        const rows = await this.sql.unsafe(
-          `SELECT id FROM knowledge AS OF ${refExpr} WHERE id IN (${inSql})`
-        );
-        for (const r of rows) {
-          knownEntryIds.add(String((r as Record<string, unknown>).id));
-        }
-      }
+          for (const batch of chunk(existenceOnlyIds)) {
+            const inSql = batch.map((id) => escapeValue(id)).join(", ");
+            const rows = await query(
+              `SELECT id FROM knowledge AS OF ${refExpr} WHERE id IN (${inSql})`
+            );
+            for (const r of rows) {
+              knownEntryIds.add(String((r as Record<string, unknown>).id));
+            }
+          }
 
-      const edgeMap = new Map<string, ParityCitationEdge>();
-      for (const batch of chunk(edgeIds)) {
-        const inSql = batch.map((id) => escapeValue(id)).join(", ");
-        const rows = await this.sql.unsafe(
-          `SELECT citing_id, cited_id, citation_type FROM citations AS OF ${refExpr} WHERE citing_id IN (${inSql}) OR cited_id IN (${inSql})`
-        );
-        for (const r of rows) {
-          const row = r as Record<string, unknown>;
-          const edge: ParityCitationEdge = {
-            citingId: String(row.citing_id),
-            citedId: String(row.cited_id),
-            citationType: String(row.citation_type),
+          const edgeMap = new Map<string, ParityCitationEdge>();
+          for (const batch of chunk(edgeIds)) {
+            const inSql = batch.map((id) => escapeValue(id)).join(", ");
+            const rows = await query(
+              `SELECT citing_id, cited_id, citation_type FROM citations AS OF ${refExpr} WHERE citing_id IN (${inSql}) OR cited_id IN (${inSql})`
+            );
+            for (const r of rows) {
+              const row = r as Record<string, unknown>;
+              const edge: ParityCitationEdge = {
+                citingId: String(row.citing_id),
+                citedId: String(row.cited_id),
+                citationType: String(row.citation_type),
+              };
+              edgeMap.set(
+                `${edge.citingId}\u0000${edge.citedId}\u0000${edge.citationType}`,
+                edge
+              );
+            }
+          }
+
+          return {
+            knownEntryIds,
+            citations: Array.from(edgeMap.values()),
+            entriesById,
           };
-          edgeMap.set(
-            `${edge.citingId}\u0000${edge.citedId}\u0000${edge.citationType}`,
-            edge
-          );
-        }
-      }
+        };
 
-      return {
-        knownEntryIds,
-        citations: Array.from(edgeMap.values()),
-        entriesById,
-      };
-    };
-
-    try {
-      return await readAll();
-    } catch (error) {
-      if (input.ref !== "main") {
-        let missing = false;
         try {
-          const rows = await this.sql.unsafe(
-            `SELECT commit_hash FROM dolt.commits WHERE commit_hash = ${escapeValue(input.ref)} LIMIT 1`
-          );
-          if (rows.length === 0) missing = true;
-        } catch {
+          return await readAll();
+        } catch (error) {
+          if (error instanceof KnowledgeBusyError) throw error;
+          if (input.ref !== "main") {
+            let missing = false;
+            try {
+              const rows = await query(
+                `SELECT commit_hash FROM dolt.commits WHERE commit_hash = ${escapeValue(input.ref)} LIMIT 1`
+              );
+              if (rows.length === 0) missing = true;
+            } catch {
+              throw error;
+            }
+            if (missing) {
+              throw new ContributionStateError(
+                `commit ${input.ref} was collected; parity context unavailable`
+              );
+            }
+          }
           throw error;
         }
-        if (missing) {
-          throw new ContributionStateError(
-            `commit ${input.ref} was collected; parity context unavailable`
-          );
-        }
-      }
-      throw error;
-    }
+      },
+      { rethrowQueryErrors: true }
+    );
   }
 
   async previewMerge(
@@ -2151,13 +2200,23 @@ export class DoltgresKnowledgeContributionAdapter
   }
 
   async diff(contributionId: string): Promise<ContributionDiffEntry[]> {
-    const rec = await this.getById(contributionId);
-    if (!rec) throw new ContributionNotFoundError(contributionId);
-    const toRef = rec.headCommit ?? rec.baseCommit;
-    const rows = await this.readContributionDiff(rec, () =>
-      this.sql.unsafe(
-        `SELECT * FROM dolt_diff(${escapeRef(rec.baseCommit)}, ${escapeRef(toRef)}, 'knowledge')`
-      )
+    const rows = await this.readWithinBudget(
+      async (query) => {
+        const metaRows = await query(
+          `SELECT * FROM knowledge_contributions WHERE id = ${escapeValue(contributionId)} LIMIT 1`
+        );
+        if (metaRows.length === 0) {
+          throw new ContributionNotFoundError(contributionId);
+        }
+        const rec = mapRecord(metaRows[0] as Record<string, unknown>);
+        const toRef = rec.headCommit ?? rec.baseCommit;
+        return this.readContributionDiff(query, rec, () =>
+          query(
+            `SELECT * FROM dolt_diff(${escapeRef(rec.baseCommit)}, ${escapeRef(toRef)}, 'knowledge')`
+          )
+        );
+      },
+      { rethrowQueryErrors: true }
     );
     return rows.map((r) => {
       const row = r as Record<string, unknown>;
@@ -2212,13 +2271,23 @@ export class DoltgresKnowledgeContributionAdapter
   async diffCitations(
     contributionId: string
   ): Promise<ContributionCitationDiffEntry[]> {
-    const rec = await this.getById(contributionId);
-    if (!rec) throw new ContributionNotFoundError(contributionId);
-    const toRef = rec.headCommit ?? rec.baseCommit;
-    const rows = await this.readContributionDiff(rec, () =>
-      this.sql.unsafe(
-        `SELECT diff_type, from_citing_id, to_citing_id, from_cited_id, to_cited_id, from_citation_type, to_citation_type, from_context, to_context FROM dolt_diff(${escapeRef(rec.baseCommit)}, ${escapeRef(toRef)}, 'citations')`
-      )
+    const rows = await this.readWithinBudget(
+      async (query) => {
+        const metaRows = await query(
+          `SELECT * FROM knowledge_contributions WHERE id = ${escapeValue(contributionId)} LIMIT 1`
+        );
+        if (metaRows.length === 0) {
+          throw new ContributionNotFoundError(contributionId);
+        }
+        const rec = mapRecord(metaRows[0] as Record<string, unknown>);
+        const toRef = rec.headCommit ?? rec.baseCommit;
+        return this.readContributionDiff(query, rec, () =>
+          query(
+            `SELECT diff_type, from_citing_id, to_citing_id, from_cited_id, to_cited_id, from_citation_type, to_citation_type, from_context, to_context FROM dolt_diff(${escapeRef(rec.baseCommit)}, ${escapeRef(toRef)}, 'citations')`
+          )
+        );
+      },
+      { rethrowQueryErrors: true }
     );
     const edges: ContributionCitationDiffEntry[] = [];
     for (const r of rows) {
@@ -2260,20 +2329,33 @@ export class DoltgresKnowledgeContributionAdapter
   }
 
   async touchedIds(contributionId: string): Promise<ContributionTouchedIds> {
-    const rec = await this.getById(contributionId);
-    if (!rec) throw new ContributionNotFoundError(contributionId);
-    const headCommit = rec.headCommit ?? rec.baseCommit;
-    if (!headCommit.trim() || !rec.baseCommit.trim()) {
-      throw new ContributionConflictError(
-        "Contribution authorization diff is unproven"
-      );
-    }
-    const knowledgeRows = await this.sql.unsafe(
-      `SELECT from_id, to_id FROM dolt_diff(${escapeRef(rec.baseCommit)}, ${escapeRef(headCommit)}, 'knowledge')`
-    );
-    const citationRows = await this.sql.unsafe(
-      `SELECT from_citing_id, to_citing_id, from_cited_id, to_cited_id, from_citation_type, to_citation_type FROM dolt_diff(${escapeRef(rec.baseCommit)}, ${escapeRef(headCommit)}, 'citations')`
-    );
+    const { headCommit, knowledgeRows, citationRows } =
+      await this.readWithinBudget(async (query) => {
+        const metaRows = await query(
+          `SELECT * FROM knowledge_contributions WHERE id = ${escapeValue(contributionId)} LIMIT 1`
+        );
+        if (metaRows.length === 0) {
+          throw new ContributionNotFoundError(contributionId);
+        }
+        const rec = mapRecord(metaRows[0] as Record<string, unknown>);
+        const head = rec.headCommit ?? rec.baseCommit;
+        if (!head.trim() || !rec.baseCommit.trim()) {
+          throw new ContributionConflictError(
+            "Contribution authorization diff is unproven"
+          );
+        }
+        const kRows = await query(
+          `SELECT from_id, to_id FROM dolt_diff(${escapeRef(rec.baseCommit)}, ${escapeRef(head)}, 'knowledge')`
+        );
+        const cRows = await query(
+          `SELECT from_citing_id, to_citing_id, from_cited_id, to_cited_id, from_citation_type, to_citation_type FROM dolt_diff(${escapeRef(rec.baseCommit)}, ${escapeRef(head)}, 'citations')`
+        );
+        return {
+          headCommit: head,
+          knowledgeRows: kRows,
+          citationRows: cRows,
+        };
+      });
     const knowledgeIds = new Set<string>();
     for (const r of knowledgeRows) {
       const row = r as Record<string, unknown>;

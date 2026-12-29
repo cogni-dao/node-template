@@ -1029,8 +1029,16 @@ function createContainer(): Container {
 		// is what keeps a burst of admin rejects from burning every slot — and
 		// keeping them off the read pool is what keeps knowledge reads alive while
 		// a write is degraded (bug.5391, bug.5358).
+		// CONTRIBUTION_READS_FOLLOW_MAIN: isolate contribution reads on a dedicated
+		// `max: 1` client so general knowledge reads (or slow EDO walks) never
+		// head-of-line block `/diff` or metadata reads, matching operator's pattern.
+		const contributionReadClient = buildDoltgresClient({
+			connectionString: env.DOLTGRES_URL,
+			applicationName: `cogni_knowledge_contribution_read_${env.SERVICE_NAME ?? "app"}`,
+			max: 1,
+		});
 		const contributionPort = new DoltgresKnowledgeContributionAdapter({
-			sql: doltClient,
+			sql: contributionReadClient,
 			writerSession: knowledgeWriter,
 			logger: log,
 		});

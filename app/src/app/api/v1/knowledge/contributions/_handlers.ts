@@ -268,8 +268,12 @@ export async function handleList(
       ? { principalId: parsed.data.principalId }
       : {}),
   };
-  const records = await svc.list({ principal, query });
-  return NextResponse.json({ contributions: records });
+  try {
+    const records = await svc.list({ principal, query });
+    return NextResponse.json({ contributions: records });
+  } catch (e) {
+    return mapError(e);
+  }
 }
 
 export async function handleGetById(
@@ -285,13 +289,17 @@ export async function handleGetById(
       { status: 503 }
     );
 
-  const record = await svc.getById(contributionId);
-  if (!record)
-    return NextResponse.json(
-      { error: `contribution not found: ${contributionId}` },
-      { status: 404 }
-    );
-  return NextResponse.json(record);
+  try {
+    const record = await svc.getById(contributionId);
+    if (!record)
+      return NextResponse.json(
+        { error: `contribution not found: ${contributionId}` },
+        { status: 404 }
+      );
+    return NextResponse.json(record);
+  } catch (e) {
+    return mapError(e);
+  }
 }
 
 export async function handleAppendCommit(
@@ -363,14 +371,18 @@ export async function handleListCommits(
       { status: 503 }
     );
 
-  const record = await svc.getById(contributionId);
-  if (!record)
-    return NextResponse.json(
-      { error: `contribution not found: ${contributionId}` },
-      { status: 404 }
-    );
-  const commits = await svc.listCommits(contributionId);
-  return NextResponse.json({ contributionId, commits });
+  try {
+    const record = await svc.getById(contributionId);
+    if (!record)
+      return NextResponse.json(
+        { error: `contribution not found: ${contributionId}` },
+        { status: 404 }
+      );
+    const commits = await svc.listCommits(contributionId);
+    return NextResponse.json({ contributionId, commits });
+  } catch (e) {
+    return mapError(e);
+  }
 }
 
 export interface DiffParityLogger {
@@ -392,14 +404,14 @@ export async function handleDiff(
       { status: 503 }
     );
 
-  const record = await svc.getById(contributionId);
-  if (!record)
-    return NextResponse.json(
-      { error: `contribution not found: ${contributionId}` },
-      { status: 404 }
-    );
   const parityLog = log ?? getContainer().log;
   try {
+    const record = await svc.getById(contributionId);
+    if (!record)
+      return NextResponse.json(
+        { error: `contribution not found: ${contributionId}` },
+        { status: 404 }
+      );
     const [entries, citations] = await Promise.all([
       svc.diff(contributionId),
       svc.diffCitations(contributionId),

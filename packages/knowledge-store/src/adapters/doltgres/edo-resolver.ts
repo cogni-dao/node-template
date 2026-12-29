@@ -42,14 +42,22 @@ import type {
   KnowledgeStorePort,
   KnowledgeWriteSession,
 } from "../../port/knowledge-store.port.js";
+import { readBrowseWithinBudget } from "./browse-budget.js";
 import { escapeValue } from "./util.js";
 
 // ---------------------------------------------------------------------------
 // Chain-walk constants
 // ---------------------------------------------------------------------------
 
-const WALK_CHAIN_DEFAULT_DEPTH = 5;
-const WALK_CHAIN_MAX_DEPTH = 10;
+export const WALK_CHAIN_DEFAULT_DEPTH = 2;
+export const WALK_CHAIN_MAX_DEPTH = 5;
+export const WALK_CHAIN_DEFAULT_MAX_NODES = 200;
+export const WALK_CHAIN_MAX_NODES = 200;
+
+const WALK_CHAIN_QUERY_CHUNK_SIZE = 50;
+const WALK_CHAIN_EDGE_CHUNK_LIMIT = 2000;
+const DEFAULT_READ_TIMEOUT_MS = 10_000;
+const MAX_PENDING_RESOLUTIONS_LIMIT = 500;
 
 // ---------------------------------------------------------------------------
 // Adapter
@@ -63,22 +71,34 @@ export interface DoltgresEdoResolverConfig {
    * (CITATION_TARGET_EXISTS_AT_WRITE, EDGE_TYPE_MATCHES_CITED_ENTRY_TYPE).
    */
   store: KnowledgeStorePort;
+  /** Deadline in ms for bounded EDO reads (`walkChain`, `pendingResolutions`). Default 10s. */
+  readTimeoutMs?: number;
 }
 
 export class DoltgresEdoResolverAdapter implements EdoResolverPort {
   private readonly sql: Sql;
   private readonly store: KnowledgeStorePort;
+  private readonly readTimeoutMs: number;
 
   constructor(config: DoltgresEdoResolverConfig) {
     this.sql = config.sql;
     this.store = config.store;
+    this.readTimeoutMs = config.readTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS;
+    if (!Number.isFinite(this.readTimeoutMs) || this.readTimeoutMs <= 0) {
+      throw new Error("readTimeoutMs must be finite and positive");
+    }
   }
 
   async pendingResolutions(
     now: Date,
     opts?: PendingResolutionsOptions
   ): Promise<Knowledge[]> {
-    const limit = opts?.limit ?? 100;
+    const rawLimit = opts?.limit ?? 100;
+    if (!Number.isFinite(rawLimit)) {
+      throw new Error("pendingResolutions limit must be finite");
+    }
+    if (rawLimit <= 0) return [];
+    const limit = Math.min(Math.floor(rawLimit), MAX_PENDING_RESOLUTIONS_LIMIT);
     const strategyFilter =
       opts?.strategy !== undefined
         ? opts.strategy.endsWith(":")
@@ -86,23 +106,30 @@ export class DoltgresEdoResolverAdapter implements EdoResolverPort {
           : `AND k.resolution_strategy = ${escapeValue(opts.strategy)}`
         : "";
     // Exclude hypotheses that already have a validates/invalidates citation.
-    const rows = await this.sql.unsafe(
-      `SELECT k.* FROM knowledge k
-       WHERE k.entry_type = 'hypothesis'
-         AND k.resolution_strategy IS NOT NULL
-         AND k.evaluate_at IS NOT NULL
-         AND k.evaluate_at <= ${escapeValue(now)}
-         ${strategyFilter}
-         AND NOT EXISTS (
-           SELECT 1 FROM citations c
-           WHERE c.cited_id = k.id
-             AND c.citation_type IN ('validates', 'invalidates')
-         )
-       ORDER BY k.evaluate_at
-       LIMIT ${limit}`
-    );
-    return rows.map((r) =>
-      rowToKnowledgeForResolver(r as Record<string, unknown>)
+    return readBrowseWithinBudget(
+      this.sql,
+      this.readTimeoutMs,
+      opts?.signal,
+      async (query) => {
+        const rows = await query(
+          `SELECT k.* FROM knowledge k
+           WHERE k.entry_type = 'hypothesis'
+             AND k.resolution_strategy IS NOT NULL
+             AND k.evaluate_at IS NOT NULL
+             AND k.evaluate_at <= ${escapeValue(now)}
+             ${strategyFilter}
+             AND NOT EXISTS (
+               SELECT 1 FROM citations c
+               WHERE c.cited_id = k.id
+                 AND c.citation_type IN ('validates', 'invalidates')
+             )
+           ORDER BY k.evaluate_at
+           LIMIT ${limit}`
+        );
+        return rows.map((r) =>
+          rowToKnowledgeForResolver(r as Record<string, unknown>)
+        );
+      }
     );
   }
 
@@ -231,112 +258,170 @@ export class DoltgresEdoResolverAdapter implements EdoResolverPort {
     opts?: WalkChainOptions
   ): Promise<ChainNode[]> {
     const direction = opts?.direction ?? "both";
-    const requested = opts?.maxDepth ?? WALK_CHAIN_DEFAULT_DEPTH;
-    const maxDepth = Math.min(Math.max(0, requested), WALK_CHAIN_MAX_DEPTH);
-
-    // Bail fast if the root doesn't exist — keeps semantics with the fake.
-    const rootRow = await this.store.getKnowledge(rootId);
-    if (!rootRow) return [];
-
-    // One recursive CTE walks both directions; the seed at depth 0 carries
-    // NULL edge metadata. The recursive step joins through `citations` in
-    // either direction and accumulates a visited-id set so cycles terminate
-    // even if the BFS frontier would revisit. Each child row carries the
-    // edge that brought it in (citation_type + direction).
-    //
-    // Doltgres 0.56 supports WITH RECURSIVE; postgres.js cannot send this
-    // as a prepared statement (Doltgres extended-protocol limitation), so
-    // build the whole text via sql.unsafe() + escapeValue() per the existing
-    // resolver patterns.
-    const rootIdSql = escapeValue(rootId);
+    const requestedDepth = opts?.maxDepth ?? WALK_CHAIN_DEFAULT_DEPTH;
+    const maxDepth = Number.isFinite(requestedDepth)
+      ? Math.min(Math.max(0, Math.floor(requestedDepth)), WALK_CHAIN_MAX_DEPTH)
+      : WALK_CHAIN_DEFAULT_DEPTH;
+    const requestedNodes = opts?.maxNodes ?? WALK_CHAIN_DEFAULT_MAX_NODES;
+    const maxNodes = Number.isFinite(requestedNodes)
+      ? Math.min(Math.max(1, Math.floor(requestedNodes)), WALK_CHAIN_MAX_NODES)
+      : WALK_CHAIN_DEFAULT_MAX_NODES;
     const includeOut = direction === "out" || direction === "both";
     const includeIn = direction === "in" || direction === "both";
 
-    const recursiveStepBranches: string[] = [];
-    if (includeOut) {
-      // step out: walk[citing=parent] → cited
-      recursiveStepBranches.push(
-        `SELECT
-           c.cited_id AS id,
-           w.depth + 1 AS depth,
-           c.citation_type AS edge_type,
-           'out'::text AS edge_direction,
-           w.path || c.cited_id AS path
-         FROM citations c
-         JOIN walk w ON w.id = c.citing_id
-         WHERE w.depth + 1 <= ${maxDepth}
-           AND NOT (c.cited_id = ANY(w.path))
-           AND EXISTS (
-             SELECT 1 FROM knowledge child WHERE child.id = c.cited_id
-           )`
-      );
-    }
-    if (includeIn) {
-      // step in: walk[cited=parent] → citing
-      recursiveStepBranches.push(
-        `SELECT
-           c.citing_id AS id,
-           w.depth + 1 AS depth,
-           c.citation_type AS edge_type,
-           'in'::text AS edge_direction,
-           w.path || c.citing_id AS path
-         FROM citations c
-         JOIN walk w ON w.id = c.cited_id
-         WHERE w.depth + 1 <= ${maxDepth}
-           AND NOT (c.citing_id = ANY(w.path))
-           AND EXISTS (
-             SELECT 1 FROM knowledge child WHERE child.id = c.citing_id
-           )`
-      );
-    }
+    // Bounded iterative level-by-level BFS inside ONE admission permit
+    // (`edo.walkChain` sub-lane on shared pools). Never use WITH RECURSIVE on
+    // Doltgres 0.57.3 (per-path cycle checks blow up O(d^k)) and never call
+    // this.store.getKnowledge inside this budget (avoids nested permits).
+    return readBrowseWithinBudget(
+      this.sql,
+      this.readTimeoutMs,
+      opts?.signal,
+      async (query) => {
+        const rootRows = await query(
+          `SELECT * FROM knowledge WHERE id = ${escapeValue(rootId)} LIMIT 1`
+        );
+        if (rootRows.length === 0) return [];
+        const rootEntry = rowToKnowledgeForResolver(
+          rootRows[0] as Record<string, unknown>
+        );
+        if (maxDepth === 0 || maxNodes <= 1) {
+          return [{ entry: rootEntry, depth: 0, edgeFromParent: null }];
+        }
 
-    // If both directions disabled (shouldn't happen — ChainDirection enum
-    // covers only out/in/both), only the seed row is returned.
-    const recursiveStep =
-      recursiveStepBranches.length > 0
-        ? recursiveStepBranches.join("\n         UNION ALL\n         ")
-        : "SELECT id, depth, edge_type, edge_direction, path FROM walk WHERE FALSE";
+        const visited = new Set<string>([rootId]);
+        const knownAbsent = new Set<string>();
+        const entriesById = new Map<string, Knowledge>([[rootId, rootEntry]]);
+        const discovered = new Map<
+          string,
+          {
+            depth: number;
+            edgeFromParent: {
+              citationType: CitationType;
+              direction: "out" | "in";
+            };
+          }
+        >();
+        let frontier: string[] = [rootId];
 
-    const sqlText = `WITH RECURSIVE walk(id, depth, edge_type, edge_direction, path) AS (
-        SELECT
-          ${rootIdSql}::text AS id,
-          0 AS depth,
-          NULL::text AS edge_type,
-          NULL::text AS edge_direction,
-          ARRAY[${rootIdSql}::text] AS path
-        UNION ALL
-        ${recursiveStep}
-      ),
-      -- Earliest visit per id (BFS-first / smallest depth wins). We dedupe
-      -- at the post-CTE stage because the recursive UNION ALL keeps all
-      -- discovery paths.
-      first_visit AS (
-        SELECT DISTINCT ON (id) id, depth, edge_type, edge_direction
-        FROM walk
-        ORDER BY id, depth
-      )
-      SELECT k.*, fv.depth, fv.edge_type, fv.edge_direction
-      FROM first_visit fv
-      JOIN knowledge k ON k.id = fv.id
-      ORDER BY fv.depth, k.id`;
+        for (
+          let depth = 1;
+          depth <= maxDepth && frontier.length > 0 && visited.size < maxNodes;
+          depth++
+        ) {
+          const candidates = new Map<
+            string,
+            { citationType: CitationType; direction: "out" | "in" }
+          >();
 
-    const rows = await this.sql.unsafe(sqlText);
-    return rows.map((r) => walkRowToChainNode(r as Record<string, unknown>));
+          for (let i = 0; i < frontier.length; i += WALK_CHAIN_QUERY_CHUNK_SIZE) {
+            const batch = frontier.slice(i, i + WALK_CHAIN_QUERY_CHUNK_SIZE);
+            const inSql = batch.map((id) => escapeValue(id)).join(", ");
+
+            if (includeOut) {
+              const rows = await query(
+                `SELECT citing_id, cited_id, citation_type FROM citations WHERE citing_id IN (${inSql}) AND citation_type <> 'tracks' ORDER BY citing_id, cited_id, citation_type LIMIT ${WALK_CHAIN_EDGE_CHUNK_LIMIT}`
+              );
+              for (const row of rows) {
+                const neighborId = String(row.cited_id);
+                if (
+                  visited.has(neighborId) ||
+                  knownAbsent.has(neighborId) ||
+                  candidates.has(neighborId)
+                ) {
+                  continue;
+                }
+                candidates.set(neighborId, {
+                  citationType: row.citation_type as CitationType,
+                  direction: "out",
+                });
+              }
+            }
+
+            if (includeIn) {
+              const rows = await query(
+                `SELECT citing_id, cited_id, citation_type FROM citations WHERE cited_id IN (${inSql}) AND citation_type <> 'tracks' ORDER BY cited_id, citing_id, citation_type LIMIT ${WALK_CHAIN_EDGE_CHUNK_LIMIT}`
+              );
+              for (const row of rows) {
+                const neighborId = String(row.citing_id);
+                if (
+                  visited.has(neighborId) ||
+                  knownAbsent.has(neighborId) ||
+                  candidates.has(neighborId)
+                ) {
+                  continue;
+                }
+                candidates.set(neighborId, {
+                  citationType: row.citation_type as CitationType,
+                  direction: "in",
+                });
+              }
+            }
+          }
+
+          if (candidates.size === 0) break;
+
+          const sortedCandidateIds = [...candidates.keys()].sort();
+          const nextFrontier: string[] = [];
+
+          for (
+            let i = 0;
+            i < sortedCandidateIds.length && visited.size < maxNodes;
+            i += WALK_CHAIN_QUERY_CHUNK_SIZE
+          ) {
+            const chunk = sortedCandidateIds.slice(
+              i,
+              i + WALK_CHAIN_QUERY_CHUNK_SIZE
+            );
+            const inSql = chunk.map((id) => escapeValue(id)).join(", ");
+            const rows = await query(
+              `SELECT * FROM knowledge WHERE id IN (${inSql}) ORDER BY id`
+            );
+            const fetchedById = new Map<string, Knowledge>();
+            for (const row of rows) {
+              const entry = rowToKnowledgeForResolver(
+                row as Record<string, unknown>
+              );
+              fetchedById.set(entry.id, entry);
+            }
+            for (const id of chunk) {
+              if (visited.size >= maxNodes) break;
+              const entry = fetchedById.get(id);
+              if (!entry) {
+                knownAbsent.add(id);
+                continue;
+              }
+              const edgeFromParent = candidates.get(id);
+              if (!edgeFromParent) continue;
+              visited.add(id);
+              entriesById.set(id, entry);
+              discovered.set(id, { depth, edgeFromParent });
+              nextFrontier.push(id);
+            }
+          }
+
+          frontier = nextFrontier;
+        }
+
+        const out: ChainNode[] = [
+          { entry: rootEntry, depth: 0, edgeFromParent: null },
+        ];
+        for (const [id, meta] of discovered) {
+          const entry = entriesById.get(id);
+          if (!entry) continue;
+          out.push({
+            entry,
+            depth: meta.depth,
+            edgeFromParent: meta.edgeFromParent,
+          });
+        }
+        return out.sort(
+          (a, b) => a.depth - b.depth || a.entry.id.localeCompare(b.entry.id)
+        );
+      },
+      { subLane: "edo.walkChain" }
+    );
   }
-}
-
-function walkRowToChainNode(row: Record<string, unknown>): ChainNode {
-  const depth = Number(row.depth ?? 0);
-  const edgeType = row.edge_type as CitationType | null;
-  const edgeDirection = row.edge_direction as "out" | "in" | null;
-  return {
-    entry: rowToKnowledgeForResolver(row),
-    depth,
-    edgeFromParent:
-      edgeType && edgeDirection
-        ? { citationType: edgeType, direction: edgeDirection }
-        : null,
-  };
 }
 
 function rowToKnowledgeForResolver(row: Record<string, unknown>): Knowledge {
@@ -346,6 +431,7 @@ function rowToKnowledgeForResolver(row: Record<string, unknown>): Knowledge {
     entityId: (row.entity_id as string) ?? null,
     title: row.title as string,
     content: row.content as string,
+    useWhen: (row.use_when as string) ?? null,
     entryType: row.entry_type as string,
     confidencePct:
       row.confidence_pct != null ? Number(row.confidence_pct) : null,
@@ -354,6 +440,8 @@ function rowToKnowledgeForResolver(row: Record<string, unknown>): Knowledge {
     tags: row.tags as string[] | null,
     evaluateAt: row.evaluate_at ? new Date(row.evaluate_at as string) : null,
     resolutionStrategy: (row.resolution_strategy as string) ?? null,
+    metricSpec: (row.metric_spec as Record<string, unknown>) ?? null,
+    kpiBindings: (row.kpi_bindings as Record<string, unknown>[]) ?? null,
     createdAt: row.created_at ? new Date(row.created_at as string) : undefined,
   };
 }

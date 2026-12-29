@@ -13,6 +13,7 @@
  * @public
  */
 
+import { KnowledgeBusyError } from "@cogni/knowledge-store";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getSessionUser } from "@/app/_lib/auth/session";
@@ -55,7 +56,18 @@ export const GET = wrapRouteHandlerWithLogging<{
     if (!parsed.success) {
       return NextResponse.json({ error: "invalid cursor" }, { status: 400 });
     }
-    const page = await readCitationLinksPage(port, id, parsed.data.cursor);
+    let page: Awaited<ReturnType<typeof readCitationLinksPage>>;
+    try {
+      page = await readCitationLinksPage(port, id, parsed.data.cursor);
+    } catch (e) {
+      if (e instanceof KnowledgeBusyError) {
+        return NextResponse.json(
+          { error: e.message, retryable: true },
+          { status: 503, headers: { "Retry-After": "2" } }
+        );
+      }
+      throw e;
+    }
     ctx.log.info(
       { id, count: page.links.length, hasMore: page.nextCursor !== null },
       "citations.links_success"

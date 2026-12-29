@@ -66,7 +66,16 @@ export async function handleList(
       { error: "knowledge store not configured" },
       { status: 503 }
     );
-  return NextResponse.json(await loadDomains(p));
+  try {
+    return NextResponse.json(await loadDomains(p));
+  } catch (e: unknown) {
+    if (e instanceof KnowledgeBusyError)
+      return NextResponse.json(
+        { error: e.message, retryable: true },
+        { status: 503, headers: { "Retry-After": "2" } }
+      );
+    throw e;
+  }
 }
 
 export async function handleCreate(
@@ -207,9 +216,22 @@ export async function handleGet(
     });
   const input = domainsGetOperation.input.safeParse({ domain: domainId });
   if (!input.success) return badDomainId(input.error.issues);
-  const domain = await p.getDomain(input.data.domain);
-  if (!domain) return notFound(input.data.domain);
-  return NextResponse.json(domainsGetOperation.output.parse(domain));
+  try {
+    const domain = await p.getDomain(input.data.domain);
+    if (!domain) return notFound(input.data.domain);
+    return NextResponse.json(domainsGetOperation.output.parse(domain));
+  } catch (e: unknown) {
+    if (e instanceof KnowledgeBusyError)
+      return NextResponse.json(
+        DomainsErrorResponseSchema.parse({
+          error: e.message,
+          errorCode: "knowledge_busy",
+          retryable: true,
+        }),
+        { status: 503, headers: { "Retry-After": "2" } }
+      );
+    throw e;
+  }
 }
 
 export async function handleUpdate(

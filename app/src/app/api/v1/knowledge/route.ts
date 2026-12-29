@@ -11,6 +11,7 @@
  * @public
  */
 
+import { KnowledgeBusyError } from "@cogni/knowledge-store";
 import { KnowledgeListQuerySchema } from "@cogni/node-contracts";
 import { NextResponse } from "next/server";
 import { loadKnowledgeList } from "@/app/(app)/knowledge/_server/loaders";
@@ -56,7 +57,18 @@ export const GET = wrapRouteHandlerWithLogging(
       );
     }
 
-    const body = await loadKnowledgeList(port, parsed.data);
+    let body: Awaited<ReturnType<typeof loadKnowledgeList>>;
+    try {
+      body = await loadKnowledgeList(port, parsed.data);
+    } catch (e) {
+      if (e instanceof KnowledgeBusyError) {
+        return NextResponse.json(
+          { error: e.message, retryable: true },
+          { status: 503, headers: { "Retry-After": "2" } }
+        );
+      }
+      throw e;
+    }
 
     ctx.log.info(
       { count: body.items.length, domains: body.domains.length },
