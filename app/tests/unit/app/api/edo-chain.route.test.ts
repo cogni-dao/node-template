@@ -4,9 +4,8 @@
 /**
  * Module: `@tests/unit/app/api/edo-chain.route`
  * Purpose: Prove GET /api/v1/edo/chain/:id enforces safe depth bounds (default 2, max 5),
- *   maps KnowledgeBusyError to 503 + Retry-After: 2 (request.signal forwarding lands with
- *   0.45.2 adoption), and prove contribution & domain read handlers map KnowledgeBusyError
- *   to 503 + Retry-After: 2.
+ *   forwards request.signal, maps KnowledgeBusyError to 503 + Retry-After: 2,
+ *   and prove contribution & domain read handlers map KnowledgeBusyError to 503 + Retry-After: 2.
  * Scope: Route handlers with mocked container; no database.
  * Side-effects: none
  * Links: src/app/api/v1/edo/_handlers.ts, src/app/api/v1/knowledge/contributions/_handlers.ts, bug.0130
@@ -65,15 +64,23 @@ describe("GET /api/v1/edo/chain/:id (bug.0130)", () => {
     getChain.mockResolvedValue({ root: { id: "r" }, chain: [] });
   });
 
-  it("defaults to direction=both and maxDepth=2", async () => {
-    const req = new Request("http://localhost/api/v1/edo/chain/r");
+  it("defaults to direction=both, maxDepth=2, and forwards request.signal", async () => {
+    const controller = new AbortController();
+    const req = new Request("http://localhost/api/v1/edo/chain/r", {
+      signal: controller.signal,
+    });
     const res = await handleChainGet(req, session, "r");
     expect(res.status).toBe(200);
     expect(getChain).toHaveBeenCalledWith({
       rootId: "r",
       direction: "both",
       maxDepth: 2,
+      signal: req.signal,
     });
+    const forwarded = getChain.mock.calls[0]?.[0]?.signal as AbortSignal;
+    expect(forwarded.aborted).toBe(false);
+    controller.abort();
+    expect(forwarded.aborted).toBe(true);
   });
 
   it("allows maxDepth=5 and rejects maxDepth 0, 6, 10 with 400", async () => {
