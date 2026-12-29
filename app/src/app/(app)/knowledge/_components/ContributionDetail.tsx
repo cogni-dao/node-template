@@ -51,24 +51,6 @@ interface ContributionDetailProps {
 	) => Promise<void> | void;
 }
 
-function Field({
-	label,
-	children,
-}: {
-	readonly label: string;
-	readonly children: React.ReactNode;
-}): ReactElement | null {
-	if (!children) return null;
-	return (
-		<div className="flex min-w-0 flex-col gap-1">
-			<span className="font-medium text-muted-foreground text-xs uppercase tracking-wider">
-				{label}
-			</span>
-			<div className="min-w-0 text-sm">{children}</div>
-		</div>
-	);
-}
-
 export function ContributionDetail({
 	item,
 	open,
@@ -110,15 +92,13 @@ export function ContributionDetail({
 			>
 				{item && (
 					<>
-						<SheetHeader>
+						<SheetHeader className="gap-2">
 							<div className="flex flex-wrap items-center gap-2 text-muted-foreground text-xs">
 								<span
-									className="inline-flex rounded-md bg-muted px-1.5 py-0.5 font-medium uppercase tracking-wider"
-									title={item.principalId}
+									className={`inline-flex rounded px-1.5 py-0.5 font-mono text-[11px] uppercase leading-none tracking-wider ${item.state === "open" ? "bg-warning/15 text-warning" : item.state === "merged" ? "bg-success/15 text-success" : "bg-muted text-muted-foreground"}`}
 								>
-									{item.principalKind}
+									{item.state}
 								</span>
-								<span aria-hidden="true">·</span>
 								<RelativeTime iso={item.createdAt} />
 								<span aria-hidden="true">·</span>
 								<span
@@ -127,30 +107,27 @@ export function ContributionDetail({
 								>
 									{item.commitCount} commit{item.commitCount === 1 ? "" : "s"}
 								</span>
-							</div>
-							<SheetTitle className="break-words text-lg leading-snug">
-								{item.message}
-							</SheetTitle>
-							<div className="flex items-center gap-1.5">
-								<span className="break-all font-mono text-muted-foreground text-xs">
-									{item.contributionId}
-								</span>
 								<CopyLinkButton
 									path={`/knowledge/contributions/${item.contributionId}`}
 									label="Copy contribution link"
 								/>
 							</div>
+							<div className="flex flex-wrap items-start justify-between gap-2">
+								<SheetTitle className="w-full min-w-0 break-words text-lg leading-snug sm:w-auto sm:flex-1">
+									{item.message}
+								</SheetTitle>
+								<ContributionActions
+									key={item.contributionId}
+									item={item}
+									busy={busy}
+									rejectBusy={rejectBusy}
+									onMerge={onMerge}
+									onReject={onReject}
+								/>
+							</div>
 						</SheetHeader>
 
-						<div className="mt-6 flex min-w-0 flex-col gap-5 px-1">
-							<ContributionActions
-								item={item}
-								busy={busy}
-								rejectBusy={rejectBusy}
-								onMerge={onMerge}
-								onReject={onReject}
-							/>
-
+						<div className="mt-4 flex min-w-0 flex-col gap-3 px-1">
 							{actionError && (
 								<Alert variant="destructive">
 									<AlertTitle>
@@ -170,31 +147,27 @@ export function ContributionDetail({
 								</Alert>
 							)}
 
-							<Field label="Audit & commits">
-								<ContributionCommitsList
-									audit={item}
-									commits={commitsQuery.data?.commits}
-									isLoading={commitsQuery.isLoading}
-									error={
-										commitsQuery.error instanceof Error
-											? commitsQuery.error.message
-											: commitsQuery.error
-												? String(commitsQuery.error)
-												: null
-									}
-								/>
-							</Field>
+							<ContributionCommitsList
+								audit={item}
+								commits={commitsQuery.data?.commits}
+								isLoading={commitsQuery.isLoading}
+								error={
+									commitsQuery.error instanceof Error
+										? commitsQuery.error.message
+										: commitsQuery.error
+											? String(commitsQuery.error)
+											: null
+								}
+							/>
 
-							<Field label="Entries">
-								<ContributionDiff
-									contributionId={item.contributionId}
-									onLoaded={(diff) =>
-										setHtmlForId(
-											diffHasHtmlEntry(diff) ? item.contributionId : null,
-										)
-									}
-								/>
-							</Field>
+							<ContributionDiff
+								contributionId={item.contributionId}
+								onLoaded={(diff) =>
+									setHtmlForId(
+										diffHasHtmlEntry(diff) ? item.contributionId : null,
+									)
+								}
+							/>
 						</div>
 					</>
 				)}

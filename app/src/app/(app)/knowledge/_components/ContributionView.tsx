@@ -84,15 +84,31 @@ export function ContributionView({ id }: { readonly id: string }) {
 
 	return (
 		<div
-			className={`mx-auto flex w-full min-w-0 flex-col gap-4 p-5 md:p-6 ${hasHtml ? "max-w-6xl" : "max-w-4xl"}`}
+			className={`mx-auto flex w-full min-w-0 flex-col gap-3 p-5 md:p-6 ${hasHtml ? "max-w-6xl" : "max-w-4xl"}`}
 		>
-			<Link
-				href="/knowledge?mode=inbox"
-				className="inline-flex w-fit items-center gap-1.5 text-muted-foreground text-xs hover:text-foreground"
-			>
-				<ArrowLeft className="size-3.5" />
-				Inbox
-			</Link>
+			<div className="flex flex-wrap items-center justify-between gap-2">
+				<Link
+					href="/knowledge?mode=inbox"
+					className="inline-flex w-fit items-center gap-1.5 text-muted-foreground text-xs hover:text-foreground"
+				>
+					<ArrowLeft aria-hidden="true" className="size-3.5" />
+					Inbox
+				</Link>
+				{query.data && (
+					<div className="flex flex-wrap items-center gap-2 text-muted-foreground text-xs">
+						<span
+							className={`inline-flex rounded px-1.5 py-0.5 font-mono text-[11px] uppercase leading-none tracking-wider ${stateTone(query.data.state)}`}
+						>
+							{query.data.state}
+						</span>
+						<RelativeTime iso={query.data.createdAt} />
+						<CopyLinkButton
+							path={`/knowledge/contributions/${query.data.contributionId}`}
+							label="Copy contribution link"
+						/>
+					</div>
+				)}
+			</div>
 
 			{query.isLoading && (
 				<p className="py-12 text-center text-muted-foreground text-sm">
@@ -112,47 +128,24 @@ export function ContributionView({ id }: { readonly id: string }) {
 
 			{query.data && (
 				<>
-					<div className="flex flex-col gap-2">
-						<div className="flex flex-wrap items-center gap-2 text-muted-foreground text-xs">
-							<span
-								className="inline-flex rounded-md bg-muted px-1.5 py-0.5 font-medium uppercase tracking-wider"
-								title={query.data.principalId}
-							>
-								{query.data.principalKind}
-							</span>
-							<span aria-hidden="true">·</span>
-							<RelativeTime iso={query.data.createdAt} />
-							<span aria-hidden="true">·</span>
-							<span className="font-mono uppercase tracking-wider">
-								{query.data.state}
-							</span>
-						</div>
-						<h1 className="break-words font-semibold text-xl leading-snug tracking-tight md:text-2xl">
+					<div className="flex flex-wrap items-start justify-between gap-3">
+						<h1 className="w-full min-w-0 break-words font-semibold text-lg leading-snug tracking-tight sm:w-auto sm:flex-1 md:text-xl">
 							{query.data.message}
 						</h1>
-						<div className="flex items-center gap-1.5">
-							<span className="break-all font-mono text-muted-foreground text-xs">
-								{query.data.contributionId}
-							</span>
-							<CopyLinkButton
-								path={`/knowledge/contributions/${query.data.contributionId}`}
-								label="Copy contribution link"
-							/>
-						</div>
+						<ContributionActions
+							key={query.data.contributionId}
+							item={query.data}
+							busy={mergeMutation.isPending}
+							rejectBusy={closeMutation.isPending}
+							onMerge={(item) => mergeMutation.mutate(item.contributionId)}
+							onReject={async (item, reason) => {
+								await closeMutation.mutateAsync({
+									contributionId: item.contributionId,
+									reason,
+								});
+							}}
+						/>
 					</div>
-
-					<ContributionActions
-						item={query.data}
-						busy={mergeMutation.isPending}
-						rejectBusy={closeMutation.isPending}
-						onMerge={(item) => mergeMutation.mutate(item.contributionId)}
-						onReject={async (item, reason) => {
-							await closeMutation.mutateAsync({
-								contributionId: item.contributionId,
-								reason,
-							});
-						}}
-					/>
 
 					{actionError && (
 						<Alert variant="destructive">
@@ -173,41 +166,39 @@ export function ContributionView({ id }: { readonly id: string }) {
 						</Alert>
 					)}
 
-					<div className="mt-2 flex min-w-0 flex-col gap-1">
-						<span className="font-medium text-muted-foreground text-xs uppercase tracking-wider">
-							Audit & commits
-						</span>
-						<ContributionCommitsList
-							audit={query.data}
-							commits={commitsQuery.data?.commits}
-							isLoading={commitsQuery.isLoading}
-							error={
-								commitsQuery.error instanceof Error
-									? commitsQuery.error.message
-									: commitsQuery.error
-										? String(commitsQuery.error)
-										: null
-							}
-						/>
-					</div>
+					<ContributionCommitsList
+						audit={query.data}
+						commits={commitsQuery.data?.commits}
+						isLoading={commitsQuery.isLoading}
+						error={
+							commitsQuery.error instanceof Error
+								? commitsQuery.error.message
+								: commitsQuery.error
+									? String(commitsQuery.error)
+									: null
+						}
+					/>
 
-					<div className="mt-2 flex min-w-0 flex-col gap-1">
-						<span className="font-medium text-muted-foreground text-xs uppercase tracking-wider">
-							Entries
-						</span>
-						<ContributionDiff
-							contributionId={query.data.contributionId}
-							onLoaded={(diff) =>
-								setHtmlForId(
-									diffHasHtmlEntry(diff) ? query.data.contributionId : null,
-								)
-							}
-						/>
-					</div>
+					<ContributionDiff
+						contributionId={query.data.contributionId}
+						onLoaded={(diff) =>
+							setHtmlForId(
+								diffHasHtmlEntry(diff) ? query.data.contributionId : null,
+							)
+						}
+					/>
 				</>
 			)}
 		</div>
 	);
+}
+
+function stateTone(state: string): string {
+	return state === "open"
+		? "bg-warning/15 text-warning"
+		: state === "merged"
+			? "bg-success/15 text-success"
+			: "bg-muted text-muted-foreground";
 }
 
 function errorMessage(error: unknown): string {
