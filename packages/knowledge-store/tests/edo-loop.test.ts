@@ -605,8 +605,8 @@ describe("EDO chain walk — walkChain", () => {
 
   it("respects maxDepth (truncates the BFS frontier)", async () => {
     const { store, resolver } = await bootstrap();
-    // Build a 5-deep linear chain via supports edges.
-    for (let i = 0; i < 5; i++) {
+    // Build a 6-deep linear chain via supports edges (n0..n5).
+    for (let i = 0; i < 6; i++) {
       await store.withWrite(
         { operationId: "fixture:18", message: "test fixture" },
         (write) =>
@@ -620,8 +620,8 @@ describe("EDO chain walk — walkChain", () => {
           })
       );
     }
-    // n0 supports n1 supports n2 supports n3 supports n4
-    for (let i = 0; i < 4; i++) {
+    // n0 supports n1 supports n2 supports n3 supports n4 supports n5
+    for (let i = 0; i < 5; i++) {
       await store.withWrite(
         { operationId: "fixture:19", message: "test fixture" },
         (write) =>
@@ -632,23 +632,38 @@ describe("EDO chain walk — walkChain", () => {
           })
       );
     }
-    // out from n0 with depth 2 → n0, n1, n2 only.
-    const truncated = await resolver.walkChain("n0", {
-      direction: "out",
-      maxDepth: 2,
-    });
-    expect(truncated.map((n) => n.entry.id).sort()).toEqual(["n0", "n1", "n2"]);
-    expect(Math.max(...truncated.map((n) => n.depth))).toBe(2);
+    // Default depth is 2 → n0, n1, n2 only.
+    const defaultWalk = await resolver.walkChain("n0", { direction: "out" });
+    expect(defaultWalk.map((n) => n.entry.id)).toEqual(["n0", "n1", "n2"]);
+    expect(Math.max(...defaultWalk.map((n) => n.depth))).toBe(2);
 
-    // out from n0 with default depth (5) catches all five.
-    const full = await resolver.walkChain("n0", { direction: "out" });
-    expect(full.map((n) => n.entry.id).sort()).toEqual([
+    // Explicit maxDepth 5 returns n0..n5.
+    const full = await resolver.walkChain("n0", {
+      direction: "out",
+      maxDepth: 5,
+    });
+    expect(full.map((n) => n.entry.id)).toEqual([
       "n0",
       "n1",
       "n2",
       "n3",
       "n4",
+      "n5",
     ]);
+
+    // maxDepth above 5 clamps to 5 and maxNodes caps output cleanly.
+    const clamped = await resolver.walkChain("n0", {
+      direction: "out",
+      maxDepth: 10,
+    });
+    expect(clamped).toHaveLength(6);
+
+    const capped = await resolver.walkChain("n0", {
+      direction: "out",
+      maxDepth: 5,
+      maxNodes: 3,
+    });
+    expect(capped.map((n) => n.entry.id)).toEqual(["n0", "n1", "n2"]);
   });
 
   it("terminates on cycles (A supports B supports A) without infinite-looping", async () => {

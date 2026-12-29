@@ -97,6 +97,7 @@ import {
   type DomainPatch,
   GoalRequiresContributionError,
   HypothesisMissingEvaluateAtError,
+  KnowledgeBusyError,
   type KnowledgeStorePort,
   KnowledgeWriteScopeRequiredError,
   type KnowledgeWriteSession,
@@ -107,8 +108,10 @@ import {
 // Confidence formula (mirrors DoltgresEdoResolverAdapter)
 // ---------------------------------------------------------------------------
 
-const WALK_CHAIN_DEFAULT_DEPTH = 5;
-const WALK_CHAIN_MAX_DEPTH = 10;
+const WALK_CHAIN_DEFAULT_DEPTH = 2;
+const WALK_CHAIN_MAX_DEPTH = 5;
+const WALK_CHAIN_DEFAULT_MAX_NODES = 200;
+const WALK_CHAIN_MAX_NODES = 200;
 
 function expectedEntryTypeForEdge(t: CitationType): readonly string[] | null {
   return HYPOTHESIS_TARGETED_EDGES.includes(t) ? citedEntryTypesFor(t) : null;
@@ -812,7 +815,15 @@ export class FakeEdoResolverAdapter implements EdoResolverPort {
     now: Date,
     opts?: PendingResolutionsOptions
   ): Promise<Knowledge[]> {
-    const limit = opts?.limit ?? 100;
+    if (opts?.signal?.aborted) {
+      throw new KnowledgeBusyError("Knowledge read aborted; retry shortly");
+    }
+    const rawLimit = opts?.limit ?? 100;
+    if (!Number.isFinite(rawLimit)) {
+      throw new Error("pendingResolutions limit must be finite");
+    }
+    if (rawLimit <= 0) return [];
+    const limit = Math.min(Math.floor(rawLimit), 500);
     const strategy = opts?.strategy;
     // Hypotheses that are due, have a non-null strategy, and not yet resolved.
     const all = await this.store.listDomains();
@@ -970,65 +981,99 @@ export class FakeEdoResolverAdapter implements EdoResolverPort {
     rootId: string,
     opts?: WalkChainOptions
   ): Promise<ChainNode[]> {
+    if (opts?.signal?.aborted) {
+      throw new KnowledgeBusyError("Knowledge read aborted; retry shortly");
+    }
     const direction = opts?.direction ?? "both";
-    const requested = opts?.maxDepth ?? WALK_CHAIN_DEFAULT_DEPTH;
-    const maxDepth = Math.min(Math.max(0, requested), WALK_CHAIN_MAX_DEPTH);
+    const requestedDepth = opts?.maxDepth ?? WALK_CHAIN_DEFAULT_DEPTH;
+    const maxDepth = Number.isFinite(requestedDepth)
+      ? Math.min(Math.max(0, Math.floor(requestedDepth)), WALK_CHAIN_MAX_DEPTH)
+      : WALK_CHAIN_DEFAULT_DEPTH;
+    const requestedNodes = opts?.maxNodes ?? WALK_CHAIN_DEFAULT_MAX_NODES;
+    const maxNodes = Number.isFinite(requestedNodes)
+      ? Math.min(Math.max(1, Math.floor(requestedNodes)), WALK_CHAIN_MAX_NODES)
+      : WALK_CHAIN_DEFAULT_MAX_NODES;
     const root = await this.store.getKnowledge(rootId);
     if (!root) return [];
 
     const visited = new Set<string>([rootId]);
+    const knownAbsent = new Set<string>();
     const out: ChainNode[] = [{ entry: root, depth: 0, edgeFromParent: null }];
-    let frontier: Array<{ id: string; depth: number }> = [
-      { id: rootId, depth: 0 },
-    ];
+    let frontier: string[] = [rootId];
 
-    while (frontier.length > 0) {
-      const next: Array<{ id: string; depth: number }> = [];
-      for (const node of frontier) {
-        if (node.depth >= maxDepth) continue;
-        const childDepth = node.depth + 1;
+    for (
+      let depth = 1;
+      depth <= maxDepth && frontier.length > 0 && out.length < maxNodes;
+      depth++
+    ) {
+      if (opts?.signal?.aborted) {
+        throw new KnowledgeBusyError("Knowledge read aborted; retry shortly");
+      }
+      const candidates = new Map<
+        string,
+        { citationType: CitationType; direction: "out" | "in" }
+      >();
+      for (const parentId of frontier) {
         if (direction === "out" || direction === "both") {
-          // citing→cited: this node CITES X
-          const outgoing = await this.store.listCitationsByCitingId(node.id);
+          const outgoing = (
+            await this.store.listCitationsByCitingId(parentId)
+          )
+            .filter((c) => c.citationType !== "tracks")
+            .sort((a, b) => a.citedId.localeCompare(b.citedId));
           for (const c of outgoing) {
-            if (visited.has(c.citedId)) continue;
-            const child = await this.store.getKnowledge(c.citedId);
-            if (!child) continue;
-            visited.add(c.citedId);
-            out.push({
-              entry: child,
-              depth: childDepth,
-              edgeFromParent: {
-                citationType: c.citationType,
-                direction: "out",
-              },
+            if (
+              visited.has(c.citedId) ||
+              knownAbsent.has(c.citedId) ||
+              candidates.has(c.citedId)
+            ) {
+              continue;
+            }
+            candidates.set(c.citedId, {
+              citationType: c.citationType,
+              direction: "out",
             });
-            next.push({ id: c.citedId, depth: childDepth });
           }
         }
         if (direction === "in" || direction === "both") {
-          // cited→citing: X CITES this node
-          const incoming = await this.store.listCitationsByCitedId(node.id);
+          const incoming = (
+            await this.store.listCitationsByCitedId(parentId)
+          )
+            .filter((c) => c.citationType !== "tracks")
+            .sort((a, b) => a.citingId.localeCompare(b.citingId));
           for (const c of incoming) {
-            if (visited.has(c.citingId)) continue;
-            const child = await this.store.getKnowledge(c.citingId);
-            if (!child) continue;
-            visited.add(c.citingId);
-            out.push({
-              entry: child,
-              depth: childDepth,
-              edgeFromParent: {
-                citationType: c.citationType,
-                direction: "in",
-              },
+            if (
+              visited.has(c.citingId) ||
+              knownAbsent.has(c.citingId) ||
+              candidates.has(c.citingId)
+            ) {
+              continue;
+            }
+            candidates.set(c.citingId, {
+              citationType: c.citationType,
+              direction: "in",
             });
-            next.push({ id: c.citingId, depth: childDepth });
           }
         }
+      }
+      const next: string[] = [];
+      for (const id of [...candidates.keys()].sort()) {
+        if (out.length >= maxNodes) break;
+        const child = await this.store.getKnowledge(id);
+        if (!child) {
+          knownAbsent.add(id);
+          continue;
+        }
+        const edgeFromParent = candidates.get(id);
+        if (!edgeFromParent) continue;
+        visited.add(id);
+        out.push({ entry: child, depth, edgeFromParent });
+        next.push(id);
       }
       frontier = next;
     }
 
-    return out;
+    return out.sort(
+      (a, b) => a.depth - b.depth || a.entry.id.localeCompare(b.entry.id)
+    );
   }
 }

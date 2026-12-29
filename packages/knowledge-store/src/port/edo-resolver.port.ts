@@ -31,6 +31,8 @@ export interface PendingResolutionsOptions {
    * If omitted, returns all non-null resolution_strategy rows.
    */
   strategy?: string;
+  /** Optional caller abort signal; cancels admission wait and rejects with `KnowledgeBusyError`. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -95,14 +97,18 @@ export interface ResolutionResult {
 export type ChainDirection = "out" | "in" | "both";
 
 /**
- * Options for `walkChain`. `maxDepth` is clamped at the adapter level; callers
- * should treat values above 10 as unsupported (the route layer enforces).
+ * Options for `walkChain`. `maxDepth` and `maxNodes` are clamped at the adapter
+ * level (defaults: `maxDepth = 2`, max `5`; `maxNodes = 200`, max `200`).
  */
 export interface WalkChainOptions {
-  /** Default 5. The adapter MUST clamp to a sane upper bound. */
+  /** Default 2. The adapter clamps to `0..5`. */
   maxDepth?: number;
   /** Default `both`. */
   direction?: ChainDirection;
+  /** Default 200. The adapter clamps to `1..200`. */
+  maxNodes?: number;
+  /** Optional caller abort signal; rejects with `KnowledgeBusyError` on abort. */
+  signal?: AbortSignal;
 }
 
 /**

@@ -137,6 +137,10 @@ const EXCLUDE_EDO_SQL = `entry_type NOT IN (${EDO_ENTRY_TYPES.map((t) =>
 
 /** Ids hydrated per round-trip by `searchKnowledge` (bounds memory per batch). */
 const SEARCH_HYDRATE_BATCH = 25;
+const MAX_LIST_KNOWLEDGE_LIMIT = 5000;
+const MAX_SEARCH_KNOWLEDGE_LIMIT = 500;
+const MAX_CITATIONS_BY_ENDPOINT_LIMIT = 1000;
+const MAX_LOG_LIMIT = 500;
 
 // ---------------------------------------------------------------------------
 // Row mapping
@@ -463,6 +467,22 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
     if (!this.scopeOpen) throw new KnowledgeWriteScopeRequiredError();
   }
 
+  private runRead<T>(
+    timeoutMs: number,
+    signal: AbortSignal | undefined,
+    run: (
+      read: (text: string) => Promise<readonly Record<string, unknown>[]>
+    ) => Promise<T>
+  ): Promise<T> {
+    if (this.scopeOpen) {
+      return run(
+        async (text) =>
+          (await this.sql.unsafe(text)) as readonly Record<string, unknown>[]
+      );
+    }
+    return readBrowseWithinBudget(this.readSql, timeoutMs, signal, run);
+  }
+
   async withWrite<T>(
     input: { operationId: string; message: string },
     run: (write: KnowledgeWriteSession) => Promise<T>
@@ -701,8 +721,11 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
   }
 
   async getKnowledge(id: string): Promise<Knowledge | null> {
-    const rows = await this.sql.unsafe(
-      `SELECT * FROM knowledge WHERE id = ${escapeValue(id)} LIMIT 1`
+    const rows = await this.runRead(
+      this.browseTimeoutMs,
+      undefined,
+      (read) =>
+        read(`SELECT * FROM knowledge WHERE id = ${escapeValue(id)} LIMIT 1`)
     );
     return rows.length > 0
       ? rowToKnowledge(rows[0] as Record<string, unknown>)
@@ -730,7 +753,12 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
       conditions.push(`(${tagConditions.join(" OR ")})`);
     }
 
-    const limit = opts?.limit ?? 100;
+    const rawLimit = opts?.limit ?? 100;
+    if (!Number.isFinite(rawLimit)) {
+      throw new Error("listKnowledge limit must be finite");
+    }
+    if (rawLimit <= 0) return [];
+    const limit = Math.min(Math.floor(rawLimit), MAX_LIST_KNOWLEDGE_LIMIT);
     const needle = opts?.q?.trim().toLowerCase();
 
     // `q` matches case-insensitively in the APP LAYER, not in Doltgres SQL —
@@ -738,14 +766,16 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
     // Doltgres has no ILIKE, and LOWER() panics on out-of-line TEXT storage
     // (*val.TextStorage). `use_when` is a `text` column too, so it carries the
     // same hazard; there is no SQL case-folding idiom in this adapter that is
-    // proven safe on `text`. The `q` path therefore fetches the shelf (domain
-    // is indexed) WITHOUT the SQL LIMIT and truncates after filtering —
-    // limiting first would silently drop matches outside the newest N. Both
-    // collapse into the pgvector search index when it lands
-    // (DOLT_IS_SOURCE_OF_TRUTH).
+    // proven safe on `text`. Fetch with a high safety rail (5000) to prevent
+    // unbounded scans while preserving matches across normal shelves.
     if (needle) {
-      const rows = await this.sql.unsafe(
-        `SELECT * FROM knowledge WHERE ${conditions.join(" AND ")} ORDER BY created_at DESC`
+      const rows = await this.runRead(
+        this.browseTimeoutMs,
+        undefined,
+        (read) =>
+          read(
+            `SELECT * FROM knowledge WHERE ${conditions.join(" AND ")} ORDER BY created_at DESC LIMIT ${MAX_LIST_KNOWLEDGE_LIMIT}`
+          )
       );
       const matched: Knowledge[] = [];
       for (const r of rows) {
@@ -759,8 +789,13 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
       return matched;
     }
 
-    const rows = await this.sql.unsafe(
-      `SELECT * FROM knowledge WHERE ${conditions.join(" AND ")} ORDER BY created_at DESC LIMIT ${limit}`
+    const rows = await this.runRead(
+      this.browseTimeoutMs,
+      undefined,
+      (read) =>
+        read(
+          `SELECT * FROM knowledge WHERE ${conditions.join(" AND ")} ORDER BY created_at DESC LIMIT ${limit}`
+        )
     );
     return rows.map((r) => rowToKnowledge(r as Record<string, unknown>));
   }
@@ -945,16 +980,18 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
     query: string,
     opts?: { limit?: number; includeEdo?: boolean }
   ): Promise<Knowledge[]> {
-    const limit = opts?.limit ?? 20;
-    if (!Number.isFinite(limit) || limit <= 0) return [];
+    const rawLimit = opts?.limit ?? 20;
+    if (!Number.isFinite(rawLimit) || rawLimit <= 0) return [];
+    const limit = Math.min(Math.floor(rawLimit), MAX_SEARCH_KNOWLEDGE_LIMIT);
     // Use `rankKnowledgeIndex` directly with unbounded maxLimit so caller `limit + 1`
     // pagination sentinels (e.g. MCP `limit: 21`) never get silently clamped at 20.
+    // Keep `getSearchIndex` outside the hydration `runRead` to avoid nested permits.
     const ranked = rankKnowledgeIndex(
       await this.getSearchIndex(opts?.includeEdo),
       {
         domain,
         query,
-        limit: Math.floor(limit),
+        limit,
         includeRelated: false,
       },
       Number.POSITIVE_INFINITY
@@ -962,17 +999,19 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
     if (ranked.items.length === 0) return [];
     const ids = ranked.items.map((item) => item.id);
     const byId = new Map<string, Knowledge>();
-    for (let i = 0; i < ids.length; i += SEARCH_HYDRATE_BATCH) {
-      const batch = ids.slice(i, i + SEARCH_HYDRATE_BATCH);
-      const escaped = batch.map((id) => escapeValue(id)).join(", ");
-      const rows = await this.sql.unsafe(
-        `SELECT * FROM knowledge WHERE id IN (${escaped})`
-      );
-      for (const r of rows) {
-        const entry = rowToKnowledge(r as Record<string, unknown>);
-        if (entry.domain === domain) byId.set(entry.id, entry);
+    await this.runRead(this.browseTimeoutMs, undefined, async (read) => {
+      for (let i = 0; i < ids.length; i += SEARCH_HYDRATE_BATCH) {
+        const batch = ids.slice(i, i + SEARCH_HYDRATE_BATCH);
+        const escaped = batch.map((id) => escapeValue(id)).join(", ");
+        const rows = await read(
+          `SELECT * FROM knowledge WHERE id IN (${escaped})`
+        );
+        for (const r of rows) {
+          const entry = rowToKnowledge(r as Record<string, unknown>);
+          if (entry.domain === domain) byId.set(entry.id, entry);
+        }
       }
-    }
+    });
     const ordered: Knowledge[] = [];
     for (const id of ids) {
       const entry = byId.get(id);
@@ -983,20 +1022,22 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
 
   async listGoverningIndex(): Promise<GoverningIndexRow[]> {
     // Two narrow main-plane reads, no per-domain page (INDEX_BUILT_BY_OWN_QUERY,
-    // bug.5350): the governing-type rows with routing columns only (never
-    // `content`), and the `supersedes` edges. The predicate itself — blank
-    // useWhen, superseded targets — runs once in `selectGoverningIndex`
-    // (GOVERNING_SET_DEFINED_ONCE), the same Doltgres-safe plain-equality idiom
-    // as `listActiveGoals`.
+    // bug.5350): run sequentially inside one admission permit so one permit
+    // holds at most one connection.
     const types = GOVERNING_ENTRY_TYPES.map((t) => escapeValue(t)).join(", ");
-    const [rows, edges] = await Promise.all([
-      this.sql.unsafe(
-        `SELECT id, domain, entry_type, use_when FROM knowledge WHERE entry_type IN (${types})`
-      ),
-      this.sql.unsafe(
-        `SELECT cited_id, citation_type FROM citations WHERE citation_type = ${escapeValue("supersedes")}`
-      ),
-    ]);
+    const { rows, edges } = await this.runRead(
+      this.browseTimeoutMs,
+      undefined,
+      async (read) => {
+        const r = await read(
+          `SELECT id, domain, entry_type, use_when FROM knowledge WHERE entry_type IN (${types})`
+        );
+        const e = await read(
+          `SELECT cited_id, citation_type FROM citations WHERE citation_type = ${escapeValue("supersedes")}`
+        );
+        return { rows: r, edges: e };
+      }
+    );
     return selectGoverningIndex(
       rows.map((r) => {
         const row = r as Record<string, unknown>;
@@ -1023,15 +1064,22 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
     // status checks run in `selectActiveGoals` (app layer) rather than SQL, the
     // same Doltgres-safe idiom as `searchKnowledge`; the shelf is tiny.
     signal?.throwIfAborted();
-    const rows = await this.readSql.unsafe(
-      `SELECT id, entry_type, status, title, content, evaluate_at, kpi_bindings FROM knowledge WHERE entry_type = ${escapeValue(GOAL_ENTRY_TYPE)}`
-    );
-    // GOAL_RETIRED_BY_SUPERSEDES: a merged `supersedes` edge onto a goal
-    // retires it (DEPRECATE_NOT_DELETE — a cited goal cannot be deleted and no
-    // contribution op sets `status`). Same Doltgres-safe idiom: filter in code.
-    signal?.throwIfAborted();
-    const superseded = await this.readSql.unsafe(
-      `SELECT cited_id FROM citations WHERE citation_type = ${escapeValue(GOAL_RETIRING_EDGE)}`
+    const { rows, superseded } = await this.runRead(
+      this.browseTimeoutMs,
+      signal,
+      async (read) => {
+        const r = await read(
+          `SELECT id, entry_type, status, title, content, evaluate_at, kpi_bindings FROM knowledge WHERE entry_type = ${escapeValue(GOAL_ENTRY_TYPE)}`
+        );
+        // GOAL_RETIRED_BY_SUPERSEDES: a merged `supersedes` edge onto a goal
+        // retires it (DEPRECATE_NOT_DELETE — a cited goal cannot be deleted and no
+        // contribution op sets `status`). Same Doltgres-safe idiom: filter in code.
+        signal?.throwIfAborted();
+        const s = await read(
+          `SELECT cited_id FROM citations WHERE citation_type = ${escapeValue(GOAL_RETIRING_EDGE)}`
+        );
+        return { rows: r, superseded: s };
+      }
     );
     const supersededIds = new Set(
       superseded.map((r) => (r as Record<string, unknown>).cited_id as string)
@@ -1060,8 +1108,13 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
     // as listGoverningIndex): the 6 graph-node columns only, never `content`.
     // All rows, EDO included (the graph view opts into the full shelf), no
     // LIMIT — memory is bounded by node count, not body bytes (bug.5547).
-    const rows = await this.sql.unsafe(
-      "SELECT id, domain, title, entry_type, confidence_pct, source_type FROM knowledge"
+    const rows = await this.runRead(
+      this.graphTimeoutMs,
+      undefined,
+      (read) =>
+        read(
+          "SELECT id, domain, title, entry_type, confidence_pct, source_type FROM knowledge"
+        )
     );
     return rows.map((r) => {
       const row = r as Record<string, unknown>;
@@ -1138,8 +1191,11 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
   }
 
   async listDomains(): Promise<string[]> {
-    const rows = await this.sql.unsafe(
-      "SELECT DISTINCT domain FROM knowledge ORDER BY domain"
+    const rows = await this.runRead(
+      this.browseTimeoutMs,
+      undefined,
+      (read) =>
+        read("SELECT DISTINCT domain FROM knowledge ORDER BY domain")
     );
     return rows.map((r) => (r as Record<string, unknown>).domain as string);
   }
@@ -1147,21 +1203,31 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
   // --- Domain registry (DOMAIN_FK_ENFORCED_AT_WRITE) ---
 
   async domainExists(id: string): Promise<boolean> {
-    const rows = await this.sql.unsafe(
-      `SELECT 1 FROM domains WHERE id = ${escapeValue(id)} LIMIT 1`
+    const rows = await this.runRead(
+      this.browseTimeoutMs,
+      undefined,
+      (read) =>
+        read(`SELECT 1 FROM domains WHERE id = ${escapeValue(id)} LIMIT 1`)
     );
     return rows.length > 0;
   }
 
   async listDomainsFull(): Promise<Domain[]> {
-    const rows = await this.sql.unsafe(
-      `SELECT d.id, d.name, d.description, d.confidence_pct, d.created_at, COUNT(k.id) AS entry_count FROM domains d LEFT JOIN knowledge k ON k.domain = d.id GROUP BY d.id, d.name, d.description, d.confidence_pct, d.created_at ORDER BY d.id`
+    const rows = await this.runRead(
+      this.browseTimeoutMs,
+      undefined,
+      (read) =>
+        read(
+          `SELECT d.id, d.name, d.description, d.confidence_pct, d.created_at, COUNT(k.id) AS entry_count FROM domains d LEFT JOIN knowledge k ON k.domain = d.id GROUP BY d.id, d.name, d.description, d.confidence_pct, d.created_at ORDER BY d.id`
+        )
     );
     return rows.map((r) => rowToDomain(r as Record<string, unknown>));
   }
 
   async getDomain(id: string): Promise<Domain | null> {
-    return getDoltgresDomain((query) => this.sql.unsafe(query), id);
+    return this.runRead(this.browseTimeoutMs, undefined, (read) =>
+      getDoltgresDomain(read, id)
+    );
   }
 
   async registerDomain(input: NewDomain): Promise<Domain> {
@@ -1306,8 +1372,13 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
   // --- Knowledge identity (collapsed exists + entry_type for CITATION_TARGET_EXISTS_AT_WRITE + EDGE_TYPE_MATCHES_CITED_ENTRY_TYPE) ---
 
   async getKnowledgeEntryType(id: string): Promise<string | null> {
-    const rows = await this.sql.unsafe(
-      `SELECT entry_type FROM knowledge WHERE id = ${escapeValue(id)} LIMIT 1`
+    const rows = await this.runRead(
+      this.browseTimeoutMs,
+      undefined,
+      (read) =>
+        read(
+          `SELECT entry_type FROM knowledge WHERE id = ${escapeValue(id)} LIMIT 1`
+        )
     );
     if (rows.length === 0) return null;
     return (rows[0] as Record<string, unknown>).entry_type as string;
@@ -1395,15 +1466,25 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
   }
 
   async listCitationsByCitingId(citingId: string): Promise<Citation[]> {
-    const rows = await this.sql.unsafe(
-      `SELECT * FROM citations WHERE citing_id = ${escapeValue(citingId)} ORDER BY created_at`
+    const rows = await this.runRead(
+      this.browseTimeoutMs,
+      undefined,
+      (read) =>
+        read(
+          `SELECT * FROM citations WHERE citing_id = ${escapeValue(citingId)} ORDER BY created_at, id LIMIT ${MAX_CITATIONS_BY_ENDPOINT_LIMIT}`
+        )
     );
     return rows.map((r) => rowToCitation(r as Record<string, unknown>));
   }
 
   async listCitationsByCitedId(citedId: string): Promise<Citation[]> {
-    const rows = await this.sql.unsafe(
-      `SELECT * FROM citations WHERE cited_id = ${escapeValue(citedId)} ORDER BY created_at`
+    const rows = await this.runRead(
+      this.browseTimeoutMs,
+      undefined,
+      (read) =>
+        read(
+          `SELECT * FROM citations WHERE cited_id = ${escapeValue(citedId)} ORDER BY created_at, id LIMIT ${MAX_CITATIONS_BY_ENDPOINT_LIMIT}`
+        )
     );
     return rows.map((r) => rowToCitation(r as Record<string, unknown>));
   }
@@ -1416,7 +1497,11 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
     const cursor = after ? `AND id > ${escapeValue(after)}` : "";
     // Bound each indexed adjacency read before joining endpoint metadata.
     // One sentinel detects another page without counting the whole graph.
-    const rows = await this.sql.unsafe(`
+    const rows = await this.runRead(
+      this.browseTimeoutMs,
+      undefined,
+      (read) =>
+        read(`
       WITH candidates AS (
         (SELECT id, citing_id, cited_id, citation_type, context
          FROM citations WHERE citing_id = ${endpoint} ${cursor}
@@ -1438,7 +1523,8 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
       LEFT JOIN knowledge tk ON tk.id = p.cited_id
       LEFT JOIN work_items sw ON sw.id = p.citing_id
       LEFT JOIN work_items tw ON tw.id = p.cited_id
-      ORDER BY p.id`);
+      ORDER BY p.id`)
+    );
     const links = rows.slice(0, 5).map((r) => ({
       id: r.id as string,
       citingId: r.citing_id as string,
@@ -1510,8 +1596,10 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
     );
   }
   async listAllCitations(): Promise<Citation[]> {
-    const rows = await this.sql.unsafe(
-      "SELECT * FROM citations ORDER BY created_at"
+    const rows = await this.runRead(
+      this.graphTimeoutMs,
+      undefined,
+      (read) => read("SELECT * FROM citations ORDER BY created_at")
     );
     return rows.map((r) => rowToCitation(r as Record<string, unknown>));
   }
@@ -1527,13 +1615,21 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
    * contribution commit message; other writes fall back to the Dolt message.
    */
   async history(id: string): Promise<KnowledgeHistoryEntry[]> {
-    return queryKnowledgeHistory(this.sql, id);
+    return this.runRead(this.browseTimeoutMs, undefined, (read) =>
+      queryKnowledgeHistory({ unsafe: read }, id)
+    );
   }
 
   async log(limit?: number): Promise<DoltCommit[]> {
-    const n = limit ?? 20;
-    const rows = await this.sql.unsafe(
-      `SELECT * FROM dolt_log ORDER BY date DESC LIMIT ${n}`
+    const raw = limit ?? 20;
+    const n = Number.isFinite(raw)
+      ? Math.min(Math.max(0, Math.floor(raw)), MAX_LOG_LIMIT)
+      : 20;
+    if (n === 0) return [];
+    const rows = await this.runRead(
+      this.browseTimeoutMs,
+      undefined,
+      (read) => read(`SELECT * FROM dolt_log ORDER BY date DESC LIMIT ${n}`)
     );
     return rows.map((r) => {
       const row = r as Record<string, unknown>;
@@ -1548,8 +1644,13 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
   }
 
   async diff(fromRef: string, toRef: string): Promise<DoltDiffEntry[]> {
-    const rows = await this.sql.unsafe(
-      `SELECT * FROM dolt_diff(${escapeRef(fromRef)}, ${escapeRef(toRef)}, 'knowledge')`
+    const rows = await this.runRead(
+      this.browseTimeoutMs,
+      undefined,
+      (read) =>
+        read(
+          `SELECT * FROM dolt_diff(${escapeRef(fromRef)}, ${escapeRef(toRef)}, 'knowledge')`
+        )
     );
     return rows.map((r) => {
       const row = r as Record<string, unknown>;
@@ -1564,7 +1665,11 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
   }
 
   async currentCommit(): Promise<string> {
-    const result = await this.sql.unsafe("SELECT dolt_hashof('HEAD') as hash");
+    const result = await this.runRead(
+      this.browseTimeoutMs,
+      undefined,
+      (read) => read("SELECT dolt_hashof('HEAD') as hash")
+    );
     return (result[0] as Record<string, unknown>).hash as string;
   }
 }
@@ -1596,6 +1701,10 @@ export {
 export {
   DoltgresEdoResolverAdapter,
   type DoltgresEdoResolverConfig,
+  WALK_CHAIN_DEFAULT_DEPTH,
+  WALK_CHAIN_DEFAULT_MAX_NODES,
+  WALK_CHAIN_MAX_DEPTH,
+  WALK_CHAIN_MAX_NODES,
 } from "./edo-resolver.js";
 export {
   type BranchSessionLogger,

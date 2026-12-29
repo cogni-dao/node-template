@@ -11,9 +11,33 @@ import type { Sql } from "postgres";
 import { KnowledgeBusyError } from "../../port/knowledge-store.port.js";
 
 type Rows = readonly Record<string, unknown>[];
-type Waiter = { start(): void; fail(): void };
-type Lane = { active: number; width: number; waiting: Waiter[] };
+type Waiter = {
+  subLane?: string | undefined;
+  subLimit?: number | undefined;
+  start(): void;
+  fail(): void;
+};
+type Lane = {
+  active: number;
+  width: number;
+  subActive: Map<string, number>;
+  waiting: Waiter[];
+};
+
+export interface ReadBudgetOptions {
+  /** Optional named sub-lane capping concurrency on a shared pool so heavy reads cannot exhaust every slot. */
+  subLane?: string;
+  /** Max concurrent active calls for `subLane` (clamped to `1..lane.width`). */
+  subLaneWidth?: number;
+  /** Max queued waiters for `subLane` (clamped to `1..32`). Defaults to 8. */
+  subLaneMaxWaiting?: number;
+  /** Rethrow raw query errors instead of masking them as `KnowledgeBusyError` (for missing-commit probes). */
+  rethrowQueryErrors?: boolean;
+}
+
 const lanes = new WeakMap<object, Lane>();
+const MAX_TOTAL_WAITING = 32;
+const DEFAULT_SUB_LANE_MAX_WAITING = 8;
 const unavailable = () =>
   new KnowledgeBusyError(
     "Knowledge read deadline or capacity unavailable; retry shortly"
@@ -36,17 +60,49 @@ function isSettled(error: unknown): boolean {
   // CONNECTION_CLOSED/DESTROYED/ENDED) and passes socket errno codes through.
   return typeof code === "string" && CLOSED_CODES.has(code);
 }
-function release(lane: Lane) {
+function canStart(
+  lane: Lane,
+  subLane: string | undefined,
+  subLimit: number | undefined
+): boolean {
+  if (lane.active >= lane.width) return false;
+  if (!subLane) return true;
+  const cap = Math.max(1, Math.min(lane.width, subLimit ?? lane.width));
+  return (lane.subActive.get(subLane) ?? 0) < cap;
+}
+function acquire(lane: Lane, subLane: string | undefined): void {
+  lane.active++;
+  if (subLane) {
+    lane.subActive.set(subLane, (lane.subActive.get(subLane) ?? 0) + 1);
+  }
+}
+function release(lane: Lane, subLane: string | undefined): void {
   lane.active--;
-  lane.waiting.shift()?.start();
+  if (subLane) {
+    const next = (lane.subActive.get(subLane) ?? 1) - 1;
+    if (next <= 0) lane.subActive.delete(subLane);
+    else lane.subActive.set(subLane, next);
+  }
+  let i = 0;
+  while (lane.active < lane.width && i < lane.waiting.length) {
+    const candidate = lane.waiting[i];
+    if (candidate && canStart(lane, candidate.subLane, candidate.subLimit)) {
+      lane.waiting.splice(i, 1);
+      candidate.start();
+      continue;
+    }
+    i++;
+  }
 }
 
 export async function readBrowseWithinBudget<T>(
   pool: Sql,
   timeoutMs: number,
   signal: AbortSignal | undefined,
-  run: (query: (text: string) => Promise<Rows>) => Promise<T>
+  run: (query: (text: string) => Promise<Rows>) => Promise<T>,
+  options?: ReadBudgetOptions
 ): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw unavailable();
   let lane = lanes.get(pool);
   if (!lane) {
     const max = pool.options?.max;
@@ -55,15 +111,42 @@ export async function readBrowseWithinBudget<T>(
     lane = {
       active: 0,
       width: Number.isInteger(max) && max > 1 ? max - 1 : 1,
+      subActive: new Map(),
       waiting: [],
     };
     lanes.set(pool, lane);
   }
   const state = lane;
-  if (signal?.aborted || state.waiting.length >= 32) throw unavailable();
+  const subLane = options?.subLane;
+  const subLimit = subLane
+    ? Math.max(
+        1,
+        Math.min(
+          state.width,
+          options?.subLaneWidth ??
+            (state.width > 1 ? Math.max(1, Math.min(2, state.width - 1)) : 1)
+        )
+      )
+    : undefined;
+  const subMaxWaiting = subLane
+    ? Math.min(
+        MAX_TOTAL_WAITING,
+        Math.max(1, options?.subLaneMaxWaiting ?? DEFAULT_SUB_LANE_MAX_WAITING)
+      )
+    : undefined;
+  if (signal?.aborted || state.waiting.length >= MAX_TOTAL_WAITING)
+    throw unavailable();
+  if (subLane && subMaxWaiting !== undefined) {
+    let subWaiting = 0;
+    for (const entry of state.waiting) {
+      if (entry.subLane === subLane) subWaiting++;
+    }
+    if (subWaiting >= subMaxWaiting) throw unavailable();
+  }
   const deadline = Date.now() + timeoutMs;
   let expired = false;
   let uncertain = false;
+  let acquired = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let waiting: Waiter | undefined;
   let rejectCaller: (error: Error) => void = () => undefined;
@@ -85,12 +168,18 @@ export async function readBrowseWithinBudget<T>(
     await new Promise<void>((resolve, reject) => {
       const start = () => {
         waiting = undefined;
-        state.active++;
+        acquired = true;
+        acquire(state, subLane);
         resolve();
       };
-      if (state.active < state.width) start();
+      if (canStart(state, subLane, subLimit)) start();
       else {
-        waiting = { start, fail: () => reject(unavailable()) };
+        waiting = {
+          subLane,
+          subLimit,
+          start,
+          fail: () => reject(unavailable()),
+        };
         state.waiting.push(waiting);
       }
     });
@@ -105,20 +194,25 @@ export async function readBrowseWithinBudget<T>(
           // error proves this client connection is gone. Anything else leaves the backend
           // outcome unknown: quarantine the permit, but only for a bounded time.
           if (!isSettled(error)) uncertain = true;
+          if (options?.rethrowQueryErrors) throw error;
           throw unavailable();
         }
       });
     } finally {
-      if (!uncertain) release(state);
-      else {
-        const quarantine = setTimeout(
-          () => release(state),
-          timeoutMs * QUARANTINE_DEADLINES
-        );
-        quarantine.unref?.();
+      if (acquired) {
+        if (!uncertain) release(state, subLane);
+        else {
+          const quarantine = setTimeout(
+            () => release(state, subLane),
+            timeoutMs * QUARANTINE_DEADLINES
+          );
+          quarantine.unref?.();
+        }
       }
     }
   })();
+  // Avoid unhandled rejections if `native` rejects after `callerDeadline` already settled the race.
+  native.catch(() => undefined);
   try {
     return await Promise.race([native, callerDeadline]);
   } finally {

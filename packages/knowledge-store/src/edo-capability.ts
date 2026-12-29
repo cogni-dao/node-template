@@ -236,10 +236,16 @@ export function createEdoCapability(
     },
 
     async getChain(params: GetChainParams): Promise<GetChainResult> {
-      const walkOpts: { direction?: "out" | "in" | "both"; maxDepth?: number } =
-        {};
+      const walkOpts: {
+        direction?: "out" | "in" | "both";
+        maxDepth?: number;
+        maxNodes?: number;
+        signal?: AbortSignal;
+      } = {};
       if (params.direction !== undefined) walkOpts.direction = params.direction;
       if (params.maxDepth !== undefined) walkOpts.maxDepth = params.maxDepth;
+      if (params.maxNodes !== undefined) walkOpts.maxNodes = params.maxNodes;
+      if (params.signal !== undefined) walkOpts.signal = params.signal;
       const nodes = await resolver.walkChain(params.rootId, walkOpts);
       const [firstNode] = nodes;
       if (!firstNode) {

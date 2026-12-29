@@ -14,7 +14,7 @@ import { KpiBindingsSchema } from "@cogni-dao/metrics/contracts";
  * @public
  */
 
-import { handleKnowledgeGet } from "@cogni/knowledge-store";
+import { handleKnowledgeGet, KnowledgeBusyError } from "@cogni/knowledge-store";
 import { NextResponse } from "next/server";
 import { toHttpKnowledgeRow } from "@/app/_facades/read-envelopes.server";
 import { getSessionUser } from "@/app/_lib/auth/session";
@@ -52,33 +52,44 @@ export const GET = wrapRouteHandlerWithLogging<{
     if (!context) throw new Error("context required for dynamic routes");
     const { id } = await context.params;
 
-    const result = await handleKnowledgeGet(id, {
-      searchParams: new URL(request.url).searchParams,
-      signal: request.signal,
-      readEntry: (entryId) => port.getKnowledge(entryId),
-      ...(typeof port.listCitationLinks === "function"
-        ? { readLinksPage: (entryId) => port.listCitationLinks(entryId) }
-        : {}),
-      onLinksDegraded: (degraded) =>
-        ctx.log.warn(
-          { event: EVENT_NAMES.KNOWLEDGE_GET_LINKS_DEGRADED, ...degraded },
-          EVENT_NAMES.KNOWLEDGE_GET_LINKS_DEGRADED
-        ),
-      formatEntry: async (entry, links) => ({
-        ...toHttpKnowledgeRow(entry),
-        ...(links !== undefined ? { links } : {}),
-        ...(["goal", "hypothesis"].includes(entry.entryType ?? "") &&
-        entry.kpiBindings?.length &&
-        container.goalMetrics
-          ? {
-              kpis: await container.goalMetrics.bindings(
-                KpiBindingsSchema.parse(entry.kpiBindings),
-                { hypothesis: entry.entryType === "hypothesis" }
-              ),
-            }
+    let result: Awaited<ReturnType<typeof handleKnowledgeGet>>;
+    try {
+      result = await handleKnowledgeGet(id, {
+        searchParams: new URL(request.url).searchParams,
+        signal: request.signal,
+        readEntry: (entryId) => port.getKnowledge(entryId),
+        ...(typeof port.listCitationLinks === "function"
+          ? { readLinksPage: (entryId) => port.listCitationLinks(entryId) }
           : {}),
-      }),
-    });
+        onLinksDegraded: (degraded) =>
+          ctx.log.warn(
+            { event: EVENT_NAMES.KNOWLEDGE_GET_LINKS_DEGRADED, ...degraded },
+            EVENT_NAMES.KNOWLEDGE_GET_LINKS_DEGRADED
+          ),
+        formatEntry: async (entry, links) => ({
+          ...toHttpKnowledgeRow(entry),
+          ...(links !== undefined ? { links } : {}),
+          ...(["goal", "hypothesis"].includes(entry.entryType ?? "") &&
+          entry.kpiBindings?.length &&
+          container.goalMetrics
+            ? {
+                kpis: await container.goalMetrics.bindings(
+                  KpiBindingsSchema.parse(entry.kpiBindings),
+                  { hypothesis: entry.entryType === "hypothesis" }
+                ),
+              }
+            : {}),
+        }),
+      });
+    } catch (e) {
+      if (e instanceof KnowledgeBusyError) {
+        return NextResponse.json(
+          { error: e.message, retryable: true },
+          { status: 503, headers: { "Retry-After": "2" } }
+        );
+      }
+      throw e;
+    }
 
     // Only 200 and 404 reflect atom read outcomes; 400 invalid ?include= must not skew read-miss KPI.
     if (result.status === 200 || result.status === 404) {

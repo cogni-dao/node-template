@@ -11,6 +11,7 @@
  * @public
  */
 
+import { KnowledgeBusyError } from "@cogni/knowledge-store";
 import {
   KnowledgeIndexQuerySchema,
   KnowledgeIndexResponseSchema,
@@ -58,17 +59,31 @@ export const GET = wrapRouteHandlerWithLogging(
     }
     const { domain, limit, q } = parsed.data;
 
-    const allDomains = await port.listDomains();
-    const targets = domain
-      ? allDomains.filter((d) => d === domain)
-      : allDomains;
+    let allDomains: string[];
+    let perDomain: Awaited<ReturnType<typeof port.listKnowledge>>[];
+    try {
+      allDomains = await port.listDomains();
+      const targets = domain
+        ? allDomains.filter((d) => d === domain)
+        : allDomains;
 
-    // Q_MATCHES_USEWHEN_ONLY: the port filters on `useWhen`, so `total` below
-    // reports matches considered, not shelf size — a caller can still detect a
-    // truncating `limit`.
-    const perDomain = await Promise.all(
-      targets.map((d) => port.listKnowledge(d, { limit, ...(q ? { q } : {}) }))
-    );
+      // Q_MATCHES_USEWHEN_ONLY: the port filters on `useWhen`, so `total` below
+      // reports matches considered, not shelf size — a caller can still detect a
+      // truncating `limit`.
+      perDomain = await Promise.all(
+        targets.map((d) =>
+          port.listKnowledge(d, { limit, ...(q ? { q } : {}) })
+        )
+      );
+    } catch (e) {
+      if (e instanceof KnowledgeBusyError) {
+        return NextResponse.json(
+          { error: e.message, retryable: true },
+          { status: 503, headers: { "Retry-After": "2" } }
+        );
+      }
+      throw e;
+    }
 
     // Project explicitly. INDEX_CARRIES_NO_CONTENT: content and title are
     // dropped here on purpose — `id` names the subject and `useWhen` names the
