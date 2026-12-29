@@ -143,9 +143,9 @@ function adaptSandboxExecutorToGraphPort(
 }
 
 const SANDBOX_CLI_INSTRUCTIONS =
-	"You are running inside this node's sandbox with its `cogni-node` MCP server connected at `/api/v1/mcp` (12 reads and 5 usable writes; `close` and `merge` are hard-blocked). " +
-	"Load relevant skills or knowledge via `skill_read` / `knowledge_read` before acting, record work-item artifacts before advancing status, " +
-	"propose durable knowledge through `knowledge_contribution_create` / `knowledge_contribution_commit` (branch only), and never echo secrets or tokens.";
+	"You are running inside this node's sandbox with its `cogni-node` MCP server connected at `/api/v1/mcp` with role-scoped tools (`close` and `merge` are hard-blocked). " +
+	"Load relevant skills or knowledge via `skill_read` / `knowledge_read` before acting, record work-item artifacts before advancing status when permitted, " +
+	"and never echo secrets or tokens.";
 
 function renderGoverningIndexSection(
 	index:
@@ -300,6 +300,7 @@ export function createSandboxAgentExecutors(params: {
 				const abortSignal = scope.abortSignal;
 				const runKind = scope.runKind;
 				const appBaseUrl = params.env.APP_BASE_URL;
+				const cliEntry = resolveCliAgentEntry(req.graphId);
 				const inner = createSandboxAgentExecutor({
 					engine,
 					client: params.client,
@@ -307,7 +308,7 @@ export function createSandboxAgentExecutors(params: {
 					authorizeActor: (actorUserId) =>
 						params.authorizer.authorize(actorUserId),
 					getAbortSignal: () => abortSignal,
-					callEnv,
+					...(cliEntry?.allowPushToken ? { callEnv } : {}),
 					onEvent,
 					onWarn: ({ phase, runId, error }) =>
 						agentLogger.warn(

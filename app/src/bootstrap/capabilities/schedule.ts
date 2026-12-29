@@ -244,7 +244,7 @@ export function createScheduleCapability(
 			) {
 				throw new SandboxScheduleError(
 					400,
-					"LangGraph agents cannot run on Antigravity CLI; select Contributor (cli:contributor) or a LangGraph model.",
+					"LangGraph agents cannot run on Antigravity CLI; select a CLI-harness agent (e.g. Developer) or a LangGraph model.",
 				);
 			} else if (!modelRef) {
 				throw new Error(

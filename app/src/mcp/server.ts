@@ -34,6 +34,10 @@ import {
 	type NodeMcpRequestContext,
 } from "@cogni-dao/node-mcp";
 import { sandboxMcpSessionStore } from "@/app/_lib/auth/sandbox-mcp-token";
+import {
+	type CliMcpWriteToolName,
+	resolveCliAgentEntry,
+} from "@/bootstrap/ai/cli-agent-catalog";
 import { getContainer } from "@/bootstrap/container";
 import { nodeExtensions } from "@/node-extensions";
 import { getNodeName } from "@/shared/config";
@@ -55,6 +59,26 @@ const SANDBOX_FORBIDDEN_CONTRIB_RESULT = {
 	},
 };
 
+const SANDBOX_ROLE_TOOL_DENIED_RESULT = {
+	status: 403,
+	body: {
+		error: "policy_denied",
+		code: "policy_denied",
+		retryable: false,
+		reason: "role_tool_denied",
+		action:
+			"This sandbox CLI agent role is not permitted to invoke this MCP write tool.",
+	},
+};
+
+const SANDBOX_ROLE_SCOPED_WRITE_TOOLS: readonly CliMcpWriteToolName[] = [
+	"work_item_create",
+	"work_item_update",
+	"work_item_artifact_record",
+	"knowledge_contribution_create",
+	"knowledge_contribution_commit",
+];
+
 export type NodeMcpPorts = Pick<
 	NodeMcpDeps<WriteAttribution>,
 	"reads" | "writes"
@@ -67,10 +91,28 @@ export function createNodeMcpServer(
 ): (request: Request, context: NodeMcpRequestContext) => Promise<Response> {
 	const env = serverEnv();
 	const sandboxSession = sandboxMcpSessionStore.getStore();
+	const cliEntry = sandboxSession
+		? resolveCliAgentEntry(sandboxSession.graphId)
+		: undefined;
+	const isWriteToolAllowedForRole = (toolName: string): boolean =>
+		Boolean(
+			cliEntry &&
+				(cliEntry.allowedMcpWriteTools as readonly string[]).includes(toolName),
+		);
 
 	const authorizeRoute: NodeMcpDeps<WriteAttribution>["authorizeRoute"] =
 		sandboxSession
 			? async (input): Promise<AuthzDecision> => {
+					const mcpToolName = input.routeId.startsWith("mcp.")
+						? input.routeId.slice(4)
+						: null;
+					if (mcpToolName && !isWriteToolAllowedForRole(mcpToolName)) {
+						return {
+							decision: "deny",
+							code: "policy_denied",
+							reason: "role_tool_denied",
+						};
+					}
 					const container = getContainer();
 					const { agentAuthority } = container;
 					if (sandboxSession.principalClass === "unavailable") {
@@ -173,16 +215,27 @@ export function createNodeMcpServer(
 				)
 		: routeAttribution;
 
+	const effectiveWrites: NodeMcpPorts["writes"] = sandboxSession
+		? {
+				...ports.writes,
+				knowledge_contribution_merge: async () =>
+					SANDBOX_FORBIDDEN_CONTRIB_RESULT,
+				knowledge_contribution_close: async () =>
+					SANDBOX_FORBIDDEN_CONTRIB_RESULT,
+			}
+		: ports.writes;
+	if (sandboxSession) {
+		const mutableWrites = effectiveWrites as Record<string, unknown>;
+		for (const toolName of SANDBOX_ROLE_SCOPED_WRITE_TOOLS) {
+			if (!isWriteToolAllowedForRole(toolName)) {
+				mutableWrites[toolName] = async () => SANDBOX_ROLE_TOOL_DENIED_RESULT;
+			}
+		}
+	}
 	const effectivePorts: NodeMcpPorts = sandboxSession
 		? {
 				...ports,
-				writes: {
-					...ports.writes,
-					knowledge_contribution_merge: async () =>
-						SANDBOX_FORBIDDEN_CONTRIB_RESULT,
-					knowledge_contribution_close: async () =>
-						SANDBOX_FORBIDDEN_CONTRIB_RESULT,
-				},
+				writes: effectiveWrites,
 			}
 		: ports;
 

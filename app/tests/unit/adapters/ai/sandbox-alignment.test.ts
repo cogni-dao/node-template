@@ -108,6 +108,18 @@ const mockContainer = {
 				},
 			},
 		},
+		{
+			contract: {
+				name: "core__work_item_artifact_record",
+				requires: {
+					scope: "work_item:transition",
+					kind: "node" as const,
+					subject: "member" as const,
+					label: "Record work item artifacts",
+					description: "Record work item artifacts",
+				},
+			},
+		},
 	],
 };
 
@@ -317,7 +329,7 @@ describe("createNodeMcpServer sandbox RBAC and runAttribution", () => {
 					avatarColor: null,
 					via: "bearer",
 				},
-				graphId: "langgraph:cogni",
+				graphId: "cli:developer",
 				runId: session.runId,
 				...(session.runKind ? { runKind: session.runKind } : {}),
 				principalClass: session.principalClass,
@@ -430,7 +442,7 @@ describe("createNodeMcpServer sandbox RBAC and runAttribution", () => {
 						avatarColor: null,
 						via: "bearer",
 					},
-					graphId: "langgraph:cogni",
+					graphId: "cli:developer",
 					runId: randomUUID(),
 					principalClass: "human",
 					actingPrincipalId,
@@ -519,7 +531,7 @@ describe("createNodeMcpServer sandbox RBAC and runAttribution", () => {
 						avatarColor: null,
 						via: "bearer",
 					},
-					graphId: "langgraph:cogni",
+					graphId: "cli:developer",
 					runId: randomUUID(),
 					principalClass: "human",
 					actingPrincipalId,
@@ -635,6 +647,155 @@ describe("createNodeMcpServer sandbox RBAC and runAttribution", () => {
 		expect(mockAuthorizeRoute).not.toHaveBeenCalled();
 		expect(body.result?.isError).toBe(true);
 	});
+
+	it("enforces per-role MCP write allowlists for cli:knowledge-reviewer and fails closed on unregistered graphIds", async () => {
+		const callRoleTool = async (
+			graphId: string,
+			name: string,
+			args: Record<string, unknown>,
+		) => {
+			const updateSpy = vi.fn(async () => ({
+				status: 200,
+				body: { ok: true },
+			}));
+			const contribSpy = vi.fn(async () => ({
+				status: 201,
+				body: { id: "c-1" },
+			}));
+			const artifactSpy = vi.fn(async () => ({
+				status: 201,
+				body: { id: "wia-1" },
+			}));
+			const handler = sandboxMcpSessionStore.run(
+				{
+					user: {
+						id: "caller-1",
+						walletAddress: null,
+						displayName: null,
+						avatarColor: null,
+						via: "bearer",
+					},
+					graphId,
+					runId: randomUUID(),
+					principalClass: "human",
+					actingPrincipalId: "node-ai-uuid",
+				},
+				() =>
+					createNodeMcpServer(
+						{
+							reads: {} as never,
+							writes: {
+								work_item_update: updateSpy,
+								knowledge_contribution_create: contribSpy,
+								work_item_artifact_record: artifactSpy,
+							} as never,
+						},
+						noopLog as never,
+					),
+			);
+			const req = new Request(
+				"https://node-template-test.cognidao.org/api/v1/mcp",
+				{
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						accept: "application/json, text/event-stream",
+					},
+					body: JSON.stringify({
+						jsonrpc: "2.0",
+						id: 1,
+						method: "tools/call",
+						params: { name, arguments: args },
+					}),
+				},
+			);
+			const res = await handler(req, {
+				caller: { userId: "caller-1", via: "bearer" },
+				reqId: "req-role",
+			});
+			return {
+				body: await res.json(),
+				updateSpy,
+				contribSpy,
+				artifactSpy,
+			};
+		};
+
+		mockAuthorize.mockResolvedValue({ decision: "allow", basis: "role" });
+		const artifactAllowed = await callRoleTool(
+			"cli:knowledge-reviewer",
+			"work_item_artifact_record",
+			{
+				id: "task.0305",
+				kind: "design_review",
+				subject: "knowledge:contrib-1@abc",
+				verdict: "approve",
+			},
+		);
+		expect(artifactAllowed.body.result?.isError).not.toBe(true);
+		expect(artifactAllowed.artifactSpy).toHaveBeenCalledTimes(1);
+		expect(mockAuthorize).toHaveBeenCalledTimes(1);
+
+		vi.clearAllMocks();
+		const updateDenied = await callRoleTool(
+			"cli:knowledge-reviewer",
+			"work_item_update",
+			{
+				id: "task.0305",
+				reason: "not allowed",
+				set: { status: "needs_implement" },
+			},
+		);
+		expect(updateDenied.body.result?.isError).toBe(true);
+		expect(updateDenied.body.result?.structuredContent).toMatchObject({
+			code: "policy_denied",
+		});
+		expect(updateDenied.updateSpy).not.toHaveBeenCalled();
+		expect(mockAuthorize).not.toHaveBeenCalled();
+		expect(mockAuthorizeRoute).not.toHaveBeenCalled();
+
+		const contribDenied = await callRoleTool(
+			"cli:knowledge-reviewer",
+			"knowledge_contribution_create",
+			{
+				message: "not allowed",
+				edits: [
+					{
+						op: "patch",
+						targetRowId: "sandbox-cli-agent-sessions",
+						entry: { useWhen: "should be denied" },
+					},
+				],
+			},
+		);
+		expect(contribDenied.body.result?.isError).toBe(true);
+		expect(contribDenied.body.result?.structuredContent).toMatchObject({
+			code: "policy_denied",
+		});
+		expect(contribDenied.contribSpy).not.toHaveBeenCalled();
+		expect(mockAuthorize).not.toHaveBeenCalled();
+		expect(mockAuthorizeRoute).not.toHaveBeenCalled();
+
+		for (const unregistered of ["langgraph:cogni", "cli:unknown"]) {
+			const denied = await callRoleTool(
+				unregistered,
+				"work_item_artifact_record",
+				{
+					id: "task.0305",
+					kind: "design_review",
+					subject: "knowledge:contrib-1@abc",
+					verdict: "approve",
+				},
+			);
+			expect(denied.body.result?.isError).toBe(true);
+			expect(denied.body.result?.structuredContent).toMatchObject({
+				code: "policy_denied",
+			});
+			expect(denied.artifactSpy).not.toHaveBeenCalled();
+			expect(mockAuthorize).not.toHaveBeenCalled();
+			expect(mockAuthorizeRoute).not.toHaveBeenCalled();
+		}
+	});
 });
 
 describe("sandbox-schedule and core__schedule_manage parity", () => {
@@ -656,9 +817,16 @@ describe("sandbox-schedule and core__schedule_manage parity", () => {
 			sandboxProviderForModelRef({ providerKey: "codex", modelId: "gpt-5.4" }),
 		).toBe("codex");
 		expect(sandboxProviderForModelRef(null)).toBeNull();
-		expect(isCliGraphId("cli:contributor")).toBe(true);
+		expect(isCliGraphId("cli:developer")).toBe(true);
+		expect(isCliGraphId("cli:knowledge-reviewer")).toBe(true);
 		expect(isCliGraphId("langgraph:cogni")).toBe(false);
-		expect(resolveCliAgentEntry("cli:contributor")?.principal).toBe("node-ai");
+		expect(resolveCliAgentEntry("cli:developer")?.principal).toBe("node-ai");
+		expect(resolveCliAgentEntry("cli:developer")?.allowPushToken).toBe(true);
+		expect(resolveCliAgentEntry("cli:knowledge-reviewer")).toMatchObject({
+			principal: "node-ai",
+			allowPushToken: false,
+			allowedMcpWriteTools: ["work_item_artifact_record"],
+		});
 		expect(resolveCliAgentEntry("langgraph:cogni")).toBeUndefined();
 		expect(resolveCliAgentEntry("langgraph:work-prioritizer")).toBeUndefined();
 		expect(resolveCliAgentEntry("langgraph:work-closeout")).toBeUndefined();
@@ -794,7 +962,7 @@ describe("sandbox-schedule and core__schedule_manage parity", () => {
 			},
 			() =>
 				cap.create({
-					graphId: "cli:contributor",
+					graphId: "cli:developer",
 					cron: "0 9 * * *",
 					timezone: "UTC",
 					input: {
@@ -872,7 +1040,7 @@ describe("sandbox-schedule and core__schedule_manage parity", () => {
 				},
 				() =>
 					cap.create({
-						graphId: "cli:contributor",
+						graphId: "cli:developer",
 						cron: "0 9 * * *",
 						timezone: "UTC",
 						input: {
@@ -883,7 +1051,7 @@ describe("sandbox-schedule and core__schedule_manage parity", () => {
 					}),
 			),
 		).resolves.toMatchObject({
-			graphId: "cli:contributor",
+			graphId: "cli:developer",
 			input: {
 				modelRef: {
 					providerKey: "codex",

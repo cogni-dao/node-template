@@ -204,7 +204,7 @@ export const POST = wrapRouteHandlerWithLogging(
 				return NextResponse.json(
 					{
 						error:
-							"LangGraph agents cannot run on Antigravity CLI; select Contributor (cli:contributor) or a LangGraph model.",
+							"LangGraph agents cannot run on Antigravity CLI; select a CLI-harness agent (e.g. Developer) or a LangGraph model.",
 					},
 					{ status: 400 },
 				);

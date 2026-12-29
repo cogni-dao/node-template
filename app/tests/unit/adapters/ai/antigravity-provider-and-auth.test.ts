@@ -345,7 +345,7 @@ describe("createSandboxAgentExecutors ALS capture", () => {
 			executor: executors.antigravity,
 			req: {
 				runId: "11111111-1111-4111-8111-111111111111",
-				graphId: "cli:contributor",
+				graphId: "cli:developer",
 				messages: [{ role: "user", content: "hello" }],
 				modelRef: {
 					providerKey: "antigravity",
@@ -398,7 +398,7 @@ describe("createSandboxAgentExecutors ALS capture", () => {
 
 		const badProvider = cliExecutor.runGraph({
 			runId: "11111111-1111-4111-8111-111111111113",
-			graphId: "cli:contributor",
+			graphId: "cli:developer",
 			messages: [{ role: "user", content: "nope" }],
 			modelRef: { providerKey: "platform", modelId: "free" },
 		});
@@ -406,5 +406,93 @@ describe("createSandboxAgentExecutors ALS capture", () => {
 			ok: false,
 			error: "invalid_request",
 		});
+	});
+
+	it("mints GH_TOKEN push-token for cli:developer only and omits it for cli:knowledge-reviewer", async () => {
+		const seenEnvs: Array<Record<string, string>> = [];
+		const streamCommand = vi.fn(async function* (req: {
+			readonly envs: Record<string, string>;
+		}) {
+			seenEnvs.push({ ...req.envs });
+			yield {
+				type: "stdout" as const,
+				text: '{"event":"result","result":{"status":"SUCCESS","response":"ok","usage":{"input_tokens":1,"output_tokens":2}}}\n',
+			};
+			yield { type: "complete" as const, exitCode: 0, errorName: null };
+		});
+		const brokerResolve = vi.fn(async () => ({
+			provider: "google-antigravity" as const,
+			credentials: {
+				accessToken: "",
+				rawBundle: {
+					format: "agy-home-v1" as const,
+					files: { ".gemini/t": Buffer.from("t").toString("base64") },
+				},
+			},
+		}));
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+			new Response(
+				JSON.stringify({
+					token: "ghs_test_token_1234567890",
+					expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+					owner: "cogni-dao",
+					repo: "node-template",
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			),
+		);
+		try {
+			const cliExecutor = createCliHarnessExecutor({
+				env: {
+					NODE_AI_OPERATOR_KEY: "op-key-test",
+					COGNI_OPERATOR_URL: "https://cognidao.org",
+				} as never,
+				client: { streamCommand } as never,
+				broker: { resolve: brokerResolve } as never,
+				authorizer: { authorize: async () => ({ ok: true as const }) },
+			});
+			const runRole = async (graphId: `${string}:${string}`, runId: string) => {
+				const result = runGraphWithScope({
+					executor: cliExecutor,
+					req: {
+						runId,
+						graphId,
+						messages: [{ role: "user", content: "check" }],
+						modelRef: {
+							providerKey: "antigravity",
+							modelId: "default",
+							connectionId: "22222222-2222-4222-8222-222222222222",
+						},
+					},
+					ctx: { actorUserId: "u-role" } as never,
+					billing: {
+						billingAccountId: "ba-role",
+						virtualKeyId: "vk-role",
+						requestId: "req-role",
+						traceId: "trace-role",
+					} as never,
+					llmService: new AntigravityModelProvider().createLlmService(),
+					usageSource: "antigravity" as never,
+				});
+				for await (const _ev of result.stream) {
+					// drain
+				}
+				expect(await result.final).toMatchObject({ ok: true });
+			};
+
+			await runRole(
+				"cli:knowledge-reviewer",
+				"11111111-1111-4111-8111-111111111121",
+			);
+			expect(fetchSpy).not.toHaveBeenCalled();
+			expect(seenEnvs[0]?.GH_TOKEN).toBeUndefined();
+
+			await runRole("cli:developer", "11111111-1111-4111-8111-111111111122");
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+			expect(seenEnvs[1]?.GH_TOKEN).toBe("ghs_test_token_1234567890");
+			expect(seenEnvs[1]?.GH_REPO).toBe("cogni-dao/node-template");
+		} finally {
+			fetchSpy.mockRestore();
+		}
 	});
 });

@@ -6,7 +6,7 @@
  * Purpose: Regression tests for Derek's candidate-a Antigravity UI findings.
  * Scope:
  *   1. ChatComposerExtras shows the Antigravity tab when a `cli` agent is advertised,
- *      switches to a compatible `cli` agent (`cli:contributor`) when selecting Antigravity,
+ *      switches to a compatible `cli` agent (`cli:developer`) when selecting Antigravity,
  *      and hides Antigravity when no `cli` agent is advertised.
  *   2. Sharing one QueryClient between ChatComposerExtras and CreateScheduleForm
  *      never collides on agent cache shape and renders only real agents (no runtimes).
@@ -169,10 +169,17 @@ const MODELS_RESPONSE = {
 const AGENTS_RESPONSE = {
 	agents: [
 		{
-			agentId: "cli:contributor",
-			graphId: "cli:contributor",
-			name: "Contributor",
-			description: "Autonomous node contributor",
+			agentId: "cli:developer",
+			graphId: "cli:developer",
+			name: "Developer",
+			description: "Autonomous node developer",
+			supportedHarnesses: ["cli"],
+		},
+		{
+			agentId: "cli:knowledge-reviewer",
+			graphId: "cli:knowledge-reviewer",
+			name: "Knowledge Reviewer",
+			description: "Fresh-context knowledge & design reviewer",
 			supportedHarnesses: ["cli"],
 		},
 		{
@@ -245,7 +252,7 @@ describe("Antigravity live-test UI fixes", () => {
 		vi.unstubAllGlobals();
 	});
 
-	it("shows Antigravity tab in ChatComposerExtras on langgraph:cogni and selects compatible cli:contributor agent", async () => {
+	it("shows Antigravity tab in ChatComposerExtras on langgraph:cogni and selects compatible cli:developer agent", async () => {
 		vi.stubGlobal("fetch", stubCatalogFetch());
 		const queryClient = new QueryClient({
 			defaultOptions: { queries: { retry: false } },
@@ -268,7 +275,7 @@ describe("Antigravity live-test UI fixes", () => {
 		const agyTab = await screen.findByRole("button", { name: "Antigravity" });
 		expect(agyTab).toBeInTheDocument();
 
-		// Wait for BYO status and agents cache to hydrate so clicking Antigravity selects cli:contributor.
+		// Wait for BYO status and agents cache to hydrate so clicking Antigravity selects cli:developer.
 		await waitFor(() => {
 			expect(queryClient.getQueryData(["ai-byo-statuses"])).toMatchObject({
 				antigravityConnectionId: "conn-agy-1",
@@ -277,7 +284,7 @@ describe("Antigravity live-test UI fixes", () => {
 		});
 
 		fireEvent.click(agyTab);
-		expect(onGraphChange).toHaveBeenCalledWith("cli:contributor");
+		expect(onGraphChange).toHaveBeenCalledWith("cli:developer");
 		expect(onModelChange).toHaveBeenCalledWith({
 			providerKey: "antigravity",
 			modelId: "default",
@@ -285,7 +292,7 @@ describe("Antigravity live-test UI fixes", () => {
 		});
 	});
 
-	it("keeps cli:contributor selected when switching between Antigravity and ChatGPT", async () => {
+	it("keeps cli:developer selected when switching between Antigravity and ChatGPT", async () => {
 		vi.stubGlobal("fetch", stubCatalogFetch());
 		const queryClient = new QueryClient({
 			defaultOptions: { queries: { retry: false } },
@@ -298,7 +305,7 @@ describe("Antigravity live-test UI fixes", () => {
 					selectedModel="default"
 					onModelChange={vi.fn()}
 					defaultModelId="default"
-					selectedGraph="cli:contributor"
+					selectedGraph="cli:developer"
 					onGraphChange={onGraphChange}
 				/>
 			</QueryClientProvider>,
@@ -341,8 +348,11 @@ describe("Antigravity live-test UI fixes", () => {
 		);
 
 		expect(
-			await screen.findByTestId("agent-item-cli:contributor"),
-		).toHaveTextContent("Contributor");
+			await screen.findByTestId("agent-item-cli:developer"),
+		).toHaveTextContent("Developer");
+		expect(
+			screen.getByTestId("agent-item-cli:knowledge-reviewer"),
+		).toHaveTextContent("Knowledge Reviewer");
 		expect(screen.getByTestId("agent-item-langgraph:cogni")).toHaveTextContent(
 			"Cogni",
 		);
@@ -462,7 +472,7 @@ describe("Antigravity live-test UI fixes", () => {
 	it("hides Antigravity tab in ChatComposerExtras when no cli agent is advertised", async () => {
 		const langgraphOnlyAgents = {
 			agents: AGENTS_RESPONSE.agents.filter(
-				(a) => a.graphId !== "cli:contributor",
+				(a) => !a.supportedHarnesses?.includes("cli"),
 			),
 			defaultAgentId: "langgraph:cogni",
 		};
