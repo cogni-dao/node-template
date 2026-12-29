@@ -3,7 +3,7 @@
 Published `@cogni-dao/node-mcp` (independent version, tag `node-mcp-v*`, outside the release train) owns how a Cogni node speaks MCP: one stateless Streamable HTTP server for remote harnesses and one read-only W3C WebMCP provider for open browser tabs. Design: [node-mcp-design](https://node-template.cognidao.org/knowledge/node-mcp-design).
 
 Public surface:
-- `.` (server): `createNodeMcpHandler(deps)`, `NODE_MCP_INSTRUCTIONS`, `COGNITION_EXCLUDED_FIELDS`, `projectCognitionEnvelope`, catalog (`CORE_MCP_TOOL_NAMES`, `CORE_MCP_READ_TOOL_NAMES`, `CORE_MCP_WRITE_TOOL_NAMES`, `WEBMCP_TOOL_NAMES`, `MCP_WRITE_TOOL_AUTHORITY`, `MCP_SERVICE_GATED_WRITE_TOOLS`, `MCP_READ_ROUTES`, `MCP_TOOL_INPUT_SCHEMAS`, `MCP_TOOL_DESCRIPTIONS`, `MCP_TOOL_TITLES`, `MCP_TOOL_ANNOTATIONS`), `NODE_MCP_EVENTS`, and host port types (`NodeMcpDeps`, `NodeMcpCaller`, `NodeMcpExtraTool`, ...).
+- `.` (server): `createNodeMcpHandler(deps)`, shared host-port helpers (`createKnowledgeSearchPort`, `KnowledgeSearchArgsSchema`, `attachDidYouMean`, `normalizeContributionAuthzError`, `stripOuterMcpHeaders`, `OUTER_ONLY_MCP_HEADERS`), `NODE_MCP_INSTRUCTIONS`, `COGNITION_EXCLUDED_FIELDS`, `projectCognitionEnvelope`, catalog (`CORE_MCP_TOOL_NAMES`, `CORE_MCP_READ_TOOL_NAMES`, `CORE_MCP_WRITE_TOOL_NAMES`, `WEBMCP_TOOL_NAMES`, `MCP_WRITE_TOOL_AUTHORITY`, `MCP_SERVICE_GATED_WRITE_TOOLS`, `MCP_READ_ROUTES`, `MCP_TOOL_INPUT_SCHEMAS`, `MCP_TOOL_DESCRIPTIONS`, `MCP_TOOL_TITLES`, `MCP_TOOL_ANNOTATIONS`), `NODE_MCP_EVENTS`, and host port types (`NodeMcpDeps`, `NodeMcpCaller`, `NodeMcpExtraTool`, ...).
 - `./webmcp` (client): `registerNodeWebMcpTools()`, `NodeWebMcpProvider`.
 
 Rules (a published contract; changing any is a version bump):
