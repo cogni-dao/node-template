@@ -13,7 +13,7 @@
 
 import type { ContributionRecord } from "@cogni/node-contracts";
 import { GitMerge, X } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { Button, Input } from "@/components";
 
@@ -39,6 +39,7 @@ export function ContributionActions({
 }: ContributionActionsProps) {
 	const [rejecting, setRejecting] = useState(false);
 	const [rejectReason, setRejectReason] = useState("");
+	const rejectTriggerRef = useRef<HTMLButtonElement>(null);
 
 	if (item.state !== "open") {
 		return null;
@@ -46,11 +47,22 @@ export function ContributionActions({
 
 	const disabled = busy || rejectBusy;
 	const trimmedReason = rejectReason.trim();
+	const closeRejectForm = () => {
+		setRejecting(false);
+		setRejectReason("");
+		requestAnimationFrame(() => rejectTriggerRef.current?.focus());
+	};
 
 	if (rejecting) {
 		return (
 			<form
 				className="flex w-full min-w-0 flex-wrap items-center gap-2 rounded-md border border-border/60 bg-muted/20 p-2"
+				onKeyDown={(e) => {
+					if (e.key === "Escape" && !disabled) {
+						e.stopPropagation();
+						closeRejectForm();
+					}
+				}}
 				onSubmit={async (e) => {
 					e.preventDefault();
 					if (disabled || trimmedReason === "") return;
@@ -81,10 +93,7 @@ export function ContributionActions({
 						variant="ghost"
 						className="h-8"
 						disabled={disabled}
-						onClick={() => {
-							setRejecting(false);
-							setRejectReason("");
-						}}
+						onClick={closeRejectForm}
 					>
 						Cancel
 					</Button>
@@ -95,7 +104,7 @@ export function ContributionActions({
 						className="h-8 gap-1.5"
 						disabled={disabled || trimmedReason === ""}
 					>
-						<X className="size-3.5" />
+						<X aria-hidden="true" className="size-3.5" />
 						{rejectBusy ? "Rejecting..." : "Confirm reject"}
 					</Button>
 				</div>
@@ -106,6 +115,7 @@ export function ContributionActions({
 	return (
 		<div className="flex shrink-0 items-center gap-1.5">
 			<Button
+				ref={rejectTriggerRef}
 				type="button"
 				size="sm"
 				variant="ghost"
@@ -113,7 +123,7 @@ export function ContributionActions({
 				disabled={disabled}
 				onClick={() => setRejecting(true)}
 			>
-				<X className="size-3.5" />
+				<X aria-hidden="true" className="size-3.5" />
 				Reject
 			</Button>
 			<Button
@@ -123,7 +133,7 @@ export function ContributionActions({
 				disabled={disabled}
 				onClick={() => onMerge(item)}
 			>
-				<GitMerge className="size-3.5" />
+				<GitMerge aria-hidden="true" className="size-3.5" />
 				{busy ? "Merging..." : "Merge to main"}
 			</Button>
 		</div>

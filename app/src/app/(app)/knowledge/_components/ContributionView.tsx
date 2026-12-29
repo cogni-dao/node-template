@@ -91,7 +91,7 @@ export function ContributionView({ id }: { readonly id: string }) {
 					href="/knowledge?mode=inbox"
 					className="inline-flex w-fit items-center gap-1.5 text-muted-foreground text-xs hover:text-foreground"
 				>
-					<ArrowLeft className="size-3.5" />
+					<ArrowLeft aria-hidden="true" className="size-3.5" />
 					Inbox
 				</Link>
 				{query.data && (
@@ -129,10 +129,11 @@ export function ContributionView({ id }: { readonly id: string }) {
 			{query.data && (
 				<>
 					<div className="flex flex-wrap items-start justify-between gap-3">
-						<h1 className="min-w-0 flex-1 break-words font-semibold text-lg leading-snug tracking-tight md:text-xl">
+						<h1 className="w-full min-w-0 break-words font-semibold text-lg leading-snug tracking-tight sm:w-auto sm:flex-1 md:text-xl">
 							{query.data.message}
 						</h1>
 						<ContributionActions
+							key={query.data.contributionId}
 							item={query.data}
 							busy={mergeMutation.isPending}
 							rejectBusy={closeMutation.isPending}

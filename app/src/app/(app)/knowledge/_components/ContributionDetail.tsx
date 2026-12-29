@@ -94,6 +94,11 @@ export function ContributionDetail({
 					<>
 						<SheetHeader className="gap-2">
 							<div className="flex flex-wrap items-center gap-2 text-muted-foreground text-xs">
+								<span
+									className={`inline-flex rounded px-1.5 py-0.5 font-mono text-[11px] uppercase leading-none tracking-wider ${item.state === "open" ? "bg-warning/15 text-warning" : item.state === "merged" ? "bg-success/15 text-success" : "bg-muted text-muted-foreground"}`}
+								>
+									{item.state}
+								</span>
 								<RelativeTime iso={item.createdAt} />
 								<span aria-hidden="true">·</span>
 								<span
@@ -108,10 +113,11 @@ export function ContributionDetail({
 								/>
 							</div>
 							<div className="flex flex-wrap items-start justify-between gap-2">
-								<SheetTitle className="min-w-0 flex-1 break-words text-lg leading-snug">
+								<SheetTitle className="w-full min-w-0 break-words text-lg leading-snug sm:w-auto sm:flex-1">
 									{item.message}
 								</SheetTitle>
 								<ContributionActions
+									key={item.contributionId}
 									item={item}
 									busy={busy}
 									rejectBusy={rejectBusy}
