@@ -13,7 +13,11 @@
  */
 
 export {
+  adminLiftAgentStopOperation,
+  adminResetAgentCredentialOperation,
+  adminStopAgentOperation,
   confirmAgentCredentialOperation,
+  listAgentCredentialsOperation,
   revokeAgentCredentialOperation,
   rotateAgentCredentialOperation,
   upgradeAgentCredentialOperation,

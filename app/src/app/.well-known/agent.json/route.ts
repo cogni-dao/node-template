@@ -66,6 +66,7 @@ import {
 	confirmAgentCredentialOperation,
 	creditsSummaryOperation,
 	knowledgeHistoryOperation,
+	listAgentCredentialsOperation,
 	registerAgentOperation,
 	revokeAgentCredentialOperation,
 	rotateAgentCredentialOperation,
@@ -219,6 +220,14 @@ export async function GET(request: Request) {
 				auth: { type: "bearer" },
 				inputSchema: z.toJSONSchema(z.strictObject({})),
 				outputSchema: z.toJSONSchema(agentMeOperation.output),
+			},
+			listCredentials: {
+				method: "GET",
+				endpoint: `${origin}/api/v1/agent/credentials`,
+				description: "List your own credential metadata (never secrets or token hashes) and active stop status.",
+				auth: { type: "bearer" },
+				inputSchema: z.toJSONSchema(z.strictObject({})),
+				outputSchema: z.toJSONSchema(listAgentCredentialsOperation.output),
 			},
 			upgradeCredential: {
 				method: "POST",
@@ -457,9 +466,10 @@ export async function GET(request: Request) {
 					registrationUrl: `${origin}/api/v1/agent/register`,
 					auth: {
 						type: "bearer",
-						keyPrefix: "cogni_ag_sk_v1_",
-						// The revocable key an agent upgrades to (POST /api/v1/agent/credentials/upgrade).
+						keyPrefix: REVOCABLE_KEY_PREFIX,
+						// Kept alongside `keyPrefix` for existing clients reading `revocableKeyPrefix` or migrating from legacy v1 keys.
 						revocableKeyPrefix: REVOCABLE_KEY_PREFIX,
+						legacyKeyPrefix: "cogni_ag_sk_v1_",
 					},
 					endpoints: {
 						openapi: `${origin}/openapi.json`,

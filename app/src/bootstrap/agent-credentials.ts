@@ -12,7 +12,6 @@
  */
 
 import {
-  agentRolesHasRoles,
   type CredentialSql,
   CredentialStoreUnavailableError,
   type CredentialStore,
@@ -26,9 +25,8 @@ let store: CredentialStore | undefined;
 /** A missing or broken service connection is an outage (503), never a 500 or a 401. */
 export function getAgentCredentialStore(): CredentialStore {
   try {
-    // node-template's role read is `agent_roles` (the operator injects its OpenFGA read here instead).
     const client = resolveServiceDb().$client as unknown as CredentialSql;
-    store ??= createPostgresCredentialStore(client, { hasRoles: agentRolesHasRoles(client) });
+    store ??= createPostgresCredentialStore(client);
   } catch (cause) {
     throw new CredentialStoreUnavailableError(cause);
   }

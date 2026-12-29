@@ -22,12 +22,16 @@
 
 import { formatRevocableKey, isWellFormedRevocableKey } from "./key-format";
 import {
+  type ActiveMintResult,
   type ConfirmResult,
+  type CredentialListResult,
   type CredentialPolicy,
   type CredentialState,
   type CredentialStore,
   DEFAULT_CREDENTIAL_POLICY,
   type IssueResult,
+  type LiftStopResult,
+  type StopPrincipalResult,
 } from "./types";
 
 /** Thrown by a node's resolver when the store cannot answer, so the HTTP layer maps it to 503 instead of 401. */
@@ -168,6 +172,22 @@ export type MintedKey =
   | { readonly ok: true; readonly credentialId: string; readonly userId: string; readonly apiKey: string; readonly pendingExpiresAt: string }
   | Extract<IssueResult, { ok: false }>;
 
+export type ActiveMintedKey =
+  | { readonly ok: true; readonly credentialId: string; readonly userId: string; readonly apiKey: string; readonly expiresAt: string; readonly renewUntil: string }
+  | Extract<ActiveMintResult, { ok: false }>;
+
+/** Registration: mint an immediately active v2 revocable key for a newly registered external agent principal. */
+export async function registerAgentKey(
+  store: CredentialStore,
+  input: { userId: string; policy?: CredentialPolicy }
+): Promise<ActiveMintedKey> {
+  const { token, tokenHash } = await mintKey();
+  const result = await viaStore(() =>
+    store.issueInitial({ userId: input.userId, tokenHash, policy: input.policy ?? DEFAULT_CREDENTIAL_POLICY })
+  );
+  return result.ok ? { ...result, apiKey: token } : result;
+}
+
 /** A caller already authenticated with a signed key for `userId`: mint a pending revocable key for the same user. */
 export async function upgradeSignedKey(
   store: CredentialStore,
@@ -209,4 +229,31 @@ export function revokeCredential(
   input: { credentialId: string; userId: string; revokedBy: string }
 ): Promise<boolean> {
   return viaStore(() => store.revoke({ ...input, reason: "revoked" }));
+}
+
+export function listCredentials(store: CredentialStore, input: { userId: string }): Promise<CredentialListResult> {
+  return viaStore(() => store.listForUser(input.userId));
+}
+
+export function stopAgentPrincipal(
+  store: CredentialStore,
+  input: { userId: string; stoppedBy: string; reason: string }
+): Promise<StopPrincipalResult> {
+  return viaStore(() => store.revokeAllForPrincipal(input));
+}
+
+export function liftAgentStop(store: CredentialStore, input: { userId: string; liftedBy: string }): Promise<LiftStopResult> {
+  return viaStore(() => store.liftStop(input));
+}
+
+/** Admin one-time recovery handoff: mints an active v2 key on the same `users.id` once any active stop has been lifted. */
+export async function resetAgentKey(
+  store: CredentialStore,
+  input: { userId: string; issuedBy: string; policy?: CredentialPolicy }
+): Promise<ActiveMintedKey> {
+  const { token, tokenHash } = await mintKey();
+  const result = await viaStore(() =>
+    store.issueAdminReset({ userId: input.userId, tokenHash, issuedBy: input.issuedBy, policy: input.policy ?? DEFAULT_CREDENTIAL_POLICY })
+  );
+  return result.ok ? { ...result, apiKey: token } : result;
 }

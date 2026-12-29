@@ -22,10 +22,11 @@ const billingAccounts = pgTable("billing_accounts", { id: text("id").primaryKey(
 describe("defineAgentAuthoritySchema", () => {
   const schema = defineAgentAuthoritySchema({ users, billingAccounts });
 
-  it("names the three tables and enables row-level security on each", () => {
+  it("names the authority tables including agentStops and enables row-level security on each", () => {
     expect(getTableConfig(schema.agentPrincipals).name).toBe("agent_principals");
     expect(getTableConfig(schema.agentRoles).name).toBe("agent_roles");
     expect(getTableConfig(schema.agentCredentials).name).toBe("agent_credentials");
+    expect(getTableConfig(schema.agentStops).name).toBe("agent_stops");
     for (const table of Object.values(schema)) expect(getTableConfig(table).enableRLS).toBe(true);
   });
 
@@ -34,6 +35,7 @@ describe("defineAgentAuthoritySchema", () => {
       getTableConfig(table).foreignKeys.map((fk) => getTableConfig(fk.reference().foreignTable).name);
     expect(targets(schema.agentPrincipals)).toEqual(["users"]);
     expect(new Set(targets(schema.agentRoles))).toEqual(new Set(["users", "billing_accounts"]));
+    expect(new Set(targets(schema.agentStops))).toEqual(new Set(["users"]));
   });
 });
 

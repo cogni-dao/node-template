@@ -5,41 +5,42 @@
  * Module: `@app/api/v1/agent/register`
  * Purpose: Machine-actor registration endpoint — mints a user row with its
  *   external agent_principals row (one transaction), a billing
- *   account, and a 30-day HMAC-signed API key for agents that can reach the
- *   node without a browser session.
+ *   account, and an immediately active revocable `cogni_ag_sk_v2_` API key
+ *   (`created_from = 'register'`, task.0283) — never a new stateless v1 HMAC key.
  * Scope: Instrumented via wrapRouteHandlerWithLogging so every attempt hits
- *   the structured log envelope (request received / request complete) and
- *   the http_requests_total / http_request_duration_ms metrics like every
- *   other /api/v1/* route. auth.mode=none because the endpoint is the
- *   onboarding seam itself — callers can't present credentials they haven't
- *   been issued yet. Security hardening (invitation token) tracked in bug.0297.
- *   The name is the text an admin reads on the access table, so a hidden-character name is 400 and a name that matches an
- *   existing user or one of this node's AI is 409 `name_taken`.
- * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/security-auth.md, bug.0297
+ *   the structured log envelope and metrics. auth.mode=none because callers can't
+ *   present credentials they haven't been issued yet (bug.0297).
+ * Invariants:
+ *   - FAIL_CLOSED_ON_OUTAGE: `registerAgentKey` is wrapped in `answerStoreOutage`
+ *     (503 `authz_unavailable`); never falls back to a stateless v1 key. If the
+ *     credential store fails after `registerAgent`, the name remains reserved (409
+ *     `name_taken` on retry) until recovered via admin reset or a fresh name.
+ *   - NEVER_CACHED / NO_SECRET_IN_LOGS: returns `cache-control: no-store` and logs
+ *     `agent.credential.registered` with `userId` and `credentialId` only.
+ * Links: https://github.com/cogni-dao/cogni/blob/2321821e61dd12aa0cf75d235bd668ff65739109/docs/spec/security-auth.md, bug.0297, task.0283
  * @public
  */
 
 import { randomUUID } from "node:crypto";
 import { hasHiddenCharacters } from "@cogni/agent-grants";
+import { registerAgentKey } from "@cogni/agent-grants/credentials";
 import { registerAgentOperation } from "@cogni/node-contracts";
 import { NextResponse } from "next/server";
-import { issueAgentApiKey } from "@/app/_lib/auth/request-identity";
+import { answerStoreOutage } from "@/app/_lib/auth/agent-credential-route";
+import { getAgentCredentialStore } from "@/bootstrap/agent-credentials";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
+import { EVENT_NAMES } from "@/shared/observability";
 
 export const runtime = "nodejs";
 
 export const POST = wrapRouteHandlerWithLogging(
   { routeId: "agent.register", auth: { mode: "none" } },
-  async (_ctx, request) => {
+  async (ctx, request) => {
     const parsed = registerAgentOperation.input.safeParse(await request.json());
     if (!parsed.success) {
       return NextResponse.json({ error: "Invalid request" }, { status: 400 });
     }
-    // The name is what an admin reads when deciding on this agent's asks. Refuse hidden or direction characters, and any name that
-    // matches (case, spacing, look-alike forms) an existing user or one of this node's AI. A concurrent pair can still race
-    // (no unique index on users.name by design: humans share names); the admin table marks every outside name and shows
-    // the proven binding beside it.
     if (hasHiddenCharacters(parsed.data.name)) {
       return NextResponse.json({ error: "Invalid request" }, { status: 400 });
     }
@@ -50,7 +51,7 @@ export const POST = wrapRouteHandlerWithLogging(
     }
 
     // REGISTRATION_WRITES_THE_PRINCIPAL: the user and its external agent_principals row are one transaction, so an AI is never
-    // a user with no kind. The key is signed, not stored, so nothing else is written here.
+    // a user with no kind. Fail closed (503) if the credential store is unavailable — never mint a stateless v1 key.
     const id = randomUUID();
     await container.agentAuthority.registerAgent({ userId: id, name: input.name });
 
@@ -60,18 +61,30 @@ export const POST = wrapRouteHandlerWithLogging(
         displayName: input.name,
       });
 
-    const apiKey = issueAgentApiKey({
-      userId: id,
-      displayName: input.name,
+    return answerStoreOutage(ctx, "agent.register", async () => {
+      const minted = await registerAgentKey(getAgentCredentialStore(), { userId: id });
+      if (!minted.ok) {
+        return NextResponse.json(
+          { error: minted.reason },
+          { status: 403, headers: { "cache-control": "no-store" } },
+        );
+      }
+      ctx.log.info(
+        {
+          event: EVENT_NAMES.AGENT_CREDENTIAL_REGISTERED,
+          userId: minted.userId,
+          credentialId: minted.credentialId,
+        },
+        EVENT_NAMES.AGENT_CREDENTIAL_REGISTERED,
+      );
+      return NextResponse.json(
+        registerAgentOperation.output.parse({
+          userId: id,
+          apiKey: minted.apiKey,
+          billingAccountId: billingAccount.id,
+        }),
+        { status: 201, headers: { "cache-control": "no-store" } },
+      );
     });
-
-    return NextResponse.json(
-      registerAgentOperation.output.parse({
-        userId: id,
-        apiKey,
-        billingAccountId: billingAccount.id,
-      }),
-      { status: 201 }
-    );
-  }
+  },
 );

@@ -51,6 +51,7 @@ vi.mock("@/bootstrap/agent-credentials", () => ({
 import { issueAgentApiKey, resolveRequestIdentity } from "@/app/_lib/auth/request-identity";
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { POST as confirm } from "@/app/api/v1/agent/credentials/confirm/route";
+import { GET as list } from "@/app/api/v1/agent/credentials/route";
 import { POST as revoke } from "@/app/api/v1/agent/credentials/revoke/route";
 import { POST as rotate } from "@/app/api/v1/agent/credentials/rotate/route";
 import { POST as upgrade } from "@/app/api/v1/agent/credentials/upgrade/route";
@@ -69,6 +70,17 @@ const post = (handler: (r: NextRequest, c: never) => Promise<Response>, key: str
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     }),
     undefined as never
+  );
+};
+const get = (handler: (r: NextRequest, c: never) => Promise<Response>, key: string | null) => {
+  fake.headers.clear();
+  if (key) fake.headers.set("authorization", `Bearer ${key}`);
+  return handler(
+    new NextRequest("http://localhost/api/v1/agent/credentials", {
+      method: "GET",
+      ...(key ? { headers: { authorization: `Bearer ${key}` } } : {}),
+    }),
+    undefined as never,
   );
 };
 /** An ordinary bearer route: the real resolver decides. */
@@ -359,6 +371,36 @@ describe("detection and amplification (P1-1, P1-4)", () => {
 
   it("a well-formed random key is looked up (401), a malformed one is not", async () => {
     expect((await ping(formatRevocableKey("a".repeat(43)))).status).toBe(401);
+  });
+});
+
+describe("GET /api/v1/agent/credentials (task.0283)", () => {
+  it("lists only the caller's credential metadata with no-store, accepts active and renew_only, refuses pending and revoked, and never returns secrets or hashes", async () => {
+    const rk = await activeKey();
+    const other = await (await post(upgrade as never, issueAgentApiKey({ userId: OTHER, displayName: "Other" }))).json();
+    await post(confirm as never, other.apiKey);
+
+    const okRes = await get(list as never, rk.apiKey);
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get("cache-control")).toBe("no-store");
+    const raw = await okRes.text();
+    expect(raw).not.toContain(rk.apiKey);
+    expect(raw).not.toContain("tokenHash");
+    expect(raw).not.toContain(other.credentialId);
+    expect(JSON.parse(raw)).toMatchObject({
+      stopped: false,
+      credentials: [expect.objectContaining({ credentialId: rk.credentialId, state: "active", createdFrom: "key_upgrade" })],
+    });
+
+    const pending = await (await post(rotate as never, rk.apiKey)).json();
+    expect((await get(list as never, pending.apiKey)).status).toBe(401);
+
+    fake.memory.advance(31 * 24 * 3600);
+    const renewRes = await get(list as never, rk.apiKey);
+    expect(renewRes.status).toBe(200);
+
+    await post(revoke as never, rk.apiKey);
+    expect((await get(list as never, rk.apiKey)).status).toBe(401);
   });
 });
 

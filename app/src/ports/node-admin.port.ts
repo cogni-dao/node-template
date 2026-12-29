@@ -15,6 +15,7 @@
  */
 
 import type { NodeAiPermissionView, PrincipalRef } from "@cogni/agent-grants";
+import type { ActiveMintedKey, LiftStopResult, StopPrincipalResult } from "@cogni/agent-grants/credentials";
 
 declare const adminSessionBrand: unique symbol;
 
@@ -45,4 +46,10 @@ export interface NodeAdminPort {
   dismissAiRequest(session: AdminSession, target: AiPermissionTarget): Promise<AiPermissionChange>;
   /** The waiting node ask a one-time link token opens, as a table row to highlight; null for a wrong-kind, used, expired or unknown token. */
   previewAiRequest(session: AdminSession, token: string): Promise<NodeAiPermissionView | null>;
+  /** Emergency stop on an external agent principal: records `agent_stops` and revokes every unrevoked v2 key. Legacy v1 keys die via `everConfirmed()`. */
+  stopAgentPrincipal(session: AdminSession, target: { userId: string; reason: string }): Promise<StopPrincipalResult>;
+  /** Lift an active stop on an external agent principal (does not revive legacy v1 keys). */
+  liftAgentStop(session: AdminSession, userId: string): Promise<LiftStopResult>;
+  /** Issue one-time recovery v2 key on the same `users.id` once any active stop has been lifted. */
+  resetAgentCredential(session: AdminSession, userId: string): Promise<ActiveMintedKey>;
 }

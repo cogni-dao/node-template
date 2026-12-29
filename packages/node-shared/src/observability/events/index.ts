@@ -122,12 +122,16 @@ export const EVENT_NAMES = {
 	SERVICE_LINK_ASKED: "service_link.asked",
 	/** A remote knowledge read was signed and sent (story.0038): alias, op, outcome. Never a token or a body. */
 	REMOTE_KNOWLEDGE_READ: "remote_knowledge.read",
-	/** revocable agent keys (task.0070): upgraded / rotated (a pending key issued), confirmed, revoked, refused. Carry userId and credentialId, never a key or hash. */
+	/** revocable agent keys (task.0070, task.0283): registered, upgraded / rotated (a pending key issued), confirmed, revoked, refused, stopped, stop_lifted, reset. Carry userId and credentialId, never a key or hash. */
+	AGENT_CREDENTIAL_REGISTERED: "agent.credential.registered",
 	AGENT_CREDENTIAL_UPGRADED: "agent.credential.upgraded",
 	AGENT_CREDENTIAL_ROTATED: "agent.credential.rotated",
 	AGENT_CREDENTIAL_CONFIRMED: "agent.credential.confirmed",
 	AGENT_CREDENTIAL_REVOKED: "agent.credential.revoked",
 	AGENT_CREDENTIAL_REFUSED: "agent.credential.refused",
+	AGENT_CREDENTIAL_STOPPED: "agent.credential.stopped",
+	AGENT_CREDENTIAL_STOP_LIFTED: "agent.credential.stop_lifted",
+	AGENT_CREDENTIAL_RESET: "agent.credential.reset",
 	/** A revocable key could not be verified because the credential store failed; the request got 503, not 401. Carries routeId, plus the cause's errorClass and sqlState when known (never its message). */
 	AGENT_CREDENTIAL_STORE_UNAVAILABLE: "agent.credential.store_unavailable",
 	/** A signed (v1) key was used after its user confirmed a revocable key: 401 `v1_superseded`. The best replay signal for a leaked signed key. Carries routeId and userId only. */

@@ -83,12 +83,13 @@ describe("agent authority: the factory plus the SQL tails on a fresh database", 
       SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE n.nspname = ${schema}
-        AND c.relname IN ('agent_principals', 'agent_roles', 'agent_credentials', 'payer_bindings', 'org_accounts', 'org_events', 'org_wallet_holds', 'org_connections', 'org_service_principals', 'org_connect_jtis')
+        AND c.relname IN ('agent_principals', 'agent_roles', 'agent_credentials', 'agent_stops', 'payer_bindings', 'org_accounts', 'org_events', 'org_wallet_holds', 'org_connections', 'org_service_principals', 'org_connect_jtis')
       ORDER BY c.relname`;
     expect(rows.map((r) => [r.relname, r.relrowsecurity, r.relforcerowsecurity])).toEqual([
       ["agent_credentials", true, true],
       ["agent_principals", true, true],
       ["agent_roles", true, true],
+      ["agent_stops", true, true],
       ["org_accounts", true, true],
       ["org_connect_jtis", true, true],
       ["org_connections", true, true],

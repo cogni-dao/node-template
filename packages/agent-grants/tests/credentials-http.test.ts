@@ -37,6 +37,8 @@ describe("credentialHttp", () => {
     expect(status("internal_principal")).toEqual([403, "not_agent_key"]);
     expect(status("already_upgraded")).toEqual([409, "already_upgraded"]);
     expect(status("binding_required")).toEqual([409, "binding_required"]);
+    expect(status("principal_stopped")).toEqual([403, "principal_stopped"]);
+    expect(credentialHttp({ op: "rotate", result: { ok: false, reason: "principal_stopped" } })).toMatchObject({ status: 403, body: { error: "principal_stopped" } });
     expect(credentialHttp({ op: "rotate", result: { ok: false, reason: "already_upgraded" } })).toMatchObject({ status: 409, body: { error: "not_rotatable" } });
     expect(credentialHttp({ op: "signed_key_required" })).toMatchObject({ status: 403, body: { error: "signed_key_required" } });
     expect(credentialHttp({ op: "invalid_input" })).toMatchObject({ status: 400, body: { error: "invalid input" } });
@@ -52,6 +54,53 @@ describe("credentialHttp", () => {
     expect(err("expired")).toMatchObject({ status: 409, body: { error: "pending_expired" } });
     expect(err("predecessor_revoked")).toMatchObject({ status: 409, body: { error: "predecessor_revoked" } });
     expect(err("binding_required")).toMatchObject({ status: 409, body: { error: "binding_required" } });
+    expect(err("principal_stopped")).toMatchObject({ status: 403, body: { error: "principal_stopped" } });
+  });
+
+  it("maps list, admin_stop, admin_lift_stop, and admin_reset with no-store", () => {
+    const listed = credentialHttp({
+      op: "list",
+      result: {
+        stopped: false,
+        credentials: [
+          {
+            credentialId: "c1",
+            state: "active",
+            createdFrom: "register",
+            issuedAt: "2026-11-10T00:00:00.000Z",
+            expiresAt: "2026-12-10T00:00:00.000Z",
+            renewUntil: "2026-12-24T00:00:00.000Z",
+            confirmedAt: "2026-11-10T00:00:00.000Z",
+            revokedAt: null,
+            revokedReason: null,
+          },
+        ],
+      },
+    });
+    expect(listed).toMatchObject({ status: 200, headers: { "cache-control": "no-store" }, body: { stopped: false } });
+    expect(
+      credentialHttp({
+        op: "admin_stop",
+        result: { ok: true, userId: "u1", revokedCount: 1, stoppedAt: "2026-11-10T00:00:00.000Z", reason: "leak" },
+      })
+    ).toMatchObject({ status: 200, headers: { "cache-control": "no-store" }, body: { userId: "u1", stopped: true, revokedCount: 1, reason: "leak" } });
+    expect(credentialHttp({ op: "admin_stop", result: { ok: false, reason: "unknown_user" } })).toMatchObject({ status: 404, body: { error: "not_found" } });
+    expect(credentialHttp({ op: "admin_stop", result: { ok: false, reason: "invalid_reason" } })).toMatchObject({ status: 400, body: { error: "invalid input" } });
+    expect(credentialHttp({ op: "admin_lift_stop", result: { ok: true, userId: "u1", lifted: true } })).toMatchObject({
+      status: 200,
+      headers: { "cache-control": "no-store" },
+      body: { userId: "u1", stopped: false, lifted: true },
+    });
+    expect(credentialHttp({ op: "admin_reset", result: { ok: false, reason: "principal_stopped" } })).toMatchObject({
+      status: 403,
+      body: { error: "principal_stopped" },
+    });
+    expect(
+      credentialHttp({
+        op: "admin_reset",
+        result: { ok: true, userId: "u1", credentialId: "c2", apiKey: "k2", expiresAt: "e", renewUntil: "r" },
+      })
+    ).toMatchObject({ status: 200, headers: { "cache-control": "no-store" }, body: { userId: "u1", credentialId: "c2", apiKey: "k2", status: "active" } });
   });
 
   it("maps revoke: 200, or 404 not_found", () => {

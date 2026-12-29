@@ -194,7 +194,7 @@ export function defineAgentAuthoritySchema(refs: AgentAuthorityRefs) {
       }),
       check(
         "agent_credentials_created_from_canonical",
-        sql`${table.createdFrom} IN ('spawn_grant','rotation','key_upgrade','binding_recovery','recovery_grant')`
+        sql`${table.createdFrom} IN ('register','spawn_grant','rotation','key_upgrade','binding_recovery','recovery_grant')`
       ),
       check(
         "agent_credentials_renew_after_expiry",
@@ -207,6 +207,33 @@ export function defineAgentAuthoritySchema(refs: AgentAuthorityRefs) {
         .where(sql`${table.confirmedAt} IS NULL AND ${table.revokedAt} IS NULL`),
       // Not partial: the v1 gate (`everConfirmed`) reads revoked rows too, on every signed-key-authenticated request.
       index("agent_credentials_user_idx").on(table.userId),
+    ]
+  ).enableRLS();
+
+  /**
+   * Emergency admin stops on external agent principals (task.0283). Service-role only: ENABLE + FORCE RLS and no policy (deny-all for the app role).
+   * Any row (lifted or not) permanently supersedes legacy signed v1 keys inside `everConfirmed()`. An unlifted row (`lifted_at IS NULL`) blocks every v2
+   * lookup, upgrade, rotation, confirm, and reset until explicitly lifted.
+   */
+  const agentStops = pgTable(
+    "agent_stops",
+    {
+      userId: text("user_id")
+        .primaryKey()
+        .references(() => refs.users.id),
+      stoppedAt: timestamp("stopped_at", { withTimezone: true }).notNull().defaultNow(),
+      stoppedBy: text("stopped_by")
+        .notNull()
+        .references(() => refs.users.id),
+      reason: text("reason").notNull(),
+      liftedAt: timestamp("lifted_at", { withTimezone: true }),
+      liftedBy: text("lifted_by").references(() => refs.users.id),
+    },
+    (table) => [
+      check(
+        "agent_stops_lift_is_paired",
+        sql`(${table.liftedAt} IS NULL) = (${table.liftedBy} IS NULL)`
+      ),
     ]
   ).enableRLS();
 
@@ -393,7 +420,7 @@ export function defineAgentAuthoritySchema(refs: AgentAuthorityRefs) {
 
   /**
    * The service principal of each service an org's statement enables (task.0181): `service_user_id` is the id `servicePrincipalId(origin, service)` derives, written at connect and
-   * refresh, so a calling service is found by one primary-key read instead of hashing every org's services. No foreign key on the service user: its `users` row exists only once it asks.
+   * refresh, so a calling service is found by one primary-key read instead of hashing every org's services. `syncServicePrincipals` ensures its `users` and external `agent_principals` rows at connect, reconnect, and service-list changes (`bug.0124`).
    * Service-role only: ENABLE + FORCE RLS.
    */
   const orgServicePrincipals = pgTable(
@@ -422,6 +449,7 @@ export function defineAgentAuthoritySchema(refs: AgentAuthorityRefs) {
     agentPrincipals,
     agentRoles,
     agentCredentials,
+    agentStops,
     payerBindings,
     orgAccounts,
     orgEvents,
