@@ -13,6 +13,11 @@ const {
 	mockResolvePrincipal,
 	mockOnDecision,
 	mockWithTenantRows,
+	mockBoundWallets,
+	mockAdminCheck,
+	mockListOwnAccess,
+	mockPrincipalKind,
+	mockPrincipalName,
 } = vi.hoisted(() => ({
 	mockHeaders: vi.fn(),
 	mockAuthSecret: "test-auth-secret-minimum-32-chars-sandbox-mcp",
@@ -22,6 +27,19 @@ const {
 	mockResolvePrincipal: vi.fn(),
 	mockOnDecision: vi.fn(),
 	mockWithTenantRows: vi.fn(),
+	mockBoundWallets: vi.fn(async () => [] as string[]),
+	mockAdminCheck: vi.fn(async () => "deny" as "allow" | "deny" | "unavailable"),
+	mockListOwnAccess: vi.fn(
+		async () =>
+			[] as Array<{
+				scope: string;
+				state: string;
+				at: string;
+				accountId: string | null;
+			}>,
+	),
+	mockPrincipalKind: vi.fn(async () => "agent" as const),
+	mockPrincipalName: vi.fn(async () => "node-ai" as string | null),
 }));
 
 vi.mock("next/headers", () => ({
@@ -89,6 +107,11 @@ const mockContainer = {
 		authorizeRoute: mockAuthorizeRoute,
 		principalClass: mockPrincipalClass,
 		resolvePrincipal: mockResolvePrincipal,
+		boundWallets: mockBoundWallets,
+		adminCheck: mockAdminCheck,
+		listOwnAccess: mockListOwnAccess,
+		principalKind: mockPrincipalKind,
+		principalName: mockPrincipalName,
 		guardDeps: {
 			withStore: async <T>(fn: (store: unknown) => Promise<T>) => fn({}),
 			adminCheck: async () => "allow" as const,
@@ -580,10 +603,8 @@ describe("createNodeMcpServer sandbox RBAC and runAttribution", () => {
 			{ id: "contrib-1" },
 			"node-ai-uuid",
 		);
-		expect(mergeDenied.result?.isError).toBe(true);
-		expect(mergeDenied.result?.structuredContent).toMatchObject({
-			code: "policy_denied",
-		});
+		expect(mergeDenied.error?.code).toBe(-32602);
+		expect(mergeDenied.error?.message).toMatch(/not found/i);
 		expect(mergeSpy).not.toHaveBeenCalled();
 
 		const closeDenied = await callTool(
@@ -591,10 +612,8 @@ describe("createNodeMcpServer sandbox RBAC and runAttribution", () => {
 			{ id: "contrib-1", reason: "nope" },
 			"node-ai-uuid",
 		);
-		expect(closeDenied.result?.isError).toBe(true);
-		expect(closeDenied.result?.structuredContent).toMatchObject({
-			code: "policy_denied",
-		});
+		expect(closeDenied.error?.code).toBe(-32602);
+		expect(closeDenied.error?.message).toMatch(/not found/i);
 		expect(closeSpy).not.toHaveBeenCalled();
 
 		const commitNoPrincipal = await callTool(
@@ -746,10 +765,8 @@ describe("createNodeMcpServer sandbox RBAC and runAttribution", () => {
 				set: { status: "needs_implement" },
 			},
 		);
-		expect(updateDenied.body.result?.isError).toBe(true);
-		expect(updateDenied.body.result?.structuredContent).toMatchObject({
-			code: "policy_denied",
-		});
+		expect(updateDenied.body.error?.code).toBe(-32602);
+		expect(updateDenied.body.error?.message).toMatch(/not found/i);
 		expect(updateDenied.updateSpy).not.toHaveBeenCalled();
 		expect(mockAuthorize).not.toHaveBeenCalled();
 		expect(mockAuthorizeRoute).not.toHaveBeenCalled();
@@ -768,10 +785,8 @@ describe("createNodeMcpServer sandbox RBAC and runAttribution", () => {
 				],
 			},
 		);
-		expect(contribDenied.body.result?.isError).toBe(true);
-		expect(contribDenied.body.result?.structuredContent).toMatchObject({
-			code: "policy_denied",
-		});
+		expect(contribDenied.body.error?.code).toBe(-32602);
+		expect(contribDenied.body.error?.message).toMatch(/not found/i);
 		expect(contribDenied.contribSpy).not.toHaveBeenCalled();
 		expect(mockAuthorize).not.toHaveBeenCalled();
 		expect(mockAuthorizeRoute).not.toHaveBeenCalled();
@@ -787,14 +802,304 @@ describe("createNodeMcpServer sandbox RBAC and runAttribution", () => {
 					verdict: "approve",
 				},
 			);
-			expect(denied.body.result?.isError).toBe(true);
-			expect(denied.body.result?.structuredContent).toMatchObject({
-				code: "policy_denied",
-			});
+			expect(denied.body.error?.code).toBe(-32602);
+			expect(denied.body.error?.message).toMatch(/not found/i);
 			expect(denied.artifactSpy).not.toHaveBeenCalled();
 			expect(mockAuthorize).not.toHaveBeenCalled();
 			expect(mockAuthorizeRoute).not.toHaveBeenCalled();
 		}
+	});
+
+	it("filters tools/list by CLI role (18/14/13) and reports acting principal from node_whoami", async () => {
+		const callSandboxRpc = async (
+			session: {
+				graphId: string;
+				principalSlug?: string;
+				principalClass: string;
+				actingPrincipalId: string | null;
+			},
+			method: string,
+			params: Record<string, unknown> = {},
+		) => {
+			const handler = sandboxMcpSessionStore.run(
+				{
+					user: {
+						id: "caller-human",
+						walletAddress: null,
+						displayName: null,
+						avatarColor: null,
+						via: "bearer",
+					},
+					runId: randomUUID(),
+					...session,
+				},
+				() =>
+					createNodeMcpServer(
+						{ reads: {} as never, writes: {} as never },
+						noopLog as never,
+					),
+			);
+			const req = new Request(
+				"https://node-template-test.cognidao.org/api/v1/mcp",
+				{
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						accept: "application/json, text/event-stream",
+					},
+					body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+				},
+			);
+			const res = await handler(req, {
+				caller: { userId: "caller-human", via: "bearer" },
+				reqId: "req-list-whoami",
+			});
+			return res.json();
+		};
+
+		const devList = await callSandboxRpc(
+			{
+				graphId: "cli:developer",
+				principalSlug: "node-ai",
+				principalClass: "human",
+				actingPrincipalId: "node-ai-uuid",
+			},
+			"tools/list",
+		);
+		const devNames: string[] = devList.result.tools.map(
+			(t: { name: string }) => t.name,
+		);
+		expect(devNames).toHaveLength(18);
+		expect(devNames).not.toContain("knowledge_contribution_close");
+		expect(devNames).not.toContain("knowledge_contribution_merge");
+
+		const revList = await callSandboxRpc(
+			{
+				graphId: "cli:knowledge-reviewer",
+				principalSlug: "node-ai",
+				principalClass: "human",
+				actingPrincipalId: "node-ai-uuid",
+			},
+			"tools/list",
+		);
+		expect(revList.result.tools).toHaveLength(14);
+		expect(
+			revList.result.tools.some(
+				(t: { name: string }) => t.name === "work_item_artifact_record",
+			),
+		).toBe(true);
+
+		for (const graphId of ["langgraph:cogni", "cli:unknown"]) {
+			const unregList = await callSandboxRpc(
+				{
+					graphId,
+					principalClass: "human",
+					actingPrincipalId: "node-ai-uuid",
+				},
+				"tools/list",
+			);
+			expect(unregList.result.tools).toHaveLength(13);
+		}
+
+		const devInit = await callSandboxRpc(
+			{
+				graphId: "cli:developer",
+				principalSlug: "node-ai",
+				principalClass: "human",
+				actingPrincipalId: "node-ai-uuid",
+			},
+			"initialize",
+			{
+				protocolVersion: "2025-06-18",
+				capabilities: {},
+				clientInfo: { name: "test", version: "0" },
+			},
+		);
+		expect(devInit.result.instructions).not.toContain(
+			"knowledge_contribution_merge",
+		);
+		expect(devInit.result.instructions).not.toContain(
+			"knowledge_contribution_close",
+		);
+
+		mockBoundWallets.mockResolvedValue([]);
+		mockAdminCheck.mockResolvedValue("deny");
+		mockPrincipalKind.mockResolvedValue("agent");
+		mockPrincipalName.mockResolvedValue("node-ai");
+		mockListOwnAccess.mockResolvedValue([
+			{
+				scope: "work_item:transition",
+				state: "granted",
+				at: "2026-12-30T00:00:00Z",
+				accountId: null,
+			},
+			{
+				scope: "knowledge:contribute",
+				state: "granted",
+				at: "2026-12-30T00:00:00Z",
+				accountId: null,
+			},
+			{
+				scope: "work_item:transition",
+				state: "granted",
+				at: "2026-12-30T00:00:00Z",
+				accountId: "acct-1",
+			},
+		]);
+
+		const devWho = await callSandboxRpc(
+			{
+				graphId: "cli:developer",
+				principalSlug: "node-ai",
+				principalClass: "human",
+				actingPrincipalId: "node-ai-uuid",
+			},
+			"tools/call",
+			{ name: "node_whoami", arguments: {} },
+		);
+		expect(devWho.result.isError).not.toBe(true);
+		expect(devWho.result.structuredContent).toMatchObject({
+			userId: "node-ai-uuid",
+			actingPrincipalId: "node-ai-uuid",
+			principalSlug: "node-ai",
+			kind: "agent",
+			isAdmin: false,
+			graphId: "cli:developer",
+			requestedBy: "caller-human",
+			allowedMcpWriteTools: [
+				"work_item_create",
+				"work_item_update",
+				"work_item_artifact_record",
+				"knowledge_contribution_create",
+				"knowledge_contribution_commit",
+			],
+		});
+		expect(devWho.result.structuredContent.grants).toEqual([
+			{
+				scope: "work_item:transition",
+				accountId: null,
+				since: "2026-12-30T00:00:00Z",
+			},
+			{
+				scope: "knowledge:contribute",
+				accountId: null,
+				since: "2026-12-30T00:00:00Z",
+			},
+		]);
+
+		const revWho = await callSandboxRpc(
+			{
+				graphId: "cli:knowledge-reviewer",
+				principalSlug: "node-ai",
+				principalClass: "human",
+				actingPrincipalId: "node-ai-uuid",
+			},
+			"tools/call",
+			{ name: "node_whoami", arguments: {} },
+		);
+		expect(revWho.result.structuredContent.grants).toEqual([
+			{
+				scope: "work_item:transition",
+				accountId: null,
+				since: "2026-12-30T00:00:00Z",
+			},
+		]);
+
+		const extWho = await callSandboxRpc(
+			{
+				graphId: "cli:developer",
+				principalSlug: "node-ai",
+				principalClass: "external",
+				actingPrincipalId: null,
+			},
+			"tools/call",
+			{ name: "node_whoami", arguments: {} },
+		);
+		expect(extWho.result.structuredContent).toMatchObject({
+			userId: "caller-human",
+			actingPrincipalId: "caller-human",
+			principalSlug: null,
+			requestedBy: "caller-human",
+		});
+
+		const unregWho = await callSandboxRpc(
+			{
+				graphId: "cli:unknown",
+				principalSlug: "node-ai",
+				principalClass: "human",
+				actingPrincipalId: "node-ai-uuid",
+			},
+			"tools/call",
+			{ name: "node_whoami", arguments: {} },
+		);
+		expect(unregWho.result.structuredContent).toMatchObject({
+			grants: [],
+			allowedMcpWriteTools: [],
+		});
+
+		const unavailWho = await callSandboxRpc(
+			{
+				graphId: "cli:developer",
+				principalClass: "unavailable",
+				actingPrincipalId: null,
+			},
+			"tools/call",
+			{ name: "node_whoami", arguments: {} },
+		);
+		expect(unavailWho.result.isError).toBe(true);
+		expect(unavailWho.result.structuredContent).toMatchObject({
+			status: 503,
+			code: "authz_unavailable",
+		});
+
+		const noPrincipalWho = await callSandboxRpc(
+			{
+				graphId: "cli:developer",
+				principalClass: "human",
+				actingPrincipalId: null,
+			},
+			"tools/call",
+			{ name: "node_whoami", arguments: {} },
+		);
+		expect(noPrincipalWho.result.isError).toBe(true);
+		expect(noPrincipalWho.result.structuredContent).toMatchObject({
+			status: 403,
+			code: "policy_denied",
+			reason: "no_principal",
+		});
+
+		const sysWho = await callSandboxRpc(
+			{
+				graphId: "cli:developer",
+				principalClass: "system",
+				actingPrincipalId: null,
+			},
+			"tools/call",
+			{ name: "node_whoami", arguments: {} },
+		);
+		expect(sysWho.result.isError).toBe(true);
+		expect(sysWho.result.structuredContent).toMatchObject({
+			status: 403,
+			code: "policy_denied",
+			reason: "unsupported_principal_class",
+		});
+
+		mockAdminCheck.mockResolvedValueOnce("unavailable");
+		const storeDownWho = await callSandboxRpc(
+			{
+				graphId: "cli:developer",
+				principalSlug: "node-ai",
+				principalClass: "human",
+				actingPrincipalId: "node-ai-uuid",
+			},
+			"tools/call",
+			{ name: "node_whoami", arguments: {} },
+		);
+		expect(storeDownWho.result.isError).toBe(true);
+		expect(storeDownWho.result.structuredContent).toMatchObject({
+			status: 503,
+			code: "authz_unavailable",
+		});
 	});
 });
 

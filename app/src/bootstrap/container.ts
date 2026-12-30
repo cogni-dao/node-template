@@ -191,6 +191,7 @@ import { createRepoCapability } from "@/bootstrap/capabilities/repo";
 import {
 	createSandboxExecdClient,
 	createSandboxShellCapability,
+	resolveNodeRepo,
 } from "@/bootstrap/capabilities/sandbox-workspace";
 import { createScheduleCapability } from "@/bootstrap/capabilities/schedule";
 import { createGithubReadVcsCapability } from "@/bootstrap/capabilities/vcs";
@@ -1201,7 +1202,13 @@ function createContainer(): Container {
 		repoCapability,
 		scheduleCapability,
 		vcsCapability: githubReadVcs,
-		sandboxShellCapability: createSandboxShellCapability(env),
+		sandboxShellCapability: createSandboxShellCapability(
+			env,
+			resolveNodeRepo(
+				env,
+				getLedgerConfig()?.activitySources?.github?.sourceRefs?.[0] ?? null,
+			),
+		),
 		runningBuildSha: env.APP_BUILD_SHA,
 		workItemCapability,
 		accountCreditsCapability: createAccountCreditsCapability({

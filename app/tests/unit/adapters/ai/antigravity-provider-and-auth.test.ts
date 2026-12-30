@@ -17,6 +17,8 @@ import { refreshOpenAiCodexToken } from "@/adapters/server/connections/openai-co
 import {
 	createCliHarnessExecutor,
 	createSandboxAgentExecutors,
+	createSandboxShellCapability,
+	resolveNodeRepo,
 } from "@/bootstrap/capabilities/sandbox-workspace";
 import { runGraphWithScope } from "@/bootstrap/graph-executor.factory";
 import {
@@ -493,6 +495,156 @@ describe("createSandboxAgentExecutors ALS capture", () => {
 			expect(fetchSpy).toHaveBeenCalledTimes(1);
 			expect(seenEnvs[1]?.GH_TOKEN).toBe("ghs_test_token_1234567890");
 			expect(seenEnvs[1]?.GH_REPO).toBe("cogni-dao/node-template");
+		} finally {
+			fetchSpy.mockRestore();
+		}
+	});
+
+	it("preserves non-secret GH_REPO (without GH_TOKEN) on operator 401 for cli:developer and createSandboxShellCapability", async () => {
+		const seenEnvs: Array<Record<string, string>> = [];
+		const streamCommand = vi.fn(async function* (req: {
+			readonly envs: Record<string, string>;
+		}) {
+			seenEnvs.push({ ...req.envs });
+			yield {
+				type: "stdout" as const,
+				text: '{"event":"result","result":{"status":"SUCCESS","response":"ok","usage":{"input_tokens":1,"output_tokens":2}}}\n',
+			};
+			yield { type: "complete" as const, exitCode: 0, errorName: null };
+		});
+		const brokerResolve = vi.fn(async () => ({
+			provider: "google-antigravity" as const,
+			credentials: {
+				accessToken: "",
+				rawBundle: {
+					format: "agy-home-v1" as const,
+					files: { ".gemini/t": Buffer.from("t").toString("base64") },
+				},
+			},
+		}));
+		const fetchSpy = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation(async (input) => {
+				const url = String(input);
+				if (url.includes("/api/v1/vcs/push-token")) {
+					return new Response(JSON.stringify({}), { status: 401 });
+				}
+				return new Response(JSON.stringify({ ok: true }), { status: 200 });
+			});
+		try {
+			expect(
+				resolveNodeRepo(
+					{ WORK_ITEMS_PR_REPO: "a/.., cogni-dao/node-template" },
+					"cogni-dao/ignored",
+				),
+			).toBe("cogni-dao/node-template");
+			expect(
+				resolveNodeRepo(
+					{ WORK_ITEMS_PR_REPO: undefined },
+					"cogni-dao/from-spec",
+				),
+			).toBe("cogni-dao/from-spec");
+
+			const cliExecutor = createCliHarnessExecutor({
+				env: {
+					NODE_AI_OPERATOR_KEY: "op-key-expired",
+					COGNI_OPERATOR_URL: "https://cognidao.org",
+				} as never,
+				client: { streamCommand } as never,
+				broker: { resolve: brokerResolve } as never,
+				authorizer: { authorize: async () => ({ ok: true as const }) },
+				nodeRepo: "cogni-dao/node-template",
+			});
+			const result = runGraphWithScope({
+				executor: cliExecutor,
+				req: {
+					runId: "11111111-1111-4111-8111-111111111131",
+					graphId: "cli:developer",
+					messages: [{ role: "user", content: "check" }],
+					modelRef: {
+						providerKey: "antigravity",
+						modelId: "default",
+						connectionId: "22222222-2222-4222-8222-222222222222",
+					},
+				},
+				ctx: { actorUserId: "u-role" } as never,
+				billing: {
+					billingAccountId: "ba-role",
+					virtualKeyId: "vk-role",
+					requestId: "req-role",
+					traceId: "trace-role",
+				} as never,
+				llmService: new AntigravityModelProvider().createLlmService(),
+				usageSource: "antigravity" as never,
+			});
+			for await (const _ev of result.stream) {
+				// drain
+			}
+			expect(await result.final).toMatchObject({ ok: true });
+			expect(seenEnvs[0]?.GH_REPO).toBe("cogni-dao/node-template");
+			expect(seenEnvs[0]?.GH_TOKEN).toBeUndefined();
+
+			let shellBody: { envs?: Record<string, string> } | undefined;
+			fetchSpy.mockImplementation(async (input, init) => {
+				const url = String(input);
+				if (url.includes("/api/v1/vcs/push-token")) {
+					return new Response(JSON.stringify({}), { status: 401 });
+				}
+				if (init?.body && typeof init.body === "string") {
+					shellBody = JSON.parse(init.body) as {
+						envs?: Record<string, string>;
+					};
+				}
+				return new Response('data: {"type":"execution_complete"}\n\n', {
+					status: 200,
+					headers: { "content-type": "text/event-stream" },
+				});
+			});
+			const shellCap = createSandboxShellCapability(
+				{
+					SANDBOX_EXECD_TOKEN: "execd-tok",
+					SANDBOX_BASE_URL: "https://sandbox.test",
+					NODE_AI_OPERATOR_KEY: "op-key-expired",
+					COGNI_OPERATOR_URL: "https://cognidao.org",
+				} as never,
+				"cogni-dao/node-template",
+			);
+			expect(shellCap).not.toBeNull();
+			await runGraphWithScope({
+				executor: {
+					runGraph: () => ({
+						stream: (async function* () {
+							yield { type: "done" as const };
+						})(),
+						final: (async () => {
+							await shellCap?.run({ command: "true", timeoutMs: 5000 });
+							return {
+								ok: true as const,
+								runId: "11111111-1111-4111-8111-111111111132",
+								requestId: "req-shell",
+							};
+						})(),
+					}),
+				},
+				req: {
+					runId: "11111111-1111-4111-8111-111111111132",
+					graphId: "cli:developer",
+					messages: [],
+					modelRef: { providerKey: "antigravity", modelId: "default" },
+				},
+				billing: {
+					billingAccountId: "ba-shell",
+					virtualKeyId: "vk-shell",
+					requestId: "req-shell",
+					traceId: "trace-shell",
+				} as never,
+				llmService: new AntigravityModelProvider().createLlmService(),
+				usageSource: "antigravity" as never,
+			}).final;
+			expect(shellBody?.envs).toMatchObject({
+				GH_REPO: "cogni-dao/node-template",
+			});
+			expect(shellBody?.envs?.GH_TOKEN).toBeUndefined();
 		} finally {
 			fetchSpy.mockRestore();
 		}

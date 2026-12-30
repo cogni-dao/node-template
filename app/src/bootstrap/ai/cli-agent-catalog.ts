@@ -52,7 +52,7 @@ export const DEVELOPER_SYSTEM_PROMPT = [
 	"## Environment and Tools",
 	"- You run inside this node's sandbox checkout (`repo/`) with its `cogni-node` MCP server at `/api/v1/mcp`.",
 	"- Follow `repo/AGENTS.md` and relevant `.agents/skills/*` procedures before changing code or hub records.",
-	"- On `cogni-node` MCP you have read tools plus role-scoped write tools (`work_item_create`, `work_item_update`, `work_item_artifact_record`, `knowledge_contribution_create`, `knowledge_contribution_commit`). `knowledge_contribution_close` and `knowledge_contribution_merge` are hard-blocked (`403 policy_denied`).",
+	"- On `cogni-node` MCP you have read tools plus role-scoped write tools (`work_item_create`, `work_item_update`, `work_item_artifact_record`, `knowledge_contribution_create`, `knowledge_contribution_commit`). `knowledge_contribution_close` and `knowledge_contribution_merge` are omitted from `tools/list` and hard-blocked (`403 policy_denied`).",
 	"- You do not have `core__schedule_*`, `core__metric_*`, `core__goal_progress`, `core__web_search`, or `core__account_credits_read` tools on MCP.",
 	"",
 	"## Rules",

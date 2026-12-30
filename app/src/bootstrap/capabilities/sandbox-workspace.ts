@@ -34,8 +34,10 @@ import {
 	createSandboxConcurrencyLimiter,
 	createSandboxPushTokenEnv,
 	ExecdSandboxClient,
+	SANDBOX_REPO_REF_RE,
 	type SandboxAiEvent,
 } from "@cogni/sandbox";
+import { resolvePrRepoPin } from "@cogni/work-items";
 
 import { getExecutionScope } from "@/adapters/server";
 import { resolveNodeSourceContext } from "@/adapters/server/ai/langgraph/inproc.provider";
@@ -143,7 +145,7 @@ function adaptSandboxExecutorToGraphPort(
 }
 
 const SANDBOX_CLI_INSTRUCTIONS =
-	"You are running inside this node's sandbox with its `cogni-node` MCP server connected at `/api/v1/mcp` with role-scoped tools (`close` and `merge` are hard-blocked). " +
+	"You are running inside this node's sandbox with its `cogni-node` MCP server connected at `/api/v1/mcp` with role-scoped tools (`close` and `merge` are omitted from `tools/list` and hard-blocked). " +
 	"Load relevant skills or knowledge via `skill_read` / `knowledge_read` before acting, record work-item artifacts before advancing status when permitted, " +
 	"and never echo secrets or tokens.";
 
@@ -170,15 +172,31 @@ const logger = makeLogger({ component: "SandboxShell" });
 const agentLogger = makeLogger({ component: "SandboxAgentExecutor" });
 const sharedSandboxAgentLimiter = createSandboxConcurrencyLimiter(6);
 
+/** Resolve the node's validated non-secret `owner/repo` fallback for sandbox checkouts (`WORK_ITEMS_PR_REPO` first, else repo-spec source ref). */
+export function resolveNodeRepo(
+	env: Pick<ServerEnv, "WORK_ITEMS_PR_REPO">,
+	sourceRepoFallback?: string | null,
+): string | null {
+	const pinned = resolvePrRepoPin(env.WORK_ITEMS_PR_REPO).repos.find((repo) =>
+		SANDBOX_REPO_REF_RE.test(repo),
+	);
+	if (pinned) return pinned;
+	const candidate = sourceRepoFallback?.trim();
+	return candidate && SANDBOX_REPO_REF_RE.test(candidate) ? candidate : null;
+}
+
 /** Create the sandbox shell capability, or null when the token or origin is not configured. */
 export function createSandboxShellCapability(
 	env: ServerEnv,
+	nodeRepo?: string | null,
 ): SandboxShellCapability | null {
 	const accessToken = env.SANDBOX_EXECD_TOKEN;
 	if (!accessToken) return null;
 	const nodeSlug = getNodeName();
 	const baseUrl = resolveSandboxWorkspaceOrigin(env, nodeSlug);
 	if (!baseUrl) return null;
+	const fallbackRepo =
+		nodeRepo && SANDBOX_REPO_REF_RE.test(nodeRepo) ? nodeRepo : undefined;
 	return composeSandboxShellCapability({
 		baseUrl,
 		accessToken,
@@ -187,6 +205,7 @@ export function createSandboxShellCapability(
 			operatorKey: env.NODE_AI_OPERATOR_KEY,
 			operatorUrl: env.COGNI_OPERATOR_URL,
 			nodeSlug,
+			...(fallbackRepo ? { fallbackRepo } : {}),
 			onWarn: ({ adapter, errorCode }) =>
 				logger.warn(
 					{
@@ -227,8 +246,6 @@ export function createSandboxExecdClient(
 	return new ExecdSandboxClient({ baseUrl, accessToken });
 }
 
-const REPO_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/;
-
 /**
  * Create standardized GraphExecutorPort executors for `cli:*` agents running unmodified `agy` or `codex` CLIs.
  * Only entries registered in `CLI_AGENT_CATALOG` resolve prompts or MCP tokens — guarded `langgraph:*`
@@ -248,10 +265,15 @@ export function createSandboxAgentExecutors(params: {
 	readonly antigravity: GraphExecutorPort;
 	readonly codex: GraphExecutorPort;
 } {
+	const readOnlyRepo =
+		params.nodeRepo && SANDBOX_REPO_REF_RE.test(params.nodeRepo)
+			? params.nodeRepo
+			: null;
 	const callEnv = createSandboxPushTokenEnv({
 		operatorKey: params.env.NODE_AI_OPERATOR_KEY,
 		operatorUrl: params.env.COGNI_OPERATOR_URL,
 		nodeSlug: getNodeName(),
+		...(readOnlyRepo ? { fallbackRepo: readOnlyRepo } : {}),
 		onWarn: ({ adapter, errorCode }) =>
 			agentLogger.warn(
 				{
@@ -291,10 +313,6 @@ export function createSandboxAgentExecutors(params: {
 		);
 	};
 
-	const readOnlyRepo =
-		params.nodeRepo && REPO_REF_RE.test(params.nodeRepo)
-			? params.nodeRepo
-			: null;
 	const readOnlyCallEnv = readOnlyRepo
 		? async () => ({ GH_REPO: readOnlyRepo })
 		: undefined;

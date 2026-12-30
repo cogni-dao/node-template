@@ -92,4 +92,91 @@ describe("createSandboxPushTokenEnv", () => {
     expect(onWarn).toHaveBeenCalledWith({ adapter: "none", errorCode: "no_push_credential" });
     expect(SANDBOX_PUSH_TOKEN_EVENT).toBe("adapter.sandbox.push_token");
   });
+
+  it("preserves validated non-secret GH_REPO (without GH_TOKEN) on 401, 503, backoff, and unset key", async () => {
+    let now = T0;
+    onWarn.mockClear();
+    const fetch401 = vi.fn(async () => json(401, {}));
+    const provider401 = createSandboxPushTokenEnv({
+      ...fleet,
+      fallbackRepo: "cogni-dao/node-template",
+      fetch: fetch401 as typeof fetch,
+      now: () => now,
+    });
+    expect(await provider401()).toEqual({ GH_REPO: "cogni-dao/node-template" });
+    expect(onWarn).toHaveBeenCalledWith({ adapter: "operator", errorCode: "operator_401" });
+    now = T0 + 30_000;
+    expect(await provider401()).toEqual({ GH_REPO: "cogni-dao/node-template" });
+    expect(fetch401).toHaveBeenCalledOnce();
+
+    const fetch503 = vi.fn(async () => json(503, { errorCode: "authz_unavailable" }));
+    const provider503 = createSandboxPushTokenEnv({
+      ...fleet,
+      fallbackRepo: "cogni-dao/node-template",
+      fetch: fetch503 as typeof fetch,
+      now: () => now,
+    });
+    expect(await provider503()).toEqual({ GH_REPO: "cogni-dao/node-template" });
+
+    onWarn.mockClear();
+    const providerUnset = createSandboxPushTokenEnv({
+      ...fleet,
+      operatorKey: undefined,
+      fallbackRepo: "cogni-dao/node-template",
+    });
+    expect(await providerUnset()).toEqual({ GH_REPO: "cogni-dao/node-template" });
+    expect(await providerUnset()).toEqual({ GH_REPO: "cogni-dao/node-template" });
+    expect(onWarn).toHaveBeenCalledOnce();
+  });
+
+  it("prefers operator owner/repo on 200 and fills fallbackRepo when 200 omits owner/repo", async () => {
+    const fetchWithRepo = vi.fn(async () =>
+      json(200, { token: "ghs_op", expiresAt: "2026-01-01T01:00:00Z", owner: "cogni-dao", repo: "poly" })
+    );
+    const providerOverride = createSandboxPushTokenEnv({
+      ...fleet,
+      fallbackRepo: "cogni-dao/fallback",
+      fetch: fetchWithRepo as typeof fetch,
+      now: () => T0,
+    });
+    expect(await providerOverride()).toEqual({ GH_TOKEN: "ghs_op", GH_REPO: "cogni-dao/poly" });
+
+    const fetchNoRepo = vi.fn(async () => json(200, { token: "ghs_op", expiresAt: "2026-01-01T01:00:00Z" }));
+    const providerFill = createSandboxPushTokenEnv({
+      ...fleet,
+      fallbackRepo: "cogni-dao/fallback",
+      fetch: fetchNoRepo as typeof fetch,
+      now: () => T0,
+    });
+    expect(await providerFill()).toEqual({ GH_TOKEN: "ghs_op", GH_REPO: "cogni-dao/fallback" });
+
+    const providerNoFallback = createSandboxPushTokenEnv({
+      ...fleet,
+      fetch: fetchNoRepo as typeof fetch,
+      now: () => T0,
+    });
+    expect(await providerNoFallback()).toEqual({ GH_TOKEN: "ghs_op" });
+  });
+
+  it("drops malformed and dot-traversal fallbackRepo and operator repo values", async () => {
+    for (const bad of ["cogni-dao/..", "cogni-dao/.", "cogni-dao/a..b", "../poly", "x; rm -rf /"]) {
+      const fetch401 = vi.fn(async () => json(401, {}));
+      const provider = createSandboxPushTokenEnv({
+        ...fleet,
+        fallbackRepo: bad,
+        fetch: fetch401 as typeof fetch,
+        now: () => T0,
+      });
+      expect(await provider()).toEqual({});
+    }
+    const fetchDot = vi.fn(async () =>
+      json(200, { token: "ghs_op", expiresAt: "2026-01-01T01:00:00Z", owner: "cogni-dao", repo: ".." })
+    );
+    const providerDot = createSandboxPushTokenEnv({
+      ...fleet,
+      fetch: fetchDot as typeof fetch,
+      now: () => T0,
+    });
+    expect(await providerDot()).toEqual({ GH_TOKEN: "ghs_op" });
+  });
 });

@@ -61,6 +61,7 @@ import { NODE_LOCAL_CATALOG } from "@/bootstrap/ai/secret-probe";
 import {
 	createCliHarnessExecutor,
 	graphErrorRunResult,
+	resolveNodeRepo,
 } from "@/bootstrap/capabilities/sandbox-workspace";
 import type {
 	BillingContext,
@@ -134,10 +135,10 @@ export function createGraphExecutor(
 
 	const container = getContainer();
 	if (container.sandboxExecdClient && container.connectionBroker) {
-		const rawNodeRepo =
-			runtimeEnv.WORK_ITEMS_PR_REPO ??
-			getLedgerConfig()?.activitySources?.github?.sourceRefs?.[0] ??
-			null;
+		const nodeRepo = resolveNodeRepo(
+			runtimeEnv,
+			getLedgerConfig()?.activitySources?.github?.sourceRefs?.[0] ?? null,
+		);
 		providers.set(
 			"cli",
 			createCliHarnessExecutor({
@@ -146,7 +147,7 @@ export function createGraphExecutor(
 				broker: container.connectionBroker,
 				authorizer: container.sandboxActorAuthorizer,
 				nodeId: container.nodeId,
-				...(rawNodeRepo ? { nodeRepo: rawNodeRepo } : {}),
+				...(nodeRepo ? { nodeRepo } : {}),
 				mission: getNodeMission(),
 				...(container.knowledgeStorePort
 					? { knowledgeStorePort: container.knowledgeStorePort }

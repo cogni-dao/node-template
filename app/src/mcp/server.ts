@@ -23,6 +23,7 @@ import {
 	authorize,
 	composeAgentRoutes,
 } from "@cogni/agent-grants";
+import { agentMeHttp } from "@cogni/agent-grants/http";
 import {
 	routeAttribution,
 	runAttribution,
@@ -30,6 +31,7 @@ import {
 } from "@cogni/work-items";
 import {
 	createNodeMcpHandler,
+	MCP_WRITE_TOOL_AUTHORITY,
 	type NodeMcpDeps,
 	type NodeMcpRequestContext,
 } from "@cogni-dao/node-mcp";
@@ -42,7 +44,11 @@ import { getContainer } from "@/bootstrap/container";
 import { nodeExtensions } from "@/node-extensions";
 import { getNodeName } from "@/shared/config";
 import { serverEnv } from "@/shared/env";
-import type { RequestContext } from "@/shared/observability";
+import {
+	EVENT_NAMES,
+	failureFields,
+	type RequestContext,
+} from "@/shared/observability";
 
 const ROUTE_ONLY_CAPABILITIES = composeAgentRoutes(
 	nodeExtensions.routes,
@@ -94,11 +100,9 @@ export function createNodeMcpServer(
 	const cliEntry = sandboxSession
 		? resolveCliAgentEntry(sandboxSession.graphId)
 		: undefined;
+	const allowedMcpWriteTools = cliEntry?.allowedMcpWriteTools ?? [];
 	const isWriteToolAllowedForRole = (toolName: string): boolean =>
-		Boolean(
-			cliEntry &&
-				(cliEntry.allowedMcpWriteTools as readonly string[]).includes(toolName),
-		);
+		(allowedMcpWriteTools as readonly string[]).includes(toolName);
 
 	const authorizeRoute: NodeMcpDeps<WriteAttribution>["authorizeRoute"] =
 		sandboxSession
@@ -232,18 +236,143 @@ export function createNodeMcpServer(
 			}
 		}
 	}
-	const effectivePorts: NodeMcpPorts = sandboxSession
-		? {
-				...ports,
-				writes: effectiveWrites,
-			}
-		: ports;
+	const sandboxInstructions = sandboxSession
+		? [
+				"Session start: if <agent-contract> was not already injected by a session hook, call node_cognition_read once for mission, agent contract, goals, and domains; skip it when <agent-contract> is already in context.",
+				"Knowledge: call knowledge_search(query) (domain optional) or knowledge_index(domain) before knowledge_read(id); paginate past 5 links with knowledge_citations(id, cursor); never guess atom ids.",
+				"Work items: page with work_item_list + cursor, then read details with work_item_read(id, include, artifact).",
+				allowedMcpWriteTools.length > 0
+					? `Permitted write tools for this role (${sandboxSession.graphId}): ${allowedMcpWriteTools.join(", ")}.`
+					: `Read-only session (${sandboxSession.graphId}): no write tools are permitted.`,
+				"Writes & auth: call node_whoami to inspect actingPrincipalId, principalSlug, isAdmin status, and effective role-filtered grants.",
+				"Errors: inspect status, code, retryable, issues, and action; never retry non-retryable 4xx without changing inputs.",
+			].join("\n")
+		: undefined;
+
+	const sandboxWhoAmI: NodeMcpPorts["reads"]["node_whoami"] | undefined =
+		sandboxSession
+			? async (_args, { caller }) => {
+					if (sandboxSession.principalClass === "unavailable") {
+						return {
+							status: 503,
+							body: {
+								error: "authz_unavailable",
+								code: "authz_unavailable",
+								retryable: true,
+							},
+						};
+					}
+					let targetPrincipalId: string;
+					if (sandboxSession.principalClass === "human") {
+						if (!sandboxSession.actingPrincipalId) {
+							return {
+								status: 403,
+								body: {
+									error: "policy_denied",
+									code: "policy_denied",
+									retryable: false,
+									reason: "no_principal",
+								},
+							};
+						}
+						targetPrincipalId = sandboxSession.actingPrincipalId;
+					} else if (sandboxSession.principalClass === "external") {
+						targetPrincipalId = caller.userId;
+					} else {
+						return {
+							status: 403,
+							body: {
+								error: "policy_denied",
+								code: "policy_denied",
+								retryable: false,
+								reason: "unsupported_principal_class",
+							},
+						};
+					}
+					const container = getContainer();
+					const res = await agentMeHttp(
+						{
+							onUnavailable: (routeId, error) =>
+								log.error(
+									{
+										event: EVENT_NAMES.AGENT_ROLES_UNAVAILABLE,
+										routeId,
+										...failureFields(error),
+									},
+									EVENT_NAMES.AGENT_ROLES_UNAVAILABLE,
+								),
+						},
+						{
+							userId: targetPrincipalId,
+							via: "bearer",
+							authority: container.agentAuthority,
+						},
+					);
+					if (res.status !== 200) {
+						return { status: res.status, body: res.body };
+					}
+					const body = res.body as {
+						grants?: readonly {
+							readonly scope: string;
+							readonly accountId: string | null;
+							readonly since: string;
+						}[];
+						[key: string]: unknown;
+					};
+					const allowedScopes = new Set<string>();
+					for (const toolName of allowedMcpWriteTools) {
+						const capId = (
+							MCP_WRITE_TOOL_AUTHORITY as Readonly<
+								Record<string, string | undefined>
+							>
+						)[toolName];
+						if (!capId) continue;
+						const scope =
+							ROUTE_ONLY_CAPABILITIES[capId]?.requires.scope ??
+							container.toolBundle.find((bt) => bt.contract.name === capId)
+								?.contract.requires?.scope;
+						if (scope) allowedScopes.add(scope);
+					}
+					const effectiveGrants = (body.grants ?? []).filter(
+						(grant) =>
+							grant.accountId === null && allowedScopes.has(grant.scope),
+					);
+					return {
+						status: 200,
+						body: {
+							...body,
+							grants: effectiveGrants,
+							actingPrincipalId: targetPrincipalId,
+							principalSlug:
+								sandboxSession.principalClass === "human"
+									? (sandboxSession.principalSlug ?? null)
+									: null,
+							graphId: sandboxSession.graphId,
+							requestedBy: caller.userId,
+							allowedMcpWriteTools: [...allowedMcpWriteTools],
+						},
+					};
+				}
+			: undefined;
+
+	const effectivePorts: NodeMcpPorts =
+		sandboxSession && sandboxWhoAmI
+			? {
+					reads: {
+						...ports.reads,
+						node_whoami: sandboxWhoAmI,
+					},
+					writes: effectiveWrites,
+				}
+			: ports;
 
 	return createNodeMcpHandler<WriteAttribution>({
 		serverInfo: {
 			name: `${getNodeName()}-mcp`,
 			version: env.APP_BUILD_SHA ?? "dev",
 		},
+		...(sandboxInstructions ? { instructions: sandboxInstructions } : {}),
+		...(sandboxSession ? { allowedWriteTools: allowedMcpWriteTools } : {}),
 		...effectivePorts,
 		authorizeRoute,
 		routeAttribution: buildAttribution,
