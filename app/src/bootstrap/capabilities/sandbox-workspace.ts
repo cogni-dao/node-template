@@ -13,13 +13,20 @@
  *   - RUN_FROM_THE_SCOPE: the run id comes from the execution scope the tool guard binds, never from tool params.
  *   - PUSH_TOKEN_PER_CALL: each call gets a 1-hour, one-repo GH_TOKEN minted by the operator; no GitHub key
  *     reaches the sandbox lease (`createSandboxPushTokenEnv` in `@cogni/sandbox`).
+ *   - NO_DEAD_GRANT_TOGGLES: CLI roles listing `core__sandbox_shell` enforce `sandbox:exec` via `authorize()`
+ *     against the acting internal principal before spawning the sandbox CLI.
  * Side-effects: logs `adapter.sandbox.tick`
  * Links: packages/sandbox, services/sandbox/, https://node-template.cognidao.org/knowledge/sandbox-cli-agent-sessions
  * @internal
  */
 
+import { type AuthzDecision, authorize } from "@cogni/agent-grants";
 import type { AiEvent, AiExecutionErrorCode } from "@cogni/ai-core";
-import type { SandboxShellCapability } from "@cogni/ai-tools";
+import {
+	SANDBOX_SHELL_NAME,
+	type SandboxShellCapability,
+	sandboxShellContract,
+} from "@cogni/ai-tools";
 import type {
 	ExecutionContext,
 	GraphExecutorPort,
@@ -42,6 +49,7 @@ import { resolvePrRepoPin } from "@cogni/work-items";
 import { getExecutionScope } from "@/adapters/server";
 import { resolveNodeSourceContext } from "@/adapters/server/ai/langgraph/inproc.provider";
 import { issueSandboxMcpToken } from "@/app/_lib/auth/sandbox-mcp-token";
+import type { AgentToolAuthority } from "@/bootstrap/agent-authority";
 import { resolveCliAgentEntry } from "@/bootstrap/ai/cli-agent-catalog";
 import { resolveSandboxWorkspaceOrigin } from "@/bootstrap/capabilities/sandbox-origin";
 import type { SandboxActorAuthorizer } from "@/bootstrap/node-admin-gate";
@@ -257,6 +265,10 @@ export function createSandboxAgentExecutors(params: {
 	readonly client: ExecdSandboxClient;
 	readonly broker: ConnectionBrokerPort;
 	readonly authorizer: SandboxActorAuthorizer;
+	readonly agentAuthority: Pick<
+		AgentToolAuthority,
+		"principalClass" | "resolvePrincipal" | "guardDeps"
+	>;
 	readonly nodeId?: string;
 	readonly nodeRepo?: string | null;
 	readonly mission?: string | null;
@@ -337,8 +349,117 @@ export function createSandboxAgentExecutors(params: {
 					engine,
 					client: params.client,
 					limiter: sharedSandboxAgentLimiter,
-					authorizeActor: (actorUserId) =>
-						params.authorizer.authorize(actorUserId),
+					authorizeActor: async (actorUserId) => {
+						const actorDecision =
+							await params.authorizer.authorize(actorUserId);
+						if (!actorDecision.ok) return actorDecision;
+						if (!cliEntry) {
+							return { ok: false, reason: "unknown_cli_role" };
+						}
+						if (!cliEntry.toolIds.includes(SANDBOX_SHELL_NAME)) {
+							return { ok: true };
+						}
+						let principalClass: string;
+						try {
+							principalClass =
+								await params.agentAuthority.principalClass(actorUserId);
+						} catch (err) {
+							agentLogger.warn(
+								{
+									event: "sandbox.agent.bootstrap_warn",
+									phase: "sandbox_authz",
+									runId: req.runId,
+									error: err instanceof Error ? err.name : "unknown",
+								},
+								"sandbox.agent.bootstrap_warn",
+							);
+							return { ok: false, reason: "authz_unavailable" };
+						}
+						if (principalClass === "external") {
+							return { ok: true };
+						}
+						if (principalClass !== "human") {
+							return { ok: false, reason: "unsupported_principal_class" };
+						}
+						if (!cliEntry.principal) {
+							return { ok: false, reason: "no_principal" };
+						}
+						const sandboxRequires = sandboxShellContract.requires;
+						if (!sandboxRequires) {
+							return { ok: false, reason: "no_requires" };
+						}
+						let principalId: string | null;
+						try {
+							principalId = await params.agentAuthority.resolvePrincipal(
+								cliEntry.principal,
+							);
+						} catch (err) {
+							agentLogger.warn(
+								{
+									event: "sandbox.agent.bootstrap_warn",
+									phase: "sandbox_authz",
+									runId: req.runId,
+									error: err instanceof Error ? err.name : "unknown",
+								},
+								"sandbox.agent.bootstrap_warn",
+							);
+							return { ok: false, reason: "authz_unavailable" };
+						}
+						if (!principalId) {
+							return { ok: false, reason: "no_principal" };
+						}
+						let decision: AuthzDecision;
+						try {
+							decision = await params.agentAuthority.guardDeps.withStore(
+								(store) =>
+									authorize(store, params.agentAuthority.guardDeps.adminCheck, {
+										principalId,
+										subjectUserId: actorUserId,
+										requires: sandboxRequires,
+									}),
+							);
+						} catch (err) {
+							agentLogger.warn(
+								{
+									event: "sandbox.agent.bootstrap_warn",
+									phase: "sandbox_authz",
+									runId: req.runId,
+									error: err instanceof Error ? err.name : "unknown",
+								},
+								"sandbox.agent.bootstrap_warn",
+							);
+							decision = {
+								decision: "deny",
+								code: "authz_unavailable",
+								reason: "store_unavailable",
+							};
+						}
+						params.agentAuthority.guardDeps.onDecision?.({
+							principal: principalId,
+							subject: actorUserId,
+							payer: tenantId,
+							tool: SANDBOX_SHELL_NAME,
+							decision: decision.decision,
+							code: decision.decision === "allow" ? "allowed" : decision.code,
+							reason:
+								decision.decision === "allow"
+									? decision.basis
+									: decision.reason,
+							runId: req.runId,
+							route: null,
+							account: null,
+						});
+						if (decision.decision !== "allow") {
+							return {
+								ok: false,
+								reason:
+									decision.code === "authz_unavailable"
+										? "authz_unavailable"
+										: decision.reason,
+							};
+						}
+						return { ok: true };
+					},
 					getAbortSignal: () => abortSignal,
 					...(roleCallEnv ? { callEnv: roleCallEnv } : {}),
 					onEvent,
@@ -485,6 +606,10 @@ export function createCliHarnessExecutor(params: {
 	readonly client: ExecdSandboxClient;
 	readonly broker: ConnectionBrokerPort;
 	readonly authorizer: SandboxActorAuthorizer;
+	readonly agentAuthority: Pick<
+		AgentToolAuthority,
+		"principalClass" | "resolvePrincipal" | "guardDeps"
+	>;
 	readonly nodeId?: string;
 	readonly nodeRepo?: string | null;
 	readonly mission?: string | null;

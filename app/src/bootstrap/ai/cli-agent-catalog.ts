@@ -10,6 +10,7 @@
  *   Pure data and lookup helpers — zero execution dependencies, zero runtime env reads.
  * Invariants:
  *   - AGENT_NOT_RUNTIME: Entries represent node roles (e.g. `cli:developer`, `cli:knowledge-reviewer`), never CLI runtimes (`antigravity`, `codex`).
+ *   - HARNESS_INDEPENDENT_ACTOR_SLUGS: Permanent `agent_principals.slug` values name the node role (`developer`, `knowledge-reviewer`) without a harness prefix, matching `prioritizer`.
  *   - HARNESS_IS_NOT_PLACEMENT: `cli` identifies the external CLI agent loop, separate from where it runs.
  *   - LEAST_PRIVILEGE_PER_ROLE: Push-token minting (`allowPushToken`) and MCP write tools (`allowedMcpWriteTools`) are enforced server-side per role.
  * Side-effects: none
@@ -19,9 +20,8 @@
 
 export const CLI_PROVIDER_ID = "cli" as const;
 export const DEFAULT_CLI_GRAPH_ID = "cli:developer" as const;
-export const CLI_DEVELOPER_PRINCIPAL = "cli-developer" as const;
-export const CLI_KNOWLEDGE_REVIEWER_PRINCIPAL =
-	"cli-knowledge-reviewer" as const;
+export const CLI_DEVELOPER_PRINCIPAL = "developer" as const;
+export const CLI_KNOWLEDGE_REVIEWER_PRINCIPAL = "knowledge-reviewer" as const;
 
 export type CliMcpWriteToolName =
 	| "work_item_create"
@@ -35,7 +35,7 @@ export interface CliAgentCatalogEntry {
 	readonly description: string;
 	/** Internal agent principal slug (`agent_principals.slug`). Absent means no MCP token is minted. */
 	readonly principal?: string;
-	/** Canonical `@cogni/ai-tools` IDs so `/admin/ai-access` surfaces the scopes each CLI role needs. */
+	/** Canonical `@cogni/ai-tools` IDs and route-only capability IDs (e.g. `knowledge.contribute`) so `/admin/ai-access` surfaces the scopes each CLI role needs. */
 	readonly toolIds: readonly string[];
 	/** Server-enforced MCP write allowlist for this role (`knowledge_contribution_close`/`merge` stay hard-blocked). */
 	readonly allowedMcpWriteTools: readonly CliMcpWriteToolName[];

@@ -378,7 +378,7 @@ describe("createAgentToolAuthority", () => {
       nodeAdmin: { check: async () => ({ ok: false, errorCode: "authz_denied" }) },
       log: syncLog,
       tools: [{ id: "core__work_item_update", requires }],
-      graphs: [{ principal: "cli-developer", toolIds: ["core__work_item_update", "knowledge.contribute"] }],
+      graphs: [{ principal: "developer", toolIds: ["core__work_item_update", "knowledge.contribute"] }],
       systemUserIds: [],
     });
 
@@ -386,9 +386,9 @@ describe("createAgentToolAuthority", () => {
     expect(writes).toEqual([]);
 
     const view = await auth.listNodeAi();
-    expect(writes).toEqual(["users", "principal:cli-developer"]);
+    expect(writes).toEqual(["users", "principal:developer"]);
     expect(
-      view.permissions.some((p) => p.who === "cli-developer" && p.scope === "knowledge:contribute")
+      view.permissions.some((p) => p.who === "developer" && p.scope === "knowledge:contribute")
     ).toBe(true);
 
     writes.length = 0;

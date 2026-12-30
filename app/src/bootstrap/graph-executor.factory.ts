@@ -146,6 +146,7 @@ export function createGraphExecutor(
 				client: container.sandboxExecdClient,
 				broker: container.connectionBroker,
 				authorizer: container.sandboxActorAuthorizer,
+				agentAuthority: container.agentAuthority,
 				nodeId: container.nodeId,
 				...(nodeRepo ? { nodeRepo } : {}),
 				mission: getNodeMission(),

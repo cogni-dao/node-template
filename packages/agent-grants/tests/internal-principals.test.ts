@@ -90,9 +90,9 @@ describe("internal-principals auto-sync", () => {
   });
 
   it("derives deterministic v4-shaped UUIDs for new slugs and rejects invalid slugs", async () => {
-    const a = await internalPrincipalId("cli-developer");
-    const b = await internalPrincipalId("cli-developer");
-    const c = await internalPrincipalId("cli-knowledge-reviewer");
+    const a = await internalPrincipalId("developer");
+    const b = await internalPrincipalId("developer");
+    const c = await internalPrincipalId("knowledge-reviewer");
     expect(a).toBe(b);
     expect(a).not.toBe(c);
     expect(a).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
@@ -102,29 +102,29 @@ describe("internal-principals auto-sync", () => {
   });
 
   it("performs zero writes when all declared slugs already exist and never touches credentials or grants", async () => {
-    const devId = await internalPrincipalId("cli-developer");
-    const db = makeFakeDb([{ user_id: devId, kind: "internal", slug: "cli-developer" }]);
-    const res = await syncInternalPrincipals(db.sql, ["cli-developer", "cli-developer"]);
-    expect(res.get("cli-developer")).toBe(devId);
+    const devId = await internalPrincipalId("developer");
+    const db = makeFakeDb([{ user_id: devId, kind: "internal", slug: "developer" }]);
+    const res = await syncInternalPrincipals(db.sql, ["developer", "developer"]);
+    expect(res.get("developer")).toBe(devId);
     expect(db.getBegins()).toBe(0);
     expect(db.writes).toEqual([]);
   });
 
   it("inserts only missing slugs in one transaction with zero credential or role writes", async () => {
-    const devId = await internalPrincipalId("cli-developer");
-    const revId = await internalPrincipalId("cli-knowledge-reviewer");
-    const db = makeFakeDb([{ user_id: devId, kind: "internal", slug: "cli-developer" }]);
-    const res = await syncInternalPrincipals(db.sql, ["cli-developer", "cli-knowledge-reviewer", "cli-knowledge-reviewer"]);
-    expect(res.get("cli-developer")).toBe(devId);
-    expect(res.get("cli-knowledge-reviewer")).toBe(revId);
+    const devId = await internalPrincipalId("developer");
+    const revId = await internalPrincipalId("knowledge-reviewer");
+    const db = makeFakeDb([{ user_id: devId, kind: "internal", slug: "developer" }]);
+    const res = await syncInternalPrincipals(db.sql, ["developer", "knowledge-reviewer", "knowledge-reviewer"]);
+    expect(res.get("developer")).toBe(devId);
+    expect(res.get("knowledge-reviewer")).toBe(revId);
     expect(db.getBegins()).toBe(1);
     expect(db.writes).toEqual(["users", "agent_principals"]);
     expect(db.rows).toHaveLength(2);
   });
 
   it("throws internal_principal_slug_conflict and rolls back users insert on non-internal collision", async () => {
-    const db = makeFakeDb([{ user_id: "existing-ext-id", kind: "external", slug: "cli-developer" }]);
-    await expect(syncInternalPrincipals(db.sql, ["cli-developer"])).rejects.toThrow("internal_principal_slug_conflict");
+    const db = makeFakeDb([{ user_id: "existing-ext-id", kind: "external", slug: "developer" }]);
+    await expect(syncInternalPrincipals(db.sql, ["developer"])).rejects.toThrow("internal_principal_slug_conflict");
     expect(db.users.size).toBe(1);
   });
 
@@ -134,6 +134,6 @@ describe("internal-principals auto-sync", () => {
       if (sql.includes("SELECT")) return [];
       return [];
     }) as unknown as SqlTag;
-    await expect(ensureInternalPrincipal(fakeTx, "cli-developer")).rejects.toThrow("internal_principal_slug_conflict");
+    await expect(ensureInternalPrincipal(fakeTx, "developer")).rejects.toThrow("internal_principal_slug_conflict");
   });
 });

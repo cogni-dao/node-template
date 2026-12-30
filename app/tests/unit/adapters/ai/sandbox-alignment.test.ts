@@ -548,7 +548,7 @@ describe("createNodeMcpServer sandbox RBAC and runAttribution", () => {
 			code: "policy_denied",
 			reason: "missing_role",
 		});
-		const ungranted = await callContribute("cli-developer-uuid");
+		const ungranted = await callContribute("developer-uuid");
 		expect(ungranted.result?.isError).toBe(true);
 		expect(ungranted.result?.structuredContent).toMatchObject({
 			code: "policy_denied",
@@ -557,7 +557,7 @@ describe("createNodeMcpServer sandbox RBAC and runAttribution", () => {
 			expect.anything(),
 			expect.anything(),
 			expect.objectContaining({
-				principalId: "cli-developer-uuid",
+				principalId: "developer-uuid",
 				subjectUserId: "caller-1",
 				requires: expect.objectContaining({ scope: "knowledge:contribute" }),
 			}),
@@ -565,7 +565,7 @@ describe("createNodeMcpServer sandbox RBAC and runAttribution", () => {
 		expect(mockAuthorizeRoute).not.toHaveBeenCalled();
 
 		mockAuthorize.mockResolvedValueOnce({ decision: "allow", basis: "role" });
-		const allowed = await callContribute("cli-developer-uuid");
+		const allowed = await callContribute("developer-uuid");
 		expect(allowed.result?.isError).not.toBe(true);
 		expect(mockAuthorizeRoute).not.toHaveBeenCalled();
 	});
@@ -688,14 +688,14 @@ describe("createNodeMcpServer sandbox RBAC and runAttribution", () => {
 					},
 				],
 			},
-			"cli-developer-uuid",
+			"developer-uuid",
 		);
 		expect(commitAllowed.result?.isError).not.toBe(true);
 		expect(mockAuthorize).toHaveBeenCalledWith(
 			expect.anything(),
 			expect.anything(),
 			expect.objectContaining({
-				principalId: "cli-developer-uuid",
+				principalId: "developer-uuid",
 				subjectUserId: "caller-1",
 				requires: expect.objectContaining({ scope: "knowledge:contribute" }),
 			}),
@@ -1176,14 +1176,14 @@ describe("sandbox-schedule and core__schedule_manage parity", () => {
 		expect(isCliGraphId("cli:knowledge-reviewer")).toBe(true);
 		expect(isCliGraphId("langgraph:cogni")).toBe(false);
 		expect(resolveCliAgentEntry("cli:developer")?.principal).toBe(
-			"cli-developer",
+			"developer",
 		);
 		expect(resolveCliAgentEntry("cli:developer")?.toolIds).toContain(
 			"knowledge.contribute",
 		);
 		expect(resolveCliAgentEntry("cli:developer")?.allowPushToken).toBe(true);
 		expect(resolveCliAgentEntry("cli:knowledge-reviewer")).toMatchObject({
-			principal: "cli-knowledge-reviewer",
+			principal: "knowledge-reviewer",
 			allowPushToken: false,
 			allowedMcpWriteTools: ["work_item_artifact_record"],
 		});
@@ -1460,10 +1460,10 @@ describe("sandbox-schedule and core__schedule_manage parity", () => {
 			{
 				user: humanSessionUser,
 				graphId: "cli:developer",
-				principalSlug: "cli-developer",
+				principalSlug: "developer",
 				runId: randomUUID(),
 				principalClass: "human",
-				actingPrincipalId: "cli-dev-uuid",
+				actingPrincipalId: "developer-uuid",
 			},
 			() =>
 				nodeMcpPorts(
@@ -1482,8 +1482,8 @@ describe("sandbox-schedule and core__schedule_manage parity", () => {
 		expect(mockCreateContribution).toHaveBeenCalledWith(
 			expect.any(Request),
 			expect.objectContaining({
-				id: "cli-dev-uuid",
-				displayName: "cli-developer",
+				id: "developer-uuid",
+				displayName: "developer",
 				via: "bearer",
 			}),
 		);
@@ -1492,7 +1492,7 @@ describe("sandbox-schedule and core__schedule_manage parity", () => {
 			{
 				user: humanSessionUser,
 				graphId: "cli:developer",
-				principalSlug: "cli-developer",
+				principalSlug: "developer",
 				runId: randomUUID(),
 				principalClass: "human",
 				actingPrincipalId: null,
@@ -1520,7 +1520,7 @@ describe("sandbox-schedule and core__schedule_manage parity", () => {
 			{
 				user: externalSessionUser,
 				graphId: "cli:developer",
-				principalSlug: "cli-developer",
+				principalSlug: "developer",
 				runId: randomUUID(),
 				principalClass: "external",
 				actingPrincipalId: null,
