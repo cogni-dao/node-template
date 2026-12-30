@@ -70,13 +70,18 @@ export type RoleState = "pending" | "granted" | "denied" | "revoked" | "expired"
 /** What `authorizeAccount()` found: the account's owner, an agent holding a live delegated row, or nothing (a non-disclosing 404). */
 export type AccountAccess = "owner" | "delegated" | null;
 
+/** What kind of principal owns a grant row (`KIND_IS_SHOWN_TRUTHFULLY`). */
+export type RolePrincipalKind = "internal" | "external" | "human" | "org";
+
 /** One pending or live grant row, with who it is for. For the admin table. */
 export interface RoleRow {
   readonly principalUserId: string;
   /** The catalog slug for an internal AI, else null. */
   readonly slug: string | null;
   readonly internal: boolean;
-  /** The slug for an internal AI (the slug IS its name), else the outside agent's registered name. */
+  /** Truthful principal kind from `agent_principals` (`human` when no row exists). Optional for legacy stubs. */
+  readonly principalKind?: RolePrincipalKind | undefined;
+  /** The slug for an internal AI (the slug IS its name), else the user's or outside agent's name. */
   readonly name: string | null;
   /** A plain note that the agent is tied to something outside, such as "GitHub linked". Null when nothing is known. */
   readonly hint: string | null;
@@ -98,6 +103,7 @@ export interface PendingAskView {
   readonly principalUserId: string;
   readonly slug: string | null;
   readonly internal: boolean;
+  readonly principalKind?: RolePrincipalKind | undefined;
   readonly name: string | null;
   readonly hint: string | null;
   readonly scope: string;
@@ -257,8 +263,10 @@ export interface NodeAiPermissionView {
   readonly principalUserId: string;
   /** The agent's identifier: the slug for this node's AI, the registered name for an outside agent. Never a vanity label. */
   readonly who: string;
-  /** True for an agent that is not one of this node's own AI. */
+  /** True for an outside agent or org (not this node's AI and not a human). */
   readonly outside: boolean;
+  /** Truthful principal kind (`internal`, `external`, `human`, `org`). Optional for legacy stubs. */
+  readonly principalKind?: RolePrincipalKind | undefined;
   /** A plain note such as "GitHub linked", or null. */
   readonly hint: string | null;
   /** Opaque to the human; the table sends it back unchanged when the admin clicks. */

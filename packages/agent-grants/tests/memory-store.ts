@@ -42,7 +42,10 @@ export function memoryStore(init?: {
     expiresInMs?: number;
   }>;
   principals?: Record<string, string>;
+  /** user ids representing humans (no `agent_principals` row). Non-internal users default to `external`. */
+  humans?: readonly string[];
   names?: Record<string, string>;
+  hints?: Record<string, string>;
   /** user id -> the billing account id that user owns. */
   accounts?: Record<string, string>;
   /** billing account id -> the owner source of the org that owns it (the account's owner user is an org). */
@@ -98,12 +101,15 @@ export function memoryStore(init?: {
     const slug = slugOf(id);
     return slug ? (init?.names?.[slug] ?? slug) : (init?.names?.[id] ?? null);
   };
+  const kindOf = (id: string) =>
+    slugOf(id) !== null ? ("internal" as const) : init?.humans?.includes(id) ? ("human" as const) : ("external" as const);
   const toView = (r: MemoryRole): RoleRow => ({
     principalUserId: r.principal,
     slug: slugOf(r.principal),
     internal: slugOf(r.principal) !== null,
+    principalKind: kindOf(r.principal),
     name: nameOf(r.principal),
-    hint: null,
+    hint: init?.hints?.[r.principal] ?? null,
     scope: r.scope,
     state: r.approvedBy ? "granted" : "pending",
     at: "2026-11-09T00:00:00.000Z",
@@ -256,8 +262,9 @@ export function memoryStore(init?: {
         principalUserId: r.principal,
         slug: slugOf(r.principal),
         internal: isInternal(r.principal),
+        principalKind: kindOf(r.principal),
         name: nameOf(r.principal),
-        hint: null,
+        hint: init?.hints?.[r.principal] ?? null,
         scope: r.scope,
         resource: r.resource,
         at: "2026-11-09T00:00:00.000Z",

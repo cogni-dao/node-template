@@ -89,7 +89,7 @@ import {
 import { addOnly, type Contribution } from "./add-only";
 import { type AgentRoutes, authorizeCaller, composeAgentRoutes, type ComposedRoutes } from "./same-door";
 import { buildAskView, buildNodeAiView } from "./node-ai";
-import { agentNameKey } from "./names";
+import { agentNameKey, isValidAgentName, type RequesterIdentity } from "./names";
 import { createPostgresAgentGrantsStore, type SqlTag } from "./postgres";
 import {
   classifyPrincipal,
@@ -764,9 +764,26 @@ export function createAgentToolAuthority(deps: AgentToolAuthorityDeps): AgentToo
       return result;
     },
     async requestAccess(input) {
-      const result = await withStore((store) =>
-        requestAccess(store, { ...input, declaredScopes, askableScopes, scopeKinds })
-      );
+      let result: AskOutcome;
+      try {
+        result = await deps.sql.begin(async (tx) => {
+          const requesterIdentity = await loadRequesterIdentity(tx, input.principalUserId, [...deps.systemUserIds]);
+          return requestAccess(createPostgresAgentGrantsStore(tx), {
+            ...input,
+            requesterIdentity,
+            declaredScopes,
+            askableScopes,
+            scopeKinds,
+          });
+        });
+      } catch (error) {
+        if (!(error instanceof AgentRolesError))
+          deps.log.error(
+            { event: AGENT_HOST_EVENTS.rolesUnavailable, routeId: "agent.authority.store", ...failure(error) },
+            AGENT_HOST_EVENTS.rolesUnavailable
+          );
+        throw error;
+      }
       if (result.created)
         deps.log.info(
           {
@@ -837,6 +854,9 @@ export function createAgentToolAuthority(deps: AgentToolAuthorityDeps): AgentToo
       return rows.length > 0;
     },
     async registerAgent({ userId, name }) {
+      if (!isValidAgentName(name)) {
+        throw new AgentRolesError("invalid_name", "agent name must follow <github>-<for>");
+      }
       await deps.sql.begin(async (tx) => {
         await tx`INSERT INTO users (id, name) VALUES (${userId}, ${name})`;
         await writeExternalPrincipal(tx, userId);
@@ -1067,6 +1087,40 @@ export function createAgentToolAuthority(deps: AgentToolAuthorityDeps): AgentToo
         { actorUserId, billingAccountId }
       ),
   };
+}
+
+/** Load the caller's truthful identity inside the request transaction using `classifyPrincipal` (`NAME_SAYS_WHO`). */
+async function loadRequesterIdentity(
+  tx: SqlTag,
+  userId: string,
+  systemUserIds: readonly string[]
+): Promise<RequesterIdentity> {
+  const kind = await classifyPrincipal(tx, userId, systemUserIds);
+  if (kind === "system" || kind === "unclassified") {
+    return { kind, name: null, hasBinding: false };
+  }
+  const rows = await tx`
+    SELECT u.name AS user_name, p.kind AS principal_kind, p.slug AS principal_slug,
+           EXISTS (
+             SELECT 1 FROM user_bindings b
+             WHERE b.user_id = u.id AND b.provider IN ('wallet', 'github')
+           ) AS has_binding
+    FROM users u
+    LEFT JOIN agent_principals p ON p.user_id = u.id
+    WHERE u.id = ${userId}
+    LIMIT 1`;
+  const row = rows[0];
+  if (!row) return { kind: "unclassified", name: null, hasBinding: false };
+  if (row.principal_kind === "org") return { kind: "org", name: null, hasBinding: false };
+  const name =
+    kind === "internal"
+      ? typeof row.principal_slug === "string"
+        ? row.principal_slug
+        : null
+      : typeof row.user_name === "string"
+        ? row.user_name
+        : null;
+  return { kind, name, hasBinding: row.has_binding === true };
 }
 
 /** A signed org statement lives 300 s; it is reused for 240 s (its lifetime minus a 60 s margin). */

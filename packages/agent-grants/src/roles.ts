@@ -29,12 +29,14 @@ import {
   newLinkToken,
   resourceOfKind,
 } from "./approval";
+import { isValidRequesterIdentity, type RequesterIdentity } from "./names";
 import type { OrgOwners } from "./orgs";
 import type { AgentGrantsStore, GrantResource, PendingAskView, RoleState, ScopeKind } from "./types";
 
 export type RolesErrorCode =
   | "principal_not_found"
   | "invalid_scope"
+  | "invalid_name"
   | "not_pending"
   | "self_approval"
   | "too_many_requests"
@@ -129,8 +131,13 @@ export async function requestAccess(
     askableScopes: readonly string[];
     /** The declared kind of every scope. A scope missing here is `node`. */
     scopeKinds?: Readonly<Record<string, ScopeKind>>;
+    /** When provided, rejects callers failing `NAME_SAYS_WHO` with `invalid_name` before any write. */
+    requesterIdentity?: RequesterIdentity | undefined;
   }
 ): Promise<AskOutcome> {
+  if (input.requesterIdentity !== undefined && !isValidRequesterIdentity(input.requesterIdentity)) {
+    throw new AgentRolesError("invalid_name", "caller identity does not satisfy naming requirements");
+  }
   if (!input.declaredScopes.includes(input.scope))
     throw new AgentRolesError("invalid_scope", "scope is not declared");
   // An ask the approver could say yes to but that opens nothing is misleading consent: refuse it.

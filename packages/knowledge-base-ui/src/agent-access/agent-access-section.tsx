@@ -141,6 +141,10 @@ export function AgentAccessSection({ endpoints, mode = "admin", token = null, cl
               {BLOCKS.map(({ section, title }) => {
                 const rows = permissions.filter((r) => r.section === section);
                 if (rows.length === 0) return null;
+                const heading =
+                  section === "outside" && rows.some((r) => r.principalKind === "human")
+                    ? "People and outside agents"
+                    : title;
                 return (
                   <tbody key={section} className="divide-y divide-border">
                     <tr>
@@ -149,7 +153,7 @@ export function AgentAccessSection({ endpoints, mode = "admin", token = null, cl
                         colSpan={4}
                         className="pt-4 pb-1 font-medium text-muted-foreground text-xs uppercase tracking-wide"
                       >
-                        {title}
+                        {heading}
                       </th>
                     </tr>
                     {rows.map((row) => {
@@ -164,7 +168,20 @@ export function AgentAccessSection({ endpoints, mode = "admin", token = null, cl
                           className={highlighted ? HIGHLIGHT_CLASS : undefined}
                         >
                           <td className="py-2 pr-3 align-top text-foreground">
-                            {row.outside ? (
+                            {row.principalKind === "human" ? (
+                              // KIND_IS_SHOWN_TRUTHFULLY: a human is badged `human` and shown unquoted (display name or verified binding).
+                              <>
+                                <span className="mr-2 rounded border border-foreground/40 px-1 font-medium text-xs">
+                                  human
+                                </span>
+                                <span>{row.who}</span>
+                                {row.hint && (
+                                  <div className="text-muted-foreground text-xs">
+                                    {row.hint}
+                                  </div>
+                                )}
+                              </>
+                            ) : row.outside ? (
                               // An outside agent chose its own name. The badge comes first, the name is quoted, and the proven
                               // binding (when there is one) sits beside it, so an outside "General assistant" is never
                               // mistaken for this node's AI.

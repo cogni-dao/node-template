@@ -67,7 +67,19 @@ export {
   SAFE_METHODS,
   type SameDoorRoute,
 } from "./same-door";
-export { agentNameKey, hasHiddenCharacters } from "./names";
+export {
+  AGENT_NAME_MAX_LENGTH,
+  AGENT_NAME_MIN_LENGTH,
+  AGENT_NAME_PATTERN,
+  agentNameKey,
+  hasHiddenCharacters,
+  isValidAgentName,
+  isValidRequesterIdentity,
+  isValidServicePrincipalName,
+  type RequesterIdentity,
+  SERVICE_PRINCIPAL_NAME_MAX_LENGTH,
+  SERVICE_PRINCIPAL_NAME_PATTERN,
+} from "./names";
 export { buildAccountAiView, buildAskView, buildNodeAiView } from "./node-ai";
 export { createPostgresAgentGrantsStore, type SqlTag } from "./postgres";
 export {
@@ -136,6 +148,7 @@ export type {
   AccessSection,
   NodeAiPermissionView,
   PendingAskView,
+  RolePrincipalKind,
   RoleRow,
   RoleState,
   RunIdentity,

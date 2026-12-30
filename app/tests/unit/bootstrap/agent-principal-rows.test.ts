@@ -65,16 +65,22 @@ const authorityOver = (sql: AgentAuthoritySql, listed: string[] = []) =>
 describe("registration writes the principal row (task.0144)", () => {
   it("writes the user and an external agent_principals row together", async () => {
     const { sql, committed } = fakeSql();
-    await authorityOver(sql).registerAgent({ userId: "agent-1", name: "Helper" });
+    await authorityOver(sql).registerAgent({ userId: "agent-1", name: "alice-helper" });
     expect(committed).toHaveLength(2);
     expect(committed[0]).toContain("INSERT INTO users");
     expect(committed[1]).toContain("INSERT INTO agent_principals");
     expect(committed[1]).toContain("'external'");
   });
 
+  it("rejects non-conforming agent names with invalid_name and writes nothing", async () => {
+    const { sql, committed } = fakeSql();
+    await expect(authorityOver(sql).registerAgent({ userId: "agent-1", name: "Helper bot" })).rejects.toMatchObject({ code: "invalid_name" });
+    expect(committed).toEqual([]);
+  });
+
   it("a failed principal write leaves no user behind: an AI is never a user without a kind", async () => {
     const { sql, committed } = fakeSql({ failOn: "INSERT INTO agent_principals" });
-    await expect(authorityOver(sql).registerAgent({ userId: "agent-1", name: "Helper" })).rejects.toThrow();
+    await expect(authorityOver(sql).registerAgent({ userId: "agent-1", name: "alice-helper" })).rejects.toThrow();
     expect(committed).toEqual([]);
   });
 });

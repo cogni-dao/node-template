@@ -62,14 +62,42 @@ describe("buildNodeAiView: one row per grant row, in three blocks", () => {
   it("lists a live outside agent in its own block, on, with the outside marker", async () => {
     const rows = await build(memoryStore({ principals: { "node-ai": "u1" }, names: { "ext-1": "Helper bot" }, roles: [{ principal: "ext-1", scope: "work_item:transition" }] }));
     expect(rows.filter((r) => r.section === "outside")).toEqual([
-      expect.objectContaining({ who: "Helper bot", outside: true, on: true, label: "Update work items" }),
+      expect.objectContaining({ who: "Helper bot", outside: true, principalKind: "external", on: true, label: "Update work items" }),
     ]);
   });
 
-  it("skips a scope with no declaration, names an unnamed agent neutrally, and never shows a slug-like or scope text", async () => {
-    const rows = await build(memoryStore({ principals: { "node-ai": "u1" }, roles: [{ principal: "ext-2", scope: "made:up", pending: true }, { principal: "ext-2", scope: "knowledge:write", pending: true }] }));
+  it("skips undeclared scopes and nameless external rows instead of fabricating Unnamed agent, and renders humans truthfully", async () => {
+    const rows = await build(
+      memoryStore({
+        principals: { "node-ai": "u1" },
+        humans: ["human-bound", "human-named", "human-blank"],
+        names: { "human-named": "Alice" },
+        hints: { "human-bound": "Wallet 0x2e7e…9a97", "human-named": "Wallet 0x1111…2222" },
+        roles: [
+          { principal: "ext-2", scope: "made:up", pending: true },
+          { principal: "ext-2", scope: "knowledge:write", pending: true },
+          { principal: "human-bound", scope: "knowledge:write", pending: true },
+          { principal: "human-named", scope: "schedule:manage", pending: true },
+          { principal: "human-blank", scope: "knowledge:write", pending: true },
+        ],
+      })
+    );
     expect(rows.some((r) => r.scope === "made:up")).toBe(false);
-    expect(rows.find((r) => r.principalUserId === "ext-2")?.who).toBe("Unnamed agent");
+    expect(rows.find((r) => r.principalUserId === "ext-2")).toBeUndefined();
+    expect(rows.find((r) => r.principalUserId === "human-blank")).toBeUndefined();
+    expect(rows.find((r) => r.principalUserId === "human-bound")).toMatchObject({
+      who: "Wallet 0x2e7e…9a97",
+      outside: false,
+      principalKind: "human",
+      hint: null,
+    });
+    expect(rows.find((r) => r.principalUserId === "human-named")).toMatchObject({
+      who: "Alice",
+      outside: false,
+      principalKind: "human",
+      hint: "Wallet 0x1111…2222",
+    });
+    expect(JSON.stringify(rows)).not.toContain("Unnamed agent");
     const text = JSON.stringify(rows.map((r) => [r.who, r.label, r.description, r.hint]));
     expect(text).not.toMatch(/:|\/api\/|token|curl|\bjobs?\b/i);
   });

@@ -147,7 +147,15 @@ register_auth_root_cogni_agent() {
   fi
 
   base_url="$(node_hub_base_url)"
-  agent_name="${USER:-agent}-conductor-$(hostname -s 2>/dev/null || printf 'local')-$(date -u +%Y%m%dT%H%M%SZ)"
+  local user_slug host_slug
+  user_slug="$(printf '%s' "${USER:-agent}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')"
+  host_slug="$(hostname -s 2>/dev/null | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')"
+  [[ -n "$user_slug" ]] || user_slug="agent"
+  [[ -n "$host_slug" ]] || host_slug="conductor"
+  agent_name="$(printf '%s-%s' "$user_slug" "$host_slug" | cut -c1-48 | sed -E 's/-+$//')"
+  if ! printf '%s' "$agent_name" | grep -Eq '^[a-z0-9]+(-[a-z0-9]+)+$'; then
+    agent_name="agent-conductor"
+  fi
   response="$(
     curl -fsS --max-time 10 -X POST "$base_url/api/v1/agent/register" \
       -H 'content-type: application/json' \
