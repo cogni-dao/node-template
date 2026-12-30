@@ -473,7 +473,7 @@ describe("createNodeMcpServer sandbox RBAC and runAttribution", () => {
 		expect(body.result?.isError).toBe(true);
 	});
 
-	it("guards human knowledge_contribution_create on actingPrincipalId and uses authorizeRoute(via: session)", async () => {
+	it("guards human knowledge_contribution_create on actingPrincipalId via dual-lock authorize()", async () => {
 		const callContribute = async (actingPrincipalId: string | null) => {
 			const handler = sandboxMcpSessionStore.run(
 				{
