@@ -61,10 +61,11 @@ describe("createSandboxActorAuthorizer", () => {
 		kind?: (userId: string) => Promise<string>;
 		admin?: (
 			userId: string,
-		) => Promise<{ ok: true } | { ok: false; errorCode: "authz_denied" }>;
-		route?: (
-			userId: string,
 		) => Promise<
+			| { ok: true }
+			| { ok: false; errorCode: "authz_denied" | "authz_unavailable" }
+		>;
+		route?: (userId: string) => Promise<
 			| { decision: "allow"; basis: "role_grant" }
 			| {
 					decision: "deny";
@@ -155,6 +156,17 @@ describe("createSandboxActorAuthorizer", () => {
 			}),
 		});
 		expect(await unavailableRoute.authorizer.authorize("human-1")).toEqual({
+			ok: false,
+			reason: "grant_check_unavailable",
+		});
+
+		const unavailableAdmin = makeDeps({
+			admin: async () => ({
+				ok: false,
+				errorCode: "authz_unavailable",
+			}),
+		});
+		expect(await unavailableAdmin.authorizer.authorize("human-1")).toEqual({
 			ok: false,
 			reason: "grant_check_unavailable",
 		});

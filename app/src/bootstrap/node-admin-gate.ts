@@ -113,6 +113,9 @@ export function createSandboxActorAuthorizer(deps: {
 				if (adminDecision.ok) {
 					return { ok: true };
 				}
+				if (adminDecision.errorCode === "authz_unavailable") {
+					return { ok: false, reason: "grant_check_unavailable" };
+				}
 			} catch {
 				return { ok: false, reason: "grant_check_unavailable" };
 			}
