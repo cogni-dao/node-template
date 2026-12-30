@@ -26,10 +26,7 @@ import {
 	createScopedGraphExecutor,
 	runGraphWithScope,
 } from "@/bootstrap/graph-executor.factory";
-import {
-	createSandboxActorAuthorizer,
-	parseCodingActorIds,
-} from "@/bootstrap/node-admin-gate";
+import { createSandboxActorAuthorizer } from "@/bootstrap/node-admin-gate";
 
 describe("AntigravityModelProvider", () => {
 	it("fails closed in createLlmService().completionStream() (ToS no raw proxy)", async () => {
@@ -60,44 +57,137 @@ describe("AntigravityModelProvider", () => {
 });
 
 describe("createSandboxActorAuthorizer", () => {
-	it("allows allowlisted actor, node admin, and external sandbox:exec agent; denies unauthorized human and ungranted agent", async () => {
-		const allowlisted = parseCodingActorIds("actor-allow, actor-2");
+	const makeDeps = (overrides?: {
+		kind?: (userId: string) => Promise<string>;
+		admin?: (
+			userId: string,
+		) => Promise<{ ok: true } | { ok: false; errorCode: "authz_denied" }>;
+		route?: (
+			userId: string,
+		) => Promise<
+			| { decision: "allow"; basis: "role_grant" }
+			| {
+					decision: "deny";
+					code: "policy_denied" | "authz_unavailable";
+					reason: string;
+			  }
+		>;
+	}) => {
 		const nodeAdmin = {
 			check: vi.fn(async ({ userId }: { userId: string }) =>
-				userId === "admin-1"
-					? { ok: true as const }
-					: { ok: false as const, errorCode: "authz_denied" as const },
+				overrides?.admin
+					? overrides.admin(userId)
+					: userId === "admin-1" || userId === "sys-1" || userId === "int-1"
+						? { ok: true as const }
+						: { ok: false as const, errorCode: "authz_denied" as const },
 			),
 		};
 		const agentAuthority = {
-			principalClass: vi.fn(async (userId: string) =>
-				userId.startsWith("ext-") ? ("external" as const) : ("human" as const),
-			),
+			principalClass: vi.fn(async (userId: string) => {
+				if (overrides?.kind) return overrides.kind(userId);
+				if (userId.startsWith("ext-")) return "external";
+				if (userId.startsWith("sys-")) return "system";
+				if (userId.startsWith("int-")) return "internal";
+				if (userId.startsWith("unc-")) return "unclassified";
+				return "human";
+			}),
 			authorizeRoute: vi.fn(async ({ userId }: { userId: string }) =>
-				userId === "ext-granted"
-					? { decision: "allow" as const, basis: "role_grant" as const }
-					: {
-							decision: "deny" as const,
-							code: "policy_denied" as const,
-							reason: "missing_role",
-						},
+				overrides?.route
+					? overrides.route(userId)
+					: userId === "ext-granted" || userId === "human-granted"
+						? { decision: "allow" as const, basis: "role_grant" as const }
+						: {
+								decision: "deny" as const,
+								code: "policy_denied" as const,
+								reason: "missing_role",
+							},
 			),
 		};
-
-		const authorizer = createSandboxActorAuthorizer({
+		return {
 			nodeAdmin,
-			agentAuthority: agentAuthority as never,
-			allowlistedActorIds: allowlisted,
+			agentAuthority,
+			authorizer: createSandboxActorAuthorizer({
+				nodeAdmin,
+				agentAuthority: agentAuthority as never,
+			}),
+		};
+	};
+
+	it("allows node admins and human/external sandbox:exec grantees; denies ungranted callers and fails closed on system/internal/unclassified", async () => {
+		const { nodeAdmin, agentAuthority, authorizer } = makeDeps();
+
+		expect(await authorizer.authorize("")).toEqual({
+			ok: false,
+			reason: "missing_actor",
+		});
+		expect(await authorizer.authorize("admin-1")).toEqual({ ok: true });
+		expect(await authorizer.authorize("human-granted")).toEqual({ ok: true });
+		expect(await authorizer.authorize("human-stranger")).toEqual({
+			ok: false,
+			reason: "sandbox_actor_not_authorized",
+		});
+		expect(await authorizer.authorize("ext-granted")).toEqual({ ok: true });
+		expect(await authorizer.authorize("ext-denied")).toEqual({
+			ok: false,
+			reason: "sandbox_actor_not_authorized",
 		});
 
-		expect(await authorizer.authorize("actor-allow")).toEqual({ ok: true });
-		expect(await authorizer.authorize("admin-1")).toEqual({ ok: true });
-		expect(await authorizer.authorize("ext-granted")).toEqual({ ok: true });
-		expect((await authorizer.authorize("ext-denied")).ok).toBe(false);
-		expect((await authorizer.authorize("human-stranger")).ok).toBe(false);
-		expect(agentAuthority.authorizeRoute).not.toHaveBeenCalledWith(
-			expect.objectContaining({ userId: "human-stranger" }),
-		);
+		for (const blocked of ["sys-1", "int-1", "unc-1"]) {
+			expect(await authorizer.authorize(blocked)).toEqual({
+				ok: false,
+				reason: "sandbox_actor_not_authorized",
+			});
+			expect(nodeAdmin.check).not.toHaveBeenCalledWith(
+				expect.objectContaining({ userId: blocked }),
+			);
+			expect(agentAuthority.authorizeRoute).not.toHaveBeenCalledWith(
+				expect.objectContaining({ userId: blocked }),
+			);
+		}
+	});
+
+	it("maps authz_unavailable and thrown errors from principalClass, nodeAdmin.check, and authorizeRoute to grant_check_unavailable", async () => {
+		const unavailableRoute = makeDeps({
+			route: async () => ({
+				decision: "deny",
+				code: "authz_unavailable",
+				reason: "store_unavailable",
+			}),
+		});
+		expect(await unavailableRoute.authorizer.authorize("human-1")).toEqual({
+			ok: false,
+			reason: "grant_check_unavailable",
+		});
+
+		const thrownKind = makeDeps({
+			kind: async () => {
+				throw new Error("boom");
+			},
+		});
+		expect(await thrownKind.authorizer.authorize("human-1")).toEqual({
+			ok: false,
+			reason: "grant_check_unavailable",
+		});
+
+		const thrownAdmin = makeDeps({
+			admin: async () => {
+				throw new Error("boom");
+			},
+		});
+		expect(await thrownAdmin.authorizer.authorize("human-1")).toEqual({
+			ok: false,
+			reason: "grant_check_unavailable",
+		});
+
+		const thrownRoute = makeDeps({
+			route: async () => {
+				throw new Error("boom");
+			},
+		});
+		expect(await thrownRoute.authorizer.authorize("human-1")).toEqual({
+			ok: false,
+			reason: "grant_check_unavailable",
+		});
 	});
 });
 

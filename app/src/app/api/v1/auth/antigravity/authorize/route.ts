@@ -31,8 +31,7 @@ export const dynamic = "force-dynamic";
 export const POST = wrapRouteHandlerWithLogging(
 	{
 		routeId: "auth.antigravity.authorize",
-		bearerWrite:
-			"starts caller's own Antigravity OAuth login in sandbox; cohort-gated via sandboxActorAuthorizer",
+		sameDoor: "core__sandbox_shell",
 		auth: { mode: "required", getSessionUser },
 	},
 	async (ctx, request, sessionUser) => {

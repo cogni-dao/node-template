@@ -96,7 +96,7 @@ export interface AgentAuthorityPort {
 export interface CodingCallerPolicy {
   /** The tool this policy covers. Defaults to the sandbox shell. */
   readonly toolId?: string;
-  /** Whether this authenticated user id is in the node's coding audience (`COGNI_CODING_ACTOR_IDS`). */
+  /** Whether this authenticated user id is in the node's coding audience (grant-based sandbox:exec cohort policy). */
   isCodingActor(actorUserId: string): boolean;
   /** Whether the sandbox, its token and the push-token key are configured. */
   prerequisitesReady(): boolean;

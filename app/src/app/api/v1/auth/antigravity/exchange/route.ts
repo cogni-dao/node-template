@@ -45,8 +45,7 @@ const UUID_RE =
 export const POST = wrapRouteHandlerWithLogging(
 	{
 		routeId: "auth.antigravity.exchange",
-		bearerWrite:
-			"stores caller's own encrypted Antigravity connection; cohort-gated via sandboxActorAuthorizer",
+		sameDoor: "core__sandbox_shell",
 		auth: { mode: "required", getSessionUser },
 	},
 	async (ctx, request, sessionUser) => {

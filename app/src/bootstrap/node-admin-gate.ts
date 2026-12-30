@@ -69,19 +69,6 @@ export function createAdminCheckNodeAdminAuthority(
 	};
 }
 
-/** Parse comma-separated actor UUIDs from `COGNI_CODING_ACTOR_IDS`. */
-export function parseCodingActorIds(
-	raw: string | undefined,
-): ReadonlySet<string> {
-	if (!raw) return new Set();
-	return new Set(
-		raw
-			.split(",")
-			.map((id) => id.trim())
-			.filter((id) => id.length > 0),
-	);
-}
-
 export interface SandboxActorAuthorizer {
 	authorize(
 		actorUserId: string,
@@ -93,8 +80,10 @@ export interface SandboxActorAuthorizer {
 /**
  * v0 shared-sandbox cohort gate (hub `node-sandbox-threat-model`, `sandbox-cli-agent-sessions`).
  * Lives here so `nodeAdmin.check` stays inside the allowlisted admin-gate module (`ADMIN_ACTS_IN_ADMIN`).
- * Fails closed unless actor is: (1) in `COGNI_CODING_ACTOR_IDS`, (2) a DAO-approved node admin, or
- * (3) a registered external agent principal holding a live `sandbox:exec` node grant.
+ * Enforces `AUTHORITY_IS_NOT_KIND`: checks `principalClass` first so `system`, `internal`, and unclassified
+ * callers fail closed even if a wallet is bound; allows `human` and `external` principals who are either
+ * DAO-approved node admins or hold a live `sandbox:exec` node grant. Maps `authz_unavailable` and thrown
+ * errors to `grant_check_unavailable`.
  */
 export function createSandboxActorAuthorizer(deps: {
 	readonly nodeAdmin: NodeAdminAuthority;
@@ -102,32 +91,43 @@ export function createSandboxActorAuthorizer(deps: {
 		AgentToolAuthority,
 		"principalClass" | "authorizeRoute"
 	>;
-	readonly allowlistedActorIds: ReadonlySet<string>;
 }): SandboxActorAuthorizer {
 	return {
 		async authorize(actorUserId) {
 			if (!actorUserId) {
 				return { ok: false, reason: "missing_actor" };
 			}
-			if (deps.allowlistedActorIds.has(actorUserId)) {
-				return { ok: true };
+			let kind: string;
+			try {
+				kind = await deps.agentAuthority.principalClass(actorUserId);
+			} catch {
+				return { ok: false, reason: "grant_check_unavailable" };
 			}
-			const adminDecision = await deps.nodeAdmin.check({ userId: actorUserId });
-			if (adminDecision.ok) {
-				return { ok: true };
+			if (kind !== "human" && kind !== "external") {
+				return { ok: false, reason: "sandbox_actor_not_authorized" };
 			}
 			try {
-				const kind = await deps.agentAuthority.principalClass(actorUserId);
-				if (kind === "external") {
-					const decision = await deps.agentAuthority.authorizeRoute({
-						toolId: "core__sandbox_shell",
-						routeId: "sandbox.agent.exec",
-						userId: actorUserId,
-						via: "bearer",
-					});
-					if (decision.decision === "allow") {
-						return { ok: true };
-					}
+				const adminDecision = await deps.nodeAdmin.check({
+					userId: actorUserId,
+				});
+				if (adminDecision.ok) {
+					return { ok: true };
+				}
+			} catch {
+				return { ok: false, reason: "grant_check_unavailable" };
+			}
+			try {
+				const decision = await deps.agentAuthority.authorizeRoute({
+					toolId: "core__sandbox_shell",
+					routeId: "sandbox.agent.exec",
+					userId: actorUserId,
+					via: "bearer",
+				});
+				if (decision.decision === "allow") {
+					return { ok: true };
+				}
+				if (decision.code === "authz_unavailable") {
+					return { ok: false, reason: "grant_check_unavailable" };
 				}
 			} catch {
 				return { ok: false, reason: "grant_check_unavailable" };
