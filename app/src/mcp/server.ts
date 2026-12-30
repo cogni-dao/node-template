@@ -7,10 +7,10 @@
  * Scope: Node binding only. The read and write ports come from the `/api/v1/mcp` route (`_ports.ts`), which owns the delegation to existing routes and handlers.
  * Invariants:
  *   - SAME_AUTHORITY_PLANE: direct callers use `agentAuthority.authorizeRoute`; sandbox CLI callers use
- *     dual-lock `authorize()` for `toolBundle` writes and `authorizeRoute({ via: "session" })` for `routeOnly`
- *     `knowledge.contribute` (after guarding `actingPrincipalId !== null`) for humans, own `agent_roles` for
- *     external agents, and fail-closed denial for system/unclassified principals. Sandbox CLI callers are
- *     hard-blocked (`403 policy_denied`) from `knowledge_contribution_merge` and `knowledge_contribution_close`.
+ *     dual-lock `authorize()` for both `toolBundle` writes and `routeOnly` capabilities (`knowledge.contribute`)
+ *     for humans, own `agent_roles` for external agents, and fail-closed denial for system/unclassified principals.
+ *     Sandbox CLI callers are hard-blocked (`403 policy_denied`) and omitted from `tools/list` for
+ *     `knowledge_contribution_merge` and `knowledge_contribution_close`.
  *   - DIRECT_CALLER_ATTRIBUTION: `routeAttribution` for direct callers; `runAttribution` for sandbox CLI callers.
  *   - ORIGIN_CHECK: `APP_BASE_URL` is the one origin accepted besides the request URL's own.
  * Side-effects: none at import; the returned handler does IO through the container and the ports.
@@ -138,16 +138,11 @@ export function createNodeMcpServer(
 								reason: "no_principal",
 							};
 						}
-						const routeOnly = ROUTE_ONLY_CAPABILITIES[input.toolId];
-						if (routeOnly) {
-							return agentAuthority.authorizeRoute({
-								...input,
-								via: "session",
-							});
-						}
-						const requires = container.toolBundle.find(
-							(bt) => bt.contract.name === input.toolId,
-						)?.contract.requires;
+						const requires =
+							container.toolBundle.find(
+								(bt) => bt.contract.name === input.toolId,
+							)?.contract.requires ??
+							ROUTE_ONLY_CAPABILITIES[input.toolId]?.requires;
 						if (!requires) {
 							return {
 								decision: "deny",

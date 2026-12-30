@@ -145,9 +145,13 @@ export type {
   WithStore,
 } from "./types";
 export {
+  ensureInternalPrincipal,
   INTERNAL_AGENT_PRINCIPALS,
+  INTERNAL_PRINCIPAL_SLUG_RE,
+  internalPrincipalId,
   NODE_AI_PRINCIPAL_SLUG,
   NODE_AI_PRINCIPAL_USER_ID,
   PRIORITIZER_PRINCIPAL_SLUG,
   PRIORITIZER_PRINCIPAL_USER_ID,
+  syncInternalPrincipals,
 } from "./internal-principals";

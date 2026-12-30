@@ -17,10 +17,11 @@
  * @public
  */
 
-import { NODE_AI_PRINCIPAL } from "@cogni/langgraph-graphs";
-
 export const CLI_PROVIDER_ID = "cli" as const;
 export const DEFAULT_CLI_GRAPH_ID = "cli:developer" as const;
+export const CLI_DEVELOPER_PRINCIPAL = "cli-developer" as const;
+export const CLI_KNOWLEDGE_REVIEWER_PRINCIPAL =
+	"cli-knowledge-reviewer" as const;
 
 export type CliMcpWriteToolName =
 	| "work_item_create"
@@ -86,10 +87,11 @@ export const CLI_AGENT_CATALOG: Readonly<Record<string, CliAgentCatalogEntry>> =
 			displayName: "Developer",
 			description:
 				"Autonomous node developer — edits code in sandbox, runs targeted checks, pushes branches/PRs, and records work/branch proposals via MCP",
-			principal: NODE_AI_PRINCIPAL,
+			principal: CLI_DEVELOPER_PRINCIPAL,
 			toolIds: [
 				"core__work_item_update",
 				"core__work_item_artifact_record",
+				"knowledge.contribute",
 				"core__sandbox_shell",
 			],
 			allowedMcpWriteTools: [
@@ -107,7 +109,7 @@ export const CLI_AGENT_CATALOG: Readonly<Record<string, CliAgentCatalogEntry>> =
 			displayName: "Knowledge Reviewer",
 			description:
 				"Fresh-context knowledge & design reviewer — audits open hub contributions against repo code and standards, records review artifacts only (no push token)",
-			principal: NODE_AI_PRINCIPAL,
+			principal: CLI_KNOWLEDGE_REVIEWER_PRINCIPAL,
 			toolIds: ["core__work_item_artifact_record"],
 			allowedMcpWriteTools: ["work_item_artifact_record"],
 			allowPushToken: false,

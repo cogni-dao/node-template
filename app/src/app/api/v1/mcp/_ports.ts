@@ -51,6 +51,7 @@ import {
 	WorkItemForbiddenError,
 	WorkItemNotFoundError,
 } from "@/app/_facades/work/items.server";
+import { sandboxMcpSessionStore } from "@/app/_lib/auth/sandbox-mcp-token";
 import { getContainer } from "@/bootstrap/container";
 import type { NodeMcpPorts } from "@/mcp/server";
 import {
@@ -164,6 +165,39 @@ function contributionPostRequest(
 		body: JSON.stringify(body),
 		signal: request.signal,
 	});
+}
+
+function resolveContributionActor(
+	sessionUser: SessionUser,
+): { ok: true; user: SessionUser } | { ok: false; result: NodeMcpToolResult } {
+	const sandboxSession = sandboxMcpSessionStore.getStore();
+	if (sandboxSession && sandboxSession.principalClass === "human") {
+		if (!sandboxSession.actingPrincipalId) {
+			return {
+				ok: false,
+				result: {
+					status: 403,
+					body: {
+						error: "policy_denied",
+						code: "policy_denied",
+						retryable: false,
+						reason: "no_principal",
+					},
+				},
+			};
+		}
+		return {
+			ok: true,
+			user: {
+				id: sandboxSession.actingPrincipalId,
+				walletAddress: null,
+				displayName: sandboxSession.principalSlug ?? null,
+				avatarColor: null,
+				via: "bearer",
+			},
+		};
+	}
+	return { ok: true, user: sessionUser };
 }
 
 /** This request's ports. Built per request so the contribution write sees the resolved session user. */
@@ -329,15 +363,18 @@ export function nodeMcpPorts(
 				);
 				return { status: result.status, body: result.body };
 			},
-			// The contribution service attributes edits to the session principal (`sessionUserToPrincipal`) and enforces RBAC on close/merge.
+			// The contribution service attributes edits to the acting sandbox principal for human callers
+			// (failing closed when actingPrincipalId is missing) and keeps sessionUser for external/direct callers.
 			knowledge_contribution_create: async (args, { request }) => {
+				const actor = resolveContributionActor(sessionUser);
+				if (!actor.ok) return actor.result;
 				const response = await createContribution(
 					contributionPostRequest(
 						request,
 						"/api/v1/knowledge/contributions",
 						args,
 					),
-					sessionUser,
+					actor.user,
 				);
 				return {
 					status: response.status,
@@ -346,6 +383,8 @@ export function nodeMcpPorts(
 			},
 			knowledge_contribution_commit: async ({ id, ...body }, { request }) => {
 				const contributionId = String(id ?? "");
+				const actor = resolveContributionActor(sessionUser);
+				if (!actor.ok) return actor.result;
 				const response = await appendContributionCommit(
 					contributionPostRequest(
 						request,
@@ -353,7 +392,7 @@ export function nodeMcpPorts(
 						body,
 					),
 					contributionId,
-					sessionUser,
+					actor.user,
 				);
 				return {
 					status: response.status,
