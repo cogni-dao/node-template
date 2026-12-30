@@ -800,7 +800,7 @@ export interface BillToDeps<A extends { readonly id: string; readonly ownerUserI
   orgOfServicePrincipal(userId: string): Promise<{ org: BillToOrg; service: string } | null>;
   /** The person's role on the org (`orgRoleOf`). */
   roleOf(userId: string, org: BillToOrg): Promise<{ role: OrgRole | null; adminLapsed: boolean }>;
-  /** Does the org's CURRENT statement enable this service? An unreadable statement is false (the service lapses). */
+  /** Does the org's CURRENT statement enable this service? Throws `OwnerSourceUnavailableError` when the statement cannot be read (transient 503). */
   serviceEnabled(org: BillToOrg, service: string): Promise<boolean>;
 }
 
@@ -814,11 +814,20 @@ export interface BillTo<A> {
   readonly orgUserId?: string;
 }
 
-/** Suspended, disconnected, or a service the org's CURRENT statement no longer enables (or cannot be read) is an explicit refusal. */
+/** Suspended or disconnected is a terminal refusal; a service omitted by a readable statement is `org_disconnected`; an unreadable statement is `statement_unavailable` (503). */
 async function requireServiceBillable<A extends { readonly id: string; readonly ownerUserId?: string | undefined }>(deps: BillToDeps<A>, org: BillToOrg, service: string): Promise<void> {
   if (org.status === "suspended") refuseSuspended(org);
   if (org.status === "disconnected") throw new OrgAccountError("org_disconnected", "the org is disconnected");
-  if (!(await deps.serviceEnabled(org, service))) throw new OrgAccountError("org_disconnected", "the org's statement does not enable this service");
+  let enabled: boolean;
+  try {
+    enabled = await deps.serviceEnabled(org, service);
+  } catch (error) {
+    if (error instanceof OwnerSourceUnavailableError) {
+      throw new OrgAccountError("statement_unavailable", "the org's statement cannot be read");
+    }
+    throw error;
+  }
+  if (!enabled) throw new OrgAccountError("org_disconnected", "the org's statement does not enable this service");
 }
 
 const refuseSuspended = (org: BillToOrg): never => {
@@ -1032,8 +1041,10 @@ export function createPostgresBillToLookups(
       if (!statementServices) return org.status === "connected";
       try {
         return (await statementServices(org.origin)).includes(service);
-      } catch {
-        return false;
+      } catch (error) {
+        throw error instanceof OwnerSourceUnavailableError
+          ? error
+          : new OwnerSourceUnavailableError("statement unreadable", error);
       }
     },
   };

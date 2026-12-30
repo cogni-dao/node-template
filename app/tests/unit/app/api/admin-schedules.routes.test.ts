@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
-import { NextRequest, type NextResponse } from "next/server";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { InvalidAdminScheduleCursorError } from "@/adapters/server";
 import {
+	InvalidAdminScheduleCursorError,
 	ScheduleNotFoundError,
 	SystemScheduleProtectedError,
-} from "@/ports/server";
+} from "@cogni/scheduler-core";
+import { NextRequest, type NextResponse } from "next/server";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const SCHED_ID = "11111111-1111-4111-8111-111111111111";
 const OWNER_ID = "22222222-2222-4222-8222-222222222222";
@@ -128,6 +128,7 @@ describe("admin schedules routes", () => {
 			req("/api/v1/admin/schedules?limit=25&onlyOrphaned=true"),
 		);
 		expect(res.status).toBe(200);
+		expect(res.headers.get("cache-control")).toBe("no-store");
 		const body = (await res.json()) as { items: Record<string, unknown>[] };
 		expect(body.items).toHaveLength(1);
 		for (const forbidden of ["input", "messages", "prompt", "transcript"]) {
@@ -189,6 +190,7 @@ describe("admin schedules routes", () => {
 			{ params: Promise.resolve({ scheduleId: SCHED_ID }) },
 		);
 		expect(okRes.status).toBe(200);
+		expect(okRes.headers.get("cache-control")).toBe("no-store");
 		expect(fake.log.info).toHaveBeenCalledWith(
 			expect.objectContaining({
 				event: "admin.schedule.paused",

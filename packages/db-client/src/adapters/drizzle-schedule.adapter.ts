@@ -285,6 +285,14 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
       );
     }
 
+    // Recompute next_run_at BEFORE renewing the grant so invalid cron/timezone never extends a lease.
+    const newCron = patch.cron ?? existing.cron;
+    const newTimezone = patch.timezone ?? existing.timezone;
+    const newEnabled = patch.enabled ?? existing.enabled;
+    const computedNextRunAt = newEnabled
+      ? computeNextRun(newCron, newTimezone)
+      : null;
+
     let renewedGrantExpiresAt: Date | null | undefined =
       existing.grantExpiresAt;
     if (wantsResumeOrRenew) {
@@ -308,6 +316,8 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
 
     const updates: Partial<typeof schedules.$inferInsert> = {
       updatedAt: new Date(),
+      // Per DB_TIMING_IS_CACHE_ONLY: This is cache-only, Temporal is authoritative
+      nextRunAt: computedNextRunAt,
     };
 
     if (patch.input !== undefined) {
@@ -327,28 +337,29 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
       }
     }
 
-    // Recompute next_run_at if cron/timezone/enabled changed
-    // Per DB_TIMING_IS_CACHE_ONLY: This is cache-only, Temporal is authoritative
-    const newCron = patch.cron ?? existing.cron;
-    const newTimezone = patch.timezone ?? existing.timezone;
-    const newEnabled = patch.enabled ?? existing.enabled;
-
-    if (newEnabled) {
-      updates.nextRunAt = computeNextRun(newCron, newTimezone);
-    } else {
-      updates.nextRunAt = null;
-    }
-
-    // Update DB first (scoped)
+    // Update DB first (scoped); refuse to race past a concurrent admin pause on resume/renew.
     const [row] = await withTenantScope(this.db, actorId, async (tx) => {
       return tx
         .update(schedules)
         .set(updates)
-        .where(eq(schedules.id, scheduleId))
+        .where(
+          wantsResumeOrRenew
+            ? and(eq(schedules.id, scheduleId), isNull(schedules.pausedBy))
+            : eq(schedules.id, scheduleId)
+        )
         .returning();
     });
 
     if (!row) {
+      if (wantsResumeOrRenew) {
+        const latest = await this.getSchedule(callerUserId, scheduleId);
+        if (latest?.pausedBy != null) {
+          throw new ScheduleAdminPausedError(
+            scheduleId,
+            latest.pausedReason ?? null
+          );
+        }
+      }
       throw new ScheduleNotFoundError(scheduleId);
     }
 
@@ -382,7 +393,11 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
             nextRunAt: existing.nextRunAt,
             updatedAt: existing.updatedAt,
           })
-          .where(eq(schedules.id, scheduleId));
+          .where(
+            existing.pausedBy == null
+              ? and(eq(schedules.id, scheduleId), isNull(schedules.pausedBy))
+              : eq(schedules.id, scheduleId)
+          );
       });
       throw error;
     }

@@ -149,7 +149,7 @@ export const EVENT_NAMES = {
 	AGENT_ROLES_REFUSED: "agent.roles.refused",
 	/** A node-admin action passed `requireAdminSession()` (ADMIN_ACTS_IN_ADMIN): the action name and the admin's user id. Never a credential. */
 	ADMIN_ACTION: "admin.action",
-	/** A node admin paused a non-system schedule (bug.0117, metadata-only plane): scheduleId, ownerUserId, adminUserId, reason, grantRevoked. */
+	/** A node admin paused a non-system schedule (bug.0117, metadata-only plane): scheduleId, adminUserId, reason, grantRevoked. */
 	ADMIN_SCHEDULE_PAUSED: "admin.schedule.paused",
 	/** A non-system schedule was deterministically auto-paused after a terminal grant/principal/payer refusal (bug.0117). */
 	SCHEDULE_GRANT_AUTO_PAUSED: "schedule.grant.auto_paused",

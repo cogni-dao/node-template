@@ -198,8 +198,8 @@ export const POST = wrapRouteHandlerWithLogging(
 				return billingAccountId;
 			};
 
-			// Credit gating removed from schedule creation — handled at execution time
-			// via PreflightCreditCheckDecorator (same path as chat). Single authority.
+			// Admission (payer resolution, free-tier policy, and negative-balance check) runs inside
+			// DrizzleScheduleUserAdapter's shared admissionHook and again pre-dispatch at execution time.
 
 			// Shared fail-fast harness + cohort gate (same helper as core__schedule_manage).
 			let scheduleInput = input.input;

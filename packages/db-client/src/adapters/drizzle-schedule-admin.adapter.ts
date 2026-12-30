@@ -17,6 +17,8 @@
  */
 
 import {
+	InvalidAdminScheduleCursorError,
+	isInvalidAdminScheduleCursorError,
 	type ScheduleAdminPort,
 	type ScheduleControlPort,
 	ScheduleNotFoundError,
@@ -32,6 +34,8 @@ import type {
 import { sql } from "drizzle-orm";
 import type { Database, LoggerLike } from "../client";
 
+export { InvalidAdminScheduleCursorError, isInvalidAdminScheduleCursorError };
+
 const DEFAULT_SYSTEM_PRINCIPAL_USER_ID = "00000000-0000-4000-a000-000000000001";
 
 const defaultLogger: LoggerLike = {
@@ -44,21 +48,8 @@ const defaultLogger: LoggerLike = {
 const UUID_RE =
 	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export class InvalidAdminScheduleCursorError extends Error {
-	constructor() {
-		super("Invalid admin schedules cursor");
-		this.name = "InvalidAdminScheduleCursorError";
-	}
-}
-
-export function isInvalidAdminScheduleCursorError(
-	error: unknown,
-): error is InvalidAdminScheduleCursorError {
-	return (
-		error instanceof InvalidAdminScheduleCursorError ||
-		(error instanceof Error && error.name === "InvalidAdminScheduleCursorError")
-	);
-}
+const TIMESTAMP_RE =
+	/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}(:?\d{2})?)$/;
 
 interface CursorPayload {
 	readonly createdAt: string;
@@ -76,6 +67,7 @@ function decodeCursor(raw: string): CursorPayload {
 		) as { createdAt?: unknown; id?: unknown };
 		if (
 			typeof parsed.createdAt !== "string" ||
+			!TIMESTAMP_RE.test(parsed.createdAt) ||
 			Number.isNaN(Date.parse(parsed.createdAt)) ||
 			typeof parsed.id !== "string" ||
 			!UUID_RE.test(parsed.id)
@@ -190,11 +182,13 @@ export class DrizzleScheduleAdminAdapter implements ScheduleAdminPort {
           s.graph_id,
           CASE
             WHEN jsonb_typeof(s.input->'modelRef') = 'object'
+              AND jsonb_typeof(s.input->'modelRef'->'providerKey') = 'string'
               THEN s.input->'modelRef'->>'providerKey'
             ELSE NULL
           END AS model_provider_key,
           CASE
             WHEN jsonb_typeof(s.input->'modelRef') = 'object'
+              AND jsonb_typeof(s.input->'modelRef'->'modelId') = 'string'
               THEN s.input->'modelRef'->>'modelId'
             ELSE NULL
           END AS model_id,
@@ -207,6 +201,7 @@ export class DrizzleScheduleAdminAdapter implements ScheduleAdminPort {
           s.next_run_at,
           s.last_run_at,
           s.created_at,
+          s.created_at::text AS created_at_cursor,
           s.updated_at,
           g.id AS grant_id,
           g.expires_at AS grant_expires_at,
@@ -292,10 +287,15 @@ export class DrizzleScheduleAdminAdapter implements ScheduleAdminPort {
 			isSystem: row.is_system === true,
 		}));
 
+		const lastRow = pageRows[pageRows.length - 1];
 		const last = items[items.length - 1];
+		const cursorCreatedAt =
+			lastRow && typeof lastRow.created_at_cursor === "string"
+				? lastRow.created_at_cursor
+				: last?.createdAt;
 		const nextCursor =
-			hasMore && last
-				? encodeCursor({ createdAt: last.createdAt, id: last.id })
+			hasMore && last && cursorCreatedAt
+				? encodeCursor({ createdAt: cursorCreatedAt, id: last.id })
 				: null;
 
 		return { items, nextCursor };
@@ -334,18 +334,9 @@ export class DrizzleScheduleAdminAdapter implements ScheduleAdminPort {
 		await this.scheduleControl.deleteSchedule(input.scheduleId);
 
 		const grantId = strOrNull(row.execution_grant_id);
-		let grantRevoked = false;
-		if (grantId) {
-			const revoked = await this.db.execute(sql`
-        UPDATE execution_grants
-        SET revoked_at = COALESCE(revoked_at, now())
-        WHERE id = ${grantId}::uuid
-        RETURNING id
-      `);
-			grantRevoked = rowsOf(revoked).length > 0;
-		}
-
-		const updated = await this.db.execute(sql`
+		const { pausedRow, grantRevoked } = await this.db.transaction(
+			async (tx) => {
+				const updated = await tx.execute(sql`
       UPDATE schedules
       SET enabled = false,
           next_run_at = NULL,
@@ -354,11 +345,29 @@ export class DrizzleScheduleAdminAdapter implements ScheduleAdminPort {
           paused_reason = ${input.reason},
           updated_at = now()
       WHERE id = ${input.scheduleId}::uuid
+        AND owner_user_id <> ${this.systemUserId}
+        AND COALESCE(temporal_schedule_id, '') NOT LIKE 'governance:%'
       RETURNING id, paused_at, paused_reason
     `);
-		const pausedRow = rowsOf(updated)[0];
-		const pausedAt =
-			isoOrNull(pausedRow?.paused_at) ?? new Date().toISOString();
+				const paused = rowsOf(updated)[0];
+				if (!paused) {
+					throw new ScheduleNotFoundError(input.scheduleId);
+				}
+
+				let revokedGrant = false;
+				if (grantId) {
+					const revoked = await tx.execute(sql`
+        UPDATE execution_grants
+        SET revoked_at = COALESCE(revoked_at, now())
+        WHERE id = ${grantId}::uuid
+        RETURNING id
+      `);
+					revokedGrant = rowsOf(revoked).length > 0;
+				}
+				return { pausedRow: paused, grantRevoked: revokedGrant };
+			},
+		);
+		const pausedAt = isoOrNull(pausedRow.paused_at) ?? new Date().toISOString();
 
 		this.logger.info(
 			{

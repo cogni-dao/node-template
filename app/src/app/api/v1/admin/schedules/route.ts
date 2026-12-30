@@ -14,18 +14,20 @@
  * @public
  */
 
+import { isInvalidAdminScheduleCursorError } from "@cogni/scheduler-core";
 import {
 	AdminSchedulesListQuerySchema,
 	AdminSchedulesListResponseSchema,
 } from "@cogni/scheduling";
 import { NextResponse } from "next/server";
-import { isInvalidAdminScheduleCursorError } from "@/adapters/server";
 import { requireAdminSession } from "@/app/(admin)/_lib/admin-session";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
+
+const NO_STORE = { "cache-control": "no-store" } as const;
 
 export const GET = wrapRouteHandlerWithLogging(
 	{ routeId: "admin.schedules.list", auth: { mode: "none" } },
@@ -54,6 +56,7 @@ export const GET = wrapRouteHandlerWithLogging(
 			);
 			return NextResponse.json(AdminSchedulesListResponseSchema.parse(result), {
 				status: 200,
+				headers: NO_STORE,
 			});
 		} catch (error) {
 			if (isInvalidAdminScheduleCursorError(error)) {

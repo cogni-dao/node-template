@@ -31,17 +31,16 @@ import {
 import { NextResponse } from "next/server";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
+import { tryAutoPauseScheduleByGrantId } from "@/bootstrap/scheduling/auto-pause";
 import {
   isGrantExpiredError,
   isGrantNodeMismatchError,
   isGrantNotFoundError,
   isGrantRevokedError,
   isGrantScopeMismatchError,
-  isScheduleControlNotFoundError,
 } from "@/ports/server";
 import { getNodeId } from "@/shared/config";
 import { serverEnv } from "@/shared/env";
-import { EVENT_NAMES, logEvent } from "@/shared/observability";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -147,41 +146,16 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
 
     const container = getContainer();
 
-    const tryAutoPause = async (
-      reason: string,
-      requireGrantInvalid: boolean
-    ) => {
-      try {
-        const paused = await container.scheduleWorkerPort.pauseScheduleByGrantId(
-          SYSTEM_ACTOR,
-          grantId,
-          reason,
-          { requireGrantInvalid }
-        );
-        if (!paused?.paused) return;
-        try {
-          await container.scheduleControl.pauseSchedule(paused.scheduleId);
-        } catch (temporalErr) {
-          if (!isScheduleControlNotFoundError(temporalErr)) {
-            log.warn(
-              { grantId, scheduleId: paused.scheduleId, err: temporalErr },
-              "Best-effort Temporal pause failed after DB auto-pause"
-            );
-          }
-        }
-        logEvent(log, EVENT_NAMES.SCHEDULE_GRANT_AUTO_PAUSED, {
+    const tryAutoPause = (reason: string, requireGrantInvalid: boolean) =>
+      tryAutoPauseScheduleByGrantId(
+        {
+          scheduleWorkerPort: container.scheduleWorkerPort,
+          scheduleControl: container.scheduleControl,
+          log,
           reqId: ctx.reqId,
-          grantId,
-          scheduleId: paused.scheduleId,
-          reason,
-        });
-      } catch (pauseErr) {
-        log.warn(
-          { grantId, reason, err: pauseErr },
-          "Best-effort schedule auto-pause failed"
-        );
-      }
-    };
+        },
+        { grantId, reason, requireGrantInvalid }
+      );
 
     try {
       const grant =

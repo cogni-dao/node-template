@@ -61,7 +61,8 @@ export function CreateScheduleForm({
 	const schedulableModels = useMemo(
 		() =>
 			(models.data?.models ?? []).filter(
-				(m) => !(m.ref.providerKey === "platform" && !m.requiresPlatformCredits),
+				(m) =>
+					!(m.ref.providerKey === "platform" && !m.requiresPlatformCredits),
 			),
 		[models.data?.models],
 	);
@@ -89,7 +90,7 @@ export function CreateScheduleForm({
 		setModelRef(
 			pickCompatibleModelRef({
 				supportedHarnesses: nextAgent.supportedHarnesses,
-				apiModels: models.data?.models ?? [],
+				apiModels: schedulableModels,
 				connections: byoStatuses.data,
 				chatGptModels: CHATGPT_MODELS,
 			}),
@@ -142,7 +143,7 @@ export function CreateScheduleForm({
 		modelCompatible &&
 		!needsConnection &&
 		!catalogError &&
-		(models.data?.models.length ?? 0) > 0;
+		schedulableModels.length > 0;
 	return (
 		<form
 			className="rounded-lg border bg-card p-6"

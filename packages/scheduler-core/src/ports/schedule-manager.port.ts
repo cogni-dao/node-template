@@ -117,6 +117,16 @@ export class SystemScheduleProtectedError extends Error {
   }
 }
 
+/**
+ * Port-level error thrown when an admin schedules pagination cursor is invalid.
+ */
+export class InvalidAdminScheduleCursorError extends Error {
+  constructor() {
+    super("Invalid admin schedules cursor");
+    this.name = "InvalidAdminScheduleCursorError";
+  }
+}
+
 export function isInvalidTimezoneError(
   error: unknown
 ): error is InvalidTimezoneError {
@@ -138,6 +148,15 @@ export function isSystemScheduleProtectedError(
   return (
     error instanceof SystemScheduleProtectedError ||
     (error instanceof Error && error.name === "SystemScheduleProtectedError")
+  );
+}
+
+export function isInvalidAdminScheduleCursorError(
+  error: unknown
+): error is InvalidAdminScheduleCursorError {
+  return (
+    error instanceof InvalidAdminScheduleCursorError ||
+    (error instanceof Error && error.name === "InvalidAdminScheduleCursorError")
   );
 }
 

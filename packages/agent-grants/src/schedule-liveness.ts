@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /**
- * Module: `@cogni-dao/agent-grants/schedule-liveness`
+ * Module: `@cogni-dao/agent-grants` (schedule liveness)
  * Purpose: Execution-time principal liveness check for non-system scheduled grants.
  * Scope: Raw SQL over a BYPASSRLS `SqlTag`. Enforces active `agent_stops` (when the table exists),
  *   expiry-aware `schedule:manage` node roles for external agents, and confirmed `v2` credential continuity.

@@ -15,6 +15,11 @@
  */
 
 import {
+	isScheduleControlUnavailableError,
+	isScheduleNotFoundError,
+	isSystemScheduleProtectedError,
+} from "@cogni/scheduler-core";
+import {
 	AdminSchedulePauseInputSchema,
 	AdminSchedulePauseResponseSchema,
 } from "@cogni/scheduling";
@@ -22,15 +27,12 @@ import { NextResponse } from "next/server";
 import { requireAdminSession } from "@/app/(admin)/_lib/admin-session";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
-import {
-	isScheduleControlUnavailableError,
-	isScheduleNotFoundError,
-	isSystemScheduleProtectedError,
-} from "@/ports/server";
 import { EVENT_NAMES, logEvent } from "@/shared/observability";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
+
+const NO_STORE = { "cache-control": "no-store" } as const;
 
 export const POST = wrapRouteHandlerWithLogging<{
 	params: Promise<{ scheduleId: string }>;
@@ -77,6 +79,7 @@ export const POST = wrapRouteHandlerWithLogging<{
 			});
 			return NextResponse.json(AdminSchedulePauseResponseSchema.parse(result), {
 				status: 200,
+				headers: NO_STORE,
 			});
 		} catch (error) {
 			if (isScheduleNotFoundError(error)) {

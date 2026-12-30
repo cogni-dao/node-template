@@ -40,6 +40,7 @@ import {
   createScopedGraphExecutor,
 } from "@/bootstrap/graph-executor.factory";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
+import { tryAutoPauseScheduleByGrantId } from "@/bootstrap/scheduling/auto-pause";
 import {
   executeStream,
 } from "@/features/ai/public.server";
@@ -366,10 +367,36 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
           );
         }
         if (isGrantExpiredError(error)) {
+          await tryAutoPauseScheduleByGrantId(
+            {
+              scheduleWorkerPort: container.scheduleWorkerPort,
+              scheduleControl: container.scheduleControl,
+              log,
+              reqId: ctx.reqId,
+            },
+            {
+              grantId: executionGrantId,
+              reason: "grant_expired",
+              requireGrantInvalid: true,
+            }
+          );
           log.warn({ executionGrantId }, "Grant expired");
           return NextResponse.json({ error: "Grant expired" }, { status: 403 });
         }
         if (isGrantRevokedError(error)) {
+          await tryAutoPauseScheduleByGrantId(
+            {
+              scheduleWorkerPort: container.scheduleWorkerPort,
+              scheduleControl: container.scheduleControl,
+              log,
+              reqId: ctx.reqId,
+            },
+            {
+              grantId: executionGrantId,
+              reason: "grant_revoked",
+              requireGrantInvalid: true,
+            }
+          );
           log.warn({ executionGrantId }, "Grant revoked");
           return NextResponse.json({ error: "Grant revoked" }, { status: 403 });
         }
@@ -389,6 +416,19 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
             grant.userId
           );
         if (!liveness.live) {
+          await tryAutoPauseScheduleByGrantId(
+            {
+              scheduleWorkerPort: container.scheduleWorkerPort,
+              scheduleControl: container.scheduleControl,
+              log,
+              reqId: ctx.reqId,
+            },
+            {
+              grantId: executionGrantId,
+              reason: liveness.reason,
+              requireGrantInvalid: false,
+            }
+          );
           log.warn(
             { executionGrantId, code: liveness.code, reason: liveness.reason },
             "Scheduled run refused (principal not live)"
@@ -646,6 +686,21 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
       }
       // The refusal's own code (`org_suspended`, `org_disconnected`, `bill_to_not_allowed`) is in the response body and the run record's message; the stored execution code stays in the closed set.
       const refusalName = (refusal.body as { error: string }).error;
+      if (isGrantRun && executionGrantId) {
+        await tryAutoPauseScheduleByGrantId(
+          {
+            scheduleWorkerPort: container.scheduleWorkerPort,
+            scheduleControl: container.scheduleControl,
+            log,
+            reqId: ctx.reqId,
+          },
+          {
+            grantId: executionGrantId,
+            reason: refusalName,
+            requireGrantInvalid: false,
+          }
+        );
+      }
       const code = "internal" as const;
       await container.executionRequestPort
         .finalizeRequest(idempotencyKey, { ok: false, errorCode: code })

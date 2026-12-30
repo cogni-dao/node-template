@@ -46,8 +46,10 @@ export {
 } from "./schedule-control.port";
 export {
   type CreateScheduleInput,
+  InvalidAdminScheduleCursorError,
   InvalidCronExpressionError,
   InvalidTimezoneError,
+  isInvalidAdminScheduleCursorError,
   isInvalidCronExpressionError,
   isInvalidTimezoneError,
   isScheduleAccessDeniedError,

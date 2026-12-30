@@ -10,6 +10,7 @@ import { toUserId } from "@cogni/ids";
 import { SYSTEM_ACTOR } from "@cogni/ids/system";
 import {
 	ScheduleAdminPausedError,
+	ScheduleNotFoundError,
 	SystemScheduleProtectedError,
 } from "@cogni/scheduler-core";
 import { describe, expect, it, vi } from "vitest";
@@ -252,6 +253,105 @@ describe("DrizzleScheduleUserAdapter lifecycle", () => {
 			pausedReason: "grant_expired",
 		});
 	});
+
+	it("validates cron before renewing grant and rejects concurrent admin pause on resume", async () => {
+		const renewGrant = vi.fn(async (_u, _g, expiresAt: Date) => ({
+			id: GRANT_ID,
+			userId: USER_ID,
+			billingAccountId: "ba-1",
+			scopes: [],
+			expiresAt,
+			revokedAt: null,
+			createdAt: new Date(),
+		}));
+		const txInvalid = makeTxMock(baseRow);
+		const adapterInvalid = new DrizzleScheduleUserAdapter(
+			{
+				transaction: async (fn: (t: unknown) => Promise<unknown>) =>
+					fn(txInvalid),
+			} as never,
+			{
+				createSchedule: vi.fn(),
+				resumeSchedule: vi.fn(),
+				pauseSchedule: vi.fn(),
+				deleteSchedule: vi.fn(),
+			} as never,
+			{
+				createGrant: vi.fn(),
+				deleteGrant: vi.fn(),
+				revokeGrant: vi.fn(),
+				renewGrant,
+				ensureGrant: vi.fn(),
+			} as never,
+		);
+		await expect(
+			adapterInvalid.updateSchedule(USER_ID, SCHED_ID, {
+				enabled: true,
+				cron: "not a cron",
+			}),
+		).rejects.toThrow();
+		expect(renewGrant).not.toHaveBeenCalled();
+
+		// Simulate concurrent admin pause: UPDATE ... WHERE paused_by IS NULL returns 0 rows, re-read shows pausedBy.
+		let reads = 0;
+		const txRace = {
+			execute: vi.fn(async () => []),
+			select: () => ({
+				from: () => ({
+					leftJoin: () => ({
+						where: () => ({
+							limit: async () => {
+								reads += 1;
+								return [
+									{
+										schedule:
+											reads === 1
+												? baseRow
+												: {
+														...baseRow,
+														pausedBy: "admin-1",
+														pausedReason: "abuse",
+													},
+										grantExpiresAt: new Date("2027-01-10T00:00:00.000Z"),
+									},
+								];
+							},
+						}),
+					}),
+				}),
+			}),
+			update: () => ({
+				set: () => ({
+					where: () => ({
+						returning: async () => [],
+					}),
+				}),
+			}),
+		};
+		const resumeSchedule = vi.fn();
+		const adapterRace = new DrizzleScheduleUserAdapter(
+			{
+				transaction: async (fn: (t: unknown) => Promise<unknown>) => fn(txRace),
+			} as never,
+			{
+				createSchedule: vi.fn(),
+				resumeSchedule,
+				pauseSchedule: vi.fn(),
+				deleteSchedule: vi.fn(),
+			} as never,
+			{
+				createGrant: vi.fn(),
+				deleteGrant: vi.fn(),
+				revokeGrant: vi.fn(),
+				renewGrant,
+				ensureGrant: vi.fn(),
+			} as never,
+		);
+		await expect(
+			adapterRace.updateSchedule(USER_ID, SCHED_ID, { enabled: true }),
+		).rejects.toBeInstanceOf(ScheduleAdminPausedError);
+		expect(resumeSchedule).not.toHaveBeenCalled();
+	});
 });
 
 describe("DrizzleScheduleWorkerAdapter and DrizzleScheduleAdminAdapter SQL boundaries", () => {
@@ -308,8 +408,136 @@ describe("DrizzleScheduleWorkerAdapter and DrizzleScheduleAdminAdapter SQL bound
 		const listSql = queries.find((q) => q.includes("FROM schedules")) ?? "";
 		expect(listSql).not.toMatch(/SELECT\s+\*\s+FROM\s+schedules/i);
 		expect(listSql).not.toMatch(/s\.input\s*,/);
+		expect(listSql).toContain(
+			"jsonb_typeof(s.input->'modelRef'->'providerKey') = 'string'",
+		);
+		expect(listSql).toContain(
+			"jsonb_typeof(s.input->'modelRef'->'modelId') = 'string'",
+		);
 		expect(listSql).toContain("s.input->'modelRef'->>'providerKey'");
 		expect(listSql).toContain("s.input->'modelRef'->>'modelId'");
+		expect(listSql).toContain("s.created_at::text AS created_at_cursor");
+
+		// Microsecond precision in cursor must not be truncated to ms.
+		const microCursor = "2026-12-30 12:34:56.123456+00";
+		const pagedQueries: string[] = [];
+		const pagedDb = {
+			execute: vi.fn(async (q: unknown) => {
+				const text = queryText(q);
+				pagedQueries.push(text);
+				if (text.includes("to_regclass")) return [{ present: false }];
+				return [
+					{
+						id: SCHED_ID,
+						owner_user_id: USER_ID,
+						owner_name: "u",
+						owner_class: "external",
+						graph_id: "g",
+						model_provider_key: "platform",
+						model_id: "paid",
+						cron: "* * * * *",
+						timezone: "UTC",
+						enabled: true,
+						paused_at: null,
+						paused_by: null,
+						paused_reason: null,
+						next_run_at: null,
+						last_run_at: null,
+						created_at: new Date("2026-12-30T12:34:56.123Z"),
+						created_at_cursor: microCursor,
+						updated_at: new Date("2026-12-30T12:34:56.123Z"),
+						grant_id: GRANT_ID,
+						grant_expires_at: null,
+						grant_revoked_at: null,
+						billing_account_id: null,
+						balance_credits: null,
+						is_system: false,
+						is_orphaned: false,
+						orphan_reason: null,
+					},
+					{
+						id: "44444444-4444-4444-8444-444444444444",
+						owner_user_id: USER_ID,
+						owner_name: "u",
+						owner_class: "external",
+						graph_id: "g",
+						model_provider_key: "platform",
+						model_id: "paid",
+						cron: "* * * * *",
+						timezone: "UTC",
+						enabled: true,
+						paused_at: null,
+						paused_by: null,
+						paused_reason: null,
+						next_run_at: null,
+						last_run_at: null,
+						created_at: new Date("2026-12-30T12:34:56.123Z"),
+						created_at_cursor: "2026-12-30 12:34:56.123400+00",
+						updated_at: new Date("2026-12-30T12:34:56.123Z"),
+						grant_id: GRANT_ID,
+						grant_expires_at: null,
+						grant_revoked_at: null,
+						billing_account_id: null,
+						balance_credits: null,
+						is_system: false,
+						is_orphaned: false,
+						orphan_reason: null,
+					},
+				];
+			}),
+		};
+		const pagedAdmin = new DrizzleScheduleAdminAdapter(
+			pagedDb as never,
+			{ deleteSchedule } as never,
+			undefined,
+			SYS_ID,
+		);
+		const page1 = await pagedAdmin.listSchedules({ limit: 1 });
+		expect(page1.nextCursor).toBeTruthy();
+		const decoded = JSON.parse(
+			Buffer.from(page1.nextCursor as string, "base64url").toString("utf8"),
+		) as { createdAt: string; id: string };
+		expect(decoded.createdAt).toBe(microCursor);
+		expect(decoded.id).toBe(SCHED_ID);
+
+		// Concurrent delete during admin pause throws ScheduleNotFoundError atomically inside tx.
+		const txQueries: string[] = [];
+		const vanishDb = {
+			execute: vi.fn(async () => [
+				{
+					id: SCHED_ID,
+					owner_user_id: USER_ID,
+					execution_grant_id: GRANT_ID,
+					temporal_schedule_id: null,
+				},
+			]),
+			transaction: async (
+				fn: (tx: {
+					execute: (q: unknown) => Promise<unknown[]>;
+				}) => Promise<unknown>,
+			) =>
+				fn({
+					execute: vi.fn(async (q: unknown) => {
+						txQueries.push(queryText(q));
+						return [];
+					}),
+				}),
+		};
+		const vanishAdmin = new DrizzleScheduleAdminAdapter(
+			vanishDb as never,
+			{ deleteSchedule } as never,
+			undefined,
+			SYS_ID,
+		);
+		await expect(
+			vanishAdmin.pauseSchedule({
+				scheduleId: SCHED_ID,
+				adminUserId: "admin-1",
+				reason: "stop",
+			}),
+		).rejects.toBeInstanceOf(ScheduleNotFoundError);
+		expect(txQueries[0]).toContain("owner_user_id <>");
+		expect(txQueries[0]).toContain("NOT LIKE 'governance:%'");
 
 		const protectedDb = {
 			execute: vi.fn(async () => [
@@ -321,9 +549,10 @@ describe("DrizzleScheduleWorkerAdapter and DrizzleScheduleAdminAdapter SQL bound
 				},
 			]),
 		};
+		const protectedDeleteSchedule = vi.fn().mockResolvedValue(undefined);
 		const protectedAdmin = new DrizzleScheduleAdminAdapter(
 			protectedDb as never,
-			{ deleteSchedule } as never,
+			{ deleteSchedule: protectedDeleteSchedule } as never,
 			undefined,
 			SYS_ID,
 		);
@@ -347,7 +576,7 @@ describe("DrizzleScheduleWorkerAdapter and DrizzleScheduleAdminAdapter SQL bound
 		};
 		const govAdmin = new DrizzleScheduleAdminAdapter(
 			govDb as never,
-			{ deleteSchedule } as never,
+			{ deleteSchedule: protectedDeleteSchedule } as never,
 			undefined,
 			SYS_ID,
 		);
@@ -358,6 +587,6 @@ describe("DrizzleScheduleWorkerAdapter and DrizzleScheduleAdminAdapter SQL bound
 				reason: "stop",
 			}),
 		).rejects.toBeInstanceOf(SystemScheduleProtectedError);
-		expect(deleteSchedule).not.toHaveBeenCalled();
+		expect(protectedDeleteSchedule).not.toHaveBeenCalled();
 	});
 });
