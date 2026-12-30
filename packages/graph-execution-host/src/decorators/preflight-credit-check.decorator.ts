@@ -51,7 +51,10 @@ export class PreflightCreditCheckDecorator implements GraphExecutorPort {
   runGraph(req: GraphRunRequest, ctx?: ExecutionContext): GraphRunResult {
     const resultPromise = (async () => {
       const provider = this.checker.resolve(req.modelRef.providerKey);
-      if (await provider.requiresPlatformCredits(req.modelRef)) {
+      const mustPreflight =
+        provider.usesPlatformBilling === true ||
+        (await provider.requiresPlatformCredits(req.modelRef));
+      if (mustPreflight) {
         await this.checkFn(
           this.billingAccountId,
           req.modelRef.modelId,

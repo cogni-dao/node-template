@@ -110,6 +110,19 @@ vi.mock("@/bootstrap/container", () => ({
 		accountsForUser: () => ({}),
 		agentAuthority: {
 			billToScopeUserFor: (input: unknown) => mocks.billToScope(input),
+			assertPayerLive: async (input: { actorUserId: string }) => {
+				const chargeScopeUserId = await mocks.billToScope(input);
+				return {
+					chargeScopeUserId,
+					source: "own",
+					payerOwnerUserId: chargeScopeUserId,
+				};
+			},
+			checkSchedulePrincipalLiveness: async () => ({
+				live: true,
+				principalClass: "human",
+			}),
+			principalClass: async () => "human",
 			assertChargeable: async () => undefined,
 		},
 		executionGrantWorkerPort: {
@@ -122,7 +135,12 @@ vi.mock("@/bootstrap/container", () => ({
 				.fn()
 				.mockResolvedValue({ defaultVirtualKeyId: VIRTUAL_KEY_ID }),
 		},
-		providerResolver: {},
+		providerResolver: {
+			resolve: () => ({
+				usesPlatformBilling: false,
+				requiresPlatformCredits: async () => false,
+			}),
+		},
 		connectionBroker: undefined,
 		runStream: {
 			publish: mocks.publish,
@@ -339,7 +357,7 @@ describe("POST /api/internal/graphs/{graphId}/runs terminal publication", () => 
 			expectedBody: { error: "statement_unavailable" },
 		},
 	])(
-		"an org billing refusal ($code) is explicit ($expectedStatus $expectedError), the run is finalized as failed, no fallback to another scope and nothing executed",
+		"an org billing refusal ($code) is explicit ($expectedStatus $expectedError), no fallback to another scope and nothing executed (transient 503 never finalizes)",
 		async ({ code, reason, expectedStatus, expectedError, expectedBody }) => {
 			const { OrgAccountError } = await import(
 				"@cogni/agent-grants/org-accounts"
@@ -353,21 +371,26 @@ describe("POST /api/internal/graphs/{graphId}/runs terminal publication", () => 
 				ok: false,
 				...expectedBody,
 			});
-			expect(mocks.finalizeRequest).toHaveBeenCalledWith(expect.anything(), {
-				ok: false,
-				errorCode: "internal",
-			});
-			expect(mocks.markRunCompleted).toHaveBeenCalledWith(
-				expect.anything(),
-				RUN_ID,
-				"error",
-				`Refused: ${expectedError}`,
-				"internal",
-			);
-			expect(mocks.publish).toHaveBeenCalledWith(RUN_ID, {
-				type: "error",
-				error: "internal",
-			});
+			if (expectedStatus === 503) {
+				expect(mocks.finalizeRequest).not.toHaveBeenCalled();
+				expect(mocks.markRunCompleted).not.toHaveBeenCalled();
+			} else {
+				expect(mocks.finalizeRequest).toHaveBeenCalledWith(expect.anything(), {
+					ok: false,
+					errorCode: "internal",
+				});
+				expect(mocks.markRunCompleted).toHaveBeenCalledWith(
+					expect.anything(),
+					RUN_ID,
+					"error",
+					`Refused: ${expectedError}`,
+					"internal",
+				);
+				expect(mocks.publish).toHaveBeenCalledWith(RUN_ID, {
+					type: "error",
+					error: "internal",
+				});
+			}
 			expect(mocks.runGraph).not.toHaveBeenCalled();
 		},
 	);

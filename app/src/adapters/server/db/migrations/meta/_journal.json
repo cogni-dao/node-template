@@ -379,6 +379,13 @@
       "when": 1798268743112,
       "tag": "0053_add_google_antigravity_provider",
       "breakpoints": true
+    },
+    {
+      "idx": 54,
+      "version": "7",
+      "when": 1798672087953,
+      "tag": "0054_schedule_pause_metadata_and_grant_lease",
+      "breakpoints": true
     }
   ]
 }

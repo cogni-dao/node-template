@@ -21,6 +21,16 @@ export {
 } from "./decorators/observability-executor.decorator";
 export { PreflightCreditCheckDecorator } from "./decorators/preflight-credit-check.decorator";
 export { UsageCommitDecorator } from "./decorators/usage-commit.decorator";
+// --- Policy ---
+export {
+  evaluatePlatformFreeTierPolicy,
+  type FreeTierActorClass,
+  type FreeTierPayerKind,
+  type FreeTierRefusalCode,
+  type FreeTierTriggerKind,
+  type PlatformFreeTierPolicyDecision,
+  type PlatformFreeTierPolicyInput,
+} from "./policy/free-tier-policy";
 // --- Port interfaces ---
 export type { BillingIdentity } from "./ports/billing-identity";
 export type { CommitUsageFactFn } from "./ports/commit-usage-fact";

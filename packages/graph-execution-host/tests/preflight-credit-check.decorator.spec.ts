@@ -236,4 +236,30 @@ describe("PreflightCreditCheckDecorator", () => {
     // Also catch the final promise to avoid unhandled rejection
     await expect(result.final).rejects.toThrow("Insufficient credits");
   });
+
+  it("runs checkFn for free models when usesPlatformBilling is true", async () => {
+    const checkFn = vi
+      .fn()
+      .mockRejectedValue(new Error("agent_free_tier_not_eligible"));
+    const inner = makeInnerExecutor([{ type: "done" }]);
+    const run = vi.spyOn(inner, "runGraph");
+
+    const decorator = new PreflightCreditCheckDecorator(
+      inner,
+      checkFn,
+      "ba-1",
+      {
+        resolve: () => ({
+          usesPlatformBilling: true,
+          requiresPlatformCredits: vi.fn().mockResolvedValue(false),
+        }),
+      },
+      createMockLogger()
+    );
+
+    const result = decorator.runGraph(makeRequest());
+    await expect(result.final).rejects.toThrow("agent_free_tier_not_eligible");
+    expect(checkFn).toHaveBeenCalledOnce();
+    expect(run).not.toHaveBeenCalled();
+  });
 });

@@ -17,12 +17,21 @@
  */
 
 import {
+  evaluatePlatformFreeTierPolicy,
+  type FreeTierActorClass,
+  type FreeTierPayerKind,
+  type FreeTierTriggerKind,
+} from "@cogni/graph-execution-host";
+import {
   ESTIMATED_USD_PER_1K_TOKENS,
   estimateTotalTokens,
   type Message,
 } from "@cogni/node-core";
 import type { AccountService } from "@/ports";
-import { InsufficientCreditsPortError } from "@/ports";
+import {
+  FreeTierNotEligiblePortError,
+  InsufficientCreditsPortError,
+} from "@/ports";
 import { isModelFree } from "@/shared/ai/model-catalog.server";
 import { calculateDefaultLlmCharge } from "./llmPricingPolicy";
 
@@ -89,6 +98,12 @@ export async function validateCreditsUpperBound(
   }
 }
 
+export interface PreflightCreditCheckCaller {
+  readonly triggerKind: FreeTierTriggerKind;
+  readonly actorClass: FreeTierActorClass;
+  readonly payerKind: FreeTierPayerKind;
+}
+
 /**
  * Parameters for facade-level preflight credit check.
  */
@@ -97,6 +112,10 @@ export interface PreflightCreditCheckParams {
   readonly messages: Message[];
   readonly model: string;
   readonly accountService: AccountService;
+  /** When provided, evaluates the full node-local platform free-tier and negative-balance policy. */
+  readonly caller?: PreflightCreditCheckCaller;
+  /** Catalog-only free flag from `PlatformModelProvider.isCatalogFree` (cold cache/unknown = false). */
+  readonly isCatalogFree?: boolean;
 }
 
 /**
@@ -106,12 +125,13 @@ export interface PreflightCreditCheckParams {
  * Per GRAPH_OWNS_MESSAGES: does not assume any system prompt — graphs own their prompts.
  * This is a rough pre-check, not a guarantee. Post-call metering is source of truth.
  *
+ * @throws FreeTierNotEligiblePortError if caller/trigger/balance violates free-tier policy
  * @throws InsufficientCreditsPortError if balance < estimated cost
  */
 export async function preflightCreditCheck(
   params: PreflightCreditCheckParams
 ): Promise<void> {
-  const { billingAccountId, messages, model, accountService } = params;
+  const { billingAccountId, messages, model, accountService, caller } = params;
 
   // Estimate from user/assistant messages only + buffer for graph overhead
   // (system prompts, tool use, and reasoning add tokens beyond the raw messages)
@@ -119,10 +139,44 @@ export async function preflightCreditCheck(
   const baseTokens = estimateTotalTokens(messages);
   const estimatedTokensUpperBound = baseTokens + GRAPH_OVERHEAD_BUFFER;
 
-  await validateCreditsUpperBound(
-    billingAccountId,
-    estimatedTokensUpperBound,
-    model,
-    accountService
-  );
+  if (!caller) {
+    await validateCreditsUpperBound(
+      billingAccountId,
+      estimatedTokensUpperBound,
+      model,
+      accountService
+    );
+    return;
+  }
+
+  const isCatalogFree = params.isCatalogFree ?? false;
+  const estimatedCostCredits = isCatalogFree
+    ? 0n
+    : calculateDefaultLlmCharge(
+        (estimatedTokensUpperBound / 1000) * ESTIMATED_USD_PER_1K_TOKENS
+      ).chargedCredits;
+  const currentBalance = await accountService.getBalance(billingAccountId);
+  const decision = evaluatePlatformFreeTierPolicy({
+    triggerKind: caller.triggerKind,
+    actorClass: caller.actorClass,
+    payerKind: caller.payerKind,
+    isCatalogFree,
+    balanceCredits: BigInt(Math.trunc(currentBalance)),
+    estimatedCostCredits,
+  });
+  if (!decision.allow) {
+    if (decision.code === "insufficient_credits") {
+      throw new InsufficientCreditsPortError(
+        billingAccountId,
+        Number(estimatedCostCredits),
+        currentBalance
+      );
+    }
+    throw new FreeTierNotEligiblePortError(
+      decision.code,
+      decision.reason,
+      billingAccountId,
+      currentBalance
+    );
+  }
 }

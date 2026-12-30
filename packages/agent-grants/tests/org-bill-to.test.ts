@@ -14,7 +14,7 @@
 import { describe, expect, it } from "vitest";
 
 import { billToRefusalHttp } from "../src/http";
-import { assertOrgChargeable, type BillToDeps, type BillToOrg, billToScopeUserFor, OrgAccountError, type OrgRole, resolveBillTo } from "../src/org-accounts";
+import { assertOrgChargeable, assertPayerLive, type BillToDeps, type BillToOrg, billToScopeUserFor, OrgAccountError, type OrgRole, resolveBillTo } from "../src/org-accounts";
 
 type Account = { id: string; ownerUserId: string };
 const own: Account = { id: "acct-own", ownerUserId: "person" };
@@ -116,6 +116,33 @@ describe("billToRefusalHttp", () => {
     expect(billToRefusalHttp(new OrgAccountError("org_disconnected", "gone"))).toMatchObject({ status: 403, body: { error: "org_disconnected" } });
     expect(billToRefusalHttp(new OrgAccountError("not_found", "x"))).toBeNull();
     expect(billToRefusalHttp(new Error("db down"))).toBeNull();
+  });
+});
+
+describe("assertPayerLive and disconnected org guards", () => {
+  it("refuses disconnected org in resolveBillTo (after role check), billToScopeUserFor, and assertOrgChargeable", async () => {
+    // Non-member still gets not_allowed (does not leak org disconnect status)
+    await expect(resolveBillTo(deps({ org: org("disconnected") }), { subjectUserId: "stranger", own, chosenAccountId: "acct-org" })).rejects.toMatchObject({ code: "not_allowed" });
+    await expect(resolveBillTo(deps({ org: org("disconnected"), roles: { person: "spend" } }), { subjectUserId: "person", own, chosenAccountId: "acct-org" })).rejects.toMatchObject({ code: "org_disconnected" });
+    await expect(billToScopeUserFor(deps({ org: org("disconnected"), roles: { person: "spend" } }), { actorUserId: "person", billingAccountId: "acct-org" })).rejects.toMatchObject({ code: "org_disconnected" });
+    const sqlDisconnected = (async () => [{ suspended_at: null, suspend_reason: null, disconnected_at: new Date().toISOString() }]) as unknown as Parameters<typeof assertOrgChargeable>[0];
+    await expect(assertOrgChargeable(sqlDisconnected, "acct-org")).rejects.toMatchObject({ code: "org_disconnected" });
+  });
+
+  it("never falls back silently when org role or payer binding is revoked, and preserves 503 statement_unavailable", async () => {
+    await expect(assertPayerLive(deps(), { actorUserId: "person", billingAccountId: "acct-org" })).rejects.toMatchObject({ code: "not_allowed" });
+    await expect(assertPayerLive(deps({ lapsed: true }), { actorUserId: "person", billingAccountId: "acct-org" })).rejects.toMatchObject({ code: "statement_unavailable" });
+    await expect(assertPayerLive(deps({ binding: null }), { actorUserId: "person", billingAccountId: "acct-friend" })).rejects.toMatchObject({ code: "not_allowed" });
+    expect(await assertPayerLive(deps({ binding: "acct-friend" }), { actorUserId: "person", billingAccountId: "acct-friend" })).toEqual({
+      chargeScopeUserId: "friend",
+      source: "binding",
+      payerOwnerUserId: "friend",
+    });
+    expect(await assertPayerLive(deps({ roles: { person: "spend" } }), { actorUserId: "person", billingAccountId: "acct-org" })).toEqual({
+      chargeScopeUserId: "org-user",
+      source: "org",
+      payerOwnerUserId: "org-user",
+    });
   });
 });
 

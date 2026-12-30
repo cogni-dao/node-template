@@ -29,6 +29,10 @@ export const ScheduleCreateInputSchema = z.object({
   cron: z.string().min(1),
   /** IANA timezone (e.g., "UTC", "America/New_York") */
   timezone: z.string().min(1),
+  /** Optional org billing account id chosen by the caller (resolved via resolveBillTo). */
+  billTo: z.string().min(1).max(100).optional(),
+  /** Optional non-system execution grant lease in days (1..30, defaults to 30). */
+  grantTtlDays: z.number().int().min(1).max(30).optional(),
 });
 
 /**
@@ -41,6 +45,10 @@ export const ScheduleResponseSchema = z.object({
   cron: z.string(),
   timezone: z.string(),
   enabled: z.boolean(),
+  pausedAt: z.string().datetime().nullable().optional(),
+  pausedReason: z.string().nullable().optional(),
+  adminPaused: z.boolean().optional(),
+  grantExpiresAt: z.string().datetime().nullable().optional(),
   nextRunAt: z.string().datetime().nullable(),
   lastRunAt: z.string().datetime().nullable(),
   createdAt: z.string().datetime(),

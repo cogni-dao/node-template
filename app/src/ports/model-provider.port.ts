@@ -54,6 +54,9 @@ export interface ModelProviderPort {
   /** Whether this provider requires a user-owned connection to function */
   readonly requiresConnection: boolean;
 
+  /** True for providers billed through the node's platform credit system (LiteLLM), even for free-tier models. */
+  readonly usesPlatformBilling?: boolean;
+
   /** List models available from this provider for a given tenant */
   listModels(ctx: ProviderContext): Promise<ModelOption[]>;
 
@@ -62,4 +65,7 @@ export interface ModelProviderPort {
 
   /** Per-model policy: does using this model consume platform credits? */
   requiresPlatformCredits(ref: ModelRef): Promise<boolean>;
+
+  /** Catalog-only free check (LiteLLM `is_free` only; cold cache/unknown fails closed to `false`). */
+  isCatalogFree?(ref: ModelRef): Promise<boolean>;
 }

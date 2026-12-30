@@ -28,6 +28,7 @@ import type { ChatCompletionOutput, ChatMessage } from "@cogni/node-contracts";
 import type { SessionUser } from "@cogni/node-shared";
 import { EVENT_NAMES } from "@cogni/node-shared";
 import { WorkflowExecutionAlreadyStartedError } from "@temporalio/client";
+import { checkPlatformModelAdmission } from "@/bootstrap/ai/free-tier-admission";
 import {
   getContainer,
   getTemporalWorkflowClient,
@@ -406,17 +407,42 @@ export async function completionStream(
   });
   // ONE_RESOLVER (task.0181): the org account the caller chose and may spend from, the org account of a calling service, a live payer binding, else the caller's own account.
   const container = getContainer();
-  const billingAccount = (
-    await container.agentAuthority.resolveBillTo({
-      subjectUserId: input.sessionUser.id,
-      own: ownAccount,
-      chosenAccountId: input.billToAccountId,
-      getAccount: (id) => container.serviceAccountService.getBillingAccountById(id),
-    })
-  ).account;
+  const billTo = await container.agentAuthority.resolveBillTo({
+    subjectUserId: input.sessionUser.id,
+    own: ownAccount,
+    chosenAccountId: input.billToAccountId,
+    getAccount: (id) => container.serviceAccountService.getBillingAccountById(id),
+  });
+  const billingAccount = billTo.account;
   aiChatPhaseDurationMs.observe(
     { phase: "billing_resolve" },
     performance.now() - billingStartMs
+  );
+
+  // Pre-dispatch admission check (bug.0117): refuse ineligible free-tier or negative-balance
+  // platform calls with true HTTP 402 BEFORE claiming execution_requests or starting Temporal.
+  const balanceScopeUserId =
+    billTo.source === "binding" && billingAccount.ownerUserId
+      ? billingAccount.ownerUserId
+      : billTo.chargeScopeUserId;
+  await checkPlatformModelAdmission(
+    {
+      agentAuthority: container.agentAuthority,
+      providerResolver: container.providerResolver,
+      accountsForUser: (uid) => container.accountsForUser(uid),
+      log: ctx.log,
+    },
+    {
+      modelRef: input.modelRef,
+      billingAccountId: billingAccount.id,
+      balanceScopeUserId,
+      actorUserId: input.sessionUser.id,
+      triggerKind: "interactive",
+      billToSource: billTo.source,
+      payerOwnerUserId: billingAccount.ownerUserId,
+      messages: input.messages,
+      reqId: ctx.reqId,
+    }
   );
 
   const graphId = input.graphName.includes(":")

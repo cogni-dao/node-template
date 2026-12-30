@@ -170,12 +170,23 @@ export function SchedulesView() {
                 return (
                   <TableRow key={schedule.id}>
                     <TableCell>
-                      <Badge
-                        intent={schedule.enabled ? "default" : "secondary"}
-                        size="sm"
-                      >
-                        {schedule.enabled ? "Enabled" : "Disabled"}
-                      </Badge>
+                      <div className="flex flex-col gap-1">
+                        <Badge
+                          intent={schedule.enabled ? "default" : "secondary"}
+                          size="sm"
+                        >
+                          {schedule.enabled
+                            ? "Enabled"
+                            : schedule.adminPaused
+                              ? "Admin paused"
+                              : "Disabled"}
+                        </Badge>
+                        {!schedule.enabled && schedule.pausedReason && (
+                          <span className="max-w-xs truncate text-muted-foreground text-xs">
+                            {schedule.pausedReason}
+                          </span>
+                        )}
+                      </div>
                     </TableCell>
                     <TableCell className="font-medium">
                       {agentLabel(schedule.graphId)}

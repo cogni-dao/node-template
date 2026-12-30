@@ -15,6 +15,12 @@
  */
 
 import type { ActorId, UserId } from "@cogni/ids";
+import type {
+  AdminScheduleItem,
+  AdminSchedulePauseResponse,
+  AdminSchedulesListQuery,
+  AdminSchedulesListResponse,
+} from "@cogni/scheduling";
 import type { ScheduleSpec } from "../types";
 
 // Re-export type for adapter convenience
@@ -84,10 +90,55 @@ export function isInvalidCronExpressionError(
   return error instanceof Error && error.name === "InvalidCronExpressionError";
 }
 
+/**
+ * Port-level error thrown when an owner tries to resume or renew a schedule paused by a node admin.
+ */
+export class ScheduleAdminPausedError extends Error {
+  readonly code = "schedule_admin_paused" as const;
+  constructor(
+    public readonly scheduleId: string,
+    public readonly pausedReason: string | null
+  ) {
+    super(
+      `Schedule ${scheduleId} was paused by a node administrator${pausedReason ? `: ${pausedReason}` : ""}`
+    );
+    this.name = "ScheduleAdminPausedError";
+  }
+}
+
+/**
+ * Port-level error thrown when an admin tries to pause a protected system or governance schedule.
+ */
+export class SystemScheduleProtectedError extends Error {
+  readonly code = "system_schedule_protected" as const;
+  constructor(public readonly scheduleId: string) {
+    super(`System or governance schedule ${scheduleId} cannot be paused here`);
+    this.name = "SystemScheduleProtectedError";
+  }
+}
+
 export function isInvalidTimezoneError(
   error: unknown
 ): error is InvalidTimezoneError {
   return error instanceof Error && error.name === "InvalidTimezoneError";
+}
+
+export function isScheduleAdminPausedError(
+  error: unknown
+): error is ScheduleAdminPausedError {
+  return (
+    error instanceof ScheduleAdminPausedError ||
+    (error instanceof Error && error.name === "ScheduleAdminPausedError")
+  );
+}
+
+export function isSystemScheduleProtectedError(
+  error: unknown
+): error is SystemScheduleProtectedError {
+  return (
+    error instanceof SystemScheduleProtectedError ||
+    (error instanceof Error && error.name === "SystemScheduleProtectedError")
+  );
 }
 
 export interface CreateScheduleInput {
@@ -97,6 +148,10 @@ export interface CreateScheduleInput {
   input: unknown;
   cron: string;
   timezone: string;
+  /** Optional org billing account id chosen by the caller (resolved via admission hook). */
+  billTo?: string;
+  /** Optional non-system execution grant lease in days (1..30, defaults to 30). */
+  grantTtlDays?: number;
 }
 
 export interface UpdateScheduleInput {
@@ -104,6 +159,29 @@ export interface UpdateScheduleInput {
   cron?: string;
   timezone?: string;
   enabled?: boolean;
+  /** Explicitly renew the non-system execution grant lease (1..30 days). */
+  renewGrant?: boolean;
+  /** Optional lease duration in days when enabling or renewing (1..30). */
+  grantTtlDays?: number;
+}
+
+/**
+ * Shared admission hook invoked by `DrizzleScheduleUserAdapter` so BOTH REST routes
+ * and `core__schedule_manage` enforce the exact same payer resolution and free-tier rules.
+ */
+export interface ScheduleAdmissionHook {
+  beforeCreate?: (input: {
+    readonly callerUserId: UserId;
+    readonly ownBillingAccountId: string;
+    readonly billTo?: string;
+    readonly graphId: string;
+    readonly input: unknown;
+  }) => Promise<{ readonly billingAccountId: string }>;
+  beforeResume?: (input: {
+    readonly callerUserId: UserId;
+    readonly schedule: ScheduleSpec;
+    readonly nextInput: unknown;
+  }) => Promise<void>;
 }
 
 /**
@@ -177,4 +255,37 @@ export interface ScheduleWorkerPort {
 
   /** Finds enabled schedules with stale next_run_at (used by reconciler). */
   findStaleSchedules: (actorId: ActorId) => Promise<readonly ScheduleSpec[]>;
+
+  /**
+   * Conditionally auto-pause a non-governance, non-system schedule whose grant failed terminally.
+   * Returns `{ scheduleId, paused }` or `null` if no matching schedule exists.
+   */
+  pauseScheduleByGrantId: (
+    actorId: ActorId,
+    grantId: string,
+    reason: string,
+    options?: { readonly requireGrantInvalid?: boolean }
+  ) => Promise<{ readonly scheduleId: string; readonly paused: boolean } | null>;
 }
+
+/**
+ * Metadata-only admin operations over schedules (serviceDb, BYPASSRLS).
+ * Never selects or returns `schedules.input`, messages, prompts, or transcripts.
+ */
+export interface ScheduleAdminPort {
+  listSchedules: (
+    query: AdminSchedulesListQuery
+  ) => Promise<AdminSchedulesListResponse>;
+  pauseSchedule: (input: {
+    readonly scheduleId: string;
+    readonly adminUserId: string;
+    readonly reason: string;
+  }) => Promise<AdminSchedulePauseResponse>;
+}
+
+export type {
+  AdminScheduleItem,
+  AdminSchedulePauseResponse,
+  AdminSchedulesListQuery,
+  AdminSchedulesListResponse,
+};

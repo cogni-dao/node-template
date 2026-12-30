@@ -165,6 +165,43 @@ export class DrizzleExecutionGrantUserAdapter
     this.logger.info({ grantId }, "Revoked execution grant");
   }
 
+  async renewGrant(
+    callerUserId: UserId,
+    grantId: string,
+    expiresAt: Date
+  ): Promise<ExecutionGrant> {
+    const actorId = userActor(callerUserId);
+    return withTenantScope(this.db, actorId, async (tx) => {
+      const existing = await tx.query.executionGrants.findFirst({
+        where: eq(executionGrants.id, grantId),
+      });
+      if (!existing) {
+        throw new GrantNotFoundError(grantId);
+      }
+      if (existing.revokedAt) {
+        throw new GrantRevokedError(grantId, existing.revokedAt);
+      }
+      const [row] = await tx
+        .update(executionGrants)
+        .set({ expiresAt })
+        .where(
+          and(
+            eq(executionGrants.id, grantId),
+            isNull(executionGrants.revokedAt)
+          )
+        )
+        .returning();
+      if (!row) {
+        throw new GrantNotFoundError(grantId);
+      }
+      this.logger.info(
+        { grantId, expiresAt: expiresAt.toISOString() },
+        "Renewed execution grant"
+      );
+      return toGrant(row);
+    });
+  }
+
   async deleteGrant(callerUserId: UserId, grantId: string): Promise<void> {
     const actorId = userActor(callerUserId);
     await withTenantScope(this.db, actorId, async (tx) => {

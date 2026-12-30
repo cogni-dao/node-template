@@ -102,6 +102,12 @@ export {
   writeExternalPrincipal,
 } from "./principals";
 export {
+  checkSchedulePrincipalLiveness,
+  type ScheduleLivenessDenialCode,
+  type ScheduleLivenessDenialReason,
+  type SchedulePrincipalLivenessResult,
+} from "./schedule-liveness";
+export {
   AgentRolesError,
   type AskOutcome,
   approveAccountAsk,

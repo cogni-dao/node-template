@@ -15,6 +15,11 @@
  */
 
 import type { NodeAiPermissionView, PrincipalRef } from "@cogni/agent-grants";
+import type {
+  AdminSchedulePauseResponse,
+  AdminSchedulesListQuery,
+  AdminSchedulesListResponse,
+} from "@cogni/scheduling";
 
 declare const adminSessionBrand: unique symbol;
 
@@ -45,4 +50,8 @@ export interface NodeAdminPort {
   dismissAiRequest(session: AdminSession, target: AiPermissionTarget): Promise<AiPermissionChange>;
   /** The waiting node ask a one-time link token opens, as a table row to highlight; null for a wrong-kind, used, expired or unknown token. */
   previewAiRequest(session: AdminSession, token: string): Promise<NodeAiPermissionView | null>;
+  /** Metadata-only schedule listing across tenants (zero prompt/input fields). */
+  listSchedules(session: AdminSession, query: AdminSchedulesListQuery): Promise<AdminSchedulesListResponse>;
+  /** Pause a non-system schedule with required reason (deletes Temporal handle, revokes grant, preserves DB row). */
+  pauseSchedule(session: AdminSession, input: { readonly scheduleId: string; readonly reason: string }): Promise<AdminSchedulePauseResponse>;
 }

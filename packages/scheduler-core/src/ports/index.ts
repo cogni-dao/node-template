@@ -51,12 +51,18 @@ export {
   isInvalidCronExpressionError,
   isInvalidTimezoneError,
   isScheduleAccessDeniedError,
+  isScheduleAdminPausedError,
   isScheduleNotFoundError,
+  isSystemScheduleProtectedError,
   ScheduleAccessDeniedError,
+  ScheduleAdminPausedError,
+  type ScheduleAdminPort,
+  type ScheduleAdmissionHook,
   ScheduleNotFoundError,
   type ScheduleSpec,
   type ScheduleUserPort,
   type ScheduleWorkerPort,
+  SystemScheduleProtectedError,
   type UpdateScheduleInput,
 } from "./schedule-manager.port";
 export type {

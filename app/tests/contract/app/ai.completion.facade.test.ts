@@ -50,7 +50,15 @@ vi.mock("@/bootstrap/container", () => {
       taskQueue: "scheduler-tasks",
     })),
     getContainer: vi.fn(() => ({
-      agentAuthority: { resolveBillTo: async ({ own }: { own: { ownerUserId?: string } }) => ({ account: own, source: "own", chargeScopeUserId: own.ownerUserId }) },
+      agentAuthority: {
+        resolveBillTo: async ({ own }: { own: { ownerUserId?: string } }) => ({ account: own, source: "own", chargeScopeUserId: own.ownerUserId }),
+        assertChargeable: async () => undefined,
+        principalClass: async () => "human",
+      },
+      providerResolver: {
+        resolve: () => ({ usesPlatformBilling: false, requiresPlatformCredits: async () => false }),
+      },
+      accountsForUser: () => createMockAccountServiceWithDefaults(),
       serviceAccountService: { getBillingAccountById: async () => null },
       log: { info: () => undefined },
       executionRequestPort,
@@ -138,7 +146,15 @@ describe("app/_facades/ai/completion.server", () => {
 
     const { getContainer } = await import("@/bootstrap/container");
     vi.mocked(getContainer).mockReturnValue({
-      agentAuthority: { resolveBillTo: async ({ own }: { own: { ownerUserId?: string } }) => ({ account: own, source: "own", chargeScopeUserId: own.ownerUserId }) },
+      agentAuthority: {
+        resolveBillTo: async ({ own }: { own: { ownerUserId?: string } }) => ({ account: own, source: "own", chargeScopeUserId: own.ownerUserId }),
+        assertChargeable: async () => undefined,
+        principalClass: async () => "human",
+      },
+      providerResolver: {
+        resolve: () => ({ usesPlatformBilling: false, requiresPlatformCredits: async () => false }),
+      },
+      accountsForUser: () => createMockAccountServiceWithDefaults(),
       serviceAccountService: { getBillingAccountById: async () => null },
       log: { info: () => undefined },
       executionRequestPort: createExecutionRequestPortMock(),
