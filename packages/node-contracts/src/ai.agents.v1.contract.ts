@@ -32,15 +32,24 @@ import { z } from "zod";
  * graphId format is "${providerId}:${graphName}" (e.g., "langgraph:poet").
  * For providerId='langgraph', the suffix after ':' maps to LangGraph Server graph_id.
  */
+/**
+ * Agent execution harness identifier.
+ * Orthogonal to placement (in-process, dev server, or future sandbox container).
+ */
+export const AgentHarnessSchema = z.enum(["langgraph", "cli"]);
+export type AgentHarness = z.infer<typeof AgentHarnessSchema>;
+
 export const AgentDescriptorSchema = z.object({
-  /** Stable agent identifier. P0: === graphId. P1+: stable across assistant variants. */
-  agentId: z.string(),
-  /** Internal graph reference for routing: "${providerId}:${graphName}" */
-  graphId: z.string(),
-  /** Human-readable name (matches LangGraph Server 'name' field) */
-  name: z.string(),
-  /** Description of what this agent does (nullable per LangGraph Server) */
-  description: z.string().nullable(),
+	/** Stable agent identifier. P0: === graphId. P1+: stable across assistant variants. */
+	agentId: z.string(),
+	/** Internal graph reference for routing: "${providerId}:${graphName}" */
+	graphId: z.string(),
+	/** Human-readable name (matches LangGraph Server 'name' field) */
+	name: z.string(),
+	/** Description of what this agent does (nullable per LangGraph Server) */
+	description: z.string().nullable(),
+	/** Harnesses supported by this agent (additive, optional for older consumers). */
+	supportedHarnesses: z.array(AgentHarnessSchema).optional(),
 });
 
 /**
@@ -49,15 +58,15 @@ export const AgentDescriptorSchema = z.object({
  * - defaultAgentId: Default agent to use when none specified
  */
 export const aiAgentsOperation = {
-  id: "ai.agents.v1",
-  summary: "List available agents",
-  description:
-    "Returns list of available agents with capabilities. AgentIds are stable across execution backends.",
-  input: z.object({}), // No input, GET request
-  output: z.object({
-    agents: z.array(AgentDescriptorSchema),
-    defaultAgentId: z.string().nullable(),
-  }),
+	id: "ai.agents.v1",
+	summary: "List available agents",
+	description:
+		"Returns list of available agents with capabilities. AgentIds are stable across execution backends.",
+	input: z.object({}), // No input, GET request
+	output: z.object({
+		agents: z.array(AgentDescriptorSchema),
+		defaultAgentId: z.string().nullable(),
+	}),
 } as const;
 
 // Export inferred types - all consumers MUST use these, never manual interfaces

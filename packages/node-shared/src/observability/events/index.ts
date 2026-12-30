@@ -31,7 +31,8 @@ export const EVENT_NAMES = {
 	// Row history reads (task.0052): one terminal event per read, counts only.
 	WORK_ITEMS_HISTORY_READ: "work.items.history_read",
 	// The classifier could not name a history actor's kind (task.0133): the read is served without it. One warn per actor; the error class only, never an id.
-	WORK_ITEMS_HISTORY_ACTOR_KIND_UNAVAILABLE: "work.items.history_actor_kind_unavailable",
+	WORK_ITEMS_HISTORY_ACTOR_KIND_UNAVAILABLE:
+		"work.items.history_actor_kind_unavailable",
 	// Every history read the host labels with actor kinds (task.0133): route, item envelope and core__work_item_read alike. Counts only, never an id.
 	WORK_ITEMS_HISTORY_ACTOR_KINDS: "work.items.history_actor_kinds",
 	// Review and validation artifacts (task.0028): a write, a refusal (400, 404, 409) and a read, each one terminal event; codes and counts only, never a body, a row or a url.
@@ -58,8 +59,10 @@ export const EVENT_NAMES = {
 	ADAPTER_WORK_ITEMS_STAGE_START: "adapter.work_items.stage_start",
 	ADAPTER_WORK_ITEMS_STAGE_COMPLETE: "adapter.work_items.stage_complete",
 	ADAPTER_WORK_ITEMS_STAGE_ERROR: "adapter.work_items.stage_error",
-	ADAPTER_WORK_ITEMS_GATE_PR_READ_FAILED: "adapter.work_items.gate_pr_read_failed",
-	ADAPTER_WORK_ITEMS_DEPLOY_VERIFIED_WRITE: "adapter.work_items.deploy_verified_write",
+	ADAPTER_WORK_ITEMS_GATE_PR_READ_FAILED:
+		"adapter.work_items.gate_pr_read_failed",
+	ADAPTER_WORK_ITEMS_DEPLOY_VERIFIED_WRITE:
+		"adapter.work_items.deploy_verified_write",
 	// The same-door check refused a route call (a bearer without the grant, or the grant store unreachable): one terminal event with routeId and errorCode (policy_denied | authz_unavailable).
 	AGENT_ROUTE_DENIED: "agent.route_denied",
 	// Work-item PR repo pin at boot (task.0122): unset or malformed leaves it unpinned; entries that are not owner/repo are ignored. Once at boot, never per request.
@@ -131,7 +134,8 @@ export const EVENT_NAMES = {
 	/** A revocable key could not be verified because the credential store failed; the request got 503, not 401. Carries routeId, plus the cause's errorClass and sqlState when known (never its message). */
 	AGENT_CREDENTIAL_STORE_UNAVAILABLE: "agent.credential.store_unavailable",
 	/** A signed (v1) key was used after its user confirmed a revocable key: 401 `v1_superseded`. The best replay signal for a leaked signed key. Carries routeId and userId only. */
-	AGENT_CREDENTIAL_V1_SUPERSEDED_DENIED: "agent.credential.v1_superseded_denied",
+	AGENT_CREDENTIAL_V1_SUPERSEDED_DENIED:
+		"agent.credential.v1_superseded_denied",
 	/** A revocable key was refused as invalid (unknown, revoked, expired or wrong state): 401. Carries routeId only: no key, hash or prefix. */
 	AGENT_CREDENTIAL_INVALID_DENIED: "agent.credential.invalid_denied",
 	/** A client went over the per-IP limit on credential lookups: 429, no store read. Carries routeId only. */
@@ -227,6 +231,14 @@ export const EVENT_NAMES = {
 	BYO_AUTH_DEVICE_CODE_COMPLETE: "byo_auth.device_code.complete",
 	BYO_AUTH_EXCHANGE_COMPLETE: "byo_auth.exchange.complete",
 	ADAPTER_OPENAI_DEVICE_AUTH_ERROR: "adapter.openai_device_auth.error",
+	BYO_AUTH_ANTIGRAVITY_AUTHORIZE: "byo_auth.antigravity.authorize",
+	BYO_AUTH_ANTIGRAVITY_EXCHANGE: "byo_auth.antigravity.exchange",
+	BYO_AUTH_ANTIGRAVITY_DISCONNECT: "byo_auth.antigravity.disconnect",
+
+	// Sandbox CLI Agent Sessions
+	SANDBOX_AGENT_RUN_STARTED: "sandbox_agent.run.started",
+	SANDBOX_AGENT_RUN_COMPLETED: "sandbox_agent.run.completed",
+	SANDBOX_AGENT_RUN_DENIED: "sandbox_agent.run.denied",
 
 	// Saved conversation reads (metadata only)
 	AI_THREAD_READ: "ai.thread_read",

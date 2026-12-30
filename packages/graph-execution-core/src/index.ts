@@ -15,16 +15,17 @@
 export type { ExecutionContext } from "./execution-context";
 // Graph executor port
 export type {
-  GraphExecutorPort,
-  GraphFinal,
-  GraphRunRequest,
-  GraphRunResult,
+	AgentHarness,
+	GraphExecutorPort,
+	GraphFinal,
+	GraphRunRequest,
+	GraphRunResult,
 } from "./graph-executor.port";
 export type { RunStreamEntry, RunStreamPort } from "./run-stream.port";
 // Run stream port
 export {
-  RUN_STREAM_BLOCK_MS,
-  RUN_STREAM_DEFAULT_TTL_SECONDS,
-  RUN_STREAM_KEY_PREFIX,
-  RUN_STREAM_MAXLEN,
+	RUN_STREAM_BLOCK_MS,
+	RUN_STREAM_DEFAULT_TTL_SECONDS,
+	RUN_STREAM_KEY_PREFIX,
+	RUN_STREAM_MAXLEN,
 } from "./run-stream.port";

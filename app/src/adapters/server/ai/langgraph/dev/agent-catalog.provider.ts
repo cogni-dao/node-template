@@ -39,35 +39,36 @@ export const LANGGRAPH_PROVIDER_ID = "langgraph" as const;
  * P1: Will call /assistants/search for dynamic discovery from dev server.
  */
 export class LangGraphDevAgentCatalogProvider implements AgentCatalogProvider {
-  readonly providerId = LANGGRAPH_PROVIDER_ID;
-  private readonly agentDescriptors: readonly AgentDescriptor[];
+	readonly providerId = LANGGRAPH_PROVIDER_ID;
+	private readonly agentDescriptors: readonly AgentDescriptor[];
 
-  constructor() {
-    // Build descriptors from catalog at construction time
-    this.agentDescriptors = this.buildDescriptors();
-  }
+	constructor() {
+		// Build descriptors from catalog at construction time
+		this.agentDescriptors = this.buildDescriptors();
+	}
 
-  /**
-   * Build agent descriptors from catalog entries.
-   * Per P0_AGENT_GRAPH_IDENTITY: agentId === graphId.
-   * Per LANGGRAPH_SERVER_ALIGNED: uses 'name' field (not displayName).
-   */
-  private buildDescriptors(): readonly AgentDescriptor[] {
-    return Object.entries(LANGGRAPH_CATALOG).map(([graphName, entry]) => {
-      const graphId = `${this.providerId}:${graphName}`;
-      return {
-        agentId: graphId, // P0: agentId === graphId
-        graphId,
-        name: entry.displayName, // LANGGRAPH_SERVER_ALIGNED: maps to 'name'
-        description: entry.description,
-      };
-    });
-  }
+	/**
+	 * Build agent descriptors from catalog entries.
+	 * Per P0_AGENT_GRAPH_IDENTITY: agentId === graphId.
+	 * Per LANGGRAPH_SERVER_ALIGNED: uses 'name' field (not displayName).
+	 */
+	private buildDescriptors(): readonly AgentDescriptor[] {
+		return Object.entries(LANGGRAPH_CATALOG).map(([graphName, entry]) => {
+			const graphId = `${this.providerId}:${graphName}`;
+			return {
+				agentId: graphId, // P0: agentId === graphId
+				graphId,
+				name: entry.displayName, // LANGGRAPH_SERVER_ALIGNED: maps to 'name'
+				description: entry.description,
+				supportedHarnesses: ["langgraph"],
+			};
+		});
+	}
 
-  /**
-   * List all agents from catalog.
-   */
-  listAgents(): readonly AgentDescriptor[] {
-    return this.agentDescriptors;
-  }
+	/**
+	 * List all agents from catalog.
+	 */
+	listAgents(): readonly AgentDescriptor[] {
+		return this.agentDescriptors;
+	}
 }

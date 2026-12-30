@@ -25,6 +25,7 @@
 import type { AdminCheck } from "@cogni/agent-grants";
 import type { NodeAdminAuthority } from "@cogni/knowledge-store";
 import { getLedgerApprovers, isDaoAdmin } from "@/shared/config";
+import type { AgentToolAuthority } from "./agent-authority";
 
 /** Repo-spec admin wallets as this node's `NodeAdminAuthority`. */
 export function createApproversNodeAdminAuthority(): NodeAdminAuthority {
@@ -49,15 +50,89 @@ export function createApproversNodeAdminAuthority(): NodeAdminAuthority {
  * reads the wallets bound to that user, so a session and a bearer holding the same listed wallet get the same answer. `adminCheck` is a
  * thunk because the agent authority is built after the knowledge service.
  */
-export function createAdminCheckNodeAdminAuthority(adminCheck: () => AdminCheck): NodeAdminAuthority {
+export function createAdminCheckNodeAdminAuthority(
+	adminCheck: () => AdminCheck,
+): NodeAdminAuthority {
 	return {
 		async check(actor) {
 			const decision = await adminCheck()(actor.userId);
 			if (decision === "allow") return { ok: true };
 			if (decision === "unavailable") {
-				return { ok: false, errorCode: "authz_unavailable", reason: "admin_check_unavailable" };
+				return {
+					ok: false,
+					errorCode: "authz_unavailable",
+					reason: "admin_check_unavailable",
+				};
 			}
 			return { ok: false, errorCode: "authz_denied" };
+		},
+	};
+}
+
+/** Parse comma-separated actor UUIDs from `COGNI_CODING_ACTOR_IDS`. */
+export function parseCodingActorIds(
+	raw: string | undefined,
+): ReadonlySet<string> {
+	if (!raw) return new Set();
+	return new Set(
+		raw
+			.split(",")
+			.map((id) => id.trim())
+			.filter((id) => id.length > 0),
+	);
+}
+
+export interface SandboxActorAuthorizer {
+	authorize(
+		actorUserId: string,
+	): Promise<
+		{ readonly ok: true } | { readonly ok: false; readonly reason: string }
+	>;
+}
+
+/**
+ * v0 shared-sandbox cohort gate (hub `node-sandbox-threat-model`, `sandbox-cli-agent-sessions`).
+ * Lives here so `nodeAdmin.check` stays inside the allowlisted admin-gate module (`ADMIN_ACTS_IN_ADMIN`).
+ * Fails closed unless actor is: (1) in `COGNI_CODING_ACTOR_IDS`, (2) a DAO-approved node admin, or
+ * (3) a registered external agent principal holding a live `sandbox:exec` node grant.
+ */
+export function createSandboxActorAuthorizer(deps: {
+	readonly nodeAdmin: NodeAdminAuthority;
+	readonly agentAuthority: Pick<
+		AgentToolAuthority,
+		"principalClass" | "authorizeRoute"
+	>;
+	readonly allowlistedActorIds: ReadonlySet<string>;
+}): SandboxActorAuthorizer {
+	return {
+		async authorize(actorUserId) {
+			if (!actorUserId) {
+				return { ok: false, reason: "missing_actor" };
+			}
+			if (deps.allowlistedActorIds.has(actorUserId)) {
+				return { ok: true };
+			}
+			const adminDecision = await deps.nodeAdmin.check({ userId: actorUserId });
+			if (adminDecision.ok) {
+				return { ok: true };
+			}
+			try {
+				const kind = await deps.agentAuthority.principalClass(actorUserId);
+				if (kind === "external") {
+					const decision = await deps.agentAuthority.authorizeRoute({
+						toolId: "core__sandbox_shell",
+						routeId: "sandbox.agent.exec",
+						userId: actorUserId,
+						via: "bearer",
+					});
+					if (decision.decision === "allow") {
+						return { ok: true };
+					}
+				}
+			} catch {
+				return { ok: false, reason: "grant_check_unavailable" };
+			}
+			return { ok: false, reason: "sandbox_actor_not_authorized" };
 		},
 	};
 }

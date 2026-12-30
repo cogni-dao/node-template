@@ -290,6 +290,35 @@ describe("proxy — API route protection", () => {
 		expect(bearerPost.status).toBe(200);
 	});
 
+	it("allows cogni_sb_mcp_v1_ bearer ONLY on POST /api/v1/mcp and rejects other methods/routes", async () => {
+		mockGetToken.mockResolvedValue(null);
+		const auth = "Bearer cogni_sb_mcp_v1_payloadABC1234567890.sigXYZ1234567890";
+
+		const allowed = await proxy(
+			new NextRequest(new URL("/api/v1/mcp", "http://localhost:3000"), {
+				method: "POST",
+				headers: { authorization: auth },
+			}),
+		);
+		expect(allowed.status).toBe(200);
+		expect(mockGetToken).not.toHaveBeenCalled();
+
+		for (const [method, path] of [
+			["PUT", "/api/v1/mcp"],
+			["POST", "/api/v1/mcp/other"],
+			["POST", "/api/v1/schedules"],
+			["GET", "/api/v1/agent/me"],
+		] as const) {
+			const res = await proxy(
+				new NextRequest(new URL(path, "http://localhost:3000"), {
+					method,
+					headers: { authorization: auth },
+				}),
+			);
+			expect(res.status, `${method} ${path}`).toBe(401);
+		}
+	});
+
 	it("allows a well-formed revocable bearer through the perimeter, and rejects an unknown bearer prefix (task.0070)", async () => {
 		mockGetToken.mockResolvedValue(null);
 

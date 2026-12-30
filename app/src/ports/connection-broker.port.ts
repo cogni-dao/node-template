@@ -21,25 +21,29 @@
  * based on the `provider` field.
  */
 export interface ResolvedConnection {
-  readonly connectionId: string;
-  readonly provider: string;
-  readonly credentialType: string;
-  readonly credentials: {
-    readonly accessToken: string;
-    readonly refreshToken?: string;
-    readonly accountId?: string;
-    readonly idToken?: string;
-  };
-  readonly expiresAt: Date | null;
-  readonly scopes: readonly string[];
+	readonly connectionId: string;
+	readonly provider: string;
+	readonly credentialType: string;
+	readonly credentials: {
+		readonly accessToken: string;
+		readonly refreshToken?: string;
+		readonly accountId?: string;
+		readonly idToken?: string;
+		readonly rawBundle?: {
+			readonly format: string;
+			readonly files: Readonly<Record<string, string>>;
+		};
+	};
+	readonly expiresAt: Date | null;
+	readonly scopes: readonly string[];
 }
 
 /** Security scope for connection resolution — defines the trust boundary. */
 export interface ConnectionScope {
-  /** The actor requesting access */
-  readonly actorId: string;
-  /** The tenant boundary — connection must belong to this tenant */
-  readonly tenantId: string;
+	/** The actor requesting access */
+	readonly actorId: string;
+	/** The tenant boundary — connection must belong to this tenant */
+	readonly tenantId: string;
 }
 
 /**
@@ -47,12 +51,12 @@ export interface ConnectionScope {
  * Resolves a connectionId to decrypted credentials with tenant verification.
  */
 export interface ConnectionBrokerPort {
-  /**
-   * Resolve a connection by ID with tenant + actor verification.
-   * @throws if connection not found, revoked, or belongs to a different tenant.
-   */
-  resolve(
-    connectionId: string,
-    scope: ConnectionScope
-  ): Promise<ResolvedConnection>;
+	/**
+	 * Resolve a connection by ID with tenant + actor verification.
+	 * @throws if connection not found, revoked, or belongs to a different tenant.
+	 */
+	resolve(
+		connectionId: string,
+		scope: ConnectionScope,
+	): Promise<ResolvedConnection>;
 }

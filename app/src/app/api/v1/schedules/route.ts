@@ -16,17 +16,25 @@
 
 import { toUserId } from "@cogni/ids";
 import {
-  ScheduleResponseSchema,
-  schedulesCreateOperation,
-  schedulesListOperation,
+	ScheduleResponseSchema,
+	schedulesCreateOperation,
+	schedulesListOperation,
 } from "@cogni/node-contracts";
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/app/_lib/auth/session";
-import { getContainer } from "@/bootstrap/container";
+import { resolveCliAgentEntry } from "@/bootstrap/ai/cli-agent-catalog";
+import {
+	isAntigravityModelRef,
+	isCliGraphId,
+	SandboxScheduleError,
+	sandboxProviderForModelRef,
+	validateAndResolveSandboxScheduleModelRef,
+} from "@/bootstrap/capabilities/sandbox-schedule";
+import { getContainer, resolveAppDb } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import {
-  InvalidCronExpressionError,
-  InvalidTimezoneError,
+	InvalidCronExpressionError,
+	InvalidTimezoneError,
 } from "@/ports/server";
 import { getNodeId } from "@/shared/config";
 // Credit gating removed — handled at execution time via PreflightCreditCheckDecorator
@@ -39,165 +47,226 @@ export const runtime = "nodejs";
  * Maps a ScheduleSpec to wire format.
  */
 function toResponse(spec: {
-  id: string;
-  graphId: string;
-  input: unknown;
-  cron: string;
-  timezone: string;
-  enabled: boolean;
-  nextRunAt: Date | null;
-  lastRunAt: Date | null;
-  createdAt: Date;
-  updatedAt: Date;
+	id: string;
+	graphId: string;
+	input: unknown;
+	cron: string;
+	timezone: string;
+	enabled: boolean;
+	nextRunAt: Date | null;
+	lastRunAt: Date | null;
+	createdAt: Date;
+	updatedAt: Date;
 }) {
-  return {
-    id: spec.id,
-    graphId: spec.graphId,
-    input: spec.input as Record<string, unknown>,
-    cron: spec.cron,
-    timezone: spec.timezone,
-    enabled: spec.enabled,
-    nextRunAt: spec.nextRunAt?.toISOString() ?? null,
-    lastRunAt: spec.lastRunAt?.toISOString() ?? null,
-    createdAt: spec.createdAt.toISOString(),
-    updatedAt: spec.updatedAt.toISOString(),
-  };
+	return {
+		id: spec.id,
+		graphId: spec.graphId,
+		input: spec.input as Record<string, unknown>,
+		cron: spec.cron,
+		timezone: spec.timezone,
+		enabled: spec.enabled,
+		nextRunAt: spec.nextRunAt?.toISOString() ?? null,
+		lastRunAt: spec.lastRunAt?.toISOString() ?? null,
+		createdAt: spec.createdAt.toISOString(),
+		updatedAt: spec.updatedAt.toISOString(),
+	};
 }
 
 /**
  * Local error handler for schedule routes.
  */
 function handleRouteError(
-  ctx: RequestContext,
-  error: unknown
+	ctx: RequestContext,
+	error: unknown,
 ): NextResponse | null {
-  // Zod validation errors
-  if (error && typeof error === "object" && "issues" in error) {
-    logRequestWarn(ctx.log, error, "VALIDATION_ERROR");
-    return NextResponse.json(
-      { error: "Invalid input format" },
-      { status: 400 }
-    );
-  }
+	// Zod validation errors
+	if (error && typeof error === "object" && "issues" in error) {
+		logRequestWarn(ctx.log, error, "VALIDATION_ERROR");
+		return NextResponse.json(
+			{ error: "Invalid input format" },
+			{ status: 400 },
+		);
+	}
 
-  // Invalid cron expression
-  if (error instanceof InvalidCronExpressionError) {
-    logRequestWarn(ctx.log, error, "INVALID_CRON");
-    return NextResponse.json(
-      { error: `Invalid cron expression: ${error.message}` },
-      { status: 400 }
-    );
-  }
+	// Invalid cron expression
+	if (error instanceof InvalidCronExpressionError) {
+		logRequestWarn(ctx.log, error, "INVALID_CRON");
+		return NextResponse.json(
+			{ error: `Invalid cron expression: ${error.message}` },
+			{ status: 400 },
+		);
+	}
 
-  // Invalid timezone
-  if (error instanceof InvalidTimezoneError) {
-    logRequestWarn(ctx.log, error, "INVALID_TIMEZONE");
-    return NextResponse.json(
-      { error: `Invalid timezone: ${error.message}` },
-      { status: 400 }
-    );
-  }
+	// Invalid timezone
+	if (error instanceof InvalidTimezoneError) {
+		logRequestWarn(ctx.log, error, "INVALID_TIMEZONE");
+		return NextResponse.json(
+			{ error: `Invalid timezone: ${error.message}` },
+			{ status: 400 },
+		);
+	}
 
-  return null;
+	return null;
 }
 
 /**
  * POST /api/v1/schedules - Create a new schedule.
  */
 export const POST = wrapRouteHandlerWithLogging(
-  {
-    routeId: "schedules.create",
-    sameDoor: "core__schedule_manage",
-    auth: { mode: "required", getSessionUser },
-  },
-  async (ctx, request, sessionUser) => {
-    try {
-      // Parse JSON body
-      let body: unknown;
-      try {
-        body = await request.json();
-      } catch {
-        return NextResponse.json(
-          { error: "Invalid JSON body" },
-          { status: 400 }
-        );
-      }
+	{
+		routeId: "schedules.create",
+		sameDoor: "core__schedule_manage",
+		auth: { mode: "required", getSessionUser },
+	},
+	async (ctx, request, sessionUser) => {
+		try {
+			// Parse JSON body
+			let body: unknown;
+			try {
+				body = await request.json();
+			} catch {
+				return NextResponse.json(
+					{ error: "Invalid JSON body" },
+					{ status: 400 },
+				);
+			}
 
-      // Validate with contract
-      const input = schedulesCreateOperation.input.parse(body);
+			// Validate with contract
+			const input = schedulesCreateOperation.input.parse(body);
 
-      if (!sessionUser) throw new Error("sessionUser required");
+			if (!sessionUser) throw new Error("sessionUser required");
 
-      const container = getContainer();
+			const container = getContainer();
 
-      // Get billing account for user
-      const accountService = container.accountsForUser(
-        toUserId(sessionUser.id)
-      );
-      const account = await accountService.getOrCreateBillingAccountForUser({
-        userId: sessionUser.id,
-      });
+			// Resolve billing account lazily so sandbox 503/403/400 rejections never create a row.
+			let billingAccountId: string | undefined;
+			const resolveBillingAccountId = async () => {
+				if (!billingAccountId) {
+					const accountService = container.accountsForUser(
+						toUserId(sessionUser.id),
+					);
+					const account = await accountService.getOrCreateBillingAccountForUser(
+						{ userId: sessionUser.id },
+					);
+					billingAccountId = account.id;
+				}
+				return billingAccountId;
+			};
 
-      // Credit gating removed from schedule creation — handled at execution time
-      // via PreflightCreditCheckDecorator (same path as chat). Single authority.
+			// Credit gating removed from schedule creation — handled at execution time
+			// via PreflightCreditCheckDecorator (same path as chat). Single authority.
 
-      // Create schedule
-      const schedule = await container.scheduleManager.createSchedule(
-        toUserId(sessionUser.id),
-        account.id,
-        {
-          nodeId: getNodeId(),
-          graphId: input.graphId,
-          input: input.input,
-          cron: input.cron,
-          timezone: input.timezone,
-        }
-      );
+			// Shared fail-fast harness + cohort gate (same helper as core__schedule_manage).
+			let scheduleInput = input.input;
+			if (isCliGraphId(input.graphId)) {
+				if (!resolveCliAgentEntry(input.graphId)) {
+					return NextResponse.json(
+						{ error: `Unknown CLI agent: "${input.graphId}".` },
+						{ status: 400 },
+					);
+				}
+				const cliProviderKey = sandboxProviderForModelRef(input.input.modelRef);
+				if (!cliProviderKey) {
+					return NextResponse.json(
+						{ error: "CLI agents require an antigravity or codex model." },
+						{ status: 400 },
+					);
+				}
+				try {
+					const resolvedModelRef =
+						await validateAndResolveSandboxScheduleModelRef(
+							{
+								userId: sessionUser.id,
+								getBillingAccountId: resolveBillingAccountId,
+								providerKey: cliProviderKey,
+								requestedModelRef: input.input.modelRef,
+								allowAutoResolve: false,
+							},
+							{
+								sandboxConfigured: Boolean(
+									container.sandboxExecdClient && container.connectionBroker,
+								),
+								authorizer: container.sandboxActorAuthorizer,
+								db: resolveAppDb(),
+							},
+						);
+					scheduleInput = { ...input.input, modelRef: resolvedModelRef };
+				} catch (err) {
+					if (err instanceof SandboxScheduleError) {
+						return NextResponse.json(
+							{ error: err.message },
+							{ status: err.status },
+						);
+					}
+					throw err;
+				}
+			} else if (isAntigravityModelRef(input.input.modelRef)) {
+				return NextResponse.json(
+					{
+						error:
+							"LangGraph agents cannot run on Antigravity CLI; select a CLI-harness agent (e.g. Developer) or a LangGraph model.",
+					},
+					{ status: 400 },
+				);
+			}
 
-      ctx.log.info(
-        { scheduleId: schedule.id, graphId: input.graphId },
-        "schedules.create_success"
-      );
+			// Create schedule
+			const schedule = await container.scheduleManager.createSchedule(
+				toUserId(sessionUser.id),
+				await resolveBillingAccountId(),
+				{
+					nodeId: getNodeId(),
+					graphId: input.graphId,
+					input: scheduleInput,
+					cron: input.cron,
+					timezone: input.timezone,
+				},
+			);
 
-      // Validate output and return
-      return NextResponse.json(
-        ScheduleResponseSchema.parse(toResponse(schedule)),
-        { status: 201 }
-      );
-    } catch (error) {
-      const errorResponse = handleRouteError(ctx, error);
-      if (errorResponse) return errorResponse;
-      throw error;
-    }
-  }
+			ctx.log.info(
+				{ scheduleId: schedule.id, graphId: input.graphId },
+				"schedules.create_success",
+			);
+
+			// Validate output and return
+			return NextResponse.json(
+				ScheduleResponseSchema.parse(toResponse(schedule)),
+				{ status: 201 },
+			);
+		} catch (error) {
+			const errorResponse = handleRouteError(ctx, error);
+			if (errorResponse) return errorResponse;
+			throw error;
+		}
+	},
 );
 
 /**
  * GET /api/v1/schedules - List user's schedules.
  */
 export const GET = wrapRouteHandlerWithLogging(
-  { routeId: "schedules.list", auth: { mode: "required", getSessionUser } },
-  async (ctx, _request, sessionUser) => {
-    try {
-      if (!sessionUser) throw new Error("sessionUser required");
+	{ routeId: "schedules.list", auth: { mode: "required", getSessionUser } },
+	async (ctx, _request, sessionUser) => {
+		try {
+			if (!sessionUser) throw new Error("sessionUser required");
 
-      const container = getContainer();
-      const schedules = await container.scheduleManager.listSchedules(
-        toUserId(sessionUser.id)
-      );
+			const container = getContainer();
+			const schedules = await container.scheduleManager.listSchedules(
+				toUserId(sessionUser.id),
+			);
 
-      ctx.log.info({ count: schedules.length }, "schedules.list_success");
+			ctx.log.info({ count: schedules.length }, "schedules.list_success");
 
-      // Validate output and return
-      return NextResponse.json(
-        schedulesListOperation.output.parse({
-          schedules: schedules.map(toResponse),
-        })
-      );
-    } catch (error) {
-      const errorResponse = handleRouteError(ctx, error);
-      if (errorResponse) return errorResponse;
-      throw error;
-    }
-  }
+			// Validate output and return
+			return NextResponse.json(
+				schedulesListOperation.output.parse({
+					schedules: schedules.map(toResponse),
+				}),
+			);
+		} catch (error) {
+			const errorResponse = handleRouteError(ctx, error);
+			if (errorResponse) return errorResponse;
+			throw error;
+		}
+	},
 );

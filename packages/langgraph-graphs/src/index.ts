@@ -34,9 +34,13 @@ export {
 	NODE_LANGGRAPH_GRAPH_IDS,
 	PRIORITIZER_PRINCIPAL,
 } from "./catalog";
-
-// Re-export swarm identity core
-export { SWARM_IDENTITY_CORE } from "./graphs/cogni/prompts";
+// Re-export shared host-owned prompt helpers so sandbox CLI executors reuse LangGraph prompts verbatim.
+export {
+	COGNI_SYSTEM_PROMPT,
+	composeCogniPrompt,
+	hostClockPrompt,
+	SWARM_IDENTITY_CORE,
+} from "./graphs/cogni/prompts";
 
 // Re-export inproc runner (all LangChain logic contained in package)
 export { createInProcGraphRunner } from "./inproc/runner";

@@ -14,138 +14,223 @@
  */
 
 import { withTenantScope } from "@cogni/db-client";
+import { connections } from "@cogni/db-schema";
 import { type UserId, userActor } from "@cogni/ids";
 import type {
-  ProfileReadOutput,
-  ProfileUpdateInput,
-  ProfileUpdateOutput,
+	ProfileReadOutput,
+	ProfileUpdateInput,
+	ProfileUpdateOutput,
 } from "@cogni/node-contracts";
 import type { SessionUser } from "@cogni/node-shared";
-import { eq } from "drizzle-orm";
-import { resolveAppDb } from "@/bootstrap/container";
-import { userBindings, userProfiles, users } from "@/shared/db/schema";
+import { and, eq, inArray, isNull } from "drizzle-orm";
+import { getContainer, resolveAppDb } from "@/bootstrap/container";
+import { decodeConnectionsEncryptionKey } from "@/shared/crypto/connections-encryption-key";
+import {
+	billingAccounts,
+	userBindings,
+	userProfiles,
+	users,
+} from "@/shared/db/schema";
+import { serverEnv } from "@/shared/env";
+
+const BYO_AI_PROVIDERS = [
+	"openai-chatgpt",
+	"google-antigravity",
+	"openai-compatible",
+] as const;
+
+export interface AiProviderStatuses {
+	readonly chatGptConnected: boolean;
+	readonly antigravityConnected: boolean;
+	readonly antigravityAvailable: boolean;
+	readonly localConnected: boolean;
+}
+
+/**
+ * Read active BYO-AI connection IDs for a user in one RLS-scoped join.
+ * Avoids billing-account creation side effects during status checks and SSR.
+ */
+export async function readActiveByoConnections(
+	userId: string,
+): Promise<Map<string, string>> {
+	const db = resolveAppDb();
+	const rows = await withTenantScope(
+		db,
+		userActor(userId as UserId),
+		async (tx) =>
+			tx
+				.select({
+					provider: connections.provider,
+					id: connections.id,
+				})
+				.from(connections)
+				.innerJoin(
+					billingAccounts,
+					eq(connections.billingAccountId, billingAccounts.id),
+				)
+				.where(
+					and(
+						eq(billingAccounts.ownerUserId, userId),
+						inArray(connections.provider, [...BYO_AI_PROVIDERS]),
+						isNull(connections.revokedAt),
+					),
+				),
+	);
+	const byProvider = new Map<string, string>();
+	for (const row of rows) {
+		byProvider.set(row.provider, row.id);
+	}
+	return byProvider;
+}
+
+/**
+ * Read all BYO-AI provider states in parallel for `/profile` SSR (`FIRST_PAINT_IS_TRUE`).
+ */
+export async function readAiProviderStatuses(
+	sessionUser: SessionUser,
+): Promise<AiProviderStatuses> {
+	const container = getContainer();
+	const configured = Boolean(
+		container.sandboxExecdClient &&
+			container.connectionBroker &&
+			decodeConnectionsEncryptionKey(serverEnv().CONNECTIONS_ENCRYPTION_KEY),
+	);
+	const [byo, authz] = await Promise.all([
+		readActiveByoConnections(sessionUser.id),
+		configured
+			? container.sandboxActorAuthorizer.authorize(sessionUser.id)
+			: Promise.resolve({ ok: false as const }),
+	]);
+
+	return {
+		chatGptConnected: byo.has("openai-chatgpt"),
+		antigravityConnected: byo.has("google-antigravity"),
+		antigravityAvailable: configured && authz.ok,
+		localConnected: byo.has("openai-compatible"),
+	};
+}
 
 /** Truncate wallet address for display: 0x1234…abcd */
 function truncateWallet(address: string): string {
-  if (address.length <= 10) return address;
-  return `${address.slice(0, 6)}…${address.slice(-4)}`;
+	if (address.length <= 10) return address;
+	return `${address.slice(0, 6)}…${address.slice(-4)}`;
 }
 
 /** Apply display-name fallback chain */
 function resolveDisplayName(
-  profile: { displayName: string | null } | undefined,
-  bindings: Array<{
-    provider: string;
-    providerLogin: string | null;
-  }>,
-  walletAddress: string | null
+	profile: { displayName: string | null } | undefined,
+	bindings: Array<{
+		provider: string;
+		providerLogin: string | null;
+	}>,
+	walletAddress: string | null,
 ): string {
-  if (profile?.displayName) return profile.displayName;
+	if (profile?.displayName) return profile.displayName;
 
-  const anyLogin = bindings.find((b) => b.providerLogin);
-  if (anyLogin?.providerLogin) return anyLogin.providerLogin;
+	const anyLogin = bindings.find((b) => b.providerLogin);
+	if (anyLogin?.providerLogin) return anyLogin.providerLogin;
 
-  if (walletAddress) return truncateWallet(walletAddress);
+	if (walletAddress) return truncateWallet(walletAddress);
 
-  return "Anonymous";
+	return "Anonymous";
 }
 
 export async function readProfile(
-  sessionUser: SessionUser
+	sessionUser: SessionUser,
 ): Promise<ProfileReadOutput> {
-  const db = resolveAppDb();
-  const actorId = userActor(sessionUser.id as UserId);
+	const db = resolveAppDb();
+	const actorId = userActor(sessionUser.id as UserId);
 
-  return withTenantScope(db, actorId, async (tx) => {
-    const [profile, bindings, user] = await Promise.all([
-      tx.query.userProfiles.findFirst({
-        where: eq(userProfiles.userId, sessionUser.id),
-      }),
-      tx
-        .select({
-          provider: userBindings.provider,
-          providerLogin: userBindings.providerLogin,
-        })
-        .from(userBindings)
-        .where(eq(userBindings.userId, sessionUser.id)),
-      tx.query.users.findFirst({
-        where: eq(users.id, sessionUser.id),
-        columns: { walletAddress: true },
-      }),
-    ]);
+	return withTenantScope(db, actorId, async (tx) => {
+		const [profile, bindings, user] = await Promise.all([
+			tx.query.userProfiles.findFirst({
+				where: eq(userProfiles.userId, sessionUser.id),
+			}),
+			tx
+				.select({
+					provider: userBindings.provider,
+					providerLogin: userBindings.providerLogin,
+				})
+				.from(userBindings)
+				.where(eq(userBindings.userId, sessionUser.id)),
+			tx.query.users.findFirst({
+				where: eq(users.id, sessionUser.id),
+				columns: { walletAddress: true },
+			}),
+		]);
 
-    const resolvedDisplayName = resolveDisplayName(
-      profile,
-      bindings,
-      user?.walletAddress ?? sessionUser.walletAddress
-    );
+		const resolvedDisplayName = resolveDisplayName(
+			profile,
+			bindings,
+			user?.walletAddress ?? sessionUser.walletAddress,
+		);
 
-    return {
-      displayName: profile?.displayName ?? null,
-      avatarColor: profile?.avatarColor ?? null,
-      resolvedDisplayName,
-      linkedProviders: bindings.map((b) => ({
-        provider: b.provider as "wallet" | "discord" | "github" | "google",
-        providerLogin: b.providerLogin,
-      })),
-    };
-  });
+		return {
+			displayName: profile?.displayName ?? null,
+			avatarColor: profile?.avatarColor ?? null,
+			resolvedDisplayName,
+			linkedProviders: bindings.map((b) => ({
+				provider: b.provider as "wallet" | "discord" | "github" | "google",
+				providerLogin: b.providerLogin,
+			})),
+		};
+	});
 }
 
 export async function updateProfile(
-  sessionUser: SessionUser,
-  input: ProfileUpdateInput
+	sessionUser: SessionUser,
+	input: ProfileUpdateInput,
 ): Promise<ProfileUpdateOutput> {
-  const db = resolveAppDb();
-  const actorId = userActor(sessionUser.id as UserId);
-  const { displayName, avatarColor } = input;
+	const db = resolveAppDb();
+	const actorId = userActor(sessionUser.id as UserId);
+	const { displayName, avatarColor } = input;
 
-  return withTenantScope(db, actorId, async (tx) => {
-    const updates: Record<string, unknown> = { updatedAt: new Date() };
-    if (displayName !== undefined) updates.displayName = displayName;
-    if (avatarColor !== undefined) updates.avatarColor = avatarColor;
+	return withTenantScope(db, actorId, async (tx) => {
+		const updates: Record<string, unknown> = { updatedAt: new Date() };
+		if (displayName !== undefined) updates.displayName = displayName;
+		if (avatarColor !== undefined) updates.avatarColor = avatarColor;
 
-    await tx
-      .insert(userProfiles)
-      .values({
-        userId: sessionUser.id,
-        displayName: displayName ?? null,
-        avatarColor: avatarColor ?? null,
-        updatedAt: new Date(),
-      })
-      .onConflictDoUpdate({
-        target: userProfiles.userId,
-        set: updates,
-      });
+		await tx
+			.insert(userProfiles)
+			.values({
+				userId: sessionUser.id,
+				displayName: displayName ?? null,
+				avatarColor: avatarColor ?? null,
+				updatedAt: new Date(),
+			})
+			.onConflictDoUpdate({
+				target: userProfiles.userId,
+				set: updates,
+			});
 
-    // Re-read for response
-    const profile = await tx.query.userProfiles.findFirst({
-      where: eq(userProfiles.userId, sessionUser.id),
-    });
+		// Re-read for response
+		const profile = await tx.query.userProfiles.findFirst({
+			where: eq(userProfiles.userId, sessionUser.id),
+		});
 
-    const bindings = await tx
-      .select({
-        provider: userBindings.provider,
-        providerLogin: userBindings.providerLogin,
-      })
-      .from(userBindings)
-      .where(eq(userBindings.userId, sessionUser.id));
+		const bindings = await tx
+			.select({
+				provider: userBindings.provider,
+				providerLogin: userBindings.providerLogin,
+			})
+			.from(userBindings)
+			.where(eq(userBindings.userId, sessionUser.id));
 
-    const user = await tx.query.users.findFirst({
-      where: eq(users.id, sessionUser.id),
-      columns: { walletAddress: true },
-    });
+		const user = await tx.query.users.findFirst({
+			where: eq(users.id, sessionUser.id),
+			columns: { walletAddress: true },
+		});
 
-    const resolvedDisplayName = resolveDisplayName(
-      profile,
-      bindings,
-      user?.walletAddress ?? sessionUser.walletAddress
-    );
+		const resolvedDisplayName = resolveDisplayName(
+			profile,
+			bindings,
+			user?.walletAddress ?? sessionUser.walletAddress,
+		);
 
-    return {
-      displayName: profile?.displayName ?? null,
-      avatarColor: profile?.avatarColor ?? null,
-      resolvedDisplayName,
-    };
-  });
+		return {
+			displayName: profile?.displayName ?? null,
+			avatarColor: profile?.avatarColor ?? null,
+			resolvedDisplayName,
+		};
+	});
 }

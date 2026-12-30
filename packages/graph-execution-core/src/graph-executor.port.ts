@@ -17,77 +17,86 @@
  */
 
 import type {
-  AiEvent,
-  AiExecutionErrorCode,
-  GraphId,
-  Message,
-  ModelRef,
+	AiEvent,
+	AiExecutionErrorCode,
+	GraphId,
+	Message,
+	ModelRef,
 } from "@cogni/ai-core";
 
 import type { ExecutionContext } from "./execution-context";
+
+/**
+ * Agent execution harness — the loop that runs an agent's reasoning and tool calls.
+ *
+ * Orthogonal to Placement (in-process app, LangGraph dev server, or future sandbox container):
+ * - `"langgraph"`: Cogni LangGraph / DeepAgents harness (may run in-proc, on a dev server, or in a sandbox later).
+ * - `"cli"`: Unmodified external agent CLI (`agy`, `codex`) running in a sandbox container over `/api/v1/mcp`.
+ */
+export type AgentHarness = "langgraph" | "cli";
 
 /**
  * Pure business input for a graph run.
  * No billing, no tracing, no delivery-layer concerns.
  */
 export interface GraphRunRequest {
-  /** Unique run ID for this graph execution (caller-provided) */
-  readonly runId: string;
-  /**
-   * Fully-qualified graph ID for routing (e.g., "langgraph:poet").
-   * Per GRAPH_ID_NAMESPACED: format is ${providerId}:${graphName}
-   */
-  readonly graphId: GraphId;
-  /** Input messages */
-  readonly messages: Message[];
-  /** Fully-resolved model reference (provider + model + optional connection) */
-  readonly modelRef: ModelRef;
-  /**
-   * Thread key for multi-turn conversation state.
-   * Semantics are adapter-specific:
-   * - InProc: ignored (no thread state)
-   * - LangGraph Server: required (derive threadId, send only new input)
-   */
-  readonly stateKey?: string;
-  /**
-   * Per-run tool allowlist from GraphRunConfig.
-   * Tools not in this list receive policy_denied error.
-   * If undefined, falls back to catalog default.
-   */
-  readonly toolIds?: readonly string[];
-  /**
-   * Optional structured output format for the graph.
-   * When set, the graph returns parsed JSON in `GraphFinal.structuredOutput`.
-   */
-  readonly responseFormat?: {
-    readonly prompt?: string;
-    readonly schema: unknown;
-  };
+	/** Unique run ID for this graph execution (caller-provided) */
+	readonly runId: string;
+	/**
+	 * Fully-qualified graph ID for routing (e.g., "langgraph:poet").
+	 * Per GRAPH_ID_NAMESPACED: format is ${providerId}:${graphName}
+	 */
+	readonly graphId: GraphId;
+	/** Input messages */
+	readonly messages: Message[];
+	/** Fully-resolved model reference (provider + model + optional connection) */
+	readonly modelRef: ModelRef;
+	/**
+	 * Thread key for multi-turn conversation state.
+	 * Semantics are adapter-specific:
+	 * - InProc: ignored (no thread state)
+	 * - LangGraph Server: required (derive threadId, send only new input)
+	 */
+	readonly stateKey?: string;
+	/**
+	 * Per-run tool allowlist from GraphRunConfig.
+	 * Tools not in this list receive policy_denied error.
+	 * If undefined, falls back to catalog default.
+	 */
+	readonly toolIds?: readonly string[];
+	/**
+	 * Optional structured output format for the graph.
+	 * When set, the graph returns parsed JSON in `GraphFinal.structuredOutput`.
+	 */
+	readonly responseFormat?: {
+		readonly prompt?: string;
+		readonly schema: unknown;
+	};
 }
 
 /**
  * Final result after graph execution completes.
  */
 export interface GraphFinal {
-  /** True if graph completed successfully */
-  readonly ok: boolean;
-  /** Run ID for correlation */
-  readonly runId: string;
-  /** Request ID for correlation (observability) */
-  readonly requestId: string;
-  /** Token usage totals (if successful) */
-  readonly usage?: {
-    readonly promptTokens: number;
-    readonly completionTokens: number;
-  };
-  /** How the graph finished */
-  readonly finishReason?: string;
-  /** Error type if not ok */
-  readonly error?: AiExecutionErrorCode;
-  /** Final assistant response content (for trace output) */
-  readonly content?: string;
-  /** Parsed structured output (when graph uses responseFormat) */
-  readonly structuredOutput?: Record<string, unknown>;
+	/** True if graph completed successfully */
+	readonly ok: boolean;
+	/** Run ID for correlation */
+	readonly runId: string;
+	/** Request ID for correlation (observability) */
+	readonly requestId: string;
+	/** Token usage totals (if successful) */
+	readonly usage?: {
+		readonly promptTokens: number;
+		readonly completionTokens: number;
+	};
+	/** How the graph finished */
+	readonly finishReason?: string;
+	/** Error type if not ok */
+	readonly error?: AiExecutionErrorCode;
+	/** Final assistant response content (for trace output) */
+	readonly content?: string;
+	/** Parsed structured output (when graph uses responseFormat) */
+	readonly structuredOutput?: Record<string, unknown>;
 }
 
 /**
@@ -95,10 +104,10 @@ export interface GraphFinal {
  * Non-async: returns stream handle immediately; execution happens on consumption.
  */
 export interface GraphRunResult {
-  /** Stream of AI events for real-time processing */
-  readonly stream: AsyncIterable<AiEvent>;
-  /** Promise resolving when graph completes */
-  readonly final: Promise<GraphFinal>;
+	/** Stream of AI events for real-time processing */
+	readonly stream: AsyncIterable<AiEvent>;
+	/** Promise resolving when graph completes */
+	readonly final: Promise<GraphFinal>;
 }
 
 /**
@@ -115,5 +124,5 @@ export interface GraphRunResult {
  * @param ctx - Per-run cross-cutting metadata: actor, session, abort signal
  */
 export interface GraphExecutorPort {
-  runGraph(req: GraphRunRequest, ctx?: ExecutionContext): GraphRunResult;
+	runGraph(req: GraphRunRequest, ctx?: ExecutionContext): GraphRunResult;
 }

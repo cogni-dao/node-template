@@ -16,38 +16,39 @@
 
 import { sql } from "drizzle-orm";
 import {
-  check,
-  customType,
-  index,
-  pgTable,
-  text,
-  timestamp,
-  uniqueIndex,
-  uuid,
+	check,
+	customType,
+	index,
+	pgTable,
+	text,
+	timestamp,
+	uniqueIndex,
+	uuid,
 } from "drizzle-orm/pg-core";
 
 import { billingAccounts, users } from "./refs";
 
 /** Custom bytea type for encrypted credential blobs */
 const bytea = customType<{ data: Buffer; dpiType: string }>({
-  dataType() {
-    return "bytea";
-  },
+	dataType() {
+		return "bytea";
+	},
 });
 
 const CONNECTION_PROVIDERS = [
-  "openai-chatgpt",
-  "openai-compatible",
-  "github",
-  "google",
-  "bluesky",
+	"openai-chatgpt",
+	"openai-compatible",
+	"google-antigravity",
+	"github",
+	"google",
+	"bluesky",
 ] as const;
 
 const CREDENTIAL_TYPES = [
-  "oauth2",
-  "api_key",
-  "app_password",
-  "github_app_installation",
+	"oauth2",
+	"api_key",
+	"app_password",
+	"github_app_installation",
 ] as const;
 
 /**
@@ -56,49 +57,48 @@ const CREDENTIAL_TYPES = [
  * {billing_account_id, connection_id, provider}.
  */
 export const connections = pgTable(
-  "connections",
-  {
-    id: uuid("id").defaultRandom().primaryKey(),
-    billingAccountId: text("billing_account_id")
-      .notNull()
-      .references(() => billingAccounts.id, { onDelete: "cascade" }),
-    provider: text("provider").notNull(),
-    credentialType: text("credential_type").notNull(),
-    /** AEAD encrypted JSON blob (nonce prepended). Never store plaintext tokens. */
-    encryptedCredentials: bytea("encrypted_credentials").notNull(),
-    /** Key ID for rotation — matches env-provided key */
-    encryptionKeyId: text("encryption_key_id").notNull(),
-    /** OAuth scopes granted (empty array for non-OAuth types) */
-    scopes: text("scopes").array().notNull().default(sql`ARRAY[]::text[]`),
-    expiresAt: timestamp("expires_at", { withTimezone: true }),
-    createdAt: timestamp("created_at", { withTimezone: true })
-      .notNull()
-      .defaultNow(),
-    createdByUserId: text("created_by_user_id")
-      .notNull()
-      .references(() => users.id),
-    lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
-    revokedAt: timestamp("revoked_at", { withTimezone: true }),
-    revokedByUserId: text("revoked_by_user_id").references(() => users.id),
-  },
-  (table) => [
-    check(
-      "connections_provider_check",
-      sql`${table.provider} IN (${sql.join(
-        CONNECTION_PROVIDERS.map((p) => sql`${p}`),
-        sql`, `
-      )})`
-    ),
-    check(
-      "connections_credential_type_check",
-      sql`${table.credentialType} IN (${sql.join(
-        CREDENTIAL_TYPES.map((t) => sql`${t}`),
-        sql`, `
-      )})`
-    ),
-    index("connections_billing_account_id_idx").on(table.billingAccountId),
-    uniqueIndex("connections_billing_account_provider_active_idx")
-      .on(table.billingAccountId, table.provider)
-      .where(sql`${table.revokedAt} IS NULL`),
-  ]
+	"connections",
+	{
+		id: uuid("id").defaultRandom().primaryKey(),
+		billingAccountId: text("billing_account_id")
+			.notNull()
+			.references(() => billingAccounts.id, { onDelete: "cascade" }),
+		provider: text("provider").notNull(),
+		credentialType: text("credential_type").notNull(),
+		/** AEAD encrypted JSON blob (nonce prepended). Never store plaintext tokens. */
+		encryptedCredentials: bytea("encrypted_credentials").notNull(),
+		/** Key ID for rotation — matches env-provided key */
+		encryptionKeyId: text("encryption_key_id").notNull(),
+		/** OAuth scopes granted (empty array for non-OAuth types) */
+		scopes: text("scopes").array().notNull().default(sql`ARRAY[]::text[]`),
+		expiresAt: timestamp("expires_at", { withTimezone: true }),
+		createdAt: timestamp("created_at", { withTimezone: true })
+			.notNull()
+			.defaultNow(),
+		createdByUserId: text("created_by_user_id")
+			.notNull()
+			.references(() => users.id),
+		lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
+		revokedAt: timestamp("revoked_at", { withTimezone: true }),
+		revokedByUserId: text("revoked_by_user_id").references(() => users.id),
+	},
+	(table) => [
+		check(
+			"connections_provider_check",
+			sql`${table.provider} IN (${sql.raw(
+				CONNECTION_PROVIDERS.map((p) => `'${p}'`).join(", "),
+			)})`,
+		),
+		check(
+			"connections_credential_type_check",
+			sql`${table.credentialType} IN (${sql.join(
+				CREDENTIAL_TYPES.map((t) => sql`${t}`),
+				sql`, `,
+			)})`,
+		),
+		index("connections_billing_account_id_idx").on(table.billingAccountId),
+		uniqueIndex("connections_billing_account_provider_active_idx")
+			.on(table.billingAccountId, table.provider)
+			.where(sql`${table.revokedAt} IS NULL`),
+	],
 ).enableRLS();
