@@ -234,3 +234,38 @@ export async function validateAndResolveSandboxScheduleModelRef(
 		connectionId,
 	};
 }
+
+const BYO_CHAT_DB_PROVIDER_BY_KEY: Readonly<Record<string, string>> = {
+	antigravity: "google-antigravity",
+	codex: "openai-chatgpt",
+	"openai-compatible": "openai-compatible",
+};
+
+/**
+ * Resolve an omitted `modelRef.connectionId` for BYO chat providers using a caller-supplied
+ * active-connection reader (keeps `bootstrap` decoupled from `app` facades).
+ */
+export async function resolveChatByoModelRef(
+	modelRef: ModelRef,
+	readActiveConnections: () => Promise<Map<string, string>>,
+): Promise<
+	| { readonly ok: true; readonly modelRef: ModelRef }
+	| { readonly ok: false; readonly error: string }
+> {
+	const dbProvider = BYO_CHAT_DB_PROVIDER_BY_KEY[modelRef.providerKey];
+	if (!dbProvider || modelRef.connectionId?.trim()) {
+		return { ok: true, modelRef };
+	}
+	const active = await readActiveConnections();
+	const connectionId = active.get(dbProvider);
+	if (!connectionId) {
+		return {
+			ok: false,
+			error: `No active "${modelRef.providerKey}" connection found. Connect it in /profile before chatting with "${modelRef.providerKey}".`,
+		};
+	}
+	return {
+		ok: true,
+		modelRef: { ...modelRef, connectionId },
+	};
+}

@@ -230,18 +230,36 @@ export function createScopedGraphExecutor(params: {
 			// Resolve LlmService from provider BEFORE execution
 			const provider = params.resolver.resolve(req.modelRef.providerKey);
 
-			// Fail fast: connection-required providers must have connectionId + broker
+			// Fail fast with terminal stream errors instead of throwing synchronously before runs/route.ts try/catch.
 			if (provider.requiresConnection) {
 				if (!req.modelRef.connectionId) {
-					throw new Error(
-						`Provider "${req.modelRef.providerKey}" requires a connection but modelRef.connectionId is missing. ` +
-							`Ensure the model picker sends connectionId and the status endpoint returns it.`,
+					container.log.warn(
+						{
+							runId: req.runId,
+							graphId: req.graphId,
+							providerKey: req.modelRef.providerKey,
+						},
+						"Missing connectionId for connection-required provider",
+					);
+					return graphErrorRunResult(
+						req.runId,
+						ctx?.requestId ?? req.runId,
+						"invalid_request",
 					);
 				}
 				if (!params.broker) {
-					throw new Error(
-						`Provider "${req.modelRef.providerKey}" requires a connection but ConnectionBroker is not configured. ` +
-							`Set CONNECTIONS_ENCRYPTION_KEY to enable BYO-AI.`,
+					container.log.warn(
+						{
+							runId: req.runId,
+							graphId: req.graphId,
+							providerKey: req.modelRef.providerKey,
+						},
+						"ConnectionBroker unavailable for connection-required provider",
+					);
+					return graphErrorRunResult(
+						req.runId,
+						ctx?.requestId ?? req.runId,
+						"provider_unavailable",
 					);
 				}
 			}

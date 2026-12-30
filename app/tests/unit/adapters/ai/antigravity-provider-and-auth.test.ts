@@ -14,13 +14,18 @@ import {
 	DrizzleConnectionBrokerAdapter,
 } from "@/adapters/server/connections/drizzle-broker.adapter";
 import { refreshOpenAiCodexToken } from "@/adapters/server/connections/openai-codex-refresh";
+import { resolveChatByoModelRef } from "@/bootstrap/capabilities/sandbox-schedule";
 import {
 	createCliHarnessExecutor,
 	createSandboxAgentExecutors,
 	createSandboxShellCapability,
 	resolveNodeRepo,
 } from "@/bootstrap/capabilities/sandbox-workspace";
-import { runGraphWithScope } from "@/bootstrap/graph-executor.factory";
+import * as containerMod from "@/bootstrap/container";
+import {
+	createScopedGraphExecutor,
+	runGraphWithScope,
+} from "@/bootstrap/graph-executor.factory";
 import {
 	createSandboxActorAuthorizer,
 	parseCodingActorIds,
@@ -704,7 +709,7 @@ describe("createSandboxAgentExecutors ALS capture", () => {
 		}
 	});
 
-	it("enforces sandbox:exec principal lock on cli:developer before spawn and skips it for knowledge-reviewer and external callers (NO_DEAD_GRANT_TOGGLES)", async () => {
+	it("enforces sandbox:exec principal lock on cli:developer before spawn and skips it for cli-knowledge-reviewer and external callers (NO_DEAD_GRANT_TOGGLES)", async () => {
 		const runCase = async (params: {
 			graphId: `${string}:${string}`;
 			runId: string;
@@ -799,7 +804,7 @@ describe("createSandboxAgentExecutors ALS capture", () => {
 		expect(denied.streamCommand).not.toHaveBeenCalled();
 		expect(denied.brokerResolve).not.toHaveBeenCalled();
 		expect(denied.fetchSpy).not.toHaveBeenCalled();
-		expect(deniedAuth.resolvePrincipal).toHaveBeenCalledWith("developer");
+		expect(deniedAuth.resolvePrincipal).toHaveBeenCalledWith("cli-developer");
 		expect(deniedAuth.onDecision).toHaveBeenCalledWith(
 			expect.objectContaining({
 				principal: "dev-principal-id",
@@ -924,5 +929,173 @@ describe("createSandboxAgentExecutors ALS capture", () => {
 		expect(external.final).toMatchObject({ ok: true });
 		expect(external.streamCommand).toHaveBeenCalledTimes(1);
 		expect(externalAuth.withStore).not.toHaveBeenCalled();
+	});
+
+	it("auto-resolves omitted BYO connectionId in resolveChatByoModelRef and fails fast when disconnected", async () => {
+		const reader = vi.fn(
+			async () =>
+				new Map([
+					["google-antigravity", "11111111-1111-4111-8111-111111111111"],
+					["openai-chatgpt", "22222222-2222-4222-8222-222222222222"],
+					["openai-compatible", "33333333-3333-4333-8333-333333333333"],
+				]),
+		);
+
+		// Platform modelRef passes through without reading connections.
+		await expect(
+			resolveChatByoModelRef(
+				{ providerKey: "platform", modelId: "gpt-oss-120b" },
+				reader,
+			),
+		).resolves.toEqual({
+			ok: true,
+			modelRef: { providerKey: "platform", modelId: "gpt-oss-120b" },
+		});
+		expect(reader).not.toHaveBeenCalled();
+
+		// Explicit connectionId passes through without reading connections.
+		await expect(
+			resolveChatByoModelRef(
+				{
+					providerKey: "antigravity",
+					modelId: "default",
+					connectionId: "99999999-9999-4999-8999-999999999999",
+				},
+				reader,
+			),
+		).resolves.toEqual({
+			ok: true,
+			modelRef: {
+				providerKey: "antigravity",
+				modelId: "default",
+				connectionId: "99999999-9999-4999-8999-999999999999",
+			},
+		});
+		expect(reader).not.toHaveBeenCalled();
+
+		// Omitted (or blank) connectionId resolves for all 3 BYO providers.
+		await expect(
+			resolveChatByoModelRef(
+				{ providerKey: "antigravity", modelId: "default" },
+				reader,
+			),
+		).resolves.toEqual({
+			ok: true,
+			modelRef: {
+				providerKey: "antigravity",
+				modelId: "default",
+				connectionId: "11111111-1111-4111-8111-111111111111",
+			},
+		});
+		await expect(
+			resolveChatByoModelRef(
+				{ providerKey: "codex", modelId: "gpt-5.3-codex", connectionId: "   " },
+				reader,
+			),
+		).resolves.toEqual({
+			ok: true,
+			modelRef: {
+				providerKey: "codex",
+				modelId: "gpt-5.3-codex",
+				connectionId: "22222222-2222-4222-8222-222222222222",
+			},
+		});
+		await expect(
+			resolveChatByoModelRef(
+				{ providerKey: "openai-compatible", modelId: "local-llama" },
+				reader,
+			),
+		).resolves.toEqual({
+			ok: true,
+			modelRef: {
+				providerKey: "openai-compatible",
+				modelId: "local-llama",
+				connectionId: "33333333-3333-4333-8333-333333333333",
+			},
+		});
+
+		// Disconnected BYO provider returns { ok: false, error }.
+		await expect(
+			resolveChatByoModelRef(
+				{ providerKey: "antigravity", modelId: "default" },
+				async () => new Map(),
+			),
+		).resolves.toMatchObject({
+			ok: false,
+			error: expect.stringContaining('No active "antigravity" connection'),
+		});
+	});
+
+	it("returns terminal graphErrorRunResult instead of throwing synchronously when connectionId or broker is missing", async () => {
+		const warn = vi.fn();
+		const spy = vi.spyOn(containerMod, "getContainer").mockReturnValue({
+			log: { warn, info: vi.fn(), error: vi.fn(), debug: vi.fn() },
+			langfuse: null,
+			nodeId: "node-test",
+		} as never);
+		try {
+			const makeExecutor = (broker?: unknown) =>
+				createScopedGraphExecutor({
+					executor: { runGraph: vi.fn() } as never,
+					billing: {
+						billingAccountId: "ba-1",
+						virtualKeyId: "vk-1",
+						requestId: "req-1",
+						traceId: "trace-1",
+					} as never,
+					preflightCheckFn: vi.fn(async () => ({ allowed: true })) as never,
+					commitByoUsage: vi.fn(async () => {}) as never,
+					resolver: {
+						resolve: () => ({
+							requiresConnection: true,
+							usageSource: "antigravity",
+						}),
+					} as never,
+					actorId: "user-1",
+					runKind: undefined,
+					...(broker ? { broker: broker as never } : {}),
+				});
+
+			const missingConn = makeExecutor({ resolve: vi.fn() }).runGraph(
+				{
+					runId: "11111111-1111-4111-8111-111111111191",
+					graphId: "cli:developer",
+					messages: [{ role: "user", content: "hi" }],
+					modelRef: { providerKey: "antigravity", modelId: "default" },
+				},
+				{ actorUserId: "user-1", requestId: "req-missing-conn" },
+			);
+			const missingConnEvents = [];
+			for await (const ev of missingConn.stream) missingConnEvents.push(ev);
+			expect(await missingConn.final).toMatchObject({
+				ok: false,
+				error: "invalid_request",
+			});
+			expect(missingConnEvents.map((e) => e.type)).toEqual(["error", "done"]);
+
+			const missingBroker = makeExecutor(undefined).runGraph(
+				{
+					runId: "11111111-1111-4111-8111-111111111192",
+					graphId: "cli:developer",
+					messages: [{ role: "user", content: "hi" }],
+					modelRef: {
+						providerKey: "antigravity",
+						modelId: "default",
+						connectionId: "22222222-2222-4222-8222-222222222222",
+					},
+				},
+				{ actorUserId: "user-1", requestId: "req-missing-broker" },
+			);
+			const missingBrokerEvents = [];
+			for await (const ev of missingBroker.stream) missingBrokerEvents.push(ev);
+			expect(await missingBroker.final).toMatchObject({
+				ok: false,
+				error: "provider_unavailable",
+			});
+			expect(missingBrokerEvents.map((e) => e.type)).toEqual(["error", "done"]);
+			expect(warn).toHaveBeenCalledTimes(2);
+		} finally {
+			spy.mockRestore();
+		}
 	});
 });

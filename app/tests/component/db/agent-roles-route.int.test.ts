@@ -173,16 +173,16 @@ describe("agent roles route (real Postgres, real repo-spec admin)", () => {
     expect(before.canManage).toBe(true);
     const mine = before.permissions.filter((r) => r.section === "node");
     expect([...new Set(mine.map((r) => r.who))].sort()).toEqual([
-      "developer",
-      "knowledge-reviewer",
+      "cli-developer",
+      "cli-knowledge-reviewer",
       "node-ai",
       "prioritizer",
     ]);
     expect(
-      mine.some((r) => r.who === "developer" && r.scope === "knowledge:contribute" && r.on === false)
+      mine.some((r) => r.who === "cli-developer" && r.scope === "knowledge:contribute" && r.on === false)
     ).toBe(true);
     expect(
-      mine.some((r) => r.who === "developer" && r.scope === "sandbox:exec" && r.on === false)
+      mine.some((r) => r.who === "cli-developer" && r.scope === "sandbox:exec" && r.on === false)
     ).toBe(true);
     const scorer = mine.filter((r) => r.who === "prioritizer");
     expect(scorer).toEqual([expect.objectContaining({ scope: "work_item:transition", on: false, until: null, principalUserId: PRIORITIZER_PRINCIPAL_USER_ID })]);
