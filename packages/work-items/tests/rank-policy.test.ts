@@ -595,10 +595,13 @@ describe("AST evaluation semantics", () => {
 			left: { kind: "const", value: -1e8 },
 			right: { kind: "const", value: 1e-300 },
 		};
+		const branchCond = { kind: "priorityLte" as const, value: 1 };
 		const checkExpr = (
 			id: string,
 			expr: WorkItemRankPolicy["expr"],
 			expected: number | undefined,
+			expectedSqlMarkers: readonly string[],
+			priority1?: { readonly expected: number | undefined },
 		) => {
 			const c = compileWorkItemRankPolicy({
 				id,
@@ -606,30 +609,69 @@ describe("AST evaluation semantics", () => {
 				requiredAxes: ["goal"],
 				expr,
 			});
-			expect(c.evaluate({ scores: { goal: { v: 1 } } })).toBe(expected);
+			expect(c.evaluate({ scores: { goal: { v: 1 } }, priority: 3 })).toBe(
+				expected,
+			);
+			if (priority1) {
+				expect(c.evaluate({ scores: { goal: { v: 1 } }, priority: 1 })).toBe(
+					priority1.expected,
+				);
+			}
+			const sql = c.toSql();
+			for (const marker of expectedSqlMarkers) {
+				expect(sql).toContain(marker);
+			}
 			// Guarded op SQL must use nested CASE, never AND/OR short-circuiting.
-			expect(c.toSql()).not.toMatch(/ABS\([^)]+\)\s*>\s*1\s+AND/);
-			expect(c.toSql()).not.toMatch(/>\s*0\s+AND\s+\(/);
+			expect(sql).not.toMatch(/ABS\([^)]+\)\s*>\s*1\s+AND/);
+			expect(sql).not.toMatch(/>\s*0\s+AND\s+\(/);
+			expect(sql).not.toMatch(/<\s*0\s+AND\s+\(/);
 		};
 		checkExpr(
 			"add-overflow",
 			{ kind: "op", op: "+", left: pos1e308, right: pos1e308 },
 			undefined,
+			[
+				"CAST('1e+308' AS DOUBLE PRECISION) - (",
+				"CAST('-1e+308' AS DOUBLE PRECISION) - (",
+			],
 		);
 		checkExpr(
 			"add-cancel",
-			{ kind: "op", op: "+", left: neg1e308, right: pos1e308 },
+			{
+				kind: "op",
+				op: "+",
+				left: {
+					kind: "when",
+					condition: branchCond,
+					then: pos1e308,
+					else: neg1e308,
+				},
+				right: pos1e308,
+			},
 			0,
+			[
+				"CAST('1e+308' AS DOUBLE PRECISION) - (",
+				"CAST('-1e+308' AS DOUBLE PRECISION) - (",
+			],
+			{ expected: undefined },
 		);
 		checkExpr(
 			"sub-overflow-pos",
 			{ kind: "op", op: "-", left: pos1e308, right: neg1e308 },
 			undefined,
+			[
+				"- CAST('1e+308' AS DOUBLE PRECISION)",
+				"- CAST('-1e+308' AS DOUBLE PRECISION)",
+			],
 		);
 		checkExpr(
 			"sub-overflow-neg",
 			{ kind: "op", op: "-", left: neg1e308, right: pos1e308 },
 			undefined,
+			[
+				"- CAST('1e+308' AS DOUBLE PRECISION)",
+				"- CAST('-1e+308' AS DOUBLE PRECISION)",
+			],
 		);
 		checkExpr(
 			"mul-unbounded-zero",
@@ -637,9 +679,16 @@ describe("AST evaluation semantics", () => {
 				kind: "op",
 				op: "*",
 				left: pos1e308,
-				right: { kind: "const", value: 0 },
+				right: {
+					kind: "when",
+					condition: branchCond,
+					then: { kind: "const", value: 2 },
+					else: { kind: "const", value: 0 },
+				},
 			},
 			0,
+			["CAST('1e+308' AS DOUBLE PRECISION) / ABS("],
+			{ expected: undefined },
 		);
 		checkExpr(
 			"div-neg-max",
@@ -647,9 +696,16 @@ describe("AST evaluation semantics", () => {
 				kind: "op",
 				op: "/",
 				left: { kind: "const", value: 1 },
-				right: neg1e308,
+				right: {
+					kind: "when",
+					condition: branchCond,
+					then: { kind: "const", value: 1 },
+					else: neg1e308,
+				},
 			},
 			undefined,
+			["CAST('1e+308' AS DOUBLE PRECISION) * ("],
+			{ expected: 1 },
 		);
 
 		// Prototype axis names must never resolve Object.prototype properties.
@@ -843,6 +899,8 @@ describe("Package integration: DTO, order, gates, merge-readiness, adapters, ins
 			rankPolicy: customPolicy,
 		});
 		await adapter.list({ sortBy: "createdAt", limit: 5 });
+		await adapter.list({ sortBy: "rankScore", limit: 5 });
+		expect(queries.some((q) => q.includes(customPolicy.toSql()))).toBe(true);
 		const rawDefault = encodeCursor({
 			v: 3,
 			policyHash: DEFAULT_COMPILED_RANK_POLICY.hash,
@@ -1041,6 +1099,44 @@ describe("Package integration: DTO, order, gates, merge-readiness, adapters, ins
 			} finally {
 				await rm(mdDir, { recursive: true, force: true });
 			}
+		}
+
+		const spoof = {
+			policy: rootDist.DEFAULT_WORK_ITEM_RANK_POLICY,
+			hash: "0".repeat(64),
+			requiredAxes: ["goal"],
+			evaluate: () => 99,
+			toSql: () => "SELECT 1",
+		} as unknown as typeof rootDist.DEFAULT_COMPILED_RANK_POLICY;
+		const expectRankPolicyError = (fn: () => unknown) => {
+			try {
+				fn();
+			} catch (err) {
+				expect(err).toBeInstanceOf(Error);
+				expect((err as Error).name).toBe("WorkItemRankPolicyError");
+				return;
+			}
+			expect.unreachable("expected WorkItemRankPolicyError");
+		};
+		expectRankPolicyError(
+			() =>
+				new doltDist.DoltgresWorkItemAdapter(independentReadPool(reader), {
+					readClient: reader,
+					rankPolicy: spoof,
+				}),
+		);
+		const spoofMdDir = await mkdtemp(
+			path.join(os.tmpdir(), "work-cross-dist-spoof-"),
+		);
+		try {
+			expectRankPolicyError(
+				() =>
+					new mdDist.MarkdownWorkItemAdapter(spoofMdDir, {
+						rankPolicy: spoof,
+					}),
+			);
+		} finally {
+			await rm(spoofMdDir, { recursive: true, force: true });
 		}
 	});
 });

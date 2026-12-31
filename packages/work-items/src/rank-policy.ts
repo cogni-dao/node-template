@@ -1037,20 +1037,20 @@ function renderExprSql(expr: RankPolicyExpr): SqlRenderResult {
 				return { sql: `((${left.sql}) ${expr.op} (${right.sql}))`, lo, hi };
 			}
 			if (expr.op === "*") {
-				assertSqlBudget(left.sql.length * 3 + right.sql.length * 5 + 180);
+				assertSqlBudget(left.sql.length * 4 + right.sql.length * 5 + 180);
 				return {
 					sql: `(CASE WHEN (${left.sql}) IS NULL OR (${right.sql}) IS NULL THEN NULL WHEN ABS(${right.sql}) > 1 THEN (CASE WHEN ABS(${left.sql}) <= ${MAX_SAFE_SQL_DOUBLE} / ABS(${right.sql}) THEN ((${left.sql}) * (${right.sql})) ELSE NULL END) ELSE ((${left.sql}) * (${right.sql})) END)`,
 					...UNBOUNDED,
 				};
 			}
 			if (expr.op === "+") {
-				assertSqlBudget(left.sql.length * 7 + right.sql.length * 6 + 240);
+				assertSqlBudget(left.sql.length * 7 + right.sql.length * 6 + 280);
 				return {
 					sql: `(CASE WHEN (${left.sql}) IS NULL OR (${right.sql}) IS NULL THEN NULL WHEN (${left.sql}) > 0 THEN (CASE WHEN (${right.sql}) <= ${MAX_SAFE_SQL_DOUBLE} - (${left.sql}) THEN ((${left.sql}) + (${right.sql})) ELSE NULL END) WHEN (${left.sql}) < 0 THEN (CASE WHEN (${right.sql}) >= ${MIN_SAFE_SQL_DOUBLE} - (${left.sql}) THEN ((${left.sql}) + (${right.sql})) ELSE NULL END) ELSE (${right.sql}) END)`,
 					...UNBOUNDED,
 				};
 			}
-			assertSqlBudget(left.sql.length * 7 + right.sql.length * 6 + 240);
+			assertSqlBudget(left.sql.length * 7 + right.sql.length * 6 + 280);
 			return {
 				sql: `(CASE WHEN (${left.sql}) IS NULL OR (${right.sql}) IS NULL THEN NULL WHEN (${left.sql}) > 0 THEN (CASE WHEN (${right.sql}) >= (${left.sql}) - ${MAX_SAFE_SQL_DOUBLE} THEN ((${left.sql}) - (${right.sql})) ELSE NULL END) WHEN (${left.sql}) < 0 THEN (CASE WHEN (${right.sql}) <= (${left.sql}) - ${MIN_SAFE_SQL_DOUBLE} THEN ((${left.sql}) - (${right.sql})) ELSE NULL END) ELSE (0 - (${right.sql})) END)`,
 				...UNBOUNDED,

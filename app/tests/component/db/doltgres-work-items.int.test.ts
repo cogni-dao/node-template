@@ -4126,6 +4126,7 @@ if (role === 'original') {
 				left: { kind: "const" as const, value: -1e8 },
 				right: { kind: "const" as const, value: 1e-300 },
 			};
+			const branchCond = { kind: "priorityLte" as const, value: 1 };
 			await assertParity(
 				"add-overflow",
 				compileWorkItemRankPolicy({
@@ -4142,7 +4143,17 @@ if (role === 'original') {
 					id: "parity-add-cancel",
 					version: 1,
 					requiredAxes: ["goal"],
-					expr: { kind: "op", op: "+", left: neg1e308, right: pos1e308 },
+					expr: {
+						kind: "op",
+						op: "+",
+						left: {
+							kind: "when",
+							condition: branchCond,
+							then: pos1e308,
+							else: neg1e308,
+						},
+						right: pos1e308,
+					},
 				}),
 				evalInput,
 			);
@@ -4176,7 +4187,12 @@ if (role === 'original') {
 						kind: "op",
 						op: "*",
 						left: pos1e308,
-						right: { kind: "const", value: 0 },
+						right: {
+							kind: "when",
+							condition: branchCond,
+							then: { kind: "const", value: 2 },
+							else: { kind: "const", value: 0 },
+						},
 					},
 				}),
 				evalInput,
@@ -4191,7 +4207,12 @@ if (role === 'original') {
 						kind: "op",
 						op: "/",
 						left: { kind: "const", value: 1 },
-						right: neg1e308,
+						right: {
+							kind: "when",
+							condition: branchCond,
+							then: { kind: "const", value: 1 },
+							else: neg1e308,
+						},
 					},
 				}),
 				evalInput,
