@@ -9,12 +9,19 @@
  * Side-effects: none
  * @internal
  */
-import { KnowledgeRowSchema, WorkItemDtoSchema } from "@cogni/node-contracts";
 import { type Knowledge, toKnowledgeRow } from "@cogni/knowledge-store";
-import { toWorkItemDto, type WorkItem } from "@cogni/work-items";
+import { KnowledgeRowSchema, WorkItemDtoSchema } from "@cogni/node-contracts";
+import {
+	toWorkItemDto,
+	type WorkItem,
+	type WorkItemRankPolicyInput,
+} from "@cogni/work-items";
 
-export function toHttpWorkItem(item: WorkItem) {
-	return WorkItemDtoSchema.parse(toWorkItemDto(item));
+export function toHttpWorkItem(
+	item: WorkItem,
+	rankPolicy?: WorkItemRankPolicyInput,
+) {
+	return WorkItemDtoSchema.parse(toWorkItemDto(item, rankPolicy));
 }
 
 export function toHttpKnowledgeRow(entry: Knowledge) {

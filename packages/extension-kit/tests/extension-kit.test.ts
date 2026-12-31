@@ -27,6 +27,20 @@ describe("defineNodeExtensions", () => {
     expect(Object.isFrozen(declared)).toBe(true);
     expect(declared.tools?.({})).toEqual([]);
   });
+
+  it("accepts and freezes a declarative workItemRankPolicy", () => {
+    const declared = defineNodeExtensions<unknown>({
+      workItemRankPolicy: {
+        id: "custom-goal-rank",
+        version: 1,
+        description: "Goal-weighted test policy",
+        requiredAxes: ["goal"],
+        expr: { kind: "axis", name: "goal" },
+      },
+    });
+    expect(Object.isFrozen(declared)).toBe(true);
+    expect(declared.workItemRankPolicy?.id).toBe("custom-goal-rank");
+  });
 });
 
 describe("assertOwnedToolIds", () => {

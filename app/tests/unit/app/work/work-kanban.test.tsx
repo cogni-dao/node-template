@@ -301,6 +301,37 @@ describe("Work Kanban", () => {
     expect(summary).not.toHaveProperty("outcome");
     expect(summary).not.toHaveProperty("assignees");
   });
+  it("renders server-computed custom rankScore and explicit null without falling back to default WSJF", () => {
+    const scored: WorkItemSummary = {
+      id: "task.custom",
+      title: "Custom policy rank",
+      type: "task",
+      status: "needs_implement",
+      labels: [],
+      createdAt: "2026-11-05T00:00:00Z",
+      updatedAt: "2026-11-05T00:00:00Z",
+      scores: { goal: { v: 3 }, time: { v: 3 }, unblocks: { v: 3 }, ease: { v: 3 }, confidence: { v: 3 }, agent: { v: 3 } },
+      rankScore: 42.5,
+    };
+    const unscored: WorkItemSummary = {
+      ...scored,
+      id: "task.unscored-server",
+      title: "Server unscored",
+      rankScore: null,
+    };
+    render(
+      <WorkKanban
+        columns={[{ status: "needs_implement", items: [scored, unscored], hasMore: false }]}
+        isLoading={false}
+        onOpenItem={() => {}}
+        onLoadMore={() => {}}
+      />,
+    );
+    const scoredCard = screen.getByRole("button", { name: "task.custom: Custom policy rank" }).parentElement as HTMLElement;
+    const unscoredCard = screen.getByRole("button", { name: "task.unscored-server: Server unscored" }).parentElement as HTMLElement;
+    expect(within(scoredCard).getByText("Rank 42.5")).toBeInTheDocument();
+    expect(within(unscoredCard).getByText("Unscored")).toBeInTheDocument();
+  });
   it("requests one bounded board page and renders only it, with no pager", async () => {
     navigation.params = new URLSearchParams("view=board");
     mount();

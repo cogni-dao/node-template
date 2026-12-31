@@ -36,8 +36,10 @@ import {
 import { isPrivilegedPriority } from "@cogni/knowledge-store";
 import type {
   ActorKind,
+  WorkItem,
   WorkItemCommandPort,
   WorkItemQueryPort,
+  WorkItemRankPolicyInput,
   WorkItemStatus,
   WorkItemType,
   WriteAttribution,
@@ -112,10 +114,9 @@ export interface WorkItemCapabilityDeps {
     /** One terminal refusal when the attribution could not be built (a run with no acting principal): nothing was written. */
     readonly attributionDenied?: (event: { workItemId: string; error: unknown }) => void;
   };
+  /** Optional active ranking policy applied when mapping items to DTOs. */
+  readonly rankPolicy?: WorkItemRankPolicyInput | undefined;
 }
-
-const toWorkItemInfo = (item: Parameters<typeof toWorkItemDto>[0]) =>
-  toWorkItemDto(item);
 
 /** The patch `set` without explicit-undefined keys (the route facade drops them the same way). */
 const definedOnly = (set: object): object =>
@@ -128,6 +129,8 @@ export function createWorkItemCapability(
   deps: WorkItemCapabilityDeps,
 ): WorkItemCapability {
   const { workItemQuery, workItemCommand } = deps;
+  const toWorkItemInfo = (item: WorkItem) =>
+    toWorkItemDto(item, deps.rankPolicy);
 
   function list(params: WorkItemQueryParams) {
     return (deps.backlogReader ?? workItemQuery).list({

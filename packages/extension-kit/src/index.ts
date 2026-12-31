@@ -17,6 +17,7 @@
 import type { AgentRoutes } from "@cogni/agent-grants";
 import type { CatalogBoundTool } from "@cogni/ai-tools";
 import type { MoneyPlaneExtension } from "@cogni/money-plane";
+import type { WorkItemRankPolicy } from "@cogni-dao/work-items";
 
 /**
  * What a node declares. `Host` is the services the host hands a tool factory (the capabilities core tools get); the host instantiates it once.
@@ -29,6 +30,11 @@ export interface NodeExtensions<Host> {
   readonly routes?: AgentRoutes;
   /** Money planes this node adds and the costs it cannot read (gaps). The host composes them with `composeMoneyPlanes`; there is no omit. */
   readonly moneyPlanes?: MoneyPlaneExtension;
+  /**
+   * Optional declarative work-item ranking policy (`@cogni-dao/work-items`). Validated and compiled fail-closed at boot; omitted defaults to 6-axis WSJF.
+   * @beta
+   */
+  readonly workItemRankPolicy?: WorkItemRankPolicy;
 }
 
 /**
