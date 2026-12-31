@@ -8,7 +8,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import {
   type DoltLocalWriteGate,
-  DoltLocalWriteGateTimeoutError,
+  isDoltLocalWriteGateTimeoutError,
 } from "./local-write-gate.js";
 import {
   acquireDoltWriterLocks,
@@ -503,7 +503,7 @@ export class DoltNativeSessionExecutor<TPool extends DoltNativeWriterPool> {
         try {
           releaseLocalGate = await this.localWriteGate.acquire(this.lockWaitMs);
         } catch (error) {
-          if (error instanceof DoltLocalWriteGateTimeoutError) {
+          if (isDoltLocalWriteGateTimeoutError(error)) {
             this.log("warn", operation, "lock.acquire", "error", {
               reason: "lock_contended",
               source: "local_write_gate",
@@ -608,8 +608,8 @@ export class DoltNativeSessionExecutor<TPool extends DoltNativeWriterPool> {
             ? { attempts: admissionError.attempts }
             : {}),
         });
-        if (admissionError?.discardSession)
-          this.quarantine(pool, operation, "lock.acquire", admissionError.reason);
+        if (discardSession)
+          this.quarantine(pool, operation, "lock.acquire", reason);
         if (reason === "lock_contended") {
           throw this.errors.busy(
             "Dolt writer is busy with another commit; retry in a few seconds",

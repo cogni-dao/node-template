@@ -229,20 +229,20 @@ describe("one common per-base-database writer protocol", () => {
 
       const contenderPromise = acquireDoltWriterLocks(
         e.connection("b", "knowledge_a"),
-        { protocol: "database", lockWaitMs: 650, lockRetryMs: 50 }
+        { protocol: "database", lockWaitMs: 950, lockRetryMs: 50 }
       ).catch((error) => error);
 
-      await vi.advanceTimersByTimeAsync(700);
+      await vi.advanceTimersByTimeAsync(1_000);
       const err = await contenderPromise;
       expect(err).toMatchObject({
         name: "DoltWriterAdmissionError",
         reason: "lock_contended",
         discardSession: false,
       });
-      // Expected base delays with jitter=1.0: 50, 75, 113, 169, 243 (clamped to remaining deadline)
-      expect(delays.slice(0, 4)).toEqual([50, 75, 113, 169]);
+      // Expected delays with jitter=1.0: 50, 75, 113, 169, 250 (cap reached)
+      expect(delays.slice(0, 5)).toEqual([50, 75, 113, 169, 250]);
       expect(err.attempts).toBe(delays.length + 1);
-      expect(err.attempts).toBeLessThan(10);
+      expect(err.attempts).toBeLessThan(12);
       await first.release();
     } finally {
       timeoutSpy.mockRestore();

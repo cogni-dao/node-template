@@ -489,4 +489,48 @@ describe("DoltLocalWriteGate and lock diagnostics", () => {
       expect.any(String)
     );
   });
+
+  it("handles cross-bundle gate timeout errors structurally instead of relying on instanceof", async () => {
+    class ForeignGateTimeout extends Error {
+      readonly code = "local_write_gate_timeout" as const;
+    }
+    const warn = vi.fn();
+    const busy = vi.fn((message: string, reason?: string) =>
+      Object.assign(new Error(message), { reason })
+    );
+    const f = session();
+    const executor = new DoltNativeSessionExecutor(
+      {
+        unsafe: async () => [],
+        reserve: async () => ({ ...f.connection, release: f.release }),
+      },
+      {
+        errors: { ...errors, busy },
+        logger: { info: vi.fn(), warn, error: vi.fn() },
+        writerProtocol: "database",
+        lockWaitMs: 25,
+        localWriteGate: {
+          acquire: async () => {
+            throw new ForeignGateTimeout("foreign bundle timeout");
+          },
+        },
+      }
+    );
+    await expect(executor.run("cross.bundle", async () => "no")).rejects.toMatchObject({
+      message: "Dolt writer is busy with another commit; retry in a few seconds",
+      reason: "lock_contended",
+    });
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        stage: "lock.acquire",
+        state: "error",
+        reason: "lock_contended",
+        source: "local_write_gate",
+        lockWaitMs: 25,
+        protocol: "database",
+        discardSession: false,
+      }),
+      expect.any(String)
+    );
+  });
 });

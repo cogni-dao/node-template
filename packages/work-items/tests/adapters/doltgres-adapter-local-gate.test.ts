@@ -119,4 +119,48 @@ describe("DoltgresWorkItemAdapter localWriteGate and lock diagnostics", () => {
 			expect.any(String),
 		);
 	});
+
+	it("handles cross-bundle gate timeout errors structurally instead of relying on instanceof", async () => {
+		class ForeignGateTimeout extends Error {
+			readonly code = "local_write_gate_timeout" as const;
+		}
+		const writer = fakePool({ lock: true });
+		const reader = {
+			options: { max: 1 },
+			unsafe: vi.fn(async () => []),
+		} as unknown as Sql;
+		const warn = vi.fn();
+		const adapter = new DoltgresWorkItemAdapter(writer, {
+			readClient: reader,
+			writerLockProtocol: "database",
+			lockWaitMs: 25,
+			logger: { info: vi.fn(), warn, error: vi.fn() },
+			localWriteGate: {
+				acquire: async () => {
+					throw new ForeignGateTimeout("foreign bundle timeout");
+				},
+			},
+		});
+		await expect(
+			adapter.create(
+				{ type: "task", title: "foreign timeout" },
+				{ actor: "agent:test" },
+			),
+		).rejects.toMatchObject({
+			name: "WorkItemsBusyError",
+			reason: "lock_contended",
+		});
+		expect(writer.reserve).not.toHaveBeenCalled();
+		expect(warn).toHaveBeenCalledWith(
+			expect.objectContaining({
+				stage: "lock.acquire",
+				reason: "lock_contended",
+				source: "local_write_gate",
+				lockWaitMs: 25,
+				protocol: "database",
+				discardSession: false,
+			}),
+			expect.any(String),
+		);
+	});
 });

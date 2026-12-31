@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /**
- * Module: `@cogni/knowledge-base-ui/contribution-merge-error`
+ * Module: `@cogni/knowledge-base-ui` (contribution merge errors)
  * Purpose: Canonical HTTP error shape, classifier, and conflict-only handoff
  *   prompt for knowledge contribution merge failures.
  * Scope: Pure TypeScript, zero framework or `@cogni/node-contracts` imports.

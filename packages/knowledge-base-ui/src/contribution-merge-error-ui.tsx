@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /**
- * Module: `@cogni/knowledge-base-ui/contribution-merge-error-ui`
+ * Module: `@cogni/knowledge-base-ui` (contribution merge error UI)
  * Purpose: Shared, truthful recovery UI for knowledge contribution merge errors.
  *   Only a real 409 merge conflict shows "Conflict" and the conflict-only
  *   "Copy for AI" prompt; retryable 503s reassure the reviewer the branch is
@@ -25,7 +25,13 @@ import {
 	ShieldAlert,
 	TriangleAlert,
 } from "lucide-react";
-import { type MouseEvent, type ReactElement, useState } from "react";
+import {
+	type MouseEvent,
+	type ReactElement,
+	useEffect,
+	useRef,
+	useState,
+} from "react";
 
 import { cn } from "./cn.js";
 import {
@@ -47,6 +53,14 @@ export function CopyForAiButton({
 	className,
 }: CopyForAiButtonProps): ReactElement {
 	const [copied, setCopied] = useState(false);
+	const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+	useEffect(
+		() => () => {
+			if (resetTimerRef.current !== null) clearTimeout(resetTimerRef.current);
+		},
+		[],
+	);
 
 	const onCopy = async (e: MouseEvent) => {
 		e.stopPropagation();
@@ -56,7 +70,11 @@ export function CopyForAiButton({
 				buildMergeConflictHandoff(item, reason),
 			);
 			setCopied(true);
-			setTimeout(() => setCopied(false), 1800);
+			if (resetTimerRef.current !== null) clearTimeout(resetTimerRef.current);
+			resetTimerRef.current = setTimeout(() => {
+				resetTimerRef.current = null;
+				setCopied(false);
+			}, 1800);
 		} catch {
 			// clipboard unavailable (insecure context / denied) — no-op
 		}

@@ -32,10 +32,19 @@ export class DoltLocalWriteGateTimeoutError extends Error {
 	}
 }
 
+/** Structural guard matching timeout errors across separately bundled copies. */
+export function isDoltLocalWriteGateTimeoutError(
+	error: unknown,
+): error is Error & { readonly code: "local_write_gate_timeout" } {
+	return (
+		error instanceof Error &&
+		(error as { code?: unknown }).code === "local_write_gate_timeout"
+	);
+}
+
 interface GateWaiter {
 	timer: ReturnType<typeof setTimeout>;
 	grant: () => void;
-	reject: (error: Error) => void;
 }
 
 /** Create one FIFO local write gate instance. */
@@ -88,7 +97,6 @@ export function createDoltLocalWriteGate(): DoltLocalWriteGate {
 						reject(new DoltLocalWriteGateTimeoutError(timeoutMs));
 					}, timeoutMs),
 					grant: () => resolve(makeRelease()),
-					reject,
 				};
 				waiters.push(waiter);
 			});

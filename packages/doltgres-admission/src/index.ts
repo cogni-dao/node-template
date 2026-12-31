@@ -4,6 +4,7 @@
 export {
   createDoltLocalWriteGate,
   DoltLocalWriteGateTimeoutError,
+  isDoltLocalWriteGateTimeoutError,
   MAX_LOCAL_GATE_WAITERS,
 } from "./local-write-gate.js";
 export type { DoltLocalWriteGate } from "./local-write-gate.js";

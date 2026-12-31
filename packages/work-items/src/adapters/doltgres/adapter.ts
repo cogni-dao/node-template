@@ -8,9 +8,9 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   acquireDoltWriterLocks,
   createDoltLocalWriteGate as createAdmissionLocalWriteGate,
-  DoltLocalWriteGateTimeoutError,
   DoltWriterAdmissionError,
   type DoltWriterLock,
+  isDoltLocalWriteGateTimeoutError,
   reconcileAbandonedDoltOperation,
 } from "@cogni-dao/doltgres-admission";
 
@@ -2313,7 +2313,7 @@ export class DoltgresWorkItemAdapter
         try {
           releaseLocalGate = await this.localWriteGate.acquire(this.lockWaitMs);
         } catch (error) {
-          if (error instanceof DoltLocalWriteGateTimeoutError) {
+          if (isDoltLocalWriteGateTimeoutError(error)) {
             this.logStage("warn", context, "lock.acquire", "error", {
               reason: "lock_contended",
               source: "local_write_gate",
