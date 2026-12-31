@@ -17,7 +17,7 @@
 
 import { z } from "zod";
 
-/** Remote read tools (13). */
+/** Remote read tools (14). */
 export const CORE_MCP_READ_TOOL_NAMES = [
 	"node_whoami",
 	"node_cognition_read",
@@ -31,6 +31,7 @@ export const CORE_MCP_READ_TOOL_NAMES = [
 	"work_item_read",
 	"goal_list",
 	"knowledge_contribution_list",
+	"knowledge_contribution_status",
 	"knowledge_contribution_read",
 ] as const;
 
@@ -153,7 +154,7 @@ export const NODE_MCP_INSTRUCTIONS = [
 	"Session start: if <agent-contract> was not already injected by a session hook, call node_cognition_read once for mission, agent contract, goals, and domains; skip it when <agent-contract> is already in context.",
 	"Knowledge: call knowledge_search(query) (domain optional) or knowledge_index(domain) before knowledge_read(id); paginate past 5 links with knowledge_citations(id, cursor); never guess atom ids.",
 	"Work items: page with work_item_list + cursor, then read details with work_item_read(id, include, artifact). Record stage exit artifacts (work_item_artifact_record) before advancing status (work_item_update).",
-	"Contributions: open a branch inbox with knowledge_contribution_create, iterate with knowledge_contribution_commit, inspect with knowledge_contribution_list / knowledge_contribution_read(include: ['diff', 'commits']), close with knowledge_contribution_close, and merge with knowledge_contribution_merge (RBAC-authorized node admin only; never main directly).",
+	"Contributions: open a branch inbox with knowledge_contribution_create, iterate with knowledge_contribution_commit, check batch state and mergeability with knowledge_contribution_status (prefer includeOpen: false for fast tracked lists), inspect with knowledge_contribution_list / knowledge_contribution_read(include: ['diff', 'commits']), close with knowledge_contribution_close, and merge with knowledge_contribution_merge (RBAC-authorized node admin only; never main directly).",
 	"Writes & auth: on policy_denied or authz_denied, call node_whoami to inspect isAdmin status and grants.",
 	"Errors: inspect status, code, retryable, issues, and action; never retry non-retryable 4xx without changing inputs.",
 ].join("\n");
@@ -204,6 +205,7 @@ export const MCP_TOOL_TITLES: Readonly<Record<NodeMcpToolName, string>> = {
 	work_item_update: "Update Work Item",
 	work_item_artifact_record: "Record Work Item Artifact",
 	knowledge_contribution_list: "List Knowledge Contributions",
+	knowledge_contribution_status: "Knowledge Contribution Status",
 	knowledge_contribution_read: "Read Knowledge Contribution",
 	knowledge_contribution_create: "Open Knowledge Contribution",
 	knowledge_contribution_commit: "Commit Knowledge Contribution",
@@ -251,6 +253,7 @@ export const MCP_TOOL_ANNOTATIONS: Readonly<
 	work_item_update: WRITE_ANNOTATION,
 	work_item_artifact_record: WRITE_ANNOTATION,
 	knowledge_contribution_list: READ_ANNOTATION,
+	knowledge_contribution_status: READ_ANNOTATION,
 	knowledge_contribution_read: READ_ANNOTATION,
 	knowledge_contribution_create: WRITE_ANNOTATION,
 	knowledge_contribution_commit: WRITE_ANNOTATION,
@@ -750,6 +753,28 @@ export const MCP_TOOL_INPUT_SCHEMAS = {
 			.describe("Optional principal user id filter."),
 		limit: limit.optional(),
 	}),
+	// Keep plain z.object (no .refine()/.transform()) so simple JSON Schema consumers work cleanly.
+	knowledge_contribution_status: z.object({
+		ids: z
+			.array(z.string().min(1).max(512))
+			.max(50)
+			.optional()
+			.describe(
+				"Up to 50 bare contribution ids or /knowledge/{inbox|contributions}/{id} URLs/paths.",
+			),
+		includeOpen: z
+			.boolean()
+			.optional()
+			.describe(
+				"Include open inboxes on the hub (default false). Prefer false for fast tracked-list checks.",
+			),
+		checkMerge: z
+			.boolean()
+			.optional()
+			.describe(
+				"Check Dolt mergeability for open rows (default true). Runs sequentially via immutable cache.",
+			),
+	}),
 	knowledge_contribution_read: z.object({
 		id: id.describe("Contribution inbox id, e.g. `contrib-...`."),
 		include: z
@@ -836,6 +861,8 @@ export const MCP_TOOL_DESCRIPTIONS: Readonly<Record<NodeMcpToolName, string>> =
 			"Record a stage artifact (triage, review, validation, closeout) on a work item. Needs `work_item:transition`.",
 		knowledge_contribution_list:
 			"List knowledge contribution inboxes (default state: open). Filter by state, principalId, or limit. Then inspect one with knowledge_contribution_read(id, include).",
+		knowledge_contribution_status:
+			"Check open/merged/closed/not_found state and Dolt mergeability (clean/conflicted/changed/unavailable/skipped/not_applicable) for up to 50 knowledge contribution inboxes via POST /api/v1/knowledge/contributions/status. Accepts bare contribution ids or /knowledge/{inbox|contributions}/{id} URLs/paths in ids, plus optional includeOpen (default false; prefer false for fast tracked-list heartbeats, true sweeps open rows within a 20 s preview budget) and checkMerge (default true). Provide at least one id or set includeOpen: true. Read-only; runs merge previews sequentially for open rows only.",
 		knowledge_contribution_read:
 			"Read one knowledge contribution inbox. Pass include: ['diff', 'commits'] for entry/citation diff, ToC parity, and commit history.",
 		knowledge_contribution_create:

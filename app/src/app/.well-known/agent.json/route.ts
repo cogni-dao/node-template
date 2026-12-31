@@ -471,6 +471,8 @@ export async function GET(request: Request) {
 						// index + domain pointers). A SessionStart hook fetches + injects it.
 						cognition: `${origin}/api/v1/cognition`,
 						agentMe: `${origin}/api/v1/agent/me`,
+						knowledgeContributionMergeCheck: `${origin}/api/v1/knowledge/contributions/{id}/merge-check`,
+						knowledgeContributionStatus: `${origin}/api/v1/knowledge/contributions/status`,
 						workItems: `${origin}/api/v1/work/items`,
 						workItemClaims: `${origin}/api/v1/work/items/{id}/claims`,
 						workItemHeartbeat: `${origin}/api/v1/work/items/{id}/heartbeat`,

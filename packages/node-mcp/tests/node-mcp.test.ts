@@ -1183,7 +1183,7 @@ describe("vNext bootstrap, normalization, attribution, toolset, 405, listChanged
 			{ caller, reqId: "req-full" },
 		);
 		expect(fullRes.status).toBe(200);
-		expect((await fullRes.json()).result.tools).toHaveLength(22);
+		expect((await fullRes.json()).result.tools).toHaveLength(23);
 
 		for (const blockedName of [
 			"work_item_create",
@@ -1539,10 +1539,12 @@ describe("knowledge contribution lifecycle, RBAC wording, schema parity, and def
 	});
 
 	it("exposes knowledge_citations (remote #13, WebMCP #8), optional domain on knowledge_search, KNOWLEDGE_SEARCH event, and didYouMean-aware 404 defaultAction", async () => {
-		expect(CORE_MCP_READ_TOOL_NAMES).toHaveLength(13);
+		expect(CORE_MCP_READ_TOOL_NAMES).toHaveLength(14);
 		expect(CORE_MCP_READ_TOOL_NAMES).toContain("knowledge_citations");
+		expect(CORE_MCP_READ_TOOL_NAMES).toContain("knowledge_contribution_status");
 		expect(WEBMCP_TOOL_NAMES).toHaveLength(8);
 		expect(WEBMCP_TOOL_NAMES).toContain("knowledge_citations");
+		expect(WEBMCP_TOOL_NAMES).not.toContain("knowledge_contribution_status");
 		expect(NODE_MCP_EVENTS.KNOWLEDGE_SEARCH).toBe("knowledge.search");
 
 		expect(
