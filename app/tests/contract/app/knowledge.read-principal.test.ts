@@ -313,6 +313,8 @@ describe("knowledge mutation failure receipts", () => {
   const operations = [
     {
       name: "create",
+      busyCode: "KNOWLEDGE_BUSY",
+      retryAfter: "3",
       method: () => mockContributions.create,
       invoke: () =>
         contributionMutations.handleCreate(
@@ -331,6 +333,8 @@ describe("knowledge mutation failure receipts", () => {
     },
     {
       name: "append",
+      busyCode: "KNOWLEDGE_BUSY",
+      retryAfter: "3",
       method: () => mockContributions.appendCommit,
       invoke: () =>
         contributionMutations.handleAppendCommit(
@@ -350,6 +354,8 @@ describe("knowledge mutation failure receipts", () => {
     },
     {
       name: "merge",
+      busyCode: "KNOWLEDGE_BUSY",
+      retryAfter: "3",
       method: () => mockContributions.merge,
       invoke: () =>
         contributionMutations.handleMerge(
@@ -360,6 +366,8 @@ describe("knowledge mutation failure receipts", () => {
     },
     {
       name: "close",
+      busyCode: "KNOWLEDGE_BUSY",
+      retryAfter: "3",
       method: () => mockContributions.close,
       invoke: () =>
         contributionMutations.handleClose(
@@ -370,6 +378,8 @@ describe("knowledge mutation failure receipts", () => {
     },
     {
       name: "domain create",
+      busyCode: undefined,
+      retryAfter: "2",
       method: () => vi.spyOn(mockStore, "registerDomain"),
       invoke: () =>
         domainMutations.handleCreate(
@@ -379,6 +389,8 @@ describe("knowledge mutation failure receipts", () => {
     },
     {
       name: "EDO create",
+      busyCode: undefined,
+      retryAfter: "2",
       method: () => mockContributions.createEdoHypothesisContribution,
       invoke: () =>
         edoMutations.handleHypothesize(
@@ -448,9 +460,12 @@ describe("knowledge mutation failure receipts", () => {
         expect(await response.json()).toEqual({
           error: error.message,
           ...failure.expected,
+          ...(failure.status === 503 && operation.busyCode
+            ? { code: operation.busyCode }
+            : {}),
         });
         expect(response.headers.get("Retry-After")).toBe(
-          failure.status === 503 ? "2" : null
+          failure.status === 503 ? operation.retryAfter : null
         );
         expect(method).toHaveBeenCalledTimes(1);
       });
