@@ -563,6 +563,15 @@ function validateNodeCiWorkerJob(jobId, job, expectedLane, opts = {}) {
 
 const referencedWorkers = new Set();
 
+function assertSafeBashEnv(env, label) {
+  if (!env || typeof env !== "object" || Array.isArray(env)) return;
+  for (const key of Object.keys(env)) {
+    if (key === "BASH_ENV" || key.startsWith("BASH_FUNC_")) {
+      fail(CI_WORKFLOW_PATH, `${label} must not set ${key}`);
+    }
+  }
+}
+
 function validateShardedGateJob(lane, job) {
   if (lane === "static") {
     fail(CI_WORKFLOW_PATH, `jobs.static must run in parallel (no \`needs\`); got ${JSON.stringify(job.needs)}`);
@@ -598,8 +607,8 @@ function validateShardedGateJob(lane, job) {
   if (job.env !== undefined) {
     if (typeof job.env !== "object" || job.env === null || Array.isArray(job.env)) {
       fail(CI_WORKFLOW_PATH, `jobs.${lane} gate env must be a mapping`);
-    } else if (Object.hasOwn(job.env, "BASH_ENV")) {
-      fail(CI_WORKFLOW_PATH, `jobs.${lane} gate env must not set BASH_ENV`);
+    } else {
+      assertSafeBashEnv(job.env, `jobs.${lane} gate env`);
     }
   }
   const needsList = parseNeeds(job.needs);
@@ -695,8 +704,8 @@ function validateShardedGateJob(lane, job) {
         stepOk = false;
       } else {
         for (const [key, value] of Object.entries(step.env)) {
-          if (key === "BASH_ENV") {
-            fail(CI_WORKFLOW_PATH, `jobs.${lane} gate step env must not set BASH_ENV`);
+          if (key === "BASH_ENV" || key.startsWith("BASH_FUNC_")) {
+            fail(CI_WORKFLOW_PATH, `jobs.${lane} gate step env must not set ${key}`);
             stepOk = false;
             continue;
           }
@@ -793,9 +802,7 @@ if (seenActionRefs.size > 1) {
 if (JSON.stringify(ciWorkflow).includes("secrets.")) {
   fail(CI_WORKFLOW_PATH, "ci.yaml must not reference secrets (FORK_FREEDOM)");
 }
-if (Object.hasOwn(ciWorkflow?.env ?? {}, "BASH_ENV")) {
-  fail(CI_WORKFLOW_PATH, "workflow env must not set BASH_ENV");
-}
+assertSafeBashEnv(ciWorkflow?.env, "workflow env");
 
 // task.0127 AFFECTED_ON_PR_FULL_ON_QUEUE: the step-level `if:` expressions in the action ARE the
 // scoping policy, so pin their behaviour, not their text. Each condition is evaluated against

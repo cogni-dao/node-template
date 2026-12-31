@@ -1486,6 +1486,27 @@ const CASES = [
     expectMatch: /jobs\.unit gate step env must not set BASH_ENV/,
   },
   {
+    name: "BASH_FUNC_exit%% in workflow env must fail",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      "  NODE_VERSION: \"22\"\n",
+      "  NODE_VERSION: \"22\"\n  \"BASH_FUNC_exit%%\": \"() { :; }\"\n"
+    ),
+    expectExit: 1,
+    expectMatch: /workflow env must not set BASH_FUNC_exit%%/,
+  },
+  {
+    name: "BASH_FUNC_exit%% in unit gate job env must fail",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      "  unit:\n    runs-on: ubuntu-latest\n    needs: [unit-shard]\n",
+      "  unit:\n    runs-on: ubuntu-latest\n    env:\n      \"BASH_FUNC_exit%%\": \"() { :; }\"\n    needs: [unit-shard]\n"
+    ),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /jobs\.unit gate env must not set BASH_FUNC_exit%%/,
+  },
+  {
     name: "gate needs must not contain empty string entries",
     mutate: edit(
       ".github/workflows/ci.yaml",
