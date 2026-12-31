@@ -20,6 +20,9 @@ import type { WorkItemMove } from "./moves.js";
 import type { WorkItemSortBy, WorkItemSortDirection } from "./query-order.js";
 import type { WorkItemRankPolicyInput } from "./rank-policy.js";
 import { resolveWorkItemRankPolicy } from "./rank-policy.js";
+import { WORK_ITEM_TYPES } from "./transitions.js";
+
+export { WORK_ITEM_TYPES };
 
 // ── Identity ──────────────────────────────────────────
 
@@ -30,14 +33,6 @@ export type WorkItemId = Tagged<string, "WorkItemId">;
 export type Revision = string;
 
 // ── Work item type ────────────────────────────────────
-
-export const WORK_ITEM_TYPES = [
-  "task",
-  "bug",
-  "story",
-  "spike",
-  "subtask",
-] as const;
 
 export type WorkItemType = (typeof WORK_ITEM_TYPES)[number];
 

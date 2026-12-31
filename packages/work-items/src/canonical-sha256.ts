@@ -4,7 +4,7 @@
 /**
  * Module: `@cogni/work-items/canonical-sha256` (internal)
  * Purpose: Platform-neutral deterministic canonical JSON serializer and synchronous FIPS 180-4 SHA-256 hex helper.
- * Scope: Zero I/O, zero `node:*` imports so root package exports stay browser-safe.
+ * Scope: Zero I/O, zero `node:*` imports, and zero Web/Node globals (works in bare JSDOM/vm realms without `TextEncoder`).
  * Invariants:
  *   - DETERMINISTIC_CANONICAL_JSON: sorted object keys, undefined object properties omitted, undefined array slots serialized as `null`.
  *   - PURE_SHA256: matches Node `crypto.createHash("sha256")` byte-for-byte over UTF-8 text.
@@ -30,9 +30,47 @@ function rotr(value: number, bits: number): number {
 	return (value >>> bits) | (value << (32 - bits));
 }
 
+/** Pure JS UTF-8 encoder (handles surrogate pairs and lone surrogates like TextEncoder; zero globals). */
+function utf8Bytes(input: string): Uint8Array {
+	const bytes: number[] = [];
+	for (let i = 0; i < input.length; i += 1) {
+		let code = input.charCodeAt(i);
+		if (code >= 0xd800 && code <= 0xdbff) {
+			const next = i + 1 < input.length ? input.charCodeAt(i + 1) : 0;
+			if (next >= 0xdc00 && next <= 0xdfff) {
+				code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+				i += 1;
+			} else {
+				code = 0xfffd;
+			}
+		} else if (code >= 0xdc00 && code <= 0xdfff) {
+			code = 0xfffd;
+		}
+		if (code <= 0x7f) {
+			bytes.push(code);
+		} else if (code <= 0x7ff) {
+			bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+		} else if (code <= 0xffff) {
+			bytes.push(
+				0xe0 | (code >> 12),
+				0x80 | ((code >> 6) & 0x3f),
+				0x80 | (code & 0x3f),
+			);
+		} else {
+			bytes.push(
+				0xf0 | (code >> 18),
+				0x80 | ((code >> 12) & 0x3f),
+				0x80 | ((code >> 6) & 0x3f),
+				0x80 | (code & 0x3f),
+			);
+		}
+	}
+	return Uint8Array.from(bytes);
+}
+
 /** Pure synchronous SHA-256 over UTF-8 text, returning lowercase 64-char hex. */
 export function sha256Hex(input: string): string {
-	const utf8 = new TextEncoder().encode(input);
+	const utf8 = utf8Bytes(input);
 	const bitLen = utf8.length * 8;
 	const paddedLen = Math.ceil((utf8.length + 9) / 64) * 64;
 	const padded = new Uint8Array(paddedLen);

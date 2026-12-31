@@ -23,13 +23,12 @@
 import { z } from "zod";
 import { canonicalJsonSha256 } from "./canonical-sha256.js";
 import { MOVE_METRIC_ID_MAX, MOVES_MAX } from "./moves.js";
-import { LEGACY_STATUSES, STATUS_ORDER } from "./transitions.js";
 import {
+	LEGACY_STATUSES,
+	STATUS_ORDER,
 	WORK_ITEM_TYPES,
-	type WorkItemScores,
-	type WorkItemStatus,
-	type WorkItemType,
-} from "./types.js";
+} from "./transitions.js";
+import type { WorkItemScores, WorkItemStatus, WorkItemType } from "./types.js";
 
 /** Axis ids are config (hub `work-item-scores-design`), never a closed enum. */
 export const WORK_ITEM_SCORE_AXIS_ID = /^[a-z][a-z0-9_]{0,31}$/;
@@ -659,11 +658,23 @@ function validateExpr(
 
 // ── TS Evaluator ──────────────────────────────────────
 
+const MAX_SAFE_RESULT_MAGNITUDE = 1e308;
+const MAX_SAFE_SQL_DOUBLE = sqlDouble(MAX_SAFE_RESULT_MAGNITUDE);
+const MIN_SAFE_SQL_DOUBLE = sqlDouble(-MAX_SAFE_RESULT_MAGNITUDE);
+const COMPILED_POLICIES = new WeakSet<CompiledWorkItemRankPolicy>();
+
 function validAxisValue(
 	scores: RankPolicyEvaluationInput["scores"],
 	name: string,
 ): number | undefined {
-	if (!scores || typeof scores !== "object") return undefined;
+	if (
+		!scores ||
+		typeof scores !== "object" ||
+		// biome-ignore lint/suspicious/noPrototypeBuiltins: es2020 lib target has no Object.hasOwn
+		!Object.prototype.hasOwnProperty.call(scores, name)
+	) {
+		return undefined;
+	}
 	const entry = scores[name];
 	const v = entry?.v;
 	return typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 5
@@ -773,7 +784,12 @@ function evalExpr(
 				if (right <= 0) return undefined;
 				result = left / right;
 			}
-			if (!Number.isFinite(result)) return undefined;
+			if (
+				!Number.isFinite(result) ||
+				Math.abs(result) > MAX_SAFE_RESULT_MAGNITUDE
+			) {
+				return undefined;
+			}
 			return normalizeNumber(result);
 		}
 		case "minmax": {
@@ -806,11 +822,11 @@ function sqlString(value: string): string {
 
 function sqlDouble(value: number): string {
 	const normalized = normalizeNumber(value);
-	return `CAST(${normalized} AS DOUBLE PRECISION)`;
-}
-
-function escapeLikePattern(literal: string): string {
-	return literal.replace(/!/g, "!!").replace(/%/g, "!%").replace(/_/g, "!_");
+	const text = String(normalized);
+	// Quote scientific notation so Doltgres parses float8 text instead of NUMERIC literal limits.
+	return /[eE]/.test(text)
+		? `CAST('${text}' AS DOUBLE PRECISION)`
+		: `CAST(${text} AS DOUBLE PRECISION)`;
 }
 
 function assertSqlBudget(length: number): void {
@@ -819,6 +835,26 @@ function assertSqlBudget(length: number): void {
 			`compiled SQL exceeds max length (${RANK_POLICY_LIMITS.maxSqlChars} chars)`,
 		]);
 	}
+}
+
+interface SqlRenderResult {
+	readonly sql: string;
+	readonly lo: number;
+	readonly hi: number;
+}
+
+const UNBOUNDED: { readonly lo: number; readonly hi: number } = {
+	lo: Number.NEGATIVE_INFINITY,
+	hi: Number.POSITIVE_INFINITY,
+};
+
+function isSafeRange(lo: number, hi: number): boolean {
+	return (
+		Number.isFinite(lo) &&
+		Number.isFinite(hi) &&
+		Math.abs(lo) <= MAX_SAFE_RESULT_MAGNITUDE &&
+		Math.abs(hi) <= MAX_SAFE_RESULT_MAGNITUDE
+	);
 }
 
 function sqlAxis(name: string): string {
@@ -840,10 +876,10 @@ function renderPredicateSql(
 ): string {
 	switch (predicate.kind) {
 		case "hasLabel": {
-			const pattern = `%"${escapeLikePattern(predicate.label)}"%`;
-			// Guard JSON array shape via serialized '[' prefix; avoid unverified jsonb_array_elements_text/jsonb_typeof.
+			// Doltgres 0.57.3 lacks `like_escape` (CI-proven), so use literal STRPOS (no wildcard escaping needed).
+			// Guard JSON array shape via serialized '[' prefix at index 1.
 			return guard(
-				`(labels IS NOT NULL AND CAST(labels AS TEXT) LIKE '[%' AND CAST(labels AS TEXT) LIKE ${sqlString(pattern)} ESCAPE '!')`,
+				`(labels IS NOT NULL AND STRPOS(CAST(labels AS TEXT), '[') = 1 AND STRPOS(CAST(labels AS TEXT), ${sqlString(`"${predicate.label}"`)}) > 0)`,
 			);
 		}
 		case "statusIn":
@@ -892,51 +928,147 @@ function renderPredicateSql(
 	}
 }
 
-function renderExprSql(
-	expr: RankPolicyExpr,
-	guard: (sql: string) => string,
-): string {
+function renderExprSql(expr: RankPolicyExpr): SqlRenderResult {
 	switch (expr.kind) {
 		case "axis": {
 			const axis = sqlAxis(expr.name);
-			if (expr.fallback === undefined) return guard(axis);
-			return guard(`COALESCE(${axis}, ${sqlDouble(expr.fallback)})`);
+			if (expr.fallback === undefined) {
+				assertSqlBudget(axis.length);
+				return { sql: axis, lo: 1, hi: 5 };
+			}
+			const sql = `COALESCE(${axis}, ${sqlDouble(expr.fallback)})`;
+			assertSqlBudget(sql.length);
+			return {
+				sql,
+				lo: Math.min(1, expr.fallback),
+				hi: Math.max(5, expr.fallback),
+			};
 		}
-		case "const":
-			return guard(sqlDouble(expr.value));
+		case "const": {
+			const value = normalizeNumber(expr.value);
+			const sql = sqlDouble(value);
+			assertSqlBudget(sql.length);
+			return { sql, lo: value, hi: value };
+		}
 		case "lookup": {
-			const inputSql = renderExprSql(expr.input, guard);
+			const input = renderExprSql(expr.input);
+			const values: number[] = [];
 			const branches = LOOKUP_KEYS.filter(
 				(k) => expr.table[k] !== undefined,
-			).map((k) => `WHEN ${k} THEN ${sqlDouble(expr.table[k] as number)}`);
-			return guard(`(CASE (${inputSql}) ${branches.join(" ")} ELSE NULL END)`);
+			).map((k) => {
+				const mapped = normalizeNumber(expr.table[k] as number);
+				values.push(mapped);
+				return `WHEN ${k} THEN ${sqlDouble(mapped)}`;
+			});
+			const branchSql = branches.join(" ");
+			assertSqlBudget(input.sql.length + branchSql.length + 20);
+			return {
+				sql: `(CASE (${input.sql}) ${branchSql} ELSE NULL END)`,
+				lo: Math.min(...values),
+				hi: Math.max(...values),
+			};
 		}
 		case "op": {
-			const leftSql = renderExprSql(expr.left, guard);
-			const rightSql = renderExprSql(expr.right, guard);
+			const left = renderExprSql(expr.left);
+			const right = renderExprSql(expr.right);
 			if (expr.op === "/") {
-				return guard(
-					`(CASE WHEN (${rightSql}) > 0 THEN ((${leftSql}) / (${rightSql})) ELSE NULL END)`,
-				);
+				if (right.hi <= 0) {
+					return { sql: "NULL", lo: 0, hi: 0 };
+				}
+				if (right.lo > 0) {
+					const quotients = [
+						left.lo / right.lo,
+						left.lo / right.hi,
+						left.hi / right.lo,
+						left.hi / right.hi,
+					];
+					const lo = Math.min(...quotients);
+					const hi = Math.max(...quotients);
+					if (isSafeRange(lo, hi)) {
+						assertSqlBudget(left.sql.length + right.sql.length * 2 + 40);
+						return {
+							sql: `(CASE WHEN (${right.sql}) > 0 THEN ((${left.sql}) / (${right.sql})) ELSE NULL END)`,
+							lo,
+							hi,
+						};
+					}
+				}
+				assertSqlBudget(left.sql.length * 2 + right.sql.length * 4 + 120);
+				return {
+					sql: `(CASE WHEN (${right.sql}) > 0 AND ((${right.sql}) >= 1 OR ABS(${left.sql}) <= ${MAX_SAFE_SQL_DOUBLE} * (${right.sql})) THEN ((${left.sql}) / (${right.sql})) ELSE NULL END)`,
+					...UNBOUNDED,
+				};
 			}
-			return guard(`((${leftSql}) ${expr.op} (${rightSql}))`);
+			let lo: number;
+			let hi: number;
+			if (expr.op === "+") {
+				lo = left.lo + right.lo;
+				hi = left.hi + right.hi;
+			} else if (expr.op === "-") {
+				lo = left.lo - right.hi;
+				hi = left.hi - right.lo;
+			} else {
+				const products = [
+					left.lo * right.lo,
+					left.lo * right.hi,
+					left.hi * right.lo,
+					left.hi * right.hi,
+				];
+				lo = Math.min(...products);
+				hi = Math.max(...products);
+			}
+			if (isSafeRange(lo, hi)) {
+				assertSqlBudget(left.sql.length + right.sql.length + 12);
+				return { sql: `((${left.sql}) ${expr.op} (${right.sql}))`, lo, hi };
+			}
+			if (expr.op === "*") {
+				assertSqlBudget(left.sql.length * 3 + right.sql.length * 4 + 160);
+				return {
+					sql: `(CASE WHEN (${left.sql}) IS NULL OR (${right.sql}) IS NULL THEN NULL WHEN ABS(${right.sql}) > 1 AND ABS(${left.sql}) > ${MAX_SAFE_SQL_DOUBLE} / ABS(${right.sql}) THEN NULL ELSE ((${left.sql}) * (${right.sql})) END)`,
+					...UNBOUNDED,
+				};
+			}
+			if (expr.op === "+") {
+				assertSqlBudget(left.sql.length * 5 + right.sql.length * 4 + 220);
+				return {
+					sql: `(CASE WHEN (${left.sql}) IS NULL OR (${right.sql}) IS NULL THEN NULL WHEN ((${left.sql}) > 0 AND (${right.sql}) > ${MAX_SAFE_SQL_DOUBLE} - (${left.sql})) OR ((${left.sql}) < 0 AND (${right.sql}) < ${MIN_SAFE_SQL_DOUBLE} - (${left.sql})) THEN NULL ELSE ((${left.sql}) + (${right.sql})) END)`,
+					...UNBOUNDED,
+				};
+			}
+			assertSqlBudget(left.sql.length * 5 + right.sql.length * 4 + 220);
+			return {
+				sql: `(CASE WHEN (${left.sql}) IS NULL OR (${right.sql}) IS NULL THEN NULL WHEN ((${left.sql}) > 0 AND (${right.sql}) < (${left.sql}) - ${MAX_SAFE_SQL_DOUBLE}) OR ((${left.sql}) < 0 AND (${right.sql}) > (${left.sql}) + ${MAX_SAFE_SQL_DOUBLE}) THEN NULL ELSE ((${left.sql}) - (${right.sql})) END)`,
+				...UNBOUNDED,
+			};
 		}
 		case "minmax": {
-			const leftSql = renderExprSql(expr.left, guard);
-			const rightSql = renderExprSql(expr.right, guard);
+			const left = renderExprSql(expr.left);
+			const right = renderExprSql(expr.right);
 			const cmp = expr.fn === "min" ? "<=" : ">=";
+			// Check predicted output length BEFORE allocating to prevent exponential blowup without false positives.
+			assertSqlBudget(left.sql.length * 3 + right.sql.length * 3 + 96);
 			// Explicit NULL-propagating CASE; never LEAST/GREATEST (which ignore NULL in SQL).
-			return guard(
-				`(CASE WHEN (${leftSql}) IS NULL OR (${rightSql}) IS NULL THEN NULL WHEN (${leftSql}) ${cmp} (${rightSql}) THEN (${leftSql}) ELSE (${rightSql}) END)`,
-			);
+			return {
+				sql: `(CASE WHEN (${left.sql}) IS NULL OR (${right.sql}) IS NULL THEN NULL WHEN (${left.sql}) ${cmp} (${right.sql}) THEN (${left.sql}) ELSE (${right.sql}) END)`,
+				lo: Math.min(left.lo, right.lo),
+				hi: Math.max(left.hi, right.hi),
+			};
 		}
 		case "when": {
-			const condSql = renderPredicateSql(expr.condition, guard);
-			const thenSql = renderExprSql(expr.then, guard);
-			const elseSql = renderExprSql(expr.else, guard);
-			return guard(
-				`(CASE WHEN ${condSql} THEN ${thenSql} ELSE ${elseSql} END)`,
+			const condSql = renderPredicateSql(expr.condition, (sql) => {
+				assertSqlBudget(sql.length);
+				return sql;
+			});
+			const thenRes = renderExprSql(expr.then);
+			const elseRes = renderExprSql(expr.else);
+			assertSqlBudget(
+				condSql.length + thenRes.sql.length + elseRes.sql.length + 32,
 			);
+			return {
+				sql: `(CASE WHEN ${condSql} THEN ${thenRes.sql} ELSE ${elseRes.sql} END)`,
+				lo: Math.min(thenRes.lo, elseRes.lo),
+				hi: Math.max(thenRes.hi, elseRes.hi),
+			};
 		}
 	}
 }
@@ -945,24 +1077,12 @@ function renderPolicySql(
 	requiredAxes: readonly string[],
 	expr: RankPolicyExpr,
 ): string {
-	// Guard cumulative string growth during rendering to avoid exponential allocation from nested minmax.
-	let approxTotal = 0;
-	const guard = (sql: string): string => {
-		assertSqlBudget(sql.length);
-		approxTotal += sql.length;
-		// Allow generous intermediate sum while catching runaway expansion early.
-		if (approxTotal > RANK_POLICY_LIMITS.maxSqlChars * 4) {
-			throw new WorkItemRankPolicyError([
-				`compiled SQL exceeds max length (${RANK_POLICY_LIMITS.maxSqlChars} chars)`,
-			]);
-		}
-		return sql;
-	};
 	const requiredGuard = requiredAxes
 		.map((axis) => `${sqlAxis(axis)} IS NOT NULL`)
 		.join(" AND ");
-	const body = renderExprSql(expr, guard);
-	const full = `(CASE WHEN ${requiredGuard} THEN ${body} ELSE NULL END)`;
+	const body = renderExprSql(expr);
+	assertSqlBudget(requiredGuard.length + body.sql.length + 32);
+	const full = `(CASE WHEN ${requiredGuard} THEN ${body.sql} ELSE NULL END)`;
 	assertSqlBudget(full.length);
 	return full;
 }
@@ -975,12 +1095,7 @@ function isCompiledPolicy(
 	return (
 		typeof value === "object" &&
 		value !== null &&
-		"policy" in value &&
-		"hash" in value &&
-		"evaluate" in value &&
-		"toSql" in value &&
-		typeof (value as CompiledWorkItemRankPolicy).evaluate === "function" &&
-		typeof (value as CompiledWorkItemRankPolicy).toSql === "function"
+		COMPILED_POLICIES.has(value as CompiledWorkItemRankPolicy)
 	);
 }
 
@@ -1082,7 +1197,7 @@ export function compileWorkItemRankPolicy(
 		...(normalizedPolicy.requiredAxes as readonly string[]),
 	]);
 
-	return Object.freeze({
+	const compiled: CompiledWorkItemRankPolicy = Object.freeze({
 		policy: normalizedPolicy,
 		hash,
 		requiredAxes: frozenAxes,
@@ -1094,13 +1209,21 @@ export function compileWorkItemRankPolicy(
 				if (validAxisValue(input.scores, axis) === undefined) return undefined;
 			}
 			const value = evalExpr(expr, input);
-			if (value === undefined || !Number.isFinite(value)) return undefined;
+			if (
+				value === undefined ||
+				!Number.isFinite(value) ||
+				Math.abs(value) > MAX_SAFE_RESULT_MAGNITUDE
+			) {
+				return undefined;
+			}
 			return normalizeNumber(value);
 		},
 		toSql(): string {
 			return sql;
 		},
 	});
+	COMPILED_POLICIES.add(compiled);
+	return compiled;
 }
 
 /** Precompiled default policy matching the historical 6-axis WSJF formula. */

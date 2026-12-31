@@ -91,17 +91,31 @@ function makeItem(overrides: Partial<WorkItem> = {}): WorkItem {
 }
 
 describe("canonical-sha256 helper", () => {
-	it("matches node:crypto sha256 exactly and canonicalizes object keys", () => {
+	it("matches node:crypto sha256 exactly even without global TextEncoder (JSDOM)", () => {
 		const sample = {
 			b: [1, undefined, { z: 2, a: 3 }],
-			a: "hello",
+			a: "hello 🚀 café",
 			c: undefined,
 		};
 		const canonical = canonicalizeJson(sample);
-		expect(canonical).toBe('{"a":"hello","b":[1,null,{"a":3,"z":2}]}');
+		expect(canonical).toBe('{"a":"hello 🚀 café","b":[1,null,{"a":3,"z":2}]}');
 		const expected = createHash("sha256").update(canonical).digest("hex");
-		expect(sha256Hex(canonical)).toBe(expected);
-		expect(canonicalJsonSha256(sample)).toBe(expected);
+		const origTextEncoder = globalThis.TextEncoder;
+		try {
+			Object.defineProperty(globalThis, "TextEncoder", {
+				value: undefined,
+				configurable: true,
+				writable: true,
+			});
+			expect(sha256Hex(canonical)).toBe(expected);
+			expect(canonicalJsonSha256(sample)).toBe(expected);
+		} finally {
+			Object.defineProperty(globalThis, "TextEncoder", {
+				value: origTextEncoder,
+				configurable: true,
+				writable: true,
+			});
+		}
 	});
 });
 
@@ -383,7 +397,7 @@ describe("compileWorkItemRankPolicy validation bounds", () => {
 		);
 	});
 
-	it("escapes LIKE wildcards (!, %, _) and single quotes in hasLabel SQL", () => {
+	it("matches labels via literal STRPOS and escapes single quotes in hasLabel SQL", () => {
 		const compiled = compileWorkItemRankPolicy(
 			basePolicy({
 				kind: "when",
@@ -393,9 +407,26 @@ describe("compileWorkItemRankPolicy validation bounds", () => {
 			}),
 		);
 		const sql = compiled.toSql();
-		expect(sql).toContain("ESCAPE '!'");
-		expect(sql).toContain(`'%"a!_b!%c!!d''e"%'`);
-		expect(sql).toContain("CAST(labels AS TEXT) LIKE '[%'");
+		expect(sql).toContain("STRPOS(CAST(labels AS TEXT), '[') = 1");
+		expect(sql).toContain(`STRPOS(CAST(labels AS TEXT), '"a_b%c!d''e"') > 0`);
+		expect(sql).not.toContain("ESCAPE");
+		expect(sql).not.toContain("LIKE");
+	});
+
+	it("compiles a deep linear policy under maxSqlChars without false-positive rejection", () => {
+		let linear: WorkItemRankPolicy["expr"] = { kind: "axis", name: "goal" };
+		for (let i = 0; i < 14; i += 1) {
+			linear = {
+				kind: "op",
+				op: "+",
+				left: linear,
+				right: { kind: "axis", name: "time" },
+			};
+		}
+		const compiled = compileWorkItemRankPolicy(basePolicy(linear));
+		expect(compiled.toSql().length).toBeLessThan(
+			RANK_POLICY_LIMITS.maxSqlChars,
+		);
 	});
 });
 
@@ -519,6 +550,51 @@ describe("AST evaluation semantics", () => {
 		expect(
 			overflowPolicy.evaluate({ scores: { goal: { v: 1 } } }),
 		).toBeUndefined();
+		expect(overflowPolicy.toSql()).toContain("1e+308");
+
+		// Chained multiplication overflow after division by tiny positive constant.
+		const mulOverflowPolicy = compileWorkItemRankPolicy({
+			id: "mul-overflow-test",
+			version: 1,
+			requiredAxes: ["goal"],
+			expr: {
+				kind: "op",
+				op: "*",
+				left: {
+					kind: "op",
+					op: "/",
+					left: { kind: "const", value: 1 },
+					right: { kind: "const", value: 1e-300 },
+				},
+				right: { kind: "const", value: 1e9 },
+			},
+		});
+		expect(
+			mulOverflowPolicy.evaluate({ scores: { goal: { v: 1 } } }),
+		).toBeUndefined();
+		expect(mulOverflowPolicy.toSql()).toContain("1e+308");
+
+		// Prototype axis names must never resolve Object.prototype properties.
+		const protoPolicy = compileWorkItemRankPolicy({
+			id: "proto-axis",
+			version: 1,
+			requiredAxes: ["goal"],
+			expr: { kind: "axis", name: "constructor" },
+		});
+		expect(
+			protoPolicy.evaluate({ scores: { goal: { v: 4 } } }),
+		).toBeUndefined();
+
+		// Spoofed duck-typed compiled policy must fail closed (WeakSet brand check).
+		expect(() =>
+			toWorkItemDto(makeItem(), {
+				policy: DEFAULT_WORK_ITEM_RANK_POLICY,
+				hash: "0".repeat(64),
+				requiredAxes: ["goal"],
+				evaluate: () => 99,
+				toSql: () => "SELECT 1",
+			} as unknown as typeof DEFAULT_COMPILED_RANK_POLICY),
+		).toThrow(WorkItemRankPolicyError);
 	});
 
 	it("evaluates all 9 predicates including not(priorityLte) on undefined priority and invalid moves", () => {
@@ -754,6 +830,55 @@ describe("Package integration: DTO, order, gates, merge-readiness, adapters, ins
 		expect(page.items[0]?.rankScore).toBe(4);
 		expect(page.items[1]?.rankScore).toBeNull();
 		expect(rankScoreSql(customPolicy)).toBe(customPolicy.toSql());
+
+		// Slot-shift parity: rowToSummary must inspect raw JSONB slots 0..MOVES_MAX-1,
+		// not compacted parseStoredMoves() output.
+		const movesPolicy = compileWorkItemRankPolicy({
+			id: "moves-slot-shift",
+			version: 1,
+			requiredAxes: ["goal"],
+			expr: {
+				kind: "when",
+				condition: { kind: "movesMetric", metricId: "m-slot3" },
+				then: { kind: "const", value: 100 },
+				else: { kind: "const", value: 1 },
+			},
+		});
+		const shiftReader: Sql = makeFakeDoltgresSql(
+			(sql) =>
+				sql.includes("AS ordered")
+					? [
+							{
+								id: "task.0003",
+								type: "task",
+								status: "needs_implement",
+								title: "Shifted",
+								scores: { goal: { v: 4 } },
+								labels: [],
+								moves: [
+									null,
+									null,
+									null,
+									{
+										metricId: "m-slot3",
+										direction: "down",
+										baselineObservationId: null,
+									},
+								],
+								created_at: "2026-12-01T00:00:00Z",
+								updated_at: "2026-12-01T00:00:00Z",
+								__sort_key: "1",
+							},
+						]
+					: [],
+			[],
+		);
+		const shiftAdapter = new DoltgresWorkItemAdapter(
+			independentReadPool(shiftReader),
+			{ readClient: shiftReader, rankPolicy: movesPolicy },
+		);
+		const shiftPage = await shiftAdapter.listSummaries({ limit: 10 });
+		expect(shiftPage.items[0]?.rankScore).toBe(1);
 	});
 
 	it("binds Markdown md4 cursor policyHash unconditionally", async () => {

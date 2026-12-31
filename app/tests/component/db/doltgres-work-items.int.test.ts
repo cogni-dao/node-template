@@ -3934,9 +3934,14 @@ if (role === 'original') {
 					type: "task",
 					status: "needs_implement",
 					priority: 2,
-					scores: { goal: { v: 3 }, time: { v: 5 }, ease: { v: 3 } },
+					scores: { goal: { v: 3 }, time: { v: 5 }, ease: { v: 3 }, ev: { v: "bad" } },
 					labels: ["it's", "p0_hot"],
-					moves: [{ metricId: "other-metric", direction: "up", baselineObservationId: null }],
+					moves: [
+						null,
+						null,
+						null,
+						{ metricId: "m-slot3", direction: "down", baselineObservationId: null },
+					],
 				},
 			];
 
@@ -4076,6 +4081,91 @@ if (role === 'original') {
 			});
 			await assertParity("lookup-minmax", lookupMinmaxPolicy, evalInput);
 
+			// 3b. Overflow guard parity (1e9 / 1e-300 and (1 / 1e-300) * 1e9 -> NULL, no 22003/Inf),
+			// subtraction (op: "-"), computed non-integer lookup input (goal / 2), and slot-3 shift.
+			const overflowDivPolicy = compileWorkItemRankPolicy({
+				id: "parity-overflow-div",
+				version: 1,
+				requiredAxes: ["goal"],
+				expr: {
+					kind: "op",
+					op: "/",
+					left: { kind: "const", value: 1e9 },
+					right: { kind: "const", value: 1e-300 },
+				},
+			});
+			await assertParity("overflow-div", overflowDivPolicy, evalInput);
+
+			const overflowMulPolicy = compileWorkItemRankPolicy({
+				id: "parity-overflow-mul",
+				version: 1,
+				requiredAxes: ["goal"],
+				expr: {
+					kind: "op",
+					op: "*",
+					left: {
+						kind: "op",
+						op: "/",
+						left: { kind: "const", value: 1 },
+						right: { kind: "const", value: 1e-300 },
+					},
+					right: { kind: "const", value: 1e9 },
+				},
+			});
+			await assertParity("overflow-mul", overflowMulPolicy, evalInput);
+
+			const subAndComputedLookup = compileWorkItemRankPolicy({
+				id: "parity-sub-lookup",
+				version: 1,
+				requiredAxes: ["goal"],
+				expr: {
+					kind: "op",
+					op: "-",
+					left: {
+						kind: "lookup",
+						input: {
+							kind: "op",
+							op: "/",
+							left: { kind: "axis", name: "goal" },
+							right: { kind: "const", value: 2 },
+						},
+						table: { "1": 10, "2": 20, "3": 30 },
+					},
+					right: { kind: "axis", name: "time", fallback: 1 },
+				},
+			});
+			await assertParity("sub-computed-lookup", subAndComputedLookup, evalInput);
+
+			const slotShiftPolicy = compileWorkItemRankPolicy({
+				id: "parity-slot-shift",
+				version: 1,
+				requiredAxes: ["goal"],
+				expr: {
+					kind: "when",
+					condition: { kind: "movesMetric", metricId: "m-slot3" },
+					then: { kind: "const", value: 100 },
+					else: { kind: "axis", name: "goal" },
+				},
+			});
+			await assertParity("slot-shift", slotShiftPolicy, evalInput);
+			const shiftAdapter = new WorkspaceDoltgresWorkItemAdapter(writer, {
+				readClient: reader,
+				readConnectionBudget: 2,
+				queryTimeoutMs: 5000,
+				logger: stageLogger,
+				rankPolicy: slotShiftPolicy,
+			});
+			const shiftSummaries = await shiftAdapter.listSummaries({ limit: 20 });
+			expect(shiftSummaries.items.find((i) => i.id === "task.8008")?.rankScore).toBe(3);
+			const boardCols = await shiftAdapter.listBoardColumns(
+				{},
+				["needs_implement"],
+				10,
+			);
+			expect(
+				boardCols.columns[0]?.items.find((i) => i.id === "task.8008")?.rankScore,
+			).toBe(3);
+
 			// 4. scored filter semantics when requiredAxes exist but safe division returns NULL.
 			const adapter = new WorkspaceDoltgresWorkItemAdapter(writer, {
 				readClient: reader,
@@ -4106,6 +4196,7 @@ if (role === 'original') {
 				cursor = page.nextCursor;
 			} while (cursor);
 			expect(seenIds.length).toBe(rows.length);
+			expect(new Set(seenIds).size).toBe(rows.length);
 			// All scored rows precede NULL rows.
 			const firstNullIdx = seenIds.findIndex((id) =>
 				unscoredPage.items.some((u) => u.id === id),

@@ -23,6 +23,15 @@
 
 import type { WorkItemStatus } from "./types.js";
 
+/** Runtime allowlist of work-item types (owned here so `types.ts` and `rank-policy.ts` stay acyclic). */
+export const WORK_ITEM_TYPES = [
+  "task",
+  "bug",
+  "story",
+  "spike",
+  "subtask",
+] as const;
+
 /** The stages of the ladder, earliest first. `needs_triage` is stage zero. */
 export const STATUS_ORDER = [
   "needs_triage",

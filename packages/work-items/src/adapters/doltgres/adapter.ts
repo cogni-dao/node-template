@@ -123,6 +123,7 @@ import {
 import { normalizeWorkItemOrder } from "../../query-order.js";
 import {
   type CompiledWorkItemRankPolicy,
+  DEFAULT_COMPILED_RANK_POLICY,
   resolveWorkItemRankPolicy,
   type WorkItemRankPolicyInput,
 } from "../../rank-policy.js";
@@ -557,15 +558,30 @@ class DoltMergeOutcomeUnknownError extends WorkItemsBusyError {
   }
 }
 
+/** Preserve raw JSONB array indices so `hasMoves` / `movesMetric` match SQL slots 0..MOVES_MAX-1 without compaction drift. */
+function rawMovesArray(value: unknown): readonly unknown[] | undefined {
+  if (value === null || value === undefined) return undefined;
+  let parsed: unknown = value;
+  if (typeof value === "string") {
+    try {
+      parsed = JSON.parse(value);
+    } catch {
+      return undefined;
+    }
+  }
+  return Array.isArray(parsed) ? parsed : undefined;
+}
+
 /** One projected summary row → the shared summary contract. */
 function rowToSummary(
   row: Record<string, unknown>,
-  rankPolicy: CompiledWorkItemRankPolicy
+  rankPolicy: CompiledWorkItemRankPolicy = DEFAULT_COMPILED_RANK_POLICY
 ): WorkItemSummary {
   const priority = optionalNumber(row.priority);
   const estimate = optionalNumber(row.estimate);
   const scores = optionalScores(row.scores);
   const moves = parseStoredMoves(row.moves);
+  const rawMoves = rawMovesArray(row.moves);
   const projectId = optionalString(row.project_id);
   const labels = [...jsonArrayOf<string>(row.labels)];
   const type = String(row.type);
@@ -575,7 +591,7 @@ function rowToSummary(
     labels,
     status,
     type,
-    moves,
+    moves: rawMoves,
     priority,
   });
   return {
@@ -4134,7 +4150,7 @@ export class DoltgresWorkItemAdapter
       );
     }
     if (query.scored !== undefined) {
-      // Scored == a complete 6-axis score; rankScoreSql() is NULL otherwise.
+      // Scored == final evaluated rankScore is non-NULL and finite under the active policy.
       rankConditions.push(
         `${rankExpression} IS ${query.scored ? "NOT NULL" : "NULL"}`
       );
