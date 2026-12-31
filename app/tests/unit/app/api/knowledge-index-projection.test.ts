@@ -40,16 +40,21 @@ vi.mock("@/bootstrap/http", () => ({
     (
       _options: unknown,
       handler: (
-        ctx: { log: typeof log },
+        ctx: { log: typeof log; reqId: string; routeId: string },
         request: Request,
         user: { userId: string }
       ) => Promise<Response>
     ) =>
     (request: Request) =>
-      handler({ log }, request, { userId: "agent-1" }),
+      handler(
+        { log, reqId: "req-test-1", routeId: "knowledge.index" },
+        request,
+        { userId: "agent-1" }
+      ),
 }));
 
 import { GET } from "@/app/api/v1/knowledge/index/route";
+import { EVENT_NAMES } from "@/shared/observability";
 
 function storedRow(overrides: Record<string, unknown> = {}) {
   return {
@@ -93,7 +98,7 @@ describe("GET /api/v1/knowledge/index — routing projection", () => {
     port.listKnowledgeIndex = listKnowledgeIndex;
   });
 
-  it("uses cached projected port.listKnowledgeIndex with limit+1 sentinel and never calls listKnowledge", async () => {
+  it("uses cached projected port.listKnowledgeIndex with MAX_SAFE_INTEGER limit for exact total and never calls listKnowledge", async () => {
     port.listDomains.mockResolvedValue(["build-health"]);
     listKnowledgeIndex.mockResolvedValue([indexRow()]);
 
@@ -104,7 +109,7 @@ describe("GET /api/v1/knowledge/index — routing projection", () => {
     // INDEX_CARRIES_NO_CONTENT — title and content must be absent on the wire.
     expect(raw).not.toContain("Instrument shared Postgres");
     expect(listKnowledgeIndex).toHaveBeenCalledWith({
-      limit: 501,
+      limit: Number.MAX_SAFE_INTEGER,
       useWhenOnly: true,
     });
     expect(port.listKnowledge).not.toHaveBeenCalled();
@@ -122,20 +127,36 @@ describe("GET /api/v1/knowledge/index — routing projection", () => {
     ]);
     expect(body.domains).toEqual(["build-health"]);
     expect(body.total).toBe(1);
+    expect(log.info).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: EVENT_NAMES.KNOWLEDGE_INDEX_SUCCESS,
+        reqId: "req-test-1",
+        routeId: "knowledge.index",
+        domainScoped: false,
+        qPresent: false,
+        source: "index",
+        total: 1,
+        returned: 1,
+        durationMs: expect.any(Number),
+      }),
+      EVENT_NAMES.KNOWLEDGE_INDEX_SUCCESS
+    );
   });
 
-  it("preserves truncation detection via total > items.length using limit+1 sentinel", async () => {
+  it("preserves exact total before slicing when limit truncates results", async () => {
     port.listDomains.mockResolvedValue(["build-health"]);
     listKnowledgeIndex.mockResolvedValue([
       indexRow({ id: "entry-1" }),
       indexRow({ id: "entry-2" }),
       indexRow({ id: "entry-3" }),
+      indexRow({ id: "entry-4" }),
+      indexRow({ id: "entry-5" }),
     ]);
 
     const res = await GET(req("?limit=2"));
     expect(res.status).toBe(200);
     expect(listKnowledgeIndex).toHaveBeenCalledWith({
-      limit: 3,
+      limit: Number.MAX_SAFE_INTEGER,
       useWhenOnly: true,
     });
     const body = (await res.json()) as {
@@ -143,10 +164,10 @@ describe("GET /api/v1/knowledge/index — routing projection", () => {
       total: number;
     };
     expect(body.items.map((r) => r.id)).toEqual(["entry-1", "entry-2"]);
-    expect(body.total).toBe(3);
+    expect(body.total).toBe(5);
   });
 
-  it("returns empty 200 without scanning for an unknown domain", async () => {
+  it("returns empty 200 without scanning for an unknown domain and emits unknown_domain telemetry", async () => {
     port.listDomains.mockResolvedValue(["build-health", "method"]);
 
     const res = await GET(req("?domain=nonexistent"));
@@ -158,9 +179,23 @@ describe("GET /api/v1/knowledge/index — routing projection", () => {
       domains: ["build-health", "method"],
       total: 0,
     });
+    expect(log.info).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: EVENT_NAMES.KNOWLEDGE_INDEX_SUCCESS,
+        reqId: "req-test-1",
+        routeId: "knowledge.index",
+        domainScoped: true,
+        qPresent: false,
+        source: "unknown_domain",
+        total: 0,
+        returned: 0,
+        durationMs: expect.any(Number),
+      }),
+      EVENT_NAMES.KNOWLEDGE_INDEX_SUCCESS
+    );
   });
 
-  it("forwards domain and q with useWhenOnly: true to listKnowledgeIndex", async () => {
+  it("forwards domain and q with useWhenOnly: true and logs zero query text", async () => {
     port.listDomains.mockResolvedValue(["build-health", "method"]);
     listKnowledgeIndex.mockResolvedValue([indexRow({ domain: "method" })]);
 
@@ -169,10 +204,42 @@ describe("GET /api/v1/knowledge/index — routing projection", () => {
     expect(listKnowledgeIndex).toHaveBeenCalledWith({
       domain: "method",
       q: "naming a crash cause",
-      limit: 501,
+      limit: Number.MAX_SAFE_INTEGER,
       useWhenOnly: true,
     });
     expect(port.listKnowledge).not.toHaveBeenCalled();
+    expect(log.info).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: EVENT_NAMES.KNOWLEDGE_INDEX_SUCCESS,
+        reqId: "req-test-1",
+        routeId: "knowledge.index",
+        domainScoped: true,
+        qPresent: true,
+        source: "index",
+        total: 1,
+        returned: 1,
+        durationMs: expect.any(Number),
+      }),
+      EVENT_NAMES.KNOWLEDGE_INDEX_SUCCESS
+    );
+    expect(JSON.stringify(log.info.mock.calls)).not.toContain(
+      "naming a crash cause"
+    );
+  });
+
+  it("maps KnowledgeBusyError from listDomains to 503 with Retry-After: 2", async () => {
+    port.listDomains.mockRejectedValue(
+      new KnowledgeBusyError("Domain read deadline unavailable")
+    );
+
+    const res = await GET(req());
+    expect(res.status).toBe(503);
+    expect(res.headers.get("retry-after")).toBe("2");
+    expect(await res.json()).toEqual({
+      error: "Domain read deadline unavailable",
+      retryable: true,
+    });
+    expect(listKnowledgeIndex).not.toHaveBeenCalled();
   });
 
   it("maps KnowledgeBusyError to 503 with Retry-After: 2", async () => {
@@ -217,6 +284,20 @@ describe("GET /api/v1/knowledge/index — routing projection", () => {
     expect(port.listKnowledge).toHaveBeenCalledWith("build-health", {
       limit: 500,
     });
+    expect(log.info).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: EVENT_NAMES.KNOWLEDGE_INDEX_SUCCESS,
+        reqId: "req-test-1",
+        routeId: "knowledge.index",
+        domainScoped: false,
+        qPresent: false,
+        source: "fallback",
+        total: 20,
+        returned: 20,
+        durationMs: expect.any(Number),
+      }),
+      EVENT_NAMES.KNOWLEDGE_INDEX_SUCCESS
+    );
   });
 
   it("rejects an invalid limit instead of silently clamping", async () => {

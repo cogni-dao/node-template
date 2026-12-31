@@ -27,6 +27,7 @@ const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 
 let stdoutBroken = false;
 let stdoutQueue = Promise.resolve();
+let cacheEpoch = 0;
 
 process.stdout.on("error", (err) => {
 	stdoutBroken = true;
@@ -209,7 +210,8 @@ function readCache(mcpUrl) {
 	}
 }
 
-function writeCacheAtomic(mcpUrl, patch) {
+function writeCacheAtomic(mcpUrl, patch, expectedEpoch = cacheEpoch) {
+	if (expectedEpoch !== cacheEpoch) return false;
 	let tmp = null;
 	let created = false;
 	try {
@@ -218,9 +220,14 @@ function writeCacheAtomic(mcpUrl, patch) {
 		const p = cachePathFor(mcpUrl);
 		let existing = {};
 		try {
-			if (fs.existsSync(p))
-				existing = JSON.parse(fs.readFileSync(p, "utf8")) || {};
+			if (fs.existsSync(p)) {
+				const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+				if (parsed && parsed.mcpUrl === mcpUrl) {
+					existing = parsed;
+				}
+			}
 		} catch {}
+		if (expectedEpoch !== cacheEpoch) return false;
 		const next = {
 			mcpUrl,
 			cachedAt: Date.now(),
@@ -236,21 +243,71 @@ function writeCacheAtomic(mcpUrl, patch) {
 		});
 		created = true;
 		fs.chmodSync(tmp, 0o600);
+		if (expectedEpoch !== cacheEpoch) {
+			try {
+				fs.unlinkSync(tmp);
+			} catch {}
+			return false;
+		}
 		fs.renameSync(tmp, p);
+		return true;
 	} catch {
 		if (created && tmp) {
 			try {
 				fs.unlinkSync(tmp);
 			} catch {}
 		}
+		return false;
 	}
 }
 
 function invalidateCache(mcpUrl) {
+	cacheEpoch += 1;
 	try {
 		const p = cachePathFor(mcpUrl);
 		if (fs.existsSync(p)) fs.unlinkSync(p);
 	} catch {}
+}
+
+function flushStdout() {
+	if (stdoutBroken || process.stdout.destroyed || !process.stdout.writable) {
+		return Promise.resolve();
+	}
+	return new Promise((resolve) => {
+		let settled = false;
+		const done = () => {
+			if (settled) return;
+			settled = true;
+			process.stdout.removeListener("error", done);
+			process.stdout.removeListener("close", done);
+			process.stdout.removeListener("drain", onDrain);
+			resolve();
+		};
+		const writeSentinel = () => {
+			if (
+				stdoutBroken ||
+				process.stdout.destroyed ||
+				!process.stdout.writable
+			) {
+				done();
+				return;
+			}
+			try {
+				process.stdout.write("", () => done());
+			} catch {
+				stdoutBroken = true;
+				done();
+			}
+		};
+		const onDrain = () => writeSentinel();
+		process.stdout.once("error", done);
+		process.stdout.once("close", done);
+		if (process.stdout.writableNeedDrain) {
+			process.stdout.once("drain", onDrain);
+		} else {
+			writeSentinel();
+		}
+	});
 }
 
 function writeJsonLine(obj) {
@@ -352,6 +409,7 @@ async function postUpstream(cfg, rawLine, timeoutMs = LIVE_TIMEOUT_MS) {
 let refreshInFlight = null;
 function scheduleRefresh(cfg) {
 	if (refreshInFlight) return refreshInFlight;
+	const refreshEpoch = cacheEpoch;
 	refreshInFlight = (async () => {
 		try {
 			const initReq = JSON.stringify({
@@ -365,6 +423,7 @@ function scheduleRefresh(cfg) {
 				},
 			});
 			const initRes = await postUpstream(cfg, initReq, REFRESH_TIMEOUT_MS);
+			if (refreshEpoch !== cacheEpoch) return false;
 			const initResult = initRes.payloads.find((p) => p?.result)?.result;
 			const listReq = JSON.stringify({
 				jsonrpc: "2.0",
@@ -373,14 +432,19 @@ function scheduleRefresh(cfg) {
 				params: {},
 			});
 			const listRes = await postUpstream(cfg, listReq, REFRESH_TIMEOUT_MS);
+			if (refreshEpoch !== cacheEpoch) return false;
 			const listResult = listRes.payloads.find((p) => p?.result)?.result;
 			if (initResult && listResult) {
-				writeCacheAtomic(cfg.mcpUrl, {
-					initializeResult: initResult,
-					toolsListResult: listResult,
-				});
+				return writeCacheAtomic(
+					cfg.mcpUrl,
+					{
+						initializeResult: initResult,
+						toolsListResult: listResult,
+					},
+					refreshEpoch,
+				);
 			}
-			return Boolean(initResult && listResult);
+			return false;
 		} catch {
 			return false;
 		} finally {
@@ -449,6 +513,7 @@ function maybeFinishClose() {
 	Promise.resolve(refreshInFlight || undefined)
 		.catch(() => undefined)
 		.then(() => stdoutQueue)
+		.then(() => flushStdout())
 		.finally(() => {
 			process.exit(0);
 		});
@@ -467,6 +532,7 @@ function pumpUpstream() {
 }
 
 async function forwardUpstream({ rawLine, msg, hasId, method }) {
+	const reqEpoch = cacheEpoch;
 	try {
 		const { error, payloads } = await postUpstream(
 			activeConfig,
@@ -488,9 +554,17 @@ async function forwardUpstream({ rawLine, msg, hasId, method }) {
 		}
 		for (const p of payloads) {
 			if (method === "initialize" && p?.result) {
-				writeCacheAtomic(activeConfig.mcpUrl, { initializeResult: p.result });
+				writeCacheAtomic(
+					activeConfig.mcpUrl,
+					{ initializeResult: p.result },
+					reqEpoch,
+				);
 			} else if (method === "tools/list" && p?.result) {
-				writeCacheAtomic(activeConfig.mcpUrl, { toolsListResult: p.result });
+				writeCacheAtomic(
+					activeConfig.mcpUrl,
+					{ toolsListResult: p.result },
+					reqEpoch,
+				);
 			} else if (method === "tools/call" && p?.error?.code === -32601) {
 				invalidateCache(activeConfig.mcpUrl);
 			}
