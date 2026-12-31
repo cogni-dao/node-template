@@ -8,7 +8,17 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { classifyFiles, decide, parseTestChain, selectUnitFilters } from "./classify-ci-scope.mjs";
-import { pureChain, selectUnitRun } from "./run-unit-tests.mjs";
+import {
+  canInterpretFullTestScript,
+  isPlainVitestRunScript,
+  parseVitestShard,
+  planUnitShard,
+  pureChain,
+  resolveShardedPackage,
+  selectUnitRun,
+  SHARDED_APP_PACKAGE,
+  unitPackageArgs,
+} from "./run-unit-tests.mjs";
 import { findUndeclaredWorkspaceEdges } from "./workspace-edges.mjs";
 
 const DIRS = ["app", "graphs", "packages/ids", "packages/metrics"];
@@ -99,6 +109,176 @@ const CASES = [
     assert.deepEqual(affected.names, ["@x/a", "@x/c"]);
     // A chain the runner cannot read is never narrowed: it runs the node's own `pnpm test:ci`.
     assert.equal(selectUnitRun({ CI_SCOPE: "affected", UNIT_FILTERS: "@x/a" }, null).mode, "full");
+  }],
+  // task.0339. Defect: malformed, whitespace-padded, newline-injected, overflow, or out-of-range
+  // VITEST_SHARD values silently run the wrong slice or bypass validation.
+  ["VITEST_SHARD is strictly validated and empty/undefined means unsharded", () => {
+    assert.equal(parseVitestShard(undefined), null);
+    assert.equal(parseVitestShard(""), null);
+    assert.deepEqual(parseVitestShard("1/1"), { index: 1, total: 1, raw: "1/1" });
+    assert.deepEqual(parseVitestShard("1/3"), { index: 1, total: 3, raw: "1/3" });
+    assert.deepEqual(parseVitestShard("2/3"), { index: 2, total: 3, raw: "2/3" });
+    assert.deepEqual(parseVitestShard("3/3"), { index: 3, total: 3, raw: "3/3" });
+    assert.deepEqual(parseVitestShard("10/12"), { index: 10, total: 12, raw: "10/12" });
+    for (const bad of [
+      "0/3",
+      "4/3",
+      "01/3",
+      "1/03",
+      "1/0",
+      "-1/3",
+      "1.5/3",
+      "1",
+      "1/",
+      "/3",
+      "a/b",
+      "1/3/3",
+      " 1/3",
+      "1/3 ",
+      "1/3\n",
+      "   ",
+      "1/1000000000",
+    ]) {
+      assert.throws(() => parseVitestShard(bad), /VITEST_SHARD/, JSON.stringify(bad));
+    }
+    const res = spawnSync(process.execPath, [fileURLToPath(new URL("./run-unit-tests.mjs", import.meta.url))], {
+      env: { ...process.env, VITEST_SHARD: "4/3" },
+      encoding: "utf8",
+    });
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /VITEST_SHARD/);
+    const resBad = spawnSync(process.execPath, [fileURLToPath(new URL("./run-unit-tests.mjs", import.meta.url))], {
+      env: { ...process.env, VITEST_SHARD: "bad" },
+      encoding: "utf8",
+    });
+    assert.notEqual(resBad.status, 0);
+    assert.match(resBad.stderr, /VITEST_SHARD/);
+  }],
+  // Defect: shard 1/N..N/N either skips a small package, duplicates a small package across shards,
+  // or passes --shard to a small package with 1-2 files. Union must equal the exact full inventory.
+  ["shard 1/N runs non-app packages once; k>1 skips them and shards only the heavy app package", () => {
+    const chain = [
+      "@cogni/poly-graphs",
+      SHARDED_APP_PACKAGE,
+      "@cogni/poly-market-provider",
+      "@cogni/poly-ai-tools",
+    ];
+    assert.deepEqual(
+      planUnitShard(chain, null),
+      chain.map((name) => ({ name, shard: null }))
+    );
+    for (const total of [2, 3, 4]) {
+      const nonAppRuns = new Map();
+      const appShards = [];
+      for (let index = 1; index <= total; index += 1) {
+        const steps = planUnitShard(chain, parseVitestShard(`${index}/${total}`));
+        if (index === 1) {
+          assert.deepEqual(steps, [
+            { name: "@cogni/poly-graphs", shard: null },
+            { name: SHARDED_APP_PACKAGE, shard: `1/${total}` },
+            { name: "@cogni/poly-market-provider", shard: null },
+            { name: "@cogni/poly-ai-tools", shard: null },
+          ]);
+        } else {
+          assert.deepEqual(steps, [{ name: SHARDED_APP_PACKAGE, shard: `${index}/${total}` }]);
+        }
+        for (const step of steps) {
+          if (step.name === SHARDED_APP_PACKAGE) appShards.push(step.shard);
+          else nonAppRuns.set(step.name, (nonAppRuns.get(step.name) ?? 0) + 1);
+        }
+      }
+      assert.deepEqual([...nonAppRuns.keys()].sort(), [
+        "@cogni/poly-ai-tools",
+        "@cogni/poly-graphs",
+        "@cogni/poly-market-provider",
+      ]);
+      assert.ok([...nonAppRuns.values()].every((count) => count === 1), `non-app ran once for N=${total}`);
+      assert.deepEqual(
+        appShards,
+        Array.from({ length: total }, (_, i) => `${i + 1}/${total}`)
+      );
+    }
+    // Affected scope without the heavy app package runs small packages on shard 1/N and skips k>1.
+    const affected = selectUnitRun({ CI_SCOPE: "affected", UNIT_FILTERS: "@cogni/poly-graphs @cogni/poly-ai-tools" }, chain);
+    assert.deepEqual(planUnitShard(affected.names, parseVitestShard("1/3")), [
+      { name: "@cogni/poly-graphs", shard: null },
+      { name: "@cogni/poly-ai-tools", shard: null },
+    ]);
+    assert.deepEqual(planUnitShard(affected.names, parseVitestShard("2/3")), []);
+    // Safe fallback when no package is eligible for sharding: run all on 1/N, skip k>1.
+    assert.deepEqual(planUnitShard(chain, parseVitestShard("1/3"), null), chain.map((name) => ({ name, shard: null })));
+    assert.deepEqual(planUnitShard(chain, parseVitestShard("2/3"), null), []);
+  }],
+  // Defect: pnpm 9 rejects `pnpm --filter <pkg> test --shard=...` as an unknown pnpm option.
+  ["unitPackageArgs uses pnpm run test --shard=k/n only when sharded", () => {
+    assert.deepEqual(unitPackageArgs("@cogni/poly-graphs", null), ["--filter", "@cogni/poly-graphs", "test"]);
+    assert.deepEqual(unitPackageArgs(SHARDED_APP_PACKAGE, null), ["--filter", SHARDED_APP_PACKAGE, "test"]);
+    assert.deepEqual(unitPackageArgs(SHARDED_APP_PACKAGE, "2/3"), [
+      "--filter",
+      SHARDED_APP_PACKAGE,
+      "run",
+      "test",
+      "--shard=2/3",
+    ]);
+  }],
+  // Defect: interpreting scripts.test on a full sharded run silently drops extra commands in test:ci.
+  ["full sharded runs interpret scripts.test only when test:ci matches it", () => {
+    assert.equal(canInterpretFullTestScript({ test: "pnpm --filter @x/a test" }), true);
+    assert.equal(canInterpretFullTestScript({ test: "pnpm --filter @x/a test", "test:ci": "pnpm test" }), true);
+    assert.equal(canInterpretFullTestScript({ test: "pnpm --filter @x/a test", "test:ci": "  pnpm test  " }), true);
+    assert.equal(
+      canInterpretFullTestScript({ test: "pnpm --filter @x/a test", "test:ci": "pnpm --filter @x/a test" }),
+      true
+    );
+    assert.equal(
+      canInterpretFullTestScript({ test: "pnpm --filter @x/a test", "test:ci": "pnpm test && pnpm test:extra" }),
+      false
+    );
+  }],
+  // Defect: passing --shard to a chained or shell-metacharacter test script breaks or runs partially.
+  ["resolveShardedPackage splits only a plain single vitest run script", () => {
+    assert.equal(isPlainVitestRunScript("vitest run"), true);
+    assert.equal(isPlainVitestRunScript("vitest run --config vitest.config.ts"), true);
+    for (const bad of [
+      "vitest",
+      "node --test",
+      "vitest run && echo ok",
+      "vitest run & echo ok",
+      "vitest run; id",
+      "vitest run | tee out",
+      "vitest run `whoami`",
+      "vitest run $(id)",
+      "vitest run > out",
+      "vitest run -- foo",
+      "vitest run\necho ok",
+      "",
+      undefined,
+    ]) {
+      assert.equal(isPlainVitestRunScript(bad), false, String(bad));
+    }
+    const chain = ["@x/lib", SHARDED_APP_PACKAGE];
+    assert.equal(
+      resolveShardedPackage(chain, "/repo", (p) =>
+        p === "app/package.json" ? { name: SHARDED_APP_PACKAGE, scripts: { test: "vitest run" } } : null
+      ),
+      SHARDED_APP_PACKAGE
+    );
+    assert.equal(
+      resolveShardedPackage(chain, "/repo", (p) =>
+        p === "app/package.json" ? { name: SHARDED_APP_PACKAGE, scripts: { test: "vitest run && echo extra" } } : null
+      ),
+      null
+    );
+    assert.equal(
+      resolveShardedPackage(["@x/lib", "@x/custom-app"], "/repo", (p) =>
+        p === "app/package.json" ? { name: "@x/custom-app", scripts: { test: "vitest run" } } : null
+      ),
+      "@x/custom-app"
+    );
+    assert.equal(
+      resolveShardedPackage(["@x/lib", "@x/custom-app"], "/repo", () => null),
+      null
+    );
   }],
 ];
 

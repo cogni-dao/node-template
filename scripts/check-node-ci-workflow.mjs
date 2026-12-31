@@ -461,41 +461,53 @@ function assertCiScopePolicy(steps) {
   ];
   for (const lane of LANES) {
     const mine = steps.filter((step) => [undefined, lane].includes(stepLane(step)));
+    const componentModes = lane === "component" ? ["all", "vitest", "doltgres"] : ["all"];
+    const doltgresValues = lane === "component" ? ["configured", ""] : ["configured"];
     for (const { event, scope } of events) {
       for (const [cacheHit, dbCheck] of [["", "true"], ["true", "true"], ["", "false"]]) {
-        const where = `${lane} on ${event} with scope ${JSON.stringify(scope)}, build cache hit ${JSON.stringify(cacheHit)}, db_check ${dbCheck}`;
-        const context = {
-          "github.event_name": event,
-          "inputs.lane": lane,
-          "inputs.db_check": dbCheck,
-          "inputs.doltgres_command": "configured",
-          "steps.scope.outputs.scope": scope,
-          "steps.build_cache.outputs.cache-hit": cacheHit,
-        };
-        let ran;
-        try {
-          ran = mine.filter((step) => !Object.hasOwn(step, "if") || evaluateIf(step.if, context));
-        } catch (error) {
-          fail(CI_ACTION_PATH, `${where}: cannot evaluate step conditions: ${error.message}`);
-          return;
-        }
-        // A docs-only diff runs the classifier and the one never-scoped check (Markdown refs, static
-        // only), nothing else. Every other scope runs EVERY lane step: scoping narrows which unit
-        // packages run inside the one unit step, never which steps run. A restored build cache skips
-        // the build, db_check=false skips the schema check, and nothing else may be skipped.
-        const expected =
-          scope === "docs-only"
-            ? mine.filter((step) => isSetup(step) || step.name === "Validate inputs" || step.id === "scope" || (lane === "static" && step.run === "pnpm check:markdown-refs"))
-            : mine.filter(
-                (step) =>
-                  !(cacheHit === "true" && ["Build workspace packages", "Save workspace package build"].includes(step.name)) &&
-                  !(dbCheck === "false" && step.name === "Database schema checks")
+        for (const componentMode of componentModes) {
+          for (const doltgresCommand of doltgresValues) {
+            const where = `${lane} on ${event} with scope ${JSON.stringify(scope)}, build cache hit ${JSON.stringify(cacheHit)}, db_check ${dbCheck}, component_mode ${componentMode}, doltgres_command ${JSON.stringify(doltgresCommand)}`;
+            const context = {
+              "github.event_name": event,
+              "inputs.lane": lane,
+              "inputs.db_check": dbCheck,
+              "inputs.component_mode": componentMode,
+              "inputs.doltgres_command": doltgresCommand,
+              "steps.scope.outputs.scope": scope,
+              "steps.build_cache.outputs.cache-hit": cacheHit,
+            };
+            let ran;
+            try {
+              ran = mine.filter((step) => !Object.hasOwn(step, "if") || evaluateIf(step.if, context));
+            } catch (error) {
+              fail(CI_ACTION_PATH, `${where}: cannot evaluate step conditions: ${error.message}`);
+              return;
+            }
+            // A docs-only diff runs the classifier and the one never-scoped check (Markdown refs, static
+            // only), nothing else. Every other scope runs EVERY lane step: scoping narrows which unit
+            // packages run inside the one unit step, never which steps run. A restored build cache skips
+            // the build, db_check=false skips the schema check, component_mode splits component vitest
+            // vs Doltgres, and nothing else may be skipped.
+            const skipComponentVitest = lane === "component" && componentMode === "doltgres";
+            const skipDoltgres = lane === "component" && (componentMode === "vitest" || doltgresCommand === "");
+            const expected =
+              scope === "docs-only"
+                ? mine.filter((step) => isSetup(step) || step.name === "Validate inputs" || step.id === "scope" || (lane === "static" && step.run === "pnpm check:markdown-refs"))
+                : mine.filter(
+                    (step) =>
+                      !(cacheHit === "true" && ["Build workspace packages", "Save workspace package build"].includes(step.name)) &&
+                      !(dbCheck === "false" && step.name === "Database schema checks") &&
+                      !(skipComponentVitest && ["Install ripgrep", "Verify ripgrep", "Component tests (testcontainers)"].includes(step.name)) &&
+                      !(skipDoltgres && step.name === "Doltgres acceptance")
+                  );
+            if (JSON.stringify(ran.map(stepLabel)) !== JSON.stringify(expected.map(stepLabel))) {
+              fail(
+                CI_ACTION_PATH,
+                `${where} must run exactly ${JSON.stringify(expected.map(stepLabel))}; it runs ${JSON.stringify(ran.map(stepLabel))}`
               );
-        if (JSON.stringify(ran.map(stepLabel)) !== JSON.stringify(expected.map(stepLabel))) {
-          fail(
-            CI_ACTION_PATH,
-            `${where} must run exactly ${JSON.stringify(expected.map(stepLabel))}; it runs ${JSON.stringify(ran.map(stepLabel))}`
-          );
+            }
+          }
         }
       }
     }
@@ -535,9 +547,15 @@ function assertCiAction(actionFile) {
   if (
     first?.name !== "Validate inputs" ||
     !/static\|unit\|component/.test(String(first?.run ?? "")) ||
-    !/true\|false/.test(String(first?.run ?? ""))
+    !/true\|false/.test(String(first?.run ?? "")) ||
+    !/all\|vitest\|doltgres/.test(String(first?.run ?? "")) ||
+    !/case "\$COMPONENT_MODE" in all\|vitest\|doltgres\)/.test(String(first?.run ?? "")) ||
+    !/VITEST_SHARD/.test(String(first?.run ?? "")) ||
+    first?.env?.VITEST_SHARD !== "${{ inputs.vitest_shard }}" ||
+    first?.env?.COMPONENT_MODE !== "${{ inputs.component_mode }}" ||
+    first?.env?.DOLTGRES_COMMAND !== "${{ inputs.doltgres_command }}"
   ) {
-    fail(CI_ACTION_PATH, 'the first step must be "Validate inputs", failing unless lane is static|unit|component and db_check is true|false');
+    fail(CI_ACTION_PATH, 'the first step must be "Validate inputs", passing VITEST_SHARD/COMPONENT_MODE/DOLTGRES_COMMAND via env and failing unless lane is static|unit|component, db_check is true|false, component_mode is all|vitest|doltgres, and vitest_shard is valid');
   }
 
   // The build cache. A restored build skips the build, so the key must cover every input that can
@@ -596,7 +614,19 @@ function assertCiAction(actionFile) {
     expectLaneStep(steps, name, "static", command, `static ${name} command`);
   }
   expectLaneStep(steps, "Unit tests", "unit", { fragment: "scripts/run-unit-tests.mjs" }, "unit test command");
-  expectLaneStep(steps, "Component tests (testcontainers)", "component", "pnpm test:component", "component test command");
+  const unitStep = steps.find((candidate) => candidate?.name === "Unit tests");
+  if (unitStep) {
+    expectEqual(CI_ACTION_PATH, unitStep.env?.VITEST_SHARD, "${{ inputs.vitest_shard }}", "unit test VITEST_SHARD env");
+  }
+  expectLaneStep(steps, "Component tests (testcontainers)", "component", { fragment: "pnpm test:component" }, "component test command");
+  const componentStep = steps.find((candidate) => candidate?.name === "Component tests (testcontainers)");
+  if (componentStep) {
+    expectEqual(CI_ACTION_PATH, componentStep.env?.VITEST_SHARD, "${{ inputs.vitest_shard }}", "component test VITEST_SHARD env");
+    expectIncludes(CI_ACTION_PATH, componentStep.run, 'pnpm run test:component --shard="$VITEST_SHARD"', "component test sharded command");
+    if (String(componentStep.run ?? "").includes("pnpm test:component -- --shard")) {
+      fail(CI_ACTION_PATH, "Component tests must not use `pnpm test:component -- --shard` (pnpm 9 forwards literal `--` to Vitest)");
+    }
+  }
   assertCiScopePolicy(steps);
 }
 
