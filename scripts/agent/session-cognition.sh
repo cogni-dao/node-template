@@ -88,11 +88,13 @@ esac
 AGENT_KEY="${COGNI_NODE_API_KEY:-$(read_env_file_value COGNI_NODE_API_KEY)}"
 
 # fetch_bundle [timeout] → prints the .markdown bundle on stdout, or nothing on
-# any failure.
+# any failure. Passes the bearer header via curl --config - stdin (NO_ARGV_SECRETS).
 fetch_bundle() {
   timeout="${1:-$FETCH_TIMEOUT}"
   if [ -n "$AGENT_KEY" ]; then
-    curl -fsS --max-time "$timeout" -H "Authorization: Bearer ${AGENT_KEY}" "$URL" 2>/dev/null \
+    escaped_key="$(printf '%s' "$AGENT_KEY" | tr -d '\r\n' | sed 's/\\/\\\\/g; s/"/\\"/g')"
+    printf 'header = "Authorization: Bearer %s"\n' "$escaped_key" \
+      | curl -fsS --max-time "$timeout" --config - "$URL" 2>/dev/null \
       | jq -r '.markdown // empty' 2>/dev/null
   else
     curl -fsS --max-time "$timeout" "$URL" 2>/dev/null \
