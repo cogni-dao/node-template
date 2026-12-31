@@ -10,6 +10,7 @@
  *   Pure data and lookup helpers — zero execution dependencies, zero runtime env reads.
  * Invariants:
  *   - AGENT_NOT_RUNTIME: Entries represent node roles (e.g. `cli:developer`, `cli:knowledge-reviewer`), never CLI runtimes (`antigravity`, `codex`).
+ *   - TRUST_BOUNDARY_DISTINCT_ACTORS: Permanent `agent_principals.slug` values stay distinct per execution harness trust boundary (`cli-developer`, `cli-knowledge-reviewer`), isolating `/admin/ai-access` kill switches and Dolt audit/eval attribution across harnesses.
  *   - HARNESS_IS_NOT_PLACEMENT: `cli` identifies the external CLI agent loop, separate from where it runs.
  *   - LEAST_PRIVILEGE_PER_ROLE: Push-token minting (`allowPushToken`) and MCP write tools (`allowedMcpWriteTools`) are enforced server-side per role.
  * Side-effects: none
@@ -17,10 +18,11 @@
  * @public
  */
 
-import { NODE_AI_PRINCIPAL } from "@cogni/langgraph-graphs";
-
 export const CLI_PROVIDER_ID = "cli" as const;
 export const DEFAULT_CLI_GRAPH_ID = "cli:developer" as const;
+export const CLI_DEVELOPER_PRINCIPAL = "cli-developer" as const;
+export const CLI_KNOWLEDGE_REVIEWER_PRINCIPAL =
+	"cli-knowledge-reviewer" as const;
 
 export type CliMcpWriteToolName =
 	| "work_item_create"
@@ -34,7 +36,7 @@ export interface CliAgentCatalogEntry {
 	readonly description: string;
 	/** Internal agent principal slug (`agent_principals.slug`). Absent means no MCP token is minted. */
 	readonly principal?: string;
-	/** Canonical `@cogni/ai-tools` IDs so `/admin/ai-access` surfaces the scopes each CLI role needs. */
+	/** Canonical `@cogni/ai-tools` IDs and route-only capability IDs (e.g. `knowledge.contribute`) so `/admin/ai-access` surfaces the scopes each CLI role needs. */
 	readonly toolIds: readonly string[];
 	/** Server-enforced MCP write allowlist for this role (`knowledge_contribution_close`/`merge` stay hard-blocked). */
 	readonly allowedMcpWriteTools: readonly CliMcpWriteToolName[];
@@ -52,7 +54,7 @@ export const DEVELOPER_SYSTEM_PROMPT = [
 	"## Environment and Tools",
 	"- You run inside this node's sandbox checkout (`repo/`) with its `cogni-node` MCP server at `/api/v1/mcp`.",
 	"- Follow `repo/AGENTS.md` and relevant `.agents/skills/*` procedures before changing code or hub records.",
-	"- On `cogni-node` MCP you have read tools plus role-scoped write tools (`work_item_create`, `work_item_update`, `work_item_artifact_record`, `knowledge_contribution_create`, `knowledge_contribution_commit`). `knowledge_contribution_close` and `knowledge_contribution_merge` are hard-blocked (`403 policy_denied`).",
+	"- On `cogni-node` MCP you have read tools plus role-scoped write tools (`work_item_create`, `work_item_update`, `work_item_artifact_record`, `knowledge_contribution_create`, `knowledge_contribution_commit`). `knowledge_contribution_close` and `knowledge_contribution_merge` are omitted from `tools/list` and hard-blocked (`403 policy_denied`).",
 	"- You do not have `core__schedule_*`, `core__metric_*`, `core__goal_progress`, `core__web_search`, or `core__account_credits_read` tools on MCP.",
 	"",
 	"## Rules",
@@ -86,10 +88,11 @@ export const CLI_AGENT_CATALOG: Readonly<Record<string, CliAgentCatalogEntry>> =
 			displayName: "Developer",
 			description:
 				"Autonomous node developer — edits code in sandbox, runs targeted checks, pushes branches/PRs, and records work/branch proposals via MCP",
-			principal: NODE_AI_PRINCIPAL,
+			principal: CLI_DEVELOPER_PRINCIPAL,
 			toolIds: [
 				"core__work_item_update",
 				"core__work_item_artifact_record",
+				"knowledge.contribute",
 				"core__sandbox_shell",
 			],
 			allowedMcpWriteTools: [
@@ -107,7 +110,7 @@ export const CLI_AGENT_CATALOG: Readonly<Record<string, CliAgentCatalogEntry>> =
 			displayName: "Knowledge Reviewer",
 			description:
 				"Fresh-context knowledge & design reviewer — audits open hub contributions against repo code and standards, records review artifacts only (no push token)",
-			principal: NODE_AI_PRINCIPAL,
+			principal: CLI_KNOWLEDGE_REVIEWER_PRINCIPAL,
 			toolIds: ["core__work_item_artifact_record"],
 			allowedMcpWriteTools: ["work_item_artifact_record"],
 			allowPushToken: false,

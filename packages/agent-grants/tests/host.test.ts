@@ -333,4 +333,66 @@ describe("createAgentToolAuthority", () => {
     expect(typeof authority.resolvePrincipal).toBe("function");
     expect(Object.keys(authority.guardDeps).sort()).toEqual(["adminCheck", "onDecision", "withStore"]);
   });
+
+  it("auto-syncs declared catalog slugs on listNodeAi/listMine, surfaces routeOnly knowledge:contribute, and skips undeclared slugs", async () => {
+    const principals = new Map<string, { user_id: string; kind: string; slug: string }>();
+    const writes: string[] = [];
+    const exec = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      const text = strings.join("?").replace(/\s+/g, " ").trim();
+      if (text.startsWith("SELECT slug, user_id FROM agent_principals")) {
+        const wanted = (values[0] as string[]) ?? [];
+        return [...principals.values()].filter((r) => r.kind === "internal" && wanted.includes(r.slug));
+      }
+      if (text.startsWith("SELECT user_id FROM agent_principals")) {
+        const slug = String(values[0]);
+        const row = principals.get(slug);
+        return row && row.kind === "internal" ? [{ user_id: row.user_id }] : [];
+      }
+      if (text.startsWith("SELECT user_id, kind FROM agent_principals")) {
+        const slug = String(values[0]);
+        const row = principals.get(slug);
+        return row ? [{ user_id: row.user_id, kind: row.kind }] : [];
+      }
+      if (text.startsWith("INSERT INTO users")) {
+        writes.push("users");
+        return [];
+      }
+      if (text.startsWith("INSERT INTO agent_principals")) {
+        writes.push(`principal:${String(values[1])}`);
+        principals.set(String(values[1]), { user_id: String(values[0]), kind: "internal", slug: String(values[1]) });
+        return [];
+      }
+      if (text.includes("FROM agent_principals") && text.includes("kind = 'internal'")) {
+        return [...principals.values()].map(({ user_id, slug }) => ({ user_id, slug }));
+      }
+      if (text.includes("FROM agent_roles")) return [];
+      if (text.includes("FROM billing_accounts")) return [];
+      return [];
+    };
+    const db = Object.assign(exec as unknown as AgentAuthoritySql, {
+      begin: async <T>(fn: (tx: typeof exec) => Promise<T>) => fn(exec),
+    });
+    const syncLog = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const auth = createAgentToolAuthority({
+      sql: db as unknown as AgentAuthoritySql,
+      nodeAdmin: { check: async () => ({ ok: false, errorCode: "authz_denied" }) },
+      log: syncLog,
+      tools: [{ id: "core__work_item_update", requires }],
+      graphs: [{ principal: "cli-developer", toolIds: ["core__work_item_update", "knowledge.contribute"] }],
+      systemUserIds: [],
+    });
+
+    expect(await auth.resolvePrincipal("undeclared")).toBeNull();
+    expect(writes).toEqual([]);
+
+    const view = await auth.listNodeAi();
+    expect(writes).toEqual(["users", "principal:cli-developer"]);
+    expect(
+      view.permissions.some((p) => p.who === "cli-developer" && p.scope === "knowledge:contribute")
+    ).toBe(true);
+
+    writes.length = 0;
+    await auth.listMine("u-1");
+    expect(writes).toEqual([]);
+  });
 });

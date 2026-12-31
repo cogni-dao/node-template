@@ -11,13 +11,23 @@
  * @public
  */
 
-import { AGENT_REGISTER_DESCRIPTION } from "@cogni/agent-grants";
+import {
+  AGENT_NAME_MAX_LENGTH,
+  AGENT_NAME_MIN_LENGTH,
+  AGENT_NAME_PATTERN,
+  AGENT_REGISTER_DESCRIPTION,
+} from "@cogni/agent-grants";
 import { z } from "zod";
 
 export const registerAgentOperation = {
   id: "agent.register.v1",
   input: z.object({
-    name: z.string().min(1).max(80).describe(AGENT_REGISTER_DESCRIPTION),
+    name: z
+      .string()
+      .min(AGENT_NAME_MIN_LENGTH)
+      .max(AGENT_NAME_MAX_LENGTH)
+      .regex(AGENT_NAME_PATTERN)
+      .describe(AGENT_REGISTER_DESCRIPTION),
   }),
   output: z.object({
     userId: z.string().min(1),

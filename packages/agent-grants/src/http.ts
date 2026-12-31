@@ -120,6 +120,7 @@ export async function accessRequestCreateHttp(
   } catch (error) {
     if (error instanceof AgentRolesError) {
       if (error.code === "invalid_scope") return respond({ error: "invalid_scope" }, 400);
+      if (error.code === "invalid_name") return respond({ error: "invalid_name" }, 400);
       if (error.code === "no_external_door") return respond({ error: "no_external_door" }, 400);
       if (error.code === "too_many_requests") return respond({ error: "too_many_requests" }, 429);
     }

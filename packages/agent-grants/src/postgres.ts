@@ -25,7 +25,7 @@
  */
 
 import { orgSourceFromKey } from "./orgs";
-import type { AgentGrantsStore, PendingAskView, RoleRow, RoleState } from "./types";
+import type { AgentGrantsStore, PendingAskView, RolePrincipalKind, RoleRow, RoleState } from "./types";
 
 /** A postgres.js-compatible tagged template: sql`select ${x}` resolves to rows. */
 export type SqlTag = (
@@ -36,6 +36,10 @@ export type SqlTag = (
 ) => PromiseLike<ReadonlyArray<Record<string, unknown>>>;
 
 const str = (value: unknown): string | null => (typeof value === "string" ? value : null);
+const toPrincipalKind = (value: unknown): RolePrincipalKind =>
+  value === "internal" || value === "external" || value === "org" ? value : "human";
+const truncateWallet = (wallet: string): string =>
+  wallet.length <= 10 ? wallet : `${wallet.slice(0, 6)}…${wallet.slice(-4)}`;
 /**
  * Approving an ask onto an account where the same AI already holds a live row for that scope hits `agent_roles_live_account_unique`. That is "nothing to approve" (the ask stays
  * pending, the caller answers `false`), never a 503. Any other error is still an error.
@@ -73,15 +77,18 @@ export function createPostgresAgentGrantsStore(sql: SqlTag): AgentGrantsStore {
     const scope = str(row.scope);
     const rowId = str(row.id);
     if (!principalUserId || !scope || !rowId) return null;
-    const internal = row.kind === "internal";
+    const principalKind = toPrincipalKind(row.kind);
+    const internal = principalKind === "internal";
     const githubId = str(row.github_id);
+    const walletId = str(row.wallet_id);
     return {
       principalUserId,
       slug: internal ? str(row.slug) : null,
       internal,
+      principalKind,
       name: internal ? str(row.slug) : str(row.user_name), // NAMES_ARE_IDENTIFIERS: the slug is the name
       // A proven binding, shown beside the agent's own (unproven) name.
-      hint: githubId ? `GitHub id ${githubId}` : null,
+      hint: githubId ? `GitHub id ${githubId}` : walletId ? `Wallet ${truncateWallet(walletId)}` : null,
       scope,
       state: row.approved_by ? ("granted" as const) : ("pending" as const),
       at: iso(row.created_at),
@@ -183,21 +190,25 @@ export function createPostgresAgentGrantsStore(sql: SqlTag): AgentGrantsStore {
       const own = await sql`
         SELECT r.id, r.principal_user_id, r.scope, r.approved_by, r.created_at, r.resource, r.account_id, r.expires_at,
                p.slug AS slug, p.kind AS kind, u.name AS user_name,
-               NULL::text AS github_id
+               NULL::text AS github_id, NULL::text AS wallet_id
         FROM agent_roles r
         JOIN users u ON u.id = r.principal_user_id
         JOIN agent_principals p ON p.user_id = r.principal_user_id AND p.kind = 'internal'
         WHERE r.resource = 'node' AND r.revoked_at IS NULL
         ORDER BY r.created_at`;
-      // Outside agents: pending asks first, bounded. `more` says how many are cut.
+      // People and outside agents: pending asks first, bounded. `more` says how many are cut.
       const outside = await sql`
         SELECT r.id, r.principal_user_id, r.scope, r.approved_by, r.created_at, r.resource, r.account_id, r.expires_at,
-               NULL::text AS slug, 'external' AS kind, u.name AS user_name,
-               (SELECT b.external_id FROM user_bindings b WHERE b.user_id = r.principal_user_id AND b.provider = 'github' LIMIT 1) AS github_id
+               NULL::text AS slug,
+               CASE WHEN p.kind IN ('external', 'org') THEN p.kind ELSE 'human' END AS kind,
+               u.name AS user_name,
+               (SELECT b.external_id FROM user_bindings b WHERE b.user_id = r.principal_user_id AND b.provider = 'github' LIMIT 1) AS github_id,
+               (SELECT b.external_id FROM user_bindings b WHERE b.user_id = r.principal_user_id AND b.provider = 'wallet' ORDER BY b.external_id LIMIT 1) AS wallet_id
         FROM agent_roles r
         JOIN users u ON u.id = r.principal_user_id
+        LEFT JOIN agent_principals p ON p.user_id = r.principal_user_id
         WHERE r.resource = 'node' AND r.revoked_at IS NULL
-          AND NOT EXISTS (SELECT 1 FROM agent_principals p WHERE p.user_id = r.principal_user_id AND p.kind = 'internal')
+          AND (p.kind IS NULL OR p.kind <> 'internal')
         ORDER BY (r.approved_by IS NULL) DESC, r.created_at DESC
         LIMIT ${limit}`;
       const total = await sql`
@@ -213,8 +224,11 @@ export function createPostgresAgentGrantsStore(sql: SqlTag): AgentGrantsStore {
     async listAccountRoleRows(accountId, limit) {
       const rows = await sql`
         SELECT r.id, r.principal_user_id, r.scope, r.approved_by, r.created_at, r.resource, r.account_id, r.expires_at,
-               p.slug AS slug, CASE WHEN p.kind = 'internal' THEN 'internal' ELSE 'external' END AS kind, u.name AS user_name,
-               (SELECT b.external_id FROM user_bindings b WHERE b.user_id = r.principal_user_id AND b.provider = 'github' LIMIT 1) AS github_id
+               p.slug AS slug,
+               CASE WHEN p.kind IN ('internal', 'external', 'org') THEN p.kind ELSE 'human' END AS kind,
+               u.name AS user_name,
+               (SELECT b.external_id FROM user_bindings b WHERE b.user_id = r.principal_user_id AND b.provider = 'github' LIMIT 1) AS github_id,
+               (SELECT b.external_id FROM user_bindings b WHERE b.user_id = r.principal_user_id AND b.provider = 'wallet' ORDER BY b.external_id LIMIT 1) AS wallet_id
         FROM agent_roles r
         JOIN users u ON u.id = r.principal_user_id
         LEFT JOIN agent_principals p ON p.user_id = r.principal_user_id
@@ -353,7 +367,8 @@ export function createPostgresAgentGrantsStore(sql: SqlTag): AgentGrantsStore {
       const rows = await sql`
         SELECT r.principal_user_id, r.scope, r.resource, r.created_at,
                p.slug AS slug, p.kind AS kind, u.name AS user_name,
-               (SELECT b.external_id FROM user_bindings b WHERE b.user_id = r.principal_user_id AND b.provider = 'github' LIMIT 1) AS github_id
+               (SELECT b.external_id FROM user_bindings b WHERE b.user_id = r.principal_user_id AND b.provider = 'github' LIMIT 1) AS github_id,
+               (SELECT b.external_id FROM user_bindings b WHERE b.user_id = r.principal_user_id AND b.provider = 'wallet' ORDER BY b.external_id LIMIT 1) AS wallet_id
         FROM agent_roles r
         JOIN users u ON u.id = r.principal_user_id
         LEFT JOIN agent_principals p ON p.user_id = r.principal_user_id
@@ -365,14 +380,17 @@ export function createPostgresAgentGrantsStore(sql: SqlTag): AgentGrantsStore {
       const principalUserId = str(row?.principal_user_id);
       const scope = str(row?.scope);
       if (!row || !principalUserId || !scope) return null;
-      const internal = row.kind === "internal";
+      const principalKind = toPrincipalKind(row.kind);
+      const internal = principalKind === "internal";
       const githubId = str(row.github_id);
+      const walletId = str(row.wallet_id);
       const view: PendingAskView = {
         principalUserId,
         slug: internal ? str(row.slug) : null,
         internal,
+        principalKind,
         name: internal ? str(row.slug) : str(row.user_name),
-        hint: githubId ? `GitHub id ${githubId}` : null,
+        hint: githubId ? `GitHub id ${githubId}` : walletId ? `Wallet ${truncateWallet(walletId)}` : null,
         scope,
         resource: row.resource === "account" ? "account" : "node",
         at: iso(row.created_at),

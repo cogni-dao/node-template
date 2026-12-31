@@ -9,11 +9,11 @@
  *   `createSandboxShellCapability`. Leaf: reads no env, imports no logger; the node passes values and an `onWarn` callback.
  * Invariants:
  *   - ONE_REPO_ONLY: the operator narrows every token to this node's repo and contents + pull_requests write.
- *   - WARN_NEVER_BLOCK: no key, or a failed mint, calls `onWarn` and returns no env; the call still runs and only git push fails.
+ *   - WARN_NEVER_BLOCK: no key, or a failed mint, calls `onWarn` and returns any validated non-secret `fallbackRepo` as `{ GH_REPO }` (without `GH_TOKEN`), else `{}`; the call still runs and only git push fails.
  *   - CACHE_UNTIL_NEAR_EXPIRY: one mint serves every call until 20 minutes before expiry, longer than any call (15 min).
- *   - BACK_OFF_ON_FAILURE: after a failed mint, calls skip minting for 60 seconds and keep any unexpired cached token.
+ *   - BACK_OFF_ON_FAILURE: after a failed mint, calls skip minting for 60 seconds and keep any unexpired cached token, else return any validated non-secret `fallbackRepo` (`{ GH_REPO }`).
  *   - TOKEN_NEVER_REPORTED: `onWarn` carries the adapter and error code only.
- *   - REPO_FROM_OPERATOR: GH_REPO is the owner/repo the operator minted for, cached with the token; never guessed.
+ *   - REPO_FROM_OPERATOR: on 200, GH_REPO is the operator-minted owner/repo when valid, falling back to a validated non-secret `fallbackRepo` (no `.` or `..` segments); never guessed.
  *   - EVENT_NAMES_HERE: the node's event registry repeats `SANDBOX_PUSH_TOKEN_EVENT` as this value; a parity test pins it.
  * Side-effects: IO (HTTPS to the operator)
  * Links: https://node-template.cognidao.org/knowledge/node-ai-push-token
@@ -31,7 +31,8 @@ const MINT_TIMEOUT_MS = 15_000;
 export type SandboxCallEnv = Readonly<Record<string, string>>;
 type CallEnv = SandboxCallEnv;
 type Minted = { token: string; expiresAt: string; repo?: string };
-const REPO = /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/;
+/** Valid GitHub `owner/repo` without `.` or `..` path traversal segments. */
+export const SANDBOX_REPO_REF_RE = /^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]*\/(?!\.$)[A-Za-z0-9._-]+$/;
 /** One mint attempt: a token, or the error code to log. */
 type Mint = () => Promise<Minted | { errorCode: string }>;
 
@@ -41,17 +42,21 @@ export interface SandboxPushTokenConfig {
   /** The operator's origin (`COGNI_OPERATOR_URL`); absent means no token. */
   readonly operatorUrl?: string | undefined;
   readonly nodeSlug: string;
+  /** Optional non-secret `owner/repo` fallback used as `{ GH_REPO }` (without `GH_TOKEN`) when minting fails or is unconfigured. */
+  readonly fallbackRepo?: string | undefined;
   /** Called on a missing key or a failed mint. Carries the adapter name and an error code, never a token. */
   readonly onWarn: (report: { readonly adapter: string; readonly errorCode: string }) => void;
   readonly fetch?: typeof fetch;
   readonly now?: () => number;
 }
 
-/** Returns the per-call env provider for the sandbox: `{ GH_TOKEN, GH_REPO }` when a token is available, else `{}`. */
+/** Returns the per-call env provider for the sandbox: `{ GH_TOKEN, GH_REPO }` on mint (or `{ GH_TOKEN }` with no repo), else validated `{ GH_REPO }` without `GH_TOKEN`, else `{}`. */
 export function createSandboxPushTokenEnv(config: SandboxPushTokenConfig): () => Promise<CallEnv> {
   const fetchImpl = config.fetch ?? fetch;
   const now = config.now ?? Date.now;
   const adapter = selectAdapter(config, fetchImpl);
+  const fallbackEnv: CallEnv =
+    config.fallbackRepo && SANDBOX_REPO_REF_RE.test(config.fallbackRepo) ? { GH_REPO: config.fallbackRepo } : {};
   let cached: { env: CallEnv; expiresAtMs: number } | null = null;
   let inFlight: Promise<CallEnv> | null = null;
   let failedAtMs = Number.NEGATIVE_INFINITY;
@@ -62,12 +67,12 @@ export function createSandboxPushTokenEnv(config: SandboxPushTokenConfig): () =>
     config.onWarn({ adapter: adapter?.name ?? "none", errorCode });
     return stillValid();
   };
-  // A failed refresh keeps handing out the cached token while it has not expired.
-  const stillValid = (): CallEnv => (cached && cached.expiresAtMs > now() ? cached.env : {});
+  // A failed refresh keeps handing out the cached token while it has not expired, else the non-secret fallbackRepo.
+  const stillValid = (): CallEnv => (cached && cached.expiresAtMs > now() ? cached.env : fallbackEnv);
 
   const refresh = async (): Promise<CallEnv> => {
     if (!adapter) {
-      if (warnedUnset) return {};
+      if (warnedUnset) return fallbackEnv;
       warnedUnset = true;
       return warn("no_push_credential");
     }
@@ -76,7 +81,8 @@ export function createSandboxPushTokenEnv(config: SandboxPushTokenConfig): () =>
       if ("errorCode" in result) return warn(result.errorCode);
       const expiresAtMs = Date.parse(result.expiresAt);
       if (!Number.isFinite(expiresAtMs)) return warn("bad_expiry");
-      const env: CallEnv = result.repo ? { GH_TOKEN: result.token, GH_REPO: result.repo } : { GH_TOKEN: result.token };
+      const repo = result.repo ?? fallbackEnv.GH_REPO;
+      const env: CallEnv = repo ? { GH_TOKEN: result.token, GH_REPO: repo } : { GH_TOKEN: result.token };
       cached = { env, expiresAtMs };
       return env;
     } catch {
@@ -125,6 +131,6 @@ function operatorMint(operatorUrl: string, apiKey: string, nodeSlug: string, fet
       return { errorCode: body.errorCode ?? `operator_${res.status}` };
     }
     const repo = body.owner && body.repo ? `${body.owner}/${body.repo}` : "";
-    return { token: body.token, expiresAt: body.expiresAt, ...(REPO.test(repo) ? { repo } : {}) };
+    return { token: body.token, expiresAt: body.expiresAt, ...(SANDBOX_REPO_REF_RE.test(repo) ? { repo } : {}) };
   };
 }

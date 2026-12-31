@@ -59,12 +59,17 @@ describe("access requests: an ask is an off row (real Postgres)", () => {
   let authority: ReturnType<typeof createAgentToolAuthority>;
   const lines: Array<Record<string, unknown>> = [];
 
-  const mkUser = async (name: string, wallet?: string) => {
+  const mkUser = async (name: string | null, wallet?: string) => {
     const id = randomUUID();
     await service`INSERT INTO users (id, name) VALUES (${id}, ${name})`;
     if (wallet)
       await service`INSERT INTO user_bindings (id, user_id, provider, external_id) VALUES (${randomUUID()}, ${id}, 'wallet', ${wallet})`;
     users.push(id);
+    return id;
+  };
+  const mkAgent = async (name: string | null) => {
+    const id = await mkUser(name);
+    await service`INSERT INTO agent_principals (kind, slug, user_id) VALUES ('external', NULL, ${id})`;
     return id;
   };
   const as = (id: string | null, via: "bearer" | "session") => {
@@ -100,7 +105,16 @@ describe("access requests: an ask is an off row (real Postgres)", () => {
   const adminView = async () => {
     as(admin, "session");
     return (await (await rolesGet(new NextRequest("http://localhost/api/v1/admin/ai-access"), undefined as never)).json()) as {
-      permissions: Array<{ section: string; principalUserId: string; who: string; outside: boolean; scope: string; on: boolean; hint: string | null }>;
+      permissions: Array<{
+        section: string;
+        principalUserId: string;
+        who: string;
+        outside: boolean;
+        principalKind?: string;
+        scope: string;
+        on: boolean;
+        hint: string | null;
+      }>;
     };
   };
 
@@ -109,8 +123,8 @@ describe("access requests: an ask is an off row (real Postgres)", () => {
     // timestamp serializers, so a JS Date parameter that a bare client accepts fails on this one (the 503 on candidate-a).
     service = getServiceDb().$client as unknown as Sql;
     admin = await mkUser("req-admin", ADMIN_WALLET);
-    agent = await mkUser("Helper bot");
-    other = await mkUser("Other bot");
+    agent = await mkAgent("helper-bot");
+    other = await mkAgent("other-bot");
     await service`INSERT INTO user_bindings (id, user_id, provider, external_id) VALUES (${randomUUID()}, ${agent}, 'github', ${`gh-${randomUUID()}`})`;
     const logger = pino({ level: "info", timestamp: false }, { write: (c: string) => void lines.push(JSON.parse(c)) });
     const nodeAdmin = {
@@ -150,7 +164,7 @@ describe("access requests: an ask is an off row (real Postgres)", () => {
     expect(await door(agent)).toMatchObject({ decision: "deny", reason: "no_role" }); // a pending ask opens nothing
 
     const pending = (await adminView()).permissions.filter((r) => r.section === "pending" && r.principalUserId === agent);
-    expect(pending).toEqual([expect.objectContaining({ who: "Helper bot", outside: true, scope: SCOPE, on: false, hint: expect.stringMatching(/^GitHub id gh-/), principalUserId: agent })]);
+    expect(pending).toEqual([expect.objectContaining({ who: "helper-bot", outside: true, principalKind: "external", scope: SCOPE, on: false, hint: expect.stringMatching(/^GitHub id gh-/), principalUserId: agent })]);
 
     const approve = await roles(rolesPost, { principalUserId: agent, scope: SCOPE });
     expect(approve.status).toBe(200);
@@ -160,7 +174,7 @@ describe("access requests: an ask is an off row (real Postgres)", () => {
     expect(live?.granted_at).not.toBeNull();
     expect(await door(agent)).toMatchObject({ decision: "allow", basis: "role" });
     const outside = (await adminView()).permissions.filter((r) => r.section === "outside" && r.principalUserId === agent);
-    expect(outside).toEqual([expect.objectContaining({ who: "Helper bot", on: true, scope: SCOPE })]);
+    expect(outside).toEqual([expect.objectContaining({ who: "helper-bot", outside: true, principalKind: "external", on: true, scope: SCOPE })]);
 
     as(agent, "bearer");
     expect((await (await mine()).json()).requests).toEqual([expect.objectContaining({ scope: SCOPE, state: "granted", accountId: null })]);
@@ -201,7 +215,7 @@ describe("access requests: an ask is an off row (real Postgres)", () => {
   });
 
   it("the per-agent cap fires through the real route with only declared, askable scopes", async () => {
-    const capped = await mkUser("Capped bot");
+    const capped = await mkAgent("capped-bot");
     as(capped, "bearer");
     const askable = ["work_item:transition", "schedule:manage", "edo:write", "metric:compute", "knowledge:contribute"];
     for (const scope of askable.slice(0, MAX_PENDING_PER_AGENT)) expect((await ask(scope)).status).toBe(201);
@@ -219,11 +233,11 @@ describe("access requests: an ask is an off row (real Postgres)", () => {
       ((await service`SELECT count(*)::int AS n FROM agent_roles WHERE approved_by IS NULL AND revoked_at IS NULL`) as unknown as [{ n: number }])[0].n;
     try {
       for (let i = 0; (await pending()) < MAX_PENDING_TOTAL; i++) {
-        const id = await mkUser(`flood-${i}-${randomUUID().slice(0, 4)}`);
+        const id = await mkAgent(`flood-${i}-${randomUUID().slice(0, 4)}`);
         fillers.push(id);
         await service`INSERT INTO agent_roles (principal_user_id, scope, approved_by, requested_by) VALUES (${id}, 'edo:write', NULL, ${id})`;
       }
-      const late = await mkUser("Late bot");
+      const late = await mkAgent("late-bot");
       as(late, "bearer");
       const res = await ask("edo:write");
       expect(res.status).toBe(429);
@@ -242,7 +256,7 @@ describe("access requests: an ask is an off row (real Postgres)", () => {
   });
 
   it("an ask for a scope with no door an outside agent can call is 400 no_external_door, and nothing is written", async () => {
-    const quiet = await mkUser("Door bot");
+    const quiet = await mkAgent("door-bot");
     as(quiet, "bearer");
     // knowledge:write is declared (a core tool) but only the tool can use it: no route twin. (The vcs scopes are not declared in this bundle.)
     for (const scope of ["knowledge:write"]) {
@@ -257,7 +271,7 @@ describe("access requests: an ask is an off row (real Postgres)", () => {
     const seeded: string[] = [];
     try {
       for (let i = 0; i < MAX_ADMIN_OUTSIDE_ROWS + 3; i++) {
-        const id = await mkUser(`row-${i}-${randomUUID().slice(0, 4)}`);
+        const id = await mkAgent(`row-${i}-${randomUUID().slice(0, 4)}`);
         seeded.push(id);
         await service`INSERT INTO agent_roles (principal_user_id, scope, approved_by, granted_at) VALUES (${id}, 'edo:write', ${admin}, now())`;
       }
@@ -325,12 +339,47 @@ describe("access requests: an ask is an off row (real Postgres)", () => {
 
   it("approving a scope nobody asked for, for an outside agent, is 409; a bad body is 400", async () => {
     as(admin, "session");
-    const none = await mkUser("Quiet bot");
+    const none = await mkAgent("quiet-bot");
     const res = await roles(rolesPost, { principalUserId: none, scope: SCOPE });
     expect(res.status).toBe(409);
     expect(await res.json()).toEqual({ error: "not_pending" });
     expect((await roles(rolesPost, { scope: SCOPE })).status).toBe(400);
     expect((await roles(rolesPost, { principal: "node-ai", principalUserId: none, scope: SCOPE })).status).toBe(400);
+  });
+
+  it("NAME_SAYS_WHO & KIND_IS_SHOWN_TRUTHFULLY: rejects bad external/unbound callers with 400 invalid_name and renders bound nameless humans truthfully", async () => {
+    const badExternal = await mkAgent("Helper bot");
+    const nullExternal = await mkAgent(null);
+    for (const id of [badExternal, nullExternal]) {
+      as(id, "bearer");
+      const res = await ask(SCOPE);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "invalid_name" });
+      expect(await service`SELECT 1 FROM agent_roles WHERE principal_user_id = ${id}`).toHaveLength(0);
+    }
+
+    const unboundHuman = await mkUser(null);
+    as(unboundHuman, "session");
+    const rejected = await ask(SCOPE, { origin: new URL(canonicalBaseUrl).origin });
+    expect(rejected.status).toBe(400);
+    expect(await rejected.json()).toEqual({ error: "invalid_name" });
+    expect(await service`SELECT 1 FROM agent_roles WHERE principal_user_id = ${unboundHuman}`).toHaveLength(0);
+
+    const boundWallet = `0x${randomUUID().replaceAll("-", "").padEnd(40, "b").slice(0, 40)}`;
+    const boundHuman = await mkUser(null, boundWallet);
+    as(boundHuman, "session");
+    const ok = await ask(SCOPE, { origin: new URL(canonicalBaseUrl).origin });
+    expect(ok.status).toBe(201);
+
+    const pendingRow = (await adminView()).permissions.find((r) => r.section === "pending" && r.principalUserId === boundHuman);
+    expect(pendingRow).toMatchObject({
+      principalKind: "human",
+      outside: false,
+      who: expect.stringMatching(/^Wallet 0x/),
+      hint: null,
+    });
+    expect(pendingRow?.who).not.toBe("Unnamed agent");
+    await service`DELETE FROM agent_roles WHERE principal_user_id = ${boundHuman}`;
   });
 
   // The candidate-a failure (11-13): every bearer ask was a 503 and Loki showed nothing. Drive the REAL route and the REAL production service client against a
@@ -357,11 +406,11 @@ describe("access requests: an ask is an off row (real Postgres)", () => {
       // Ordinary pending node asks from other agents (old shape: no link), so the global and per-agent counts are in play.
       const others: string[] = [];
       for (let i = 0; i < 3; i++) {
-        const id = await mkUser(`pending-${i}`);
+        const id = await mkAgent(`pending-${i}`);
         others.push(id);
         await service`INSERT INTO agent_roles (principal_user_id, scope, approved_by, requested_by) VALUES (${id}, 'edo:write', NULL, ${id})`;
       }
-      const fresh = await mkUser("Freshly registered");
+      const fresh = await mkUser("fresh-agent");
       await service`INSERT INTO agent_principals (kind, slug, user_id) VALUES ('external', NULL, ${fresh})`;
       as(fresh, "bearer");
       const node = await ask("knowledge:read", { "x-forwarded-host": "node.example", "x-forwarded-proto": "https" });
@@ -390,7 +439,7 @@ describe("access requests: an ask is an off row (real Postgres)", () => {
       const saved = holder.container as Record<string, unknown>;
       holder.container = { ...saved, agentAuthority: broken };
       try {
-        as(await mkUser("Logged failure"), "bearer");
+        as(await mkAgent("logged-failure"), "bearer");
         const res = await ask("knowledge:read");
         expect(res.status).toBe(503);
         expect(await res.json()).toEqual({ error: "authz_unavailable" });

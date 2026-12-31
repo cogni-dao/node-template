@@ -14,15 +14,19 @@ import {
 	DrizzleConnectionBrokerAdapter,
 } from "@/adapters/server/connections/drizzle-broker.adapter";
 import { refreshOpenAiCodexToken } from "@/adapters/server/connections/openai-codex-refresh";
+import { resolveChatByoModelRef } from "@/bootstrap/capabilities/sandbox-schedule";
 import {
 	createCliHarnessExecutor,
 	createSandboxAgentExecutors,
+	createSandboxShellCapability,
+	resolveNodeRepo,
 } from "@/bootstrap/capabilities/sandbox-workspace";
-import { runGraphWithScope } from "@/bootstrap/graph-executor.factory";
+import * as containerMod from "@/bootstrap/container";
 import {
-	createSandboxActorAuthorizer,
-	parseCodingActorIds,
-} from "@/bootstrap/node-admin-gate";
+	createScopedGraphExecutor,
+	runGraphWithScope,
+} from "@/bootstrap/graph-executor.factory";
+import { createSandboxActorAuthorizer } from "@/bootstrap/node-admin-gate";
 
 describe("AntigravityModelProvider", () => {
 	it("fails closed in createLlmService().completionStream() (ToS no raw proxy)", async () => {
@@ -53,44 +57,149 @@ describe("AntigravityModelProvider", () => {
 });
 
 describe("createSandboxActorAuthorizer", () => {
-	it("allows allowlisted actor, node admin, and external sandbox:exec agent; denies unauthorized human and ungranted agent", async () => {
-		const allowlisted = parseCodingActorIds("actor-allow, actor-2");
+	const makeDeps = (overrides?: {
+		kind?: (userId: string) => Promise<string>;
+		admin?: (
+			userId: string,
+		) => Promise<
+			| { ok: true }
+			| { ok: false; errorCode: "authz_denied" | "authz_unavailable" }
+		>;
+		route?: (userId: string) => Promise<
+			| { decision: "allow"; basis: "role_grant" }
+			| {
+					decision: "deny";
+					code: "policy_denied" | "authz_unavailable";
+					reason: string;
+			  }
+		>;
+	}) => {
 		const nodeAdmin = {
 			check: vi.fn(async ({ userId }: { userId: string }) =>
-				userId === "admin-1"
-					? { ok: true as const }
-					: { ok: false as const, errorCode: "authz_denied" as const },
+				overrides?.admin
+					? overrides.admin(userId)
+					: userId === "admin-1" || userId === "sys-1" || userId === "int-1"
+						? { ok: true as const }
+						: { ok: false as const, errorCode: "authz_denied" as const },
 			),
 		};
 		const agentAuthority = {
-			principalClass: vi.fn(async (userId: string) =>
-				userId.startsWith("ext-") ? ("external" as const) : ("human" as const),
-			),
+			principalClass: vi.fn(async (userId: string) => {
+				if (overrides?.kind) return overrides.kind(userId);
+				if (userId.startsWith("ext-")) return "external";
+				if (userId.startsWith("sys-")) return "system";
+				if (userId.startsWith("int-")) return "internal";
+				if (userId.startsWith("unc-")) return "unclassified";
+				return "human";
+			}),
 			authorizeRoute: vi.fn(async ({ userId }: { userId: string }) =>
-				userId === "ext-granted"
-					? { decision: "allow" as const, basis: "role_grant" as const }
-					: {
-							decision: "deny" as const,
-							code: "policy_denied" as const,
-							reason: "missing_role",
-						},
+				overrides?.route
+					? overrides.route(userId)
+					: userId === "ext-granted" || userId === "human-granted"
+						? { decision: "allow" as const, basis: "role_grant" as const }
+						: {
+								decision: "deny" as const,
+								code: "policy_denied" as const,
+								reason: "missing_role",
+							},
 			),
 		};
-
-		const authorizer = createSandboxActorAuthorizer({
+		return {
 			nodeAdmin,
-			agentAuthority: agentAuthority as never,
-			allowlistedActorIds: allowlisted,
+			agentAuthority,
+			authorizer: createSandboxActorAuthorizer({
+				nodeAdmin,
+				agentAuthority: agentAuthority as never,
+			}),
+		};
+	};
+
+	it("allows node admins and human/external sandbox:exec grantees; denies ungranted callers and fails closed on system/internal/unclassified", async () => {
+		const { nodeAdmin, agentAuthority, authorizer } = makeDeps();
+
+		expect(await authorizer.authorize("")).toEqual({
+			ok: false,
+			reason: "missing_actor",
+		});
+		expect(await authorizer.authorize("admin-1")).toEqual({ ok: true });
+		expect(await authorizer.authorize("human-granted")).toEqual({ ok: true });
+		expect(await authorizer.authorize("human-stranger")).toEqual({
+			ok: false,
+			reason: "sandbox_actor_not_authorized",
+		});
+		expect(await authorizer.authorize("ext-granted")).toEqual({ ok: true });
+		expect(await authorizer.authorize("ext-denied")).toEqual({
+			ok: false,
+			reason: "sandbox_actor_not_authorized",
 		});
 
-		expect(await authorizer.authorize("actor-allow")).toEqual({ ok: true });
-		expect(await authorizer.authorize("admin-1")).toEqual({ ok: true });
-		expect(await authorizer.authorize("ext-granted")).toEqual({ ok: true });
-		expect((await authorizer.authorize("ext-denied")).ok).toBe(false);
-		expect((await authorizer.authorize("human-stranger")).ok).toBe(false);
-		expect(agentAuthority.authorizeRoute).not.toHaveBeenCalledWith(
-			expect.objectContaining({ userId: "human-stranger" }),
-		);
+		for (const blocked of ["sys-1", "int-1", "unc-1"]) {
+			expect(await authorizer.authorize(blocked)).toEqual({
+				ok: false,
+				reason: "sandbox_actor_not_authorized",
+			});
+			expect(nodeAdmin.check).not.toHaveBeenCalledWith(
+				expect.objectContaining({ userId: blocked }),
+			);
+			expect(agentAuthority.authorizeRoute).not.toHaveBeenCalledWith(
+				expect.objectContaining({ userId: blocked }),
+			);
+		}
+	});
+
+	it("maps authz_unavailable and thrown errors from principalClass, nodeAdmin.check, and authorizeRoute to grant_check_unavailable", async () => {
+		const unavailableRoute = makeDeps({
+			route: async () => ({
+				decision: "deny",
+				code: "authz_unavailable",
+				reason: "store_unavailable",
+			}),
+		});
+		expect(await unavailableRoute.authorizer.authorize("human-1")).toEqual({
+			ok: false,
+			reason: "grant_check_unavailable",
+		});
+
+		const unavailableAdmin = makeDeps({
+			admin: async () => ({
+				ok: false,
+				errorCode: "authz_unavailable",
+			}),
+		});
+		expect(await unavailableAdmin.authorizer.authorize("human-1")).toEqual({
+			ok: false,
+			reason: "grant_check_unavailable",
+		});
+
+		const thrownKind = makeDeps({
+			kind: async () => {
+				throw new Error("boom");
+			},
+		});
+		expect(await thrownKind.authorizer.authorize("human-1")).toEqual({
+			ok: false,
+			reason: "grant_check_unavailable",
+		});
+
+		const thrownAdmin = makeDeps({
+			admin: async () => {
+				throw new Error("boom");
+			},
+		});
+		expect(await thrownAdmin.authorizer.authorize("human-1")).toEqual({
+			ok: false,
+			reason: "grant_check_unavailable",
+		});
+
+		const thrownRoute = makeDeps({
+			route: async () => {
+				throw new Error("boom");
+			},
+		});
+		expect(await thrownRoute.authorizer.authorize("human-1")).toEqual({
+			ok: false,
+			reason: "grant_check_unavailable",
+		});
 	});
 });
 
@@ -307,6 +416,52 @@ describe("DrizzleConnectionBrokerAdapter rawBundle and id_token preservation", (
 	});
 });
 
+function makeMockAgentAuthority(
+	opts: {
+		principalClass?: "human" | "external" | "system" | "unclassified";
+		principalId?: string | null;
+		hasSandboxRole?: boolean;
+		throwOnStore?: boolean;
+		throwOnPrincipalClass?: boolean;
+	} = {},
+) {
+	const onDecision = vi.fn();
+	const hasLiveRole = vi.fn(async () => opts.hasSandboxRole ?? false);
+	const resolvePrincipal = vi.fn(async () =>
+		opts.principalId === undefined ? "dev-principal-id" : opts.principalId,
+	);
+	const principalClass = vi.fn(async () => {
+		if (opts.throwOnPrincipalClass) throw new Error("db_down");
+		return opts.principalClass ?? "human";
+	});
+	const withStore = vi.fn(
+		async <T>(
+			fn: (store: {
+				hasLiveRole: typeof hasLiveRole;
+				hasLiveAccountGrant: () => Promise<boolean>;
+			}) => Promise<T>,
+		): Promise<T> => {
+			if (opts.throwOnStore) throw new Error("store_down");
+			return fn({
+				hasLiveRole,
+				hasLiveAccountGrant: async () => false,
+			});
+		},
+	);
+	return {
+		principalClass,
+		resolvePrincipal,
+		guardDeps: {
+			withStore,
+			adminCheck: async () => "denied" as const,
+			onDecision,
+		},
+		hasLiveRole,
+		onDecision,
+		withStore,
+	};
+}
+
 describe("createSandboxAgentExecutors ALS capture", () => {
 	it("captures billing tenantId and abortSignal synchronously when stream is iterated outside runInScope", async () => {
 		const abortController = new AbortController();
@@ -337,6 +492,7 @@ describe("createSandboxAgentExecutors ALS capture", () => {
 			client: { streamCommand } as never,
 			broker: { resolve: brokerResolve } as never,
 			authorizer: { authorize: async () => ({ ok: true as const }) },
+			agentAuthority: makeMockAgentAuthority({ hasSandboxRole: true }) as never,
 		});
 
 		// Note: runGraphWithScope returns an unstarted async generator; iterating it below
@@ -383,6 +539,7 @@ describe("createSandboxAgentExecutors ALS capture", () => {
 			client: { streamCommand: vi.fn() } as never,
 			broker: { resolve: vi.fn() } as never,
 			authorizer: { authorize: async () => ({ ok: true as const }) },
+			agentAuthority: makeMockAgentAuthority({ hasSandboxRole: true }) as never,
 		});
 
 		const badGraph = cliExecutor.runGraph({
@@ -450,6 +607,9 @@ describe("createSandboxAgentExecutors ALS capture", () => {
 				client: { streamCommand } as never,
 				broker: { resolve: brokerResolve } as never,
 				authorizer: { authorize: async () => ({ ok: true as const }) },
+				agentAuthority: makeMockAgentAuthority({
+					hasSandboxRole: true,
+				}) as never,
 				nodeRepo: "cogni-dao/node-template",
 			});
 			const runRole = async (graphId: `${string}:${string}`, runId: string) => {
@@ -495,6 +655,549 @@ describe("createSandboxAgentExecutors ALS capture", () => {
 			expect(seenEnvs[1]?.GH_REPO).toBe("cogni-dao/node-template");
 		} finally {
 			fetchSpy.mockRestore();
+		}
+	});
+
+	it("preserves non-secret GH_REPO (without GH_TOKEN) on operator 401 for cli:developer and createSandboxShellCapability", async () => {
+		const seenEnvs: Array<Record<string, string>> = [];
+		const streamCommand = vi.fn(async function* (req: {
+			readonly envs: Record<string, string>;
+		}) {
+			seenEnvs.push({ ...req.envs });
+			yield {
+				type: "stdout" as const,
+				text: '{"event":"result","result":{"status":"SUCCESS","response":"ok","usage":{"input_tokens":1,"output_tokens":2}}}\n',
+			};
+			yield { type: "complete" as const, exitCode: 0, errorName: null };
+		});
+		const brokerResolve = vi.fn(async () => ({
+			provider: "google-antigravity" as const,
+			credentials: {
+				accessToken: "",
+				rawBundle: {
+					format: "agy-home-v1" as const,
+					files: { ".gemini/t": Buffer.from("t").toString("base64") },
+				},
+			},
+		}));
+		const fetchSpy = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation(async (input) => {
+				const url = String(input);
+				if (url.includes("/api/v1/vcs/push-token")) {
+					return new Response(JSON.stringify({}), { status: 401 });
+				}
+				return new Response(JSON.stringify({ ok: true }), { status: 200 });
+			});
+		try {
+			expect(
+				resolveNodeRepo(
+					{ WORK_ITEMS_PR_REPO: "a/.., cogni-dao/node-template" },
+					"cogni-dao/ignored",
+				),
+			).toBe("cogni-dao/node-template");
+			expect(
+				resolveNodeRepo(
+					{ WORK_ITEMS_PR_REPO: undefined },
+					"cogni-dao/from-spec",
+				),
+			).toBe("cogni-dao/from-spec");
+
+			const cliExecutor = createCliHarnessExecutor({
+				env: {
+					NODE_AI_OPERATOR_KEY: "op-key-expired",
+					COGNI_OPERATOR_URL: "https://cognidao.org",
+				} as never,
+				client: { streamCommand } as never,
+				broker: { resolve: brokerResolve } as never,
+				authorizer: { authorize: async () => ({ ok: true as const }) },
+				agentAuthority: makeMockAgentAuthority({
+					hasSandboxRole: true,
+				}) as never,
+				nodeRepo: "cogni-dao/node-template",
+			});
+			const result = runGraphWithScope({
+				executor: cliExecutor,
+				req: {
+					runId: "11111111-1111-4111-8111-111111111131",
+					graphId: "cli:developer",
+					messages: [{ role: "user", content: "check" }],
+					modelRef: {
+						providerKey: "antigravity",
+						modelId: "default",
+						connectionId: "22222222-2222-4222-8222-222222222222",
+					},
+				},
+				ctx: { actorUserId: "u-role" } as never,
+				billing: {
+					billingAccountId: "ba-role",
+					virtualKeyId: "vk-role",
+					requestId: "req-role",
+					traceId: "trace-role",
+				} as never,
+				llmService: new AntigravityModelProvider().createLlmService(),
+				usageSource: "antigravity" as never,
+			});
+			for await (const _ev of result.stream) {
+				// drain
+			}
+			expect(await result.final).toMatchObject({ ok: true });
+			expect(seenEnvs[0]?.GH_REPO).toBe("cogni-dao/node-template");
+			expect(seenEnvs[0]?.GH_TOKEN).toBeUndefined();
+
+			let shellBody: { envs?: Record<string, string> } | undefined;
+			fetchSpy.mockImplementation(async (input, init) => {
+				const url = String(input);
+				if (url.includes("/api/v1/vcs/push-token")) {
+					return new Response(JSON.stringify({}), { status: 401 });
+				}
+				if (init?.body && typeof init.body === "string") {
+					shellBody = JSON.parse(init.body) as {
+						envs?: Record<string, string>;
+					};
+				}
+				return new Response('data: {"type":"execution_complete"}\n\n', {
+					status: 200,
+					headers: { "content-type": "text/event-stream" },
+				});
+			});
+			const shellCap = createSandboxShellCapability(
+				{
+					SANDBOX_EXECD_TOKEN: "execd-tok",
+					SANDBOX_BASE_URL: "https://sandbox.test",
+					NODE_AI_OPERATOR_KEY: "op-key-expired",
+					COGNI_OPERATOR_URL: "https://cognidao.org",
+				} as never,
+				"cogni-dao/node-template",
+			);
+			expect(shellCap).not.toBeNull();
+			await runGraphWithScope({
+				executor: {
+					runGraph: () => ({
+						stream: (async function* () {
+							yield { type: "done" as const };
+						})(),
+						final: (async () => {
+							await shellCap?.run({ command: "true", timeoutMs: 5000 });
+							return {
+								ok: true as const,
+								runId: "11111111-1111-4111-8111-111111111132",
+								requestId: "req-shell",
+							};
+						})(),
+					}),
+				},
+				req: {
+					runId: "11111111-1111-4111-8111-111111111132",
+					graphId: "cli:developer",
+					messages: [],
+					modelRef: { providerKey: "antigravity", modelId: "default" },
+				},
+				billing: {
+					billingAccountId: "ba-shell",
+					virtualKeyId: "vk-shell",
+					requestId: "req-shell",
+					traceId: "trace-shell",
+				} as never,
+				llmService: new AntigravityModelProvider().createLlmService(),
+				usageSource: "antigravity" as never,
+			}).final;
+			expect(shellBody?.envs).toMatchObject({
+				GH_REPO: "cogni-dao/node-template",
+			});
+			expect(shellBody?.envs?.GH_TOKEN).toBeUndefined();
+		} finally {
+			fetchSpy.mockRestore();
+		}
+	});
+
+	it("enforces sandbox:exec principal lock on cli:developer before spawn and skips it for cli-knowledge-reviewer and external callers (NO_DEAD_GRANT_TOGGLES)", async () => {
+		const runCase = async (params: {
+			graphId: `${string}:${string}`;
+			runId: string;
+			actorUserId: string;
+			authority: ReturnType<typeof makeMockAgentAuthority>;
+		}) => {
+			const streamCommand = vi.fn(async function* () {
+				yield {
+					type: "stdout" as const,
+					text: '{"event":"result","result":{"status":"SUCCESS","response":"ok","usage":{"input_tokens":1,"output_tokens":2}}}\n',
+				};
+				yield { type: "complete" as const, exitCode: 0, errorName: null };
+			});
+			const brokerResolve = vi.fn(async () => ({
+				provider: "google-antigravity" as const,
+				credentials: {
+					accessToken: "",
+					rawBundle: {
+						format: "agy-home-v1" as const,
+						files: { ".gemini/t": Buffer.from("t").toString("base64") },
+					},
+				},
+			}));
+			const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+				new Response(
+					JSON.stringify({
+						token: "ghs_test_token_1234567890",
+						expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+						owner: "cogni-dao",
+						repo: "node-template",
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				),
+			);
+			try {
+				const cliExecutor = createCliHarnessExecutor({
+					env: {
+						NODE_AI_OPERATOR_KEY: "op-key-test",
+						COGNI_OPERATOR_URL: "https://cognidao.org",
+					} as never,
+					client: { streamCommand } as never,
+					broker: { resolve: brokerResolve } as never,
+					authorizer: { authorize: async () => ({ ok: true as const }) },
+					agentAuthority: params.authority as never,
+					nodeRepo: "cogni-dao/node-template",
+				});
+				const result = runGraphWithScope({
+					executor: cliExecutor,
+					req: {
+						runId: params.runId,
+						graphId: params.graphId,
+						messages: [{ role: "user", content: "hi" }],
+						modelRef: {
+							providerKey: "antigravity",
+							modelId: "default",
+							connectionId: "22222222-2222-4222-8222-222222222222",
+						},
+					},
+					ctx: { actorUserId: params.actorUserId } as never,
+					billing: {
+						billingAccountId: "ba-lock",
+						virtualKeyId: "vk-lock",
+						requestId: "req-lock",
+						traceId: "trace-lock",
+					} as never,
+					llmService: new AntigravityModelProvider().createLlmService(),
+					usageSource: "antigravity" as never,
+				});
+				for await (const _ev of result.stream) {
+					// drain
+				}
+				return {
+					final: await result.final,
+					streamCommand,
+					brokerResolve,
+					fetchSpy,
+				};
+			} finally {
+				fetchSpy.mockRestore();
+			}
+		};
+
+		// Off -> denied before slot, credentials, push-token, or spawn
+		const deniedAuth = makeMockAgentAuthority({ hasSandboxRole: false });
+		const denied = await runCase({
+			graphId: "cli:developer",
+			runId: "11111111-1111-4111-8111-111111111141",
+			actorUserId: "u-human",
+			authority: deniedAuth,
+		});
+		expect(denied.final).toMatchObject({ ok: false, error: "invalid_request" });
+		expect(denied.streamCommand).not.toHaveBeenCalled();
+		expect(denied.brokerResolve).not.toHaveBeenCalled();
+		expect(denied.fetchSpy).not.toHaveBeenCalled();
+		expect(deniedAuth.resolvePrincipal).toHaveBeenCalledWith("cli-developer");
+		expect(deniedAuth.onDecision).toHaveBeenCalledWith(
+			expect.objectContaining({
+				principal: "dev-principal-id",
+				subject: "u-human",
+				payer: "ba-lock",
+				tool: "core__sandbox_shell",
+				decision: "deny",
+				code: "policy_denied",
+				reason: "no_role",
+				runId: "11111111-1111-4111-8111-111111111141",
+			}),
+		);
+
+		// On -> allowed
+		const allowedAuth = makeMockAgentAuthority({ hasSandboxRole: true });
+		const allowed = await runCase({
+			graphId: "cli:developer",
+			runId: "11111111-1111-4111-8111-111111111142",
+			actorUserId: "u-human",
+			authority: allowedAuth,
+		});
+		expect(allowed.final).toMatchObject({ ok: true });
+		expect(allowed.streamCommand).toHaveBeenCalledTimes(1);
+		expect(allowedAuth.onDecision).toHaveBeenCalledWith(
+			expect.objectContaining({
+				principal: "dev-principal-id",
+				subject: "u-human",
+				tool: "core__sandbox_shell",
+				decision: "allow",
+				code: "allowed",
+			}),
+		);
+
+		// Fail-closed: missing principalId
+		const missingPrincipal = await runCase({
+			graphId: "cli:developer",
+			runId: "11111111-1111-4111-8111-111111111143",
+			actorUserId: "u-human",
+			authority: makeMockAgentAuthority({
+				principalId: null,
+				hasSandboxRole: true,
+			}),
+		});
+		expect(missingPrincipal.final).toMatchObject({
+			ok: false,
+			error: "invalid_request",
+		});
+		expect(missingPrincipal.streamCommand).not.toHaveBeenCalled();
+
+		// Fail-closed: store unavailable
+		const storeErrAuth = makeMockAgentAuthority({ throwOnStore: true });
+		const storeErr = await runCase({
+			graphId: "cli:developer",
+			runId: "11111111-1111-4111-8111-111111111144",
+			actorUserId: "u-human",
+			authority: storeErrAuth,
+		});
+		expect(storeErr.final).toMatchObject({
+			ok: false,
+			error: "invalid_request",
+		});
+		expect(storeErr.streamCommand).not.toHaveBeenCalled();
+		expect(storeErrAuth.onDecision).toHaveBeenCalledWith(
+			expect.objectContaining({
+				decision: "deny",
+				code: "authz_unavailable",
+				reason: "store_unavailable",
+			}),
+		);
+
+		// Fail-closed: system principalClass & principalClass lookup failure
+		const sysDenied = await runCase({
+			graphId: "cli:developer",
+			runId: "11111111-1111-4111-8111-111111111145",
+			actorUserId: "sys-1",
+			authority: makeMockAgentAuthority({
+				principalClass: "system",
+				hasSandboxRole: true,
+			}),
+		});
+		expect(sysDenied.final).toMatchObject({
+			ok: false,
+			error: "invalid_request",
+		});
+		expect(sysDenied.streamCommand).not.toHaveBeenCalled();
+
+		const classErr = await runCase({
+			graphId: "cli:developer",
+			runId: "11111111-1111-4111-8111-111111111146",
+			actorUserId: "u-human",
+			authority: makeMockAgentAuthority({ throwOnPrincipalClass: true }),
+		});
+		expect(classErr.final).toMatchObject({
+			ok: false,
+			error: "invalid_request",
+		});
+		expect(classErr.streamCommand).not.toHaveBeenCalled();
+
+		// cli:knowledge-reviewer does not list core__sandbox_shell -> skips principal lock
+		const reviewerAuth = makeMockAgentAuthority({ hasSandboxRole: false });
+		const reviewer = await runCase({
+			graphId: "cli:knowledge-reviewer",
+			runId: "11111111-1111-4111-8111-111111111147",
+			actorUserId: "u-human",
+			authority: reviewerAuth,
+		});
+		expect(reviewer.final).toMatchObject({ ok: true });
+		expect(reviewer.streamCommand).toHaveBeenCalledTimes(1);
+		expect(reviewerAuth.withStore).not.toHaveBeenCalled();
+
+		// External caller already gated by authorizer.authorize -> not blocked by developer toggle
+		const externalAuth = makeMockAgentAuthority({
+			principalClass: "external",
+			hasSandboxRole: false,
+		});
+		const external = await runCase({
+			graphId: "cli:developer",
+			runId: "11111111-1111-4111-8111-111111111148",
+			actorUserId: "ext-agent-1",
+			authority: externalAuth,
+		});
+		expect(external.final).toMatchObject({ ok: true });
+		expect(external.streamCommand).toHaveBeenCalledTimes(1);
+		expect(externalAuth.withStore).not.toHaveBeenCalled();
+	});
+
+	it("auto-resolves omitted BYO connectionId in resolveChatByoModelRef and fails fast when disconnected", async () => {
+		const reader = vi.fn(
+			async () =>
+				new Map([
+					["google-antigravity", "11111111-1111-4111-8111-111111111111"],
+					["openai-chatgpt", "22222222-2222-4222-8222-222222222222"],
+					["openai-compatible", "33333333-3333-4333-8333-333333333333"],
+				]),
+		);
+
+		// Platform modelRef passes through without reading connections.
+		await expect(
+			resolveChatByoModelRef(
+				{ providerKey: "platform", modelId: "gpt-oss-120b" },
+				reader,
+			),
+		).resolves.toEqual({
+			ok: true,
+			modelRef: { providerKey: "platform", modelId: "gpt-oss-120b" },
+		});
+		expect(reader).not.toHaveBeenCalled();
+
+		// Explicit connectionId passes through without reading connections.
+		await expect(
+			resolveChatByoModelRef(
+				{
+					providerKey: "antigravity",
+					modelId: "default",
+					connectionId: "99999999-9999-4999-8999-999999999999",
+				},
+				reader,
+			),
+		).resolves.toEqual({
+			ok: true,
+			modelRef: {
+				providerKey: "antigravity",
+				modelId: "default",
+				connectionId: "99999999-9999-4999-8999-999999999999",
+			},
+		});
+		expect(reader).not.toHaveBeenCalled();
+
+		// Omitted (or blank) connectionId resolves for all 3 BYO providers.
+		await expect(
+			resolveChatByoModelRef(
+				{ providerKey: "antigravity", modelId: "default" },
+				reader,
+			),
+		).resolves.toEqual({
+			ok: true,
+			modelRef: {
+				providerKey: "antigravity",
+				modelId: "default",
+				connectionId: "11111111-1111-4111-8111-111111111111",
+			},
+		});
+		await expect(
+			resolveChatByoModelRef(
+				{ providerKey: "codex", modelId: "gpt-5.3-codex", connectionId: "   " },
+				reader,
+			),
+		).resolves.toEqual({
+			ok: true,
+			modelRef: {
+				providerKey: "codex",
+				modelId: "gpt-5.3-codex",
+				connectionId: "22222222-2222-4222-8222-222222222222",
+			},
+		});
+		await expect(
+			resolveChatByoModelRef(
+				{ providerKey: "openai-compatible", modelId: "local-llama" },
+				reader,
+			),
+		).resolves.toEqual({
+			ok: true,
+			modelRef: {
+				providerKey: "openai-compatible",
+				modelId: "local-llama",
+				connectionId: "33333333-3333-4333-8333-333333333333",
+			},
+		});
+
+		// Disconnected BYO provider returns { ok: false, error }.
+		await expect(
+			resolveChatByoModelRef(
+				{ providerKey: "antigravity", modelId: "default" },
+				async () => new Map(),
+			),
+		).resolves.toMatchObject({
+			ok: false,
+			error: expect.stringContaining('No active "antigravity" connection'),
+		});
+	});
+
+	it("returns terminal graphErrorRunResult instead of throwing synchronously when connectionId or broker is missing", async () => {
+		const warn = vi.fn();
+		const spy = vi.spyOn(containerMod, "getContainer").mockReturnValue({
+			log: { warn, info: vi.fn(), error: vi.fn(), debug: vi.fn() },
+			langfuse: null,
+			nodeId: "node-test",
+		} as never);
+		try {
+			const makeExecutor = (broker?: unknown) =>
+				createScopedGraphExecutor({
+					executor: { runGraph: vi.fn() } as never,
+					billing: {
+						billingAccountId: "ba-1",
+						virtualKeyId: "vk-1",
+						requestId: "req-1",
+						traceId: "trace-1",
+					} as never,
+					preflightCheckFn: vi.fn(async () => ({ allowed: true })) as never,
+					commitByoUsage: vi.fn(async () => {}) as never,
+					resolver: {
+						resolve: () => ({
+							requiresConnection: true,
+							usageSource: "antigravity",
+						}),
+					} as never,
+					actorId: "user-1",
+					runKind: undefined,
+					...(broker ? { broker: broker as never } : {}),
+				});
+
+			const missingConn = makeExecutor({ resolve: vi.fn() }).runGraph(
+				{
+					runId: "11111111-1111-4111-8111-111111111191",
+					graphId: "cli:developer",
+					messages: [{ role: "user", content: "hi" }],
+					modelRef: { providerKey: "antigravity", modelId: "default" },
+				},
+				{ actorUserId: "user-1", requestId: "req-missing-conn" },
+			);
+			const missingConnEvents = [];
+			for await (const ev of missingConn.stream) missingConnEvents.push(ev);
+			expect(await missingConn.final).toMatchObject({
+				ok: false,
+				error: "invalid_request",
+			});
+			expect(missingConnEvents.map((e) => e.type)).toEqual(["error", "done"]);
+
+			const missingBroker = makeExecutor(undefined).runGraph(
+				{
+					runId: "11111111-1111-4111-8111-111111111192",
+					graphId: "cli:developer",
+					messages: [{ role: "user", content: "hi" }],
+					modelRef: {
+						providerKey: "antigravity",
+						modelId: "default",
+						connectionId: "22222222-2222-4222-8222-222222222222",
+					},
+				},
+				{ actorUserId: "user-1", requestId: "req-missing-broker" },
+			);
+			const missingBrokerEvents = [];
+			for await (const ev of missingBroker.stream) missingBrokerEvents.push(ev);
+			expect(await missingBroker.final).toMatchObject({
+				ok: false,
+				error: "provider_unavailable",
+			});
+			expect(missingBrokerEvents.map((e) => e.type)).toEqual(["error", "done"]);
+			expect(warn).toHaveBeenCalledTimes(2);
+		} finally {
+			spy.mockRestore();
 		}
 	});
 });

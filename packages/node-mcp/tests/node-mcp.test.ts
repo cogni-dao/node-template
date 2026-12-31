@@ -1674,3 +1674,129 @@ describe("knowledge contribution lifecycle, RBAC wording, schema parity, and def
 		}
 	});
 });
+
+describe("allowedWriteTools write allowlist filtering", () => {
+	function harnessWithAllowed(
+		allowedWriteTools?: ReadonlySet<string> | readonly string[],
+		extraTools?: readonly NodeMcpExtraTool[],
+	) {
+		const reads = Object.fromEntries(
+			CORE_MCP_READ_TOOL_NAMES.map((n) => [
+				n,
+				vi.fn(async () => ({ status: 200, body: { tool: n } })),
+			]),
+		) as unknown as NodeMcpDeps<Attribution>["reads"];
+		const writes = Object.fromEntries(
+			CORE_MCP_WRITE_TOOL_NAMES.map((n) => [
+				n,
+				vi.fn(async () => ({ status: 201, body: { wrote: n } })),
+			]),
+		) as unknown as NodeMcpDeps<Attribution>["writes"];
+		const authorizeRoute = vi.fn(async () => ({ decision: "allow" as const }));
+		const routeAttribution = vi.fn(
+			(actorUserId: string): Attribution => ({
+				actorUserId,
+				requester: null,
+				runId: null,
+			}),
+		);
+		const log = { info: vi.fn(), warn: vi.fn() };
+		const handler = createNodeMcpHandler<Attribution>({
+			serverInfo: { name: "test-node", version: "0.0.0" },
+			reads,
+			writes,
+			authorizeRoute,
+			routeAttribution,
+			log,
+			extraTools,
+			...(allowedWriteTools !== undefined ? { allowedWriteTools } : {}),
+		});
+		return { handler, reads, writes, authorizeRoute };
+	}
+
+	it("narrows listed writes and extra write tools, keeps reads, and rejects hidden calls before handler execution", async () => {
+		const extraWriteRun = vi.fn(async () => ({
+			status: 200,
+			body: { ok: true },
+		}));
+		const extraReadRun = vi.fn(async () => ({
+			status: 200,
+			body: { ok: true },
+		}));
+		const extra: NodeMcpExtraTool[] = [
+			{
+				name: "extra_write",
+				description: "extra write",
+				inputSchema: z.object({}),
+				authority: "extra.write",
+				run: extraWriteRun,
+			},
+			{
+				name: "extra_read",
+				description: "extra read",
+				inputSchema: z.object({}),
+				run: extraReadRun,
+			},
+		];
+
+		const narrowed = harnessWithAllowed(["work_item_artifact_record"], extra);
+		const narrowedList = await rpc(narrowed.handler, "tools/list");
+		const narrowedNames: string[] = narrowedList.body.result.tools.map(
+			(t: { name: string }) => t.name,
+		);
+		expect(narrowedNames.sort()).toEqual(
+			[
+				...CORE_MCP_READ_TOOL_NAMES,
+				"extra_read",
+				"work_item_artifact_record",
+			].sort(),
+		);
+		const hiddenCore = await callTool(narrowed.handler, "work_item_update", {
+			id: "task.1",
+			reason: "r",
+			set: { status: "needs_triage" },
+		});
+		expect(hiddenCore.body.error ?? hiddenCore.body.result).toBeDefined();
+		expect(narrowed.writes.work_item_update).not.toHaveBeenCalled();
+		expect(narrowed.authorizeRoute).not.toHaveBeenCalled();
+
+		const hiddenExtra = await callTool(narrowed.handler, "extra_write", {});
+		expect(hiddenExtra.body.error ?? hiddenExtra.body.result).toBeDefined();
+		expect(extraWriteRun).not.toHaveBeenCalled();
+
+		const empty = harnessWithAllowed([], extra);
+		const emptyList = await rpc(empty.handler, "tools/list");
+		expect(
+			emptyList.body.result.tools.map((t: { name: string }) => t.name).sort(),
+		).toEqual([...CORE_MCP_READ_TOOL_NAMES, "extra_read"].sort());
+
+		const readOnlyReq = new Request(
+			"https://node.internal/api/v1/mcp?toolset=read",
+			{
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					accept: "application/json, text/event-stream",
+				},
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: 1,
+					method: "tools/list",
+					params: {},
+				}),
+			},
+		);
+		const readOnlyRes = await (
+			await narrowed.handler(readOnlyReq, { caller, reqId: "req-ro" })
+		).json();
+		expect(
+			readOnlyRes.result.tools.map((t: { name: string }) => t.name).sort(),
+		).toEqual([...CORE_MCP_READ_TOOL_NAMES, "extra_read"].sort());
+
+		const omitted = harnessWithAllowed(undefined, extra);
+		const omittedList = await rpc(omitted.handler, "tools/list");
+		expect(omittedList.body.result.tools).toHaveLength(
+			CORE_MCP_TOOL_NAMES.length + extra.length,
+		);
+	});
+});

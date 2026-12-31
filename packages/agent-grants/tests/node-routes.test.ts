@@ -13,6 +13,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { type AgentAuthoritySql, buildPermissionCatalog, buildRequiresById, createAgentToolAuthority } from "../src/host";
+import { createPostgresAgentGrantsStore, type SqlTag } from "../src/postgres";
 import { composeAgentRoutes, NO_ROUTE_TWIN, ROUTE_ONLY_CAPABILITIES, SAME_DOOR_ROUTES } from "../src/same-door";
 import { runSameDoorParity, SAME_DOOR_PARITY_RULES, unmappedWriteTools } from "../src/same-door-parity";
 import type { ToolRequires } from "../src/types";
@@ -55,8 +56,9 @@ describe("composeAgentRoutes", () => {
 
   it("throws when a node reuses a baseline key; it never replaces", () => {
     expect(() => composeAgentRoutes({ sameDoorRoutes: { core__work_item_update: { scope: "x:y", routes: ["a.b"] } } })).toThrow(/ROUTE_COLLISION/);
+    expect(() => composeAgentRoutes({ sameDoorRoutes: { core__sandbox_shell: { scope: "x:y", routes: ["a.b"] } } })).toThrow(/ROUTE_COLLISION/);
     expect(() => composeAgentRoutes({ routeOnlyCapabilities: { "knowledge.read": { requires: audit, routes: ["a.b"] } } })).toThrow(/ROUTE_COLLISION/);
-    expect(() => composeAgentRoutes({ noRouteTwin: { core__sandbox_shell: "a reason that is long enough" } })).toThrow(/ROUTE_COLLISION/);
+    expect(() => composeAgentRoutes({ noRouteTwin: { core__knowledge_write: "a reason that is long enough" } })).toThrow(/ROUTE_COLLISION/);
   });
 
   it("throws when a tool is both twinned and exempt, or one route id sits under two entries", () => {
@@ -78,6 +80,18 @@ describe("buildPermissionCatalog with a node's routes", () => {
     expect(catalog.declaredScopes).toEqual(expect.arrayContaining([trade.scope, audit.scope]));
     expect(catalog.askableScopes).toEqual(expect.arrayContaining([trade.scope, audit.scope]));
     expect(catalog.permissions.map((p) => p.scope)).toEqual(expect.arrayContaining([trade.scope, audit.scope]));
+  });
+
+  it("makes sandbox:exec askable via SAME_DOOR_ROUTES when core__sandbox_shell declares it", () => {
+    const sandbox: ToolRequires = {
+      scope: "sandbox:exec",
+      kind: "node",
+      subject: "member",
+      label: "Run commands in the sandbox",
+      description: "Run shell commands and edit code in the node's sandbox.",
+    };
+    const catalog = buildPermissionCatalog(buildRequiresById([{ id: "core__sandbox_shell", requires: sandbox }]));
+    expect(catalog.askableScopes).toContain("sandbox:exec");
   });
 
   it("leaves a node tool's scope declared but not askable until a route twins it", () => {
@@ -188,5 +202,68 @@ describe("the exported same-door parity suite", () => {
       routes: composeAgentRoutes(nodeRoutes),
     });
     expect(rows).toEqual(SAME_DOOR_PARITY_RULES.map((r) => r.name));
+  });
+});
+
+describe("postgres wallet hint fallback (bug.0135)", () => {
+  const walletLong = "0x2e7E786c1fb7bEBc5700bD710721B3D68B2A9A97";
+  const walletShort = "0x12345678";
+  const baseRow = {
+    id: "r1",
+    principal_user_id: "u1",
+    scope: "sandbox:exec",
+    approved_by: null,
+    created_at: "2026-12-30T00:00:00.000Z",
+    resource: "node",
+    account_id: null,
+    expires_at: null,
+    slug: null,
+    kind: "external",
+    user_name: "tester",
+  };
+
+  it("prefers GitHub id over wallet, falls back to truncated or short wallet, and returns null when neither is present", async () => {
+    const queries: string[] = [];
+    const sql: SqlTag = async (strings) => {
+      const q = strings.join("?");
+      queries.push(q);
+      if (q.includes("COUNT(*)") || q.includes("count(*)")) return [{ n: 4 }];
+      if (q.includes("JOIN agent_principals p ON p.user_id = r.principal_user_id AND p.kind = 'internal'")) return [];
+      if (q.includes("r.link_hash =")) {
+        return [{ ...baseRow, github_id: null, wallet_id: walletLong }];
+      }
+      return [
+        { ...baseRow, id: "r1", github_id: "42", wallet_id: walletLong },
+        { ...baseRow, id: "r2", github_id: null, wallet_id: walletLong },
+        { ...baseRow, id: "r3", github_id: null, wallet_id: walletShort },
+        { ...baseRow, id: "r4", github_id: null, wallet_id: null },
+      ];
+    };
+    const store = createPostgresAgentGrantsStore(sql);
+
+    const listed = await store.listRoleRows(10);
+    expect(listed.rows.map((r) => r.hint)).toEqual([
+      "GitHub id 42",
+      "Wallet 0x2e7E…9A97",
+      "Wallet 0x12345678",
+      null,
+    ]);
+
+    const acct = await store.listAccountRoleRows("ba-1", 10);
+    expect(acct.rows.map((r) => r.hint)).toEqual([
+      "GitHub id 42",
+      "Wallet 0x2e7E…9A97",
+      "Wallet 0x12345678",
+      null,
+    ]);
+
+    const pending = await store.findPendingByLink({ linkHash: "h", resource: "node" });
+    expect(pending?.hint).toBe("Wallet 0x2e7E…9A97");
+
+    const walletQueries = queries.filter((q) => q.includes("provider = 'wallet'"));
+    expect(walletQueries).toHaveLength(3);
+    for (const q of walletQueries) {
+      expect(q).toContain("ORDER BY b.external_id LIMIT 1");
+    }
   });
 });

@@ -199,6 +199,50 @@ describe("AgentAccessSection: an admin", () => {
     expect(mineCell.querySelector("span")).toHaveClass("font-mono"); // an identifier, in mono
   });
 
+  it("KIND_IS_SHOWN_TRUTHFULLY: renders humans with human badge, unquoted binding/name, no outside badge, and People and outside agents heading", async () => {
+    fetchMock.mockImplementation(() =>
+      json(200, {
+        canManage: true,
+        more: 0,
+        permissions: [
+          row({
+            section: "pending",
+            principalUserId: "human-1",
+            who: "Wallet 0x2e7e…9a97",
+            outside: false,
+            principalKind: "human",
+            hint: null,
+            scope: "sandbox:exec",
+            label: "Run commands in the sandbox",
+            description: "Run shell commands and edit code in the node's sandbox.",
+          }),
+          row({
+            section: "outside",
+            principalUserId: "human-2",
+            who: "Alice",
+            outside: false,
+            principalKind: "human",
+            hint: "Wallet 0x1111…2222",
+            scope: "sandbox:exec",
+            label: "Run commands in the sandbox",
+            description: "Run shell commands and edit code in the node's sandbox.",
+            on: true,
+          }),
+        ],
+      })
+    );
+    render(<AgentAccessSection endpoints={ENDPOINTS} />);
+    await screen.findByRole("table");
+    expect(screen.getByText("People and outside agents")).toBeInTheDocument();
+    expect(screen.queryByText("outside")).toBeNull();
+    expect(screen.queryByText("No linked account")).toBeNull();
+    expect(document.body.textContent).not.toContain("Unnamed agent");
+    const pendingCell = within(screen.getByRole("switch", { name: /^Wallet 0x2e7e…9a97: Run commands in the sandbox$/ }).closest("tr")!).getAllByRole("cell")[0]!;
+    expect(pendingCell.textContent).toBe("humanWallet 0x2e7e…9a97");
+    const aliceCell = within(screen.getByRole("switch", { name: /^Alice: Run commands in the sandbox$/ }).closest("tr")!).getAllByRole("cell")[0]!;
+    expect(aliceCell.textContent).toBe("humanAliceWallet 0x1111…2222");
+  });
+
   it("says how many outside rows are not shown when the list is cut", async () => {
     more = 7;
     fetchMock.mockImplementation(() => json(200, view()));

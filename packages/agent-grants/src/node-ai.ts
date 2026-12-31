@@ -19,9 +19,25 @@
  * @public
  */
 
-import type { NodeAiPermissionView, PendingAskView, RoleRow } from "./types";
+import type { NodeAiPermissionView, PendingAskView, RolePrincipalKind, RoleRow } from "./types";
 
-const NEUTRAL_WHO = "Unnamed agent";
+function resolveRowIdentity(
+  row: Pick<RoleRow, "internal" | "principalKind" | "name" | "hint">
+): { who: string; outside: boolean; principalKind: RolePrincipalKind; hint: string | null } | null {
+  const principalKind: RolePrincipalKind = row.principalKind ?? (row.internal ? "internal" : "external");
+  const name = typeof row.name === "string" && row.name.trim().length > 0 ? row.name.trim() : null;
+  const hint = typeof row.hint === "string" && row.hint.trim().length > 0 ? row.hint.trim() : null;
+  if (principalKind === "internal") {
+    return name ? { who: name, outside: false, principalKind: "internal", hint: null } : null;
+  }
+  if (principalKind === "human") {
+    if (name) return { who: name, outside: false, principalKind: "human", hint };
+    if (hint) return { who: hint, outside: false, principalKind: "human", hint: null };
+    return null;
+  }
+  if (!name) return null;
+  return { who: name, outside: true, principalKind, hint };
+}
 
 export function buildNodeAiView(input: {
   /** scope -> the declaration (`requires`) that names it: every tool contract and every route-only capability. */
@@ -39,16 +55,15 @@ export function buildNodeAiView(input: {
   };
   const out: NodeAiPermissionView[] = [];
 
-  // 1. Asks waiting: any principal with a pending row.
+  // 1. Asks waiting: any principal with a pending row and truthful identity.
   for (const row of input.rows.filter((r) => r.state === "pending")) {
     const n = named(row.scope);
-    if (!n) continue;
+    const id = resolveRowIdentity(row);
+    if (!n || !id) continue;
     out.push({
       section: "pending",
       principalUserId: row.principalUserId,
-      who: row.name ?? NEUTRAL_WHO,
-      outside: !row.internal,
-      hint: row.hint,
+      ...id,
       scope: row.scope,
       ...n,
       on: false,
@@ -76,6 +91,7 @@ export function buildNodeAiView(input: {
             principalUserId: ai.userId,
             who: ai.slug, // NAMES_ARE_IDENTIFIERS: the slug is the name
             outside: false,
+            principalKind: "internal" as const,
             hint: null,
             scope,
             ...n,
@@ -90,16 +106,15 @@ export function buildNodeAiView(input: {
     out.push(...rows);
   }
 
-  // 3. Outside agents: live rows for anyone who is not one of this node's AI.
+  // 3. People and outside agents: live rows for anyone who is not one of this node's AI.
   for (const row of input.rows.filter((r) => r.state === "granted" && !r.internal)) {
     const n = named(row.scope);
-    if (!n) continue;
+    const id = resolveRowIdentity(row);
+    if (!n || !id) continue;
     out.push({
       section: "outside",
       principalUserId: row.principalUserId,
-      who: row.name ?? NEUTRAL_WHO,
-      outside: true,
-      hint: row.hint,
+      ...id,
       scope: row.scope,
       ...n,
       on: true,
@@ -113,20 +128,19 @@ export function buildNodeAiView(input: {
 
 /**
  * One waiting ask found by its one-time link token, as a table row (section `pending`, Off, `viaLink`). The page highlights it and sends the
- * token back to decide it. Null when the scope has no declaration (never shown raw).
+ * token back to decide it. Null when the scope has no declaration (never shown raw) or the caller lacks truthful identity.
  */
 export function buildAskView(
   ask: PendingAskView,
   declarations: Readonly<Record<string, { readonly label?: string | undefined; readonly description?: string | undefined }>>
 ): NodeAiPermissionView | null {
   const d = declarations[ask.scope];
-  if (!d?.label || !d.description) return null;
+  const id = resolveRowIdentity(ask);
+  if (!d?.label || !d.description || !id) return null;
   return {
     section: "pending",
     principalUserId: ask.principalUserId,
-    who: ask.name ?? NEUTRAL_WHO,
-    outside: !ask.internal,
-    hint: ask.hint,
+    ...id,
     scope: ask.scope,
     label: d.label,
     description: d.description,
@@ -180,6 +194,7 @@ export function buildAccountAiView(input: {
             principalUserId: ai.userId,
             who: ai.slug, // NAMES_ARE_IDENTIFIERS: the slug is the name
             outside: false,
+            principalKind: "internal" as const,
             hint: null,
             scope,
             ...n,
@@ -196,13 +211,12 @@ export function buildAccountAiView(input: {
 
   for (const row of live.filter((r) => !r.internal)) {
     const n = named(row.scope);
-    if (!n) continue;
+    const id = resolveRowIdentity(row);
+    if (!n || !id) continue;
     out.push({
       section: "outside",
       principalUserId: row.principalUserId,
-      who: row.name ?? NEUTRAL_WHO,
-      outside: true,
-      hint: row.hint,
+      ...id,
       scope: row.scope,
       ...n,
       on: true,

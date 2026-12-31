@@ -191,6 +191,7 @@ import { createRepoCapability } from "@/bootstrap/capabilities/repo";
 import {
 	createSandboxExecdClient,
 	createSandboxShellCapability,
+	resolveNodeRepo,
 } from "@/bootstrap/capabilities/sandbox-workspace";
 import { createScheduleCapability } from "@/bootstrap/capabilities/schedule";
 import { createGithubReadVcsCapability } from "@/bootstrap/capabilities/vcs";
@@ -208,7 +209,6 @@ import {
 	createAdminCheckNodeAdminAuthority,
 	createApproversNodeAdminAuthority,
 	createSandboxActorAuthorizer,
-	parseCodingActorIds,
 	type SandboxActorAuthorizer,
 } from "@/bootstrap/node-admin-gate";
 import { createNodeAdminPort } from "@/bootstrap/node-admin-port";
@@ -398,7 +398,7 @@ export interface Container {
 	connectionBroker: ConnectionBrokerPort | undefined;
 	/** Execd sandbox client — undefined when SANDBOX_EXECD_TOKEN or sandbox origin is unset */
 	sandboxExecdClient: ExecdSandboxClient | undefined;
-	/** v0 shared-sandbox cohort authorizer (COGNI_CODING_ACTOR_IDS + nodeAdmin + external sandbox:exec) */
+	/** v0 shared-sandbox cohort authorizer (nodeAdmin + human/external sandbox:exec) */
 	sandboxActorAuthorizer: SandboxActorAuthorizer;
 	/** Narrow ephemeral Redis store for headless Antigravity login state and locks */
 	antigravityLoginStore: AntigravityLoginStore;
@@ -1201,7 +1201,13 @@ function createContainer(): Container {
 		repoCapability,
 		scheduleCapability,
 		vcsCapability: githubReadVcs,
-		sandboxShellCapability: createSandboxShellCapability(env),
+		sandboxShellCapability: createSandboxShellCapability(
+			env,
+			resolveNodeRepo(
+				env,
+				getLedgerConfig()?.activitySources?.github?.sourceRefs?.[0] ?? null,
+			),
+		),
 		runningBuildSha: env.APP_BUILD_SHA,
 		workItemCapability,
 		accountCreditsCapability: createAccountCreditsCapability({
@@ -1410,7 +1416,6 @@ function createContainer(): Container {
 	const sandboxActorAuthorizer = createSandboxActorAuthorizer({
 		nodeAdmin,
 		agentAuthority,
-		allowlistedActorIds: parseCodingActorIds(env.COGNI_CODING_ACTOR_IDS),
 	});
 
 	return {

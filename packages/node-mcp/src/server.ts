@@ -358,6 +358,10 @@ export function createNodeMcpHandler<TAttribution>(
 			.filter((o): o is string => o !== null),
 	);
 	const instructions = deps.instructions ?? NODE_MCP_INSTRUCTIONS;
+	const allowedWriteTools =
+		deps.allowedWriteTools === undefined
+			? null
+			: new Set(deps.allowedWriteTools);
 
 	return async (request, { caller, reqId }) => {
 		const startedAt = performance.now();
@@ -586,6 +590,7 @@ export function createNodeMcpHandler<TAttribution>(
 		}
 		if (!readOnlyToolset) {
 			for (const name of CORE_MCP_WRITE_TOOL_NAMES) {
+				if (allowedWriteTools && !allowedWriteTools.has(name)) continue;
 				const authority = (
 					MCP_WRITE_TOOL_AUTHORITY as Readonly<
 						Record<string, string | undefined>
@@ -611,7 +616,12 @@ export function createNodeMcpHandler<TAttribution>(
 		}
 		for (const tool of extraTools) {
 			const readOnly = tool.authority === undefined;
-			if (readOnlyToolset && !readOnly) continue;
+			if (
+				!readOnly &&
+				(readOnlyToolset ||
+					(allowedWriteTools && !allowedWriteTools.has(tool.name)))
+			)
+				continue;
 			server.registerTool(
 				tool.name,
 				{

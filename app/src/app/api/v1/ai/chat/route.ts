@@ -30,9 +30,11 @@ import { nanoid } from "nanoid";
 import { NextResponse } from "next/server";
 import { executionErrorToHttpStatus } from "@/app/_facades/ai/execution-error-mapper";
 import { completionStream } from "@/app/_facades/ai/completion.server";
+import { readActiveByoConnections } from "@/app/_facades/users/profile.server";
 import { getSessionUser } from "@/app/_lib/auth/session";
 import { startStreamHeartbeat } from "@/app/_lib/ai/stream-heartbeat";
 import { UiMessageEventMapper } from "@/app/_lib/ai/ui-message-event-mapper";
+import { resolveChatByoModelRef } from "@/bootstrap/capabilities/sandbox-schedule";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import { isAccountsFeatureError } from "@/features/accounts/public";
@@ -327,6 +329,21 @@ export const POST = wrapRouteHandlerWithLogging(
       // Catalog-based allowlist check is deferred to execution-time preflight.
 
       if (!sessionUser) throw new Error("sessionUser required");
+      const resolvedByo = await resolveChatByoModelRef(input.modelRef, () =>
+        readActiveByoConnections(sessionUser.id)
+      );
+      if (!resolvedByo.ok) {
+        ctx.log.warn(
+          {
+            reqId: ctx.reqId,
+            userId: sessionUser.id,
+            providerKey: input.modelRef.providerKey,
+          },
+          "ai.chat_missing_connection"
+        );
+        return NextResponse.json({ error: resolvedByo.error }, { status: 400 });
+      }
+      input = { ...input, modelRef: resolvedByo.modelRef };
       const promptDigestKey = serverEnv().AUTH_SECRET;
 
       // --- stateKey lifecycle ---

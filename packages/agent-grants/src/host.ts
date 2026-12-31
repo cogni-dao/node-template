@@ -22,6 +22,7 @@
  * @public
  */
 
+import { syncInternalPrincipals } from "./internal-principals";
 import { type MineListInput, listMine, scopesByPrincipalOf, turnMineOff, turnMineOn } from "./account-access";
 import type { ApprovalCaller } from "./approval";
 import {
@@ -88,7 +89,7 @@ import {
 import { addOnly, type Contribution } from "./add-only";
 import { type AgentRoutes, authorizeCaller, composeAgentRoutes, type ComposedRoutes } from "./same-door";
 import { buildAskView, buildNodeAiView } from "./node-ai";
-import { agentNameKey } from "./names";
+import { agentNameKey, isValidAgentName, type RequesterIdentity } from "./names";
 import { createPostgresAgentGrantsStore, type SqlTag } from "./postgres";
 import {
   classifyPrincipal,
@@ -308,6 +309,8 @@ export interface AgentToolAuthority extends AgentAuthorityPort {
   listOwnAccess(principalUserId: string): Promise<Array<{ scope: string; state: RoleState; at: string; accountId: string | null }>>;
   /** The table for the admin page: this node's AI and outside agents with rows. */
   listNodeAi(): Promise<{ permissions: NodeAiPermissionView[]; more: number }>;
+  /** Read-first idempotent sync for declared internal catalog principal slugs (zero writes once present). */
+  syncInternalPrincipals(): Promise<void>;
   readonly adminCheck: AdminCheck;
   /** SAME_DOOR: the route's own decision, logged like a tool's. */
   authorizeRoute(input: {
@@ -435,9 +438,40 @@ export function createAgentToolAuthority(deps: AgentToolAuthorityDeps): AgentToo
   const routes = composeAgentRoutes(deps.routes);
   const { declarations, scopeKinds, declaredScopes, askableScopes, permissions } = catalogOf(requiresById, routes);
   const graphs = [...deps.graphs];
-  const scopesOf = (plane: "account" | "node") => scopesByPrincipalOf(graphs, requiresById, plane);
+  const routeOnlyRequires: Record<string, ToolRequires> = {};
+  for (const [id, cap] of Object.entries(routes.routeOnlyCapabilities)) {
+    routeOnlyRequires[id] = cap.requires;
+  }
+  const scopeRequiresById: Record<string, ToolRequires> = {
+    ...routeOnlyRequires,
+    ...requiresById,
+  };
+  const scopesOf = (plane: "account" | "node") => scopesByPrincipalOf(graphs, scopeRequiresById, plane);
+  const declaredInternalSlugs = [
+    ...new Set(
+      graphs
+        .map((graph) => graph.principal)
+        .filter((slug): slug is string => typeof slug === "string" && slug.length > 0)
+    ),
+  ];
+  const declaredInternalSlugSet = new Set(declaredInternalSlugs);
   const adminCheck = createAdminCheck(deps.sql, deps.nodeAdmin);
   const failure = deps.failureFields ?? (() => ({}));
+  let syncedPrincipals: Promise<void> | null = null;
+  const ensureCatalogInternalPrincipals = (routeId: string): Promise<void> => {
+    if (declaredInternalSlugs.length === 0) return Promise.resolve();
+    syncedPrincipals ??= syncInternalPrincipals(deps.sql, declaredInternalSlugs)
+      .then(() => undefined)
+      .catch((error) => {
+        syncedPrincipals = null;
+        deps.log.error(
+          { event: AGENT_HOST_EVENTS.rolesUnavailable, routeId, ...failure(error) },
+          AGENT_HOST_EVENTS.rolesUnavailable
+        );
+        throw error;
+      });
+    return syncedPrincipals;
+  };
 
   // ORG ACCOUNTS (task.0181): the `org-statement` owner source is built here over this node's own tables, and joined to the node's repo-spec source into the one owner reader
   // every decision uses. A newly verified statement refreshes the account row and logs admin and service changes (a stale one changes nothing).
@@ -631,7 +665,13 @@ export function createAgentToolAuthority(deps: AgentToolAuthorityDeps): AgentToo
       : { principalUserId: (input as { principalUserId: string }).principalUserId };
 
   return {
-    resolvePrincipal: (slug) => withStore((store) => resolveInternalPrincipal(store, slug)),
+    resolvePrincipal: async (slug) => {
+      if (declaredInternalSlugSet.has(slug)) {
+        await ensureCatalogInternalPrincipals("agent.authority.resolve_principal");
+      }
+      return withStore((store) => resolveInternalPrincipal(store, slug));
+    },
+    syncInternalPrincipals: () => ensureCatalogInternalPrincipals("agent.authority.sync_internal_principals"),
     guardDeps: { withStore: withStoreRead, adminCheck, onDecision },
     scopeKinds,
     declaredScopes,
@@ -639,6 +679,7 @@ export function createAgentToolAuthority(deps: AgentToolAuthorityDeps): AgentToo
     askableScopes,
     adminCheck,
     async listNodeAi() {
+      await ensureCatalogInternalPrincipals("agent.authority.list_node_ai");
       const scopesByPrincipal = scopesOf("node");
       const { internal, listed } = await withStore(async (store) => ({
         internal: await store.listInternalPrincipals(),
@@ -671,6 +712,9 @@ export function createAgentToolAuthority(deps: AgentToolAuthorityDeps): AgentToo
       return decision;
     },
     async grantRole(input) {
+      if (input.principalSlug && declaredInternalSlugSet.has(input.principalSlug)) {
+        await ensureCatalogInternalPrincipals("agent.authority.grant_role");
+      }
       const result = await withStore((store) => grantRole(store, { ...input, declaredScopes, scopeKinds }));
       if (result.created)
         deps.log.info(
@@ -720,9 +764,26 @@ export function createAgentToolAuthority(deps: AgentToolAuthorityDeps): AgentToo
       return result;
     },
     async requestAccess(input) {
-      const result = await withStore((store) =>
-        requestAccess(store, { ...input, declaredScopes, askableScopes, scopeKinds })
-      );
+      let result: AskOutcome;
+      try {
+        result = await deps.sql.begin(async (tx) => {
+          const requesterIdentity = await loadRequesterIdentity(tx, input.principalUserId, [...deps.systemUserIds]);
+          return requestAccess(createPostgresAgentGrantsStore(tx), {
+            ...input,
+            requesterIdentity,
+            declaredScopes,
+            askableScopes,
+            scopeKinds,
+          });
+        });
+      } catch (error) {
+        if (!(error instanceof AgentRolesError))
+          deps.log.error(
+            { event: AGENT_HOST_EVENTS.rolesUnavailable, routeId: "agent.authority.store", ...failure(error) },
+            AGENT_HOST_EVENTS.rolesUnavailable
+          );
+        throw error;
+      }
       if (result.created)
         deps.log.info(
           {
@@ -739,8 +800,12 @@ export function createAgentToolAuthority(deps: AgentToolAuthorityDeps): AgentToo
       const ask = await withStore((store) => previewAsk(store, { token, resource }));
       return ask ? buildAskView(ask, declarations) : null;
     },
-    listMine: (userId) =>
-      withStore((store) => listMine(store, { userId, declarations, scopesByPrincipal: scopesOf("account") } satisfies MineListInput)),
+    async listMine(userId) {
+      await ensureCatalogInternalPrincipals("agent.authority.list_mine");
+      return withStore((store) =>
+        listMine(store, { userId, declarations, scopesByPrincipal: scopesOf("account") } satisfies MineListInput)
+      );
+    },
     async turnMineOn(me, input) {
       // The orchestration (validate, ensure the person's account, decide) is `turnMineOn`'s; this wrapper wires the account hook and logs.
       const snapshot = await snapshotOwners(["token" in input ? input.accountId : undefined]);
@@ -789,6 +854,9 @@ export function createAgentToolAuthority(deps: AgentToolAuthorityDeps): AgentToo
       return rows.length > 0;
     },
     async registerAgent({ userId, name }) {
+      if (!isValidAgentName(name)) {
+        throw new AgentRolesError("invalid_name", "agent name must follow <github>-<for>");
+      }
       await deps.sql.begin(async (tx) => {
         await tx`INSERT INTO users (id, name) VALUES (${userId}, ${name})`;
         await writeExternalPrincipal(tx, userId);
@@ -1019,6 +1087,40 @@ export function createAgentToolAuthority(deps: AgentToolAuthorityDeps): AgentToo
         { actorUserId, billingAccountId }
       ),
   };
+}
+
+/** Load the caller's truthful identity inside the request transaction using `classifyPrincipal` (`NAME_SAYS_WHO`). */
+async function loadRequesterIdentity(
+  tx: SqlTag,
+  userId: string,
+  systemUserIds: readonly string[]
+): Promise<RequesterIdentity> {
+  const kind = await classifyPrincipal(tx, userId, systemUserIds);
+  if (kind === "system" || kind === "unclassified") {
+    return { kind, name: null, hasBinding: false };
+  }
+  const rows = await tx`
+    SELECT u.name AS user_name, p.kind AS principal_kind, p.slug AS principal_slug,
+           EXISTS (
+             SELECT 1 FROM user_bindings b
+             WHERE b.user_id = u.id AND b.provider IN ('wallet', 'github')
+           ) AS has_binding
+    FROM users u
+    LEFT JOIN agent_principals p ON p.user_id = u.id
+    WHERE u.id = ${userId}
+    LIMIT 1`;
+  const row = rows[0];
+  if (!row) return { kind: "unclassified", name: null, hasBinding: false };
+  if (row.principal_kind === "org") return { kind: "org", name: null, hasBinding: false };
+  const name =
+    kind === "internal"
+      ? typeof row.principal_slug === "string"
+        ? row.principal_slug
+        : null
+      : typeof row.user_name === "string"
+        ? row.user_name
+        : null;
+  return { kind, name, hasBinding: row.has_binding === true };
 }
 
 /** A signed org statement lives 300 s; it is reused for 240 s (its lifetime minus a 60 s margin). */

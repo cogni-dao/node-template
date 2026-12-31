@@ -13,13 +13,20 @@
  *   - RUN_FROM_THE_SCOPE: the run id comes from the execution scope the tool guard binds, never from tool params.
  *   - PUSH_TOKEN_PER_CALL: each call gets a 1-hour, one-repo GH_TOKEN minted by the operator; no GitHub key
  *     reaches the sandbox lease (`createSandboxPushTokenEnv` in `@cogni/sandbox`).
+ *   - NO_DEAD_GRANT_TOGGLES: CLI roles listing `core__sandbox_shell` enforce `sandbox:exec` via `authorize()`
+ *     against the acting internal principal before spawning the sandbox CLI.
  * Side-effects: logs `adapter.sandbox.tick`
  * Links: packages/sandbox, services/sandbox/, https://node-template.cognidao.org/knowledge/sandbox-cli-agent-sessions
  * @internal
  */
 
+import { type AuthzDecision, authorize } from "@cogni/agent-grants";
 import type { AiEvent, AiExecutionErrorCode } from "@cogni/ai-core";
-import type { SandboxShellCapability } from "@cogni/ai-tools";
+import {
+	SANDBOX_SHELL_NAME,
+	type SandboxShellCapability,
+	sandboxShellContract,
+} from "@cogni/ai-tools";
 import type {
 	ExecutionContext,
 	GraphExecutorPort,
@@ -34,12 +41,15 @@ import {
 	createSandboxConcurrencyLimiter,
 	createSandboxPushTokenEnv,
 	ExecdSandboxClient,
+	SANDBOX_REPO_REF_RE,
 	type SandboxAiEvent,
 } from "@cogni/sandbox";
+import { resolvePrRepoPin } from "@cogni/work-items";
 
 import { getExecutionScope } from "@/adapters/server";
 import { resolveNodeSourceContext } from "@/adapters/server/ai/langgraph/inproc.provider";
 import { issueSandboxMcpToken } from "@/app/_lib/auth/sandbox-mcp-token";
+import type { AgentToolAuthority } from "@/bootstrap/agent-authority";
 import { resolveCliAgentEntry } from "@/bootstrap/ai/cli-agent-catalog";
 import { resolveSandboxWorkspaceOrigin } from "@/bootstrap/capabilities/sandbox-origin";
 import type { SandboxActorAuthorizer } from "@/bootstrap/node-admin-gate";
@@ -143,7 +153,7 @@ function adaptSandboxExecutorToGraphPort(
 }
 
 const SANDBOX_CLI_INSTRUCTIONS =
-	"You are running inside this node's sandbox with its `cogni-node` MCP server connected at `/api/v1/mcp` with role-scoped tools (`close` and `merge` are hard-blocked). " +
+	"You are running inside this node's sandbox with its `cogni-node` MCP server connected at `/api/v1/mcp` with role-scoped tools (`close` and `merge` are omitted from `tools/list` and hard-blocked). " +
 	"Load relevant skills or knowledge via `skill_read` / `knowledge_read` before acting, record work-item artifacts before advancing status when permitted, " +
 	"and never echo secrets or tokens.";
 
@@ -170,15 +180,31 @@ const logger = makeLogger({ component: "SandboxShell" });
 const agentLogger = makeLogger({ component: "SandboxAgentExecutor" });
 const sharedSandboxAgentLimiter = createSandboxConcurrencyLimiter(6);
 
+/** Resolve the node's validated non-secret `owner/repo` fallback for sandbox checkouts (`WORK_ITEMS_PR_REPO` first, else repo-spec source ref). */
+export function resolveNodeRepo(
+	env: Pick<ServerEnv, "WORK_ITEMS_PR_REPO">,
+	sourceRepoFallback?: string | null,
+): string | null {
+	const pinned = resolvePrRepoPin(env.WORK_ITEMS_PR_REPO).repos.find((repo) =>
+		SANDBOX_REPO_REF_RE.test(repo),
+	);
+	if (pinned) return pinned;
+	const candidate = sourceRepoFallback?.trim();
+	return candidate && SANDBOX_REPO_REF_RE.test(candidate) ? candidate : null;
+}
+
 /** Create the sandbox shell capability, or null when the token or origin is not configured. */
 export function createSandboxShellCapability(
 	env: ServerEnv,
+	nodeRepo?: string | null,
 ): SandboxShellCapability | null {
 	const accessToken = env.SANDBOX_EXECD_TOKEN;
 	if (!accessToken) return null;
 	const nodeSlug = getNodeName();
 	const baseUrl = resolveSandboxWorkspaceOrigin(env, nodeSlug);
 	if (!baseUrl) return null;
+	const fallbackRepo =
+		nodeRepo && SANDBOX_REPO_REF_RE.test(nodeRepo) ? nodeRepo : undefined;
 	return composeSandboxShellCapability({
 		baseUrl,
 		accessToken,
@@ -187,6 +213,7 @@ export function createSandboxShellCapability(
 			operatorKey: env.NODE_AI_OPERATOR_KEY,
 			operatorUrl: env.COGNI_OPERATOR_URL,
 			nodeSlug,
+			...(fallbackRepo ? { fallbackRepo } : {}),
 			onWarn: ({ adapter, errorCode }) =>
 				logger.warn(
 					{
@@ -227,8 +254,6 @@ export function createSandboxExecdClient(
 	return new ExecdSandboxClient({ baseUrl, accessToken });
 }
 
-const REPO_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/;
-
 /**
  * Create standardized GraphExecutorPort executors for `cli:*` agents running unmodified `agy` or `codex` CLIs.
  * Only entries registered in `CLI_AGENT_CATALOG` resolve prompts or MCP tokens — guarded `langgraph:*`
@@ -240,6 +265,10 @@ export function createSandboxAgentExecutors(params: {
 	readonly client: ExecdSandboxClient;
 	readonly broker: ConnectionBrokerPort;
 	readonly authorizer: SandboxActorAuthorizer;
+	readonly agentAuthority: Pick<
+		AgentToolAuthority,
+		"principalClass" | "resolvePrincipal" | "guardDeps"
+	>;
 	readonly nodeId?: string;
 	readonly nodeRepo?: string | null;
 	readonly mission?: string | null;
@@ -248,10 +277,15 @@ export function createSandboxAgentExecutors(params: {
 	readonly antigravity: GraphExecutorPort;
 	readonly codex: GraphExecutorPort;
 } {
+	const readOnlyRepo =
+		params.nodeRepo && SANDBOX_REPO_REF_RE.test(params.nodeRepo)
+			? params.nodeRepo
+			: null;
 	const callEnv = createSandboxPushTokenEnv({
 		operatorKey: params.env.NODE_AI_OPERATOR_KEY,
 		operatorUrl: params.env.COGNI_OPERATOR_URL,
 		nodeSlug: getNodeName(),
+		...(readOnlyRepo ? { fallbackRepo: readOnlyRepo } : {}),
 		onWarn: ({ adapter, errorCode }) =>
 			agentLogger.warn(
 				{
@@ -291,10 +325,6 @@ export function createSandboxAgentExecutors(params: {
 		);
 	};
 
-	const readOnlyRepo =
-		params.nodeRepo && REPO_REF_RE.test(params.nodeRepo)
-			? params.nodeRepo
-			: null;
 	const readOnlyCallEnv = readOnlyRepo
 		? async () => ({ GH_REPO: readOnlyRepo })
 		: undefined;
@@ -319,8 +349,117 @@ export function createSandboxAgentExecutors(params: {
 					engine,
 					client: params.client,
 					limiter: sharedSandboxAgentLimiter,
-					authorizeActor: (actorUserId) =>
-						params.authorizer.authorize(actorUserId),
+					authorizeActor: async (actorUserId) => {
+						const actorDecision =
+							await params.authorizer.authorize(actorUserId);
+						if (!actorDecision.ok) return actorDecision;
+						if (!cliEntry) {
+							return { ok: false, reason: "unknown_cli_role" };
+						}
+						if (!cliEntry.toolIds.includes(SANDBOX_SHELL_NAME)) {
+							return { ok: true };
+						}
+						let principalClass: string;
+						try {
+							principalClass =
+								await params.agentAuthority.principalClass(actorUserId);
+						} catch (err) {
+							agentLogger.warn(
+								{
+									event: "sandbox.agent.bootstrap_warn",
+									phase: "sandbox_authz",
+									runId: req.runId,
+									error: err instanceof Error ? err.name : "unknown",
+								},
+								"sandbox.agent.bootstrap_warn",
+							);
+							return { ok: false, reason: "authz_unavailable" };
+						}
+						if (principalClass === "external") {
+							return { ok: true };
+						}
+						if (principalClass !== "human") {
+							return { ok: false, reason: "unsupported_principal_class" };
+						}
+						if (!cliEntry.principal) {
+							return { ok: false, reason: "no_principal" };
+						}
+						const sandboxRequires = sandboxShellContract.requires;
+						if (!sandboxRequires) {
+							return { ok: false, reason: "no_requires" };
+						}
+						let principalId: string | null;
+						try {
+							principalId = await params.agentAuthority.resolvePrincipal(
+								cliEntry.principal,
+							);
+						} catch (err) {
+							agentLogger.warn(
+								{
+									event: "sandbox.agent.bootstrap_warn",
+									phase: "sandbox_authz",
+									runId: req.runId,
+									error: err instanceof Error ? err.name : "unknown",
+								},
+								"sandbox.agent.bootstrap_warn",
+							);
+							return { ok: false, reason: "authz_unavailable" };
+						}
+						if (!principalId) {
+							return { ok: false, reason: "no_principal" };
+						}
+						let decision: AuthzDecision;
+						try {
+							decision = await params.agentAuthority.guardDeps.withStore(
+								(store) =>
+									authorize(store, params.agentAuthority.guardDeps.adminCheck, {
+										principalId,
+										subjectUserId: actorUserId,
+										requires: sandboxRequires,
+									}),
+							);
+						} catch (err) {
+							agentLogger.warn(
+								{
+									event: "sandbox.agent.bootstrap_warn",
+									phase: "sandbox_authz",
+									runId: req.runId,
+									error: err instanceof Error ? err.name : "unknown",
+								},
+								"sandbox.agent.bootstrap_warn",
+							);
+							decision = {
+								decision: "deny",
+								code: "authz_unavailable",
+								reason: "store_unavailable",
+							};
+						}
+						params.agentAuthority.guardDeps.onDecision?.({
+							principal: principalId,
+							subject: actorUserId,
+							payer: tenantId,
+							tool: SANDBOX_SHELL_NAME,
+							decision: decision.decision,
+							code: decision.decision === "allow" ? "allowed" : decision.code,
+							reason:
+								decision.decision === "allow"
+									? decision.basis
+									: decision.reason,
+							runId: req.runId,
+							route: null,
+							account: null,
+						});
+						if (decision.decision !== "allow") {
+							return {
+								ok: false,
+								reason:
+									decision.code === "authz_unavailable"
+										? "authz_unavailable"
+										: decision.reason,
+							};
+						}
+						return { ok: true };
+					},
 					getAbortSignal: () => abortSignal,
 					...(roleCallEnv ? { callEnv: roleCallEnv } : {}),
 					onEvent,
@@ -467,6 +606,10 @@ export function createCliHarnessExecutor(params: {
 	readonly client: ExecdSandboxClient;
 	readonly broker: ConnectionBrokerPort;
 	readonly authorizer: SandboxActorAuthorizer;
+	readonly agentAuthority: Pick<
+		AgentToolAuthority,
+		"principalClass" | "resolvePrincipal" | "guardDeps"
+	>;
 	readonly nodeId?: string;
 	readonly nodeRepo?: string | null;
 	readonly mission?: string | null;

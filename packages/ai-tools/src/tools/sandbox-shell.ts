@@ -8,7 +8,7 @@
  * Invariants:
  *   - TOOL_ID_NAMESPACED: ID is `core__sandbox_shell` (double-underscore for provider compat)
  *   - EFFECT_TYPED: effect is `external_side_effect` (runs a command outside the app process)
- *   - REQUIRES_DECLARED: needs `sandbox:exec` for an admin; an admin turns it on per program
+ *   - REQUIRES_DECLARED: needs `sandbox:exec` (`subject: "member"` node grant); an admin turns it on per principal
  *   - NO_SECRETS_IN_CONTEXT: sandbox origin and token resolved by the capability, never tool params
  *   - NO_THROW_TO_MODEL: unavailable and transport failures return a structured result, never throw
  *   - BOUNDED_OUTPUT: the capability keeps head and tail of long output; this tool surfaces `truncated`

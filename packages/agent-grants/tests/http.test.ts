@@ -62,6 +62,7 @@ describe("access requests (AI plane)", () => {
     expect((await call({})).status).toBe(400);
     const refuse = (code: ConstructorParameters<typeof AgentRolesError>[0]) => vi.fn().mockRejectedValue(new AgentRolesError(code, code));
     expect((await call({ scope: "s" }, refuse("invalid_scope"))).status).toBe(400);
+    expect((await call({ scope: "s" }, refuse("invalid_name")))).toMatchObject({ status: 400, body: { error: "invalid_name" } });
     expect((await call({ scope: "s" }, refuse("no_external_door"))).body).toEqual({ error: "no_external_door" });
     expect((await call({ scope: "s" }, refuse("too_many_requests"))).status).toBe(429);
   });

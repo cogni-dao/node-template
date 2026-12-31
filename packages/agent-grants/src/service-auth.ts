@@ -622,6 +622,11 @@ export async function requestServiceAccess(input: {
     declaredScopes: input.declaredScopes,
     askableScopes: input.askableScopes,
     ...(input.scopeKinds ? { scopeKinds: input.scopeKinds } : {}),
+    requesterIdentity: {
+      kind: "external",
+      name: serviceDisplayName({ issuer: input.assertion.issuer, service: input.assertion.service }),
+      hasBinding: false,
+    },
   });
   return { userId, outcome };
 }

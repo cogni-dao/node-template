@@ -67,6 +67,7 @@ export const agentAccessRowSchema = z.object({
   principalUserId: z.string(),
   who: z.string(),
   outside: z.boolean(),
+  principalKind: z.enum(["internal", "external", "human", "org"]).optional(),
   hint: z.string().nullable(),
   scope: z.string(),
   label: z.string(),

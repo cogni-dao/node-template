@@ -83,6 +83,8 @@ export interface NodeMcpDeps<TAttribution = unknown> {
 	readonly serverInfo: { readonly name: string; readonly version: string };
 	/** Override default server instructions returned from `initialize`. */
 	readonly instructions?: string;
+	/** Optional write-tool allowlist (narrows core writes and non-read-only extra tools; `?toolset=read` takes precedence). */
+	readonly allowedWriteTools?: ReadonlySet<string> | readonly string[];
 	readonly reads: Readonly<Record<NodeMcpReadToolName, NodeMcpReadPort>>;
 	readonly writes: Readonly<
 		Record<NodeMcpWriteToolName, NodeMcpWritePort<TAttribution>>

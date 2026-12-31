@@ -20,7 +20,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { hasHiddenCharacters } from "@cogni/agent-grants";
+import { hasHiddenCharacters, isValidAgentName } from "@cogni/agent-grants";
 import { registerAgentOperation } from "@cogni/node-contracts";
 import { NextResponse } from "next/server";
 import { issueAgentApiKey } from "@/app/_lib/auth/request-identity";
@@ -30,48 +30,64 @@ import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 export const runtime = "nodejs";
 
 export const POST = wrapRouteHandlerWithLogging(
-  { routeId: "agent.register", auth: { mode: "none" } },
-  async (_ctx, request) => {
-    const parsed = registerAgentOperation.input.safeParse(await request.json());
-    if (!parsed.success) {
-      return NextResponse.json({ error: "Invalid request" }, { status: 400 });
-    }
-    // The name is what an admin reads when deciding on this agent's asks. Refuse hidden or direction characters, and any name that
-    // matches (case, spacing, look-alike forms) an existing user or one of this node's AI. A concurrent pair can still race
-    // (no unique index on users.name by design: humans share names); the admin table marks every outside name and shows
-    // the proven binding beside it.
-    if (hasHiddenCharacters(parsed.data.name)) {
-      return NextResponse.json({ error: "Invalid request" }, { status: 400 });
-    }
-    const input = { ...parsed.data, name: parsed.data.name.trim().replace(/\s+/g, " ") };
-    const container = getContainer();
-    if (await container.agentAuthority.nameTaken(input.name)) {
-      return NextResponse.json({ error: "name_taken" }, { status: 409 });
-    }
+	{ routeId: "agent.register", auth: { mode: "none" } },
+	async (_ctx, request) => {
+		let body: unknown;
+		try {
+			body = await request.json();
+		} catch {
+			return NextResponse.json({ error: "Invalid request" }, { status: 400 });
+		}
+		if (
+			!body ||
+			typeof body !== "object" ||
+			typeof (body as { name?: unknown }).name !== "string"
+		) {
+			return NextResponse.json({ error: "Invalid request" }, { status: 400 });
+		}
+		const rawName = (body as { name: string }).name;
+		// The name is what an admin reads when deciding on this agent's asks (`NAME_SAYS_WHO`).
+		// Refuse hidden/direction chars and any name violating `<github>-<for>` (3–48 chars, lowercase ASCII letters/digits/hyphens,
+		// >=2 segments) before lookup or write; never silently mutate or collapse spaces.
+		if (hasHiddenCharacters(rawName) || !isValidAgentName(rawName)) {
+			return NextResponse.json({ error: "invalid_name" }, { status: 400 });
+		}
+		const parsed = registerAgentOperation.input.safeParse({ name: rawName });
+		if (!parsed.success) {
+			return NextResponse.json({ error: "invalid_name" }, { status: 400 });
+		}
+		const input = parsed.data;
+		const container = getContainer();
+		if (await container.agentAuthority.nameTaken(input.name)) {
+			return NextResponse.json({ error: "name_taken" }, { status: 409 });
+		}
 
-    // REGISTRATION_WRITES_THE_PRINCIPAL: the user and its external agent_principals row are one transaction, so an AI is never
-    // a user with no kind. The key is signed, not stored, so nothing else is written here.
-    const id = randomUUID();
-    await container.agentAuthority.registerAgent({ userId: id, name: input.name });
+		// REGISTRATION_WRITES_THE_PRINCIPAL: the user and its external agent_principals row are one transaction, so an AI is never
+		// a user with no kind. The key is signed, not stored, so nothing else is written here.
+		const id = randomUUID();
+		await container.agentAuthority.registerAgent({
+			userId: id,
+			name: input.name,
+		});
 
-    const billingAccount =
-      await container.serviceAccountService.getOrCreateBillingAccountForUser({
-        userId: id,
-        displayName: input.name,
-      });
+		const billingAccount =
+			await container.serviceAccountService.getOrCreateBillingAccountForUser({
+				userId: id,
+				displayName: input.name,
+			});
 
-    const apiKey = issueAgentApiKey({
-      userId: id,
-      displayName: input.name,
-    });
+		const apiKey = issueAgentApiKey({
+			userId: id,
+			displayName: input.name,
+		});
 
-    return NextResponse.json(
-      registerAgentOperation.output.parse({
-        userId: id,
-        apiKey,
-        billingAccountId: billingAccount.id,
-      }),
-      { status: 201 }
-    );
-  }
+		return NextResponse.json(
+			registerAgentOperation.output.parse({
+				userId: id,
+				apiKey,
+				billingAccountId: billingAccount.id,
+			}),
+			{ status: 201 },
+		);
+	},
 );

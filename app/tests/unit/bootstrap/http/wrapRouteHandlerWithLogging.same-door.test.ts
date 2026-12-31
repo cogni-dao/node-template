@@ -48,6 +48,12 @@ function fakeSql(state: {
     if (state.down) throw new Error("db down");
     const text = strings.join("?");
     if (text.includes("INSERT INTO agent_roles")) return [{ id: "row-1" }]; // an ask's insert lands
+    if (text.includes("SELECT kind FROM agent_principals WHERE user_id"))
+      return values[0] === "asker" ? [{ kind: "external" }] : [];
+    if (text.includes("AS has_binding"))
+      return values[0] === "asker"
+        ? [{ user_name: "alice-asker", principal_kind: "external", principal_slug: null, has_binding: false }]
+        : [];
     if (text.includes("FROM billing_accounts") && text.includes("owner_user_id"))
       return state.owners?.has(`${values[0]}|${values[1]}`) ? [{ ok: 1 }] : [];
     if (text.includes("FROM agent_roles") && text.includes("resource = 'account'"))

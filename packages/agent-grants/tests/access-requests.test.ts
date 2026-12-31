@@ -64,6 +64,31 @@ describe("requestAccess (the agent asks for itself)", () => {
     // another agent is not affected
     expect((await requestAccess(s, { principalUserId: "other", scope: "s0", declaredScopes: many, askableScopes: many })).created).toBe(true);
   });
+  it("NAME_SAYS_WHO: auto-rejects non-conforming requesterIdentity with invalid_name and zero writes", async () => {
+    const s = store();
+    for (const bad of [
+      { kind: "external" as const, name: "Helper bot", hasBinding: false },
+      { kind: "external" as const, name: null, hasBinding: true },
+      { kind: "human" as const, name: null, hasBinding: false },
+      { kind: "org" as const, name: "dao-org", hasBinding: true },
+      { kind: "system" as const, name: "cogni_system", hasBinding: false },
+      { kind: "unclassified" as const, name: "alice-ops", hasBinding: true },
+    ]) {
+      await expect(
+        requestAccess(s, { principalUserId: "agent", scope: "work_item:transition", declaredScopes, askableScopes, requesterIdentity: bad })
+      ).rejects.toMatchObject({ code: "invalid_name" });
+    }
+    expect(s.roles).toHaveLength(0);
+    expect(
+      (await requestAccess(s, { principalUserId: "a1", scope: "work_item:transition", declaredScopes, askableScopes, requesterIdentity: { kind: "external", name: "alice-ops", hasBinding: false } })).created
+    ).toBe(true);
+    expect(
+      (await requestAccess(s, { principalUserId: "a2", scope: "work_item:transition", declaredScopes, askableScopes, requesterIdentity: { kind: "external", name: "org-connect@node.cognidao.org", hasBinding: false } })).created
+    ).toBe(true);
+    expect(
+      (await requestAccess(s, { principalUserId: "h1", scope: "work_item:transition", declaredScopes, askableScopes, requesterIdentity: { kind: "human", name: null, hasBinding: true } })).created
+    ).toBe(true);
+  });
   it("lists the caller's own rows by state: pending, granted, denied, revoked", async () => {
     const s = store();
     for (const scope of askableScopes) await requestAccess(s, { principalUserId: "agent", scope, declaredScopes, askableScopes });
