@@ -60,6 +60,7 @@ import {
 	createDoltgresEntryResolver,
 	createDoltgresInboxStates,
 	createDoltgresPusher,
+	createDoltLocalWriteGate,
 	DoltBranchSessionRunner,
 	DoltgresEdoResolverAdapter,
 	DoltgresKnowledgeContributionAdapter,
@@ -888,6 +889,10 @@ function createContainer(): Container {
 			connectionString: env.DOLTGRES_URL,
 			applicationName: `cogni_knowledge_${env.SERVICE_NAME ?? "app"}`,
 		});
+		// Share one FIFO local write gate between the separate max:1 work-items and
+		// knowledge branch pools so same-process writers serialize before contending
+		// on the database-level Doltgres advisory lock (bug.0137).
+		const doltLocalWriteGate = createDoltLocalWriteGate();
 		const createWorkItemsClient = () =>
 			buildDoltgresClient({
 				connectionString: env.DOLTGRES_URL as string,
@@ -931,6 +936,7 @@ function createContainer(): Container {
 			createDoltgresWorkItemStore(workItemsClient, {
 				// First write follows the coordinated per-database legacy-producer drain.
 				writerLockProtocol: "database",
+				localWriteGate: doltLocalWriteGate,
 				logger: log,
 				recreateClient: createWorkItemsClient,
 				readClient: createWorkItemsReadClient(),
@@ -1014,6 +1020,7 @@ function createContainer(): Container {
 			createKnowledgeBranchClient(),
 			{
 				writerProtocol: "database",
+				localWriteGate: doltLocalWriteGate,
 				logger: log,
 				recreateClient: createKnowledgeBranchClient,
 			},

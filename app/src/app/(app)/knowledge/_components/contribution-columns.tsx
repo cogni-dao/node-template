@@ -11,15 +11,15 @@
 
 "use client";
 
+import { ContributionMergeRowError } from "@cogni/knowledge-base-ui";
 import type { ContributionRecord } from "@cogni/node-contracts";
 import { HeaderFilter } from "@cogni/node-ui-kit/header-filter";
 import { DataGridColumnHeader } from "@cogni/node-ui-kit/reui/data-grid/data-grid-column-header";
 import { createColumnHelper } from "@tanstack/react-table";
-import { GitMerge, TriangleAlert, X } from "lucide-react";
+import { GitMerge, X } from "lucide-react";
 import type { ReactElement } from "react";
 import { Button } from "@/components";
 
-import { CopyForAiButton } from "./CopyForAiButton";
 import { CopyLinkButton } from "./CopyLinkButton";
 import { RelativeTime } from "./RelativeTime";
 
@@ -27,11 +27,12 @@ const col = createColumnHelper<ContributionRecord>();
 
 export interface ContributionColumnsDeps {
   onMerge: (row: ContributionRecord) => void;
+  onRefresh: () => void;
   onReject: (row: ContributionRecord) => void;
   busyId: string | null;
-  /** contributionId whose last merge failed, + the reason — surfaced inline on that row. */
+  /** contributionId whose last merge failed, + raw error — classified inline on that row. */
   mergeErrorId: string | null;
-  mergeErrorReason: string | null;
+  mergeError: unknown | null;
 }
 
 export function buildContributionColumns(deps: ContributionColumnsDeps) {
@@ -152,23 +153,17 @@ export function buildContributionColumns(deps: ContributionColumnsDeps) {
         const r = row.original;
         const busy = deps.busyId === r.contributionId;
         const disabled = r.state !== "open" || busy;
-        // A failed merge on this row surfaces right here — a compact conflict
-        // marker + a Copy-for-AI handoff — instead of a detached page banner.
+        // A failed merge on this row surfaces right here via the shared
+        // classifier so only real 409 conflicts render Copy for AI.
         if (deps.mergeErrorId === r.contributionId && !busy) {
           return (
-            <div className="flex items-center justify-end gap-1.5">
-              <span
-                className="inline-flex items-center gap-1 text-destructive text-xs"
-                title={deps.mergeErrorReason ?? "Merge conflict"}
-              >
-                <TriangleAlert className="size-3.5" />
-                Conflict
-              </span>
-              <CopyForAiButton
-                item={r}
-                reason={deps.mergeErrorReason ?? "Merge conflict with main."}
-              />
-            </div>
+            <ContributionMergeRowError
+              item={r}
+              error={deps.mergeError}
+              busy={busy}
+              onRetry={() => deps.onMerge(r)}
+              onRefresh={deps.onRefresh}
+            />
           );
         }
         return (

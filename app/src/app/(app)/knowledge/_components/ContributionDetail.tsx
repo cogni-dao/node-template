@@ -13,7 +13,10 @@
 
 "use client";
 
-import { ContributionCommitsList } from "@cogni/knowledge-base-ui";
+import {
+	ContributionCommitsList,
+	ContributionMergeErrorAlert,
+} from "@cogni/knowledge-base-ui";
 import type { ContributionRecord } from "@cogni/node-contracts";
 import { useQuery } from "@tanstack/react-query";
 import { type ReactElement, useState } from "react";
@@ -30,7 +33,6 @@ import {
 import { fetchContributionCommits } from "../_api/fetchContributionCommits";
 import { ContributionActions } from "./ContributionActions";
 import { ContributionDiff, diffHasHtmlEntry } from "./ContributionDiff";
-import { CopyForAiButton } from "./CopyForAiButton";
 import { CopyLinkButton } from "./CopyLinkButton";
 import { RelativeTime } from "./RelativeTime";
 
@@ -39,12 +41,13 @@ interface ContributionDetailProps {
 	readonly open: boolean;
 	readonly busy: boolean;
 	readonly rejectBusy: boolean;
-	readonly actionError?: {
-		readonly kind: "merge" | "reject";
-		readonly message: string;
-	} | null;
+	readonly actionError?:
+		| { readonly kind: "merge"; readonly error: unknown }
+		| { readonly kind: "reject"; readonly message: string }
+		| null;
 	readonly onOpenChange: (open: boolean) => void;
 	readonly onMerge: (item: ContributionRecord) => void;
+	readonly onRefresh?: (() => void) | undefined;
 	readonly onReject: (
 		item: ContributionRecord,
 		reason: string,
@@ -59,6 +62,7 @@ export function ContributionDetail({
 	actionError = null,
 	onOpenChange,
 	onMerge,
+	onRefresh,
 	onReject,
 }: ContributionDetailProps): ReactElement {
 	const [htmlForId, setHtmlForId] = useState<string | null>(null);
@@ -128,21 +132,20 @@ export function ContributionDetail({
 						</SheetHeader>
 
 						<div className="mt-4 flex min-w-0 flex-col gap-3 px-1">
-							{actionError && (
+							{actionError?.kind === "merge" && (
+								<ContributionMergeErrorAlert
+									item={item}
+									error={actionError.error}
+									busy={busy}
+									onRetry={() => onMerge(item)}
+									onRefresh={onRefresh}
+								/>
+							)}
+							{actionError?.kind === "reject" && (
 								<Alert variant="destructive">
-									<AlertTitle>
-										{actionError.kind === "reject"
-											? "Couldn't reject"
-											: "Couldn't merge"}
-									</AlertTitle>
+									<AlertTitle>Couldn't reject</AlertTitle>
 									<AlertDescription className="flex flex-col items-start gap-2">
 										<span>{actionError.message}</span>
-										{actionError.kind === "merge" && (
-											<CopyForAiButton
-												item={item}
-												reason={actionError.message}
-											/>
-										)}
 									</AlertDescription>
 								</Alert>
 							)}

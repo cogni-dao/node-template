@@ -241,11 +241,11 @@ export function KnowledgeDashboardView({
   // A failed merge or reject used to be swallowed — surface it INLINE on the
   // failed row and inside the open detail sheet so the reviewer can retry or
   // hand a fix off to the authoring agent right there.
-  const [actionError, setActionError] = useState<{
-    id: string;
-    kind: "merge" | "reject";
-    reason: string;
-  } | null>(null);
+  const [actionError, setActionError] = useState<
+    | { id: string; kind: "merge"; error: unknown }
+    | { id: string; kind: "reject"; reason: string }
+    | null
+  >(null);
   const [selectedContribution, setSelectedContribution] =
     useState<ContributionRecord | null>(null);
 
@@ -256,9 +256,13 @@ export function KnowledgeDashboardView({
       setSelectedContribution((prev) => (prev?.contributionId === id ? null : prev));
       queryClient.invalidateQueries({ queryKey: ["knowledge"] });
     },
-    onError: (error, id) =>
-      setActionError({ id, kind: "merge", reason: errorMessage(error) }),
+    onError: (error, id) => setActionError({ id, kind: "merge", error }),
   });
+
+  const handleRefreshInbox = useCallback(() => {
+    setActionError(null);
+    queryClient.invalidateQueries({ queryKey: ["knowledge"] });
+  }, [queryClient]);
 
   const closeMutation = useMutation({
     mutationFn: (vars: { id: string; reason: string }) =>
@@ -392,6 +396,7 @@ export function KnowledgeDashboardView({
                 : null
             }
             onMerge={(r) => mergeMutation.mutate(r.contributionId)}
+            onRefresh={handleRefreshInbox}
             onReject={(id, reason) =>
               closeMutation.mutateAsync({ id, reason }).then(() => undefined)
             }
@@ -601,6 +606,7 @@ function InboxPanel({
   rejectBusyId,
   actionError,
   onMerge,
+  onRefresh,
   onReject,
 }: {
   readonly rows: ContributionRecord[];
@@ -612,12 +618,12 @@ function InboxPanel({
   readonly error: unknown;
   readonly busyId: string | null;
   readonly rejectBusyId: string | null;
-  readonly actionError: {
-    readonly id: string;
-    readonly kind: "merge" | "reject";
-    readonly reason: string;
-  } | null;
+  readonly actionError:
+    | { readonly id: string; readonly kind: "merge"; readonly error: unknown }
+    | { readonly id: string; readonly kind: "reject"; readonly reason: string }
+    | null;
   readonly onMerge: (row: ContributionRecord) => void;
+  readonly onRefresh: () => void;
   readonly onReject: (id: string, reason: string) => Promise<void>;
 }) {
   const [sorting, setSorting] = useState<SortingState>([
@@ -631,13 +637,13 @@ function InboxPanel({
     () =>
       buildContributionColumns({
         onMerge,
+        onRefresh,
         onReject: (r) => onSelectedChange(r),
         busyId,
         mergeErrorId: actionError?.kind === "merge" ? actionError.id : null,
-        mergeErrorReason:
-          actionError?.kind === "merge" ? actionError.reason : null,
+        mergeError: actionError?.kind === "merge" ? actionError.error : null,
       }),
-    [onMerge, onSelectedChange, busyId, actionError]
+    [onMerge, onRefresh, onSelectedChange, busyId, actionError]
   );
 
   const table = useReactTable({
@@ -668,7 +674,9 @@ function InboxPanel({
 
   const detailError =
     selected && actionError?.id === selected.contributionId
-      ? { kind: actionError.kind, message: actionError.reason }
+      ? actionError.kind === "merge"
+        ? ({ kind: "merge", error: actionError.error } as const)
+        : ({ kind: "reject", message: actionError.reason } as const)
       : null;
 
   return (
@@ -741,6 +749,7 @@ function InboxPanel({
           if (!o) onSelectedChange(null);
         }}
         onMerge={(r) => onMerge(r)}
+        onRefresh={onRefresh}
         onReject={(r, reason) => onReject(r.contributionId, reason)}
       />
     </>
