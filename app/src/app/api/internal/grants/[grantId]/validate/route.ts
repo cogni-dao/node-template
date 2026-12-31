@@ -16,6 +16,7 @@
  * @internal
  */
 
+import { OrgAccountError } from "@cogni/agent-grants/org-accounts";
 import { SYSTEM_ACTOR } from "@cogni/ids/system";
 import {
   type InternalValidateGrantError,
@@ -30,6 +31,7 @@ import {
 import { NextResponse } from "next/server";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
+import { tryAutoPauseScheduleByGrantId } from "@/bootstrap/scheduling/auto-pause";
 import {
   isGrantExpiredError,
   isGrantNodeMismatchError,
@@ -144,6 +146,17 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
 
     const container = getContainer();
 
+    const tryAutoPause = (reason: string, requireGrantInvalid: boolean) =>
+      tryAutoPauseScheduleByGrantId(
+        {
+          scheduleWorkerPort: container.scheduleWorkerPort,
+          scheduleControl: container.scheduleControl,
+          log,
+          reqId: ctx.reqId,
+        },
+        { grantId, reason, requireGrantInvalid }
+      );
+
     try {
       const grant =
         await container.executionGrantWorkerPort.validateGrantForScope(
@@ -152,6 +165,74 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
           grantId,
           requiredScope
         );
+
+      // Non-system grant liveness & payer checks (bug.0117).
+      if (grant.userId !== COGNI_SYSTEM_PRINCIPAL_USER_ID) {
+        const liveness =
+          await container.agentAuthority.checkSchedulePrincipalLiveness(
+            grant.userId
+          );
+        if (!liveness.live) {
+          await tryAutoPause(liveness.reason, false);
+          log.info(
+            {
+              grantId,
+              requiredScope,
+              errorCode: liveness.code,
+              reason: liveness.reason,
+            },
+            "Grant validation rejected (principal not live)"
+          );
+          const response: InternalValidateGrantError = {
+            ok: false,
+            error: liveness.code,
+            reason: liveness.reason,
+          };
+          return NextResponse.json(response, { status: 403 });
+        }
+
+        try {
+          await container.agentAuthority.assertPayerLive({
+            actorUserId: grant.userId,
+            billingAccountId: grant.billingAccountId,
+            getAccount: (id) =>
+              container.serviceAccountService.getBillingAccountById(id),
+          });
+        } catch (payerErr) {
+          if (payerErr instanceof OrgAccountError) {
+            if (payerErr.code === "statement_unavailable") {
+              // Transient 503 — never map to grant_revoked and NEVER auto-pause.
+              log.warn(
+                { grantId, requiredScope, code: payerErr.code },
+                "Org statement unavailable during grant validation (503, not pausing)"
+              );
+              return NextResponse.json(
+                { ok: false, error: "statement_unavailable" },
+                { status: 503 }
+              );
+            }
+            const reason =
+              payerErr.code === "org_suspended"
+                ? "org_suspended"
+                : payerErr.code === "org_disconnected"
+                  ? "org_disconnected"
+                  : "bill_to_not_allowed";
+            await tryAutoPause(reason, false);
+            log.info(
+              { grantId, requiredScope, errorCode: "grant_revoked", reason },
+              "Grant validation rejected (payer not live)"
+            );
+            const response: InternalValidateGrantError = {
+              ok: false,
+              error: "grant_revoked",
+              reason,
+            };
+            return NextResponse.json(response, { status: 403 });
+          }
+          throw payerErr;
+        }
+      }
+
       const response: InternalValidateGrantOutput = {
         ok: true,
         grant: {
@@ -175,6 +256,9 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         errorCode = "grant_scope_mismatch";
 
       if (errorCode) {
+        if (errorCode === "grant_expired" || errorCode === "grant_revoked") {
+          await tryAutoPause(errorCode, true);
+        }
         log.info(
           { grantId, requiredScope, errorCode },
           "Grant validation rejected"
@@ -182,6 +266,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         const response: InternalValidateGrantError = {
           ok: false,
           error: errorCode,
+          reason: errorCode,
         };
         return NextResponse.json(response, { status: 403 });
       }

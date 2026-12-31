@@ -13,6 +13,7 @@
  * @public
  */
 
+import { billToRefusalHttp } from "@cogni/agent-grants/http";
 import { toUserId } from "@cogni/ids";
 import {
   ScheduleResponseSchema,
@@ -24,8 +25,14 @@ import { getSessionUser } from "@/app/_lib/auth/session";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import {
+  isFreeTierNotEligiblePortError,
+  isInsufficientCreditsPortError,
+} from "@/ports";
+import {
   InvalidCronExpressionError,
   InvalidTimezoneError,
+  isGrantRevokedError,
+  isSchedulePrincipalNotLiveError,
   ScheduleAccessDeniedError,
   ScheduleNotFoundError,
 } from "@/ports/server";
@@ -56,6 +63,10 @@ function toResponse(spec: {
   cron: string;
   timezone: string;
   enabled: boolean;
+  pausedAt?: Date | null;
+  pausedBy?: string | null;
+  pausedReason?: string | null;
+  grantExpiresAt?: Date | null;
   nextRunAt: Date | null;
   lastRunAt: Date | null;
   createdAt: Date;
@@ -68,6 +79,10 @@ function toResponse(spec: {
     cron: spec.cron,
     timezone: spec.timezone,
     enabled: spec.enabled,
+    pausedAt: spec.pausedAt?.toISOString() ?? null,
+    pausedReason: spec.pausedReason ?? null,
+    adminPaused: Boolean(spec.pausedBy),
+    grantExpiresAt: spec.grantExpiresAt?.toISOString() ?? null,
     nextRunAt: spec.nextRunAt?.toISOString() ?? null,
     lastRunAt: spec.lastRunAt?.toISOString() ?? null,
     createdAt: spec.createdAt.toISOString(),
@@ -82,6 +97,62 @@ function handleRouteError(
   ctx: RequestContext,
   error: unknown
 ): NextResponse | null {
+  // Bill to refusals (org suspended/disconnected/not allowed/statement unavailable)
+  const billToRefusal = billToRefusalHttp(error);
+  if (billToRefusal) {
+    logRequestWarn(
+      ctx.log,
+      error,
+      (billToRefusal.body as { error: string }).error.toUpperCase()
+    );
+    return NextResponse.json(billToRefusal.body, {
+      status: billToRefusal.status,
+      headers: billToRefusal.headers,
+    });
+  }
+
+  if (isSchedulePrincipalNotLiveError(error)) {
+    logRequestWarn(ctx.log, error, error.reason.toUpperCase());
+    return NextResponse.json(
+      {
+        error: "Schedule owner is not eligible to resume",
+        code: error.code,
+        reason: error.reason,
+      },
+      { status: 403 }
+    );
+  }
+
+  if (isGrantRevokedError(error)) {
+    logRequestWarn(ctx.log, error, "GRANT_REVOKED");
+    return NextResponse.json(
+      {
+        error: "Execution grant was revoked",
+        code: "grant_revoked",
+      },
+      { status: 403 }
+    );
+  }
+
+  if (isFreeTierNotEligiblePortError(error)) {
+    logRequestWarn(ctx.log, error, error.code.toUpperCase());
+    return NextResponse.json(
+      { error: error.reason, code: error.code },
+      { status: 402 }
+    );
+  }
+
+  if (isInsufficientCreditsPortError(error)) {
+    logRequestWarn(ctx.log, error, "INSUFFICIENT_CREDITS");
+    return NextResponse.json(
+      {
+        error: "Insufficient credits for scheduled run",
+        code: "insufficient_credits",
+      },
+      { status: 402 }
+    );
+  }
+
   // Zod validation errors
   if (error && typeof error === "object" && "issues" in error) {
     logRequestWarn(ctx.log, error, "VALIDATION_ERROR");
@@ -167,6 +238,12 @@ export const PATCH = wrapRouteHandlerWithLogging<{
         ...(parsed.cron !== undefined && { cron: parsed.cron }),
         ...(parsed.timezone !== undefined && { timezone: parsed.timezone }),
         ...(parsed.enabled !== undefined && { enabled: parsed.enabled }),
+        ...(parsed.renewGrant !== undefined && {
+          renewGrant: parsed.renewGrant,
+        }),
+        ...(parsed.grantTtlDays !== undefined && {
+          grantTtlDays: parsed.grantTtlDays,
+        }),
       };
 
       // Update schedule

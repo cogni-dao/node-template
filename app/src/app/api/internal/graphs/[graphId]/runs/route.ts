@@ -30,23 +30,28 @@ import {
   InternalGraphRunInputSchema,
   type InternalGraphRunOutput,
 } from "@cogni/node-contracts";
-import { AnalyticsEvents, capture } from "@cogni/node-shared";
+import { AnalyticsEvents, capture, COGNI_SYSTEM_PRINCIPAL_USER_ID } from "@cogni/node-shared";
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { checkPlatformModelAdmission } from "@/bootstrap/ai/free-tier-admission";
 import { getContainer } from "@/bootstrap/container";
 import {
   createGraphExecutor,
   createScopedGraphExecutor,
 } from "@/bootstrap/graph-executor.factory";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
+import { tryAutoPauseScheduleByGrantId } from "@/bootstrap/scheduling/auto-pause";
 import {
   executeStream,
 } from "@/features/ai/public.server";
 import { billToRefusalHttp } from "@cogni/agent-grants/http";
+import { OrgAccountError, type BillToSource } from "@cogni/agent-grants/org-accounts";
 import { commitUsageFact } from "@/features/ai/services/billing";
-import { preflightCreditCheck } from "@/features/ai/services/preflight-credit-check";
 import type { PreflightCreditCheckFn } from "@/ports";
-import { isInsufficientCreditsPortError } from "@/ports";
+import {
+  isFreeTierNotEligiblePortError,
+  isInsufficientCreditsPortError,
+} from "@/ports";
 import {
   persistAssistantThenPublishTerminal,
   TerminalPublicationError,
@@ -337,8 +342,10 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
     let virtualKeyId: string;
     let stateKey: string | undefined;
     let sessionId: string | undefined;
+    let isGrantRun = false;
 
     if (executionGrantId) {
+      isGrantRun = true;
       // Scheduled / grant-backed runs: validate grant (defense-in-depth)
       let grant: Awaited<
         ReturnType<
@@ -360,10 +367,36 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
           );
         }
         if (isGrantExpiredError(error)) {
+          await tryAutoPauseScheduleByGrantId(
+            {
+              scheduleWorkerPort: container.scheduleWorkerPort,
+              scheduleControl: container.scheduleControl,
+              log,
+              reqId: ctx.reqId,
+            },
+            {
+              grantId: executionGrantId,
+              reason: "grant_expired",
+              requireGrantInvalid: true,
+            }
+          );
           log.warn({ executionGrantId }, "Grant expired");
           return NextResponse.json({ error: "Grant expired" }, { status: 403 });
         }
         if (isGrantRevokedError(error)) {
+          await tryAutoPauseScheduleByGrantId(
+            {
+              scheduleWorkerPort: container.scheduleWorkerPort,
+              scheduleControl: container.scheduleControl,
+              log,
+              reqId: ctx.reqId,
+            },
+            {
+              grantId: executionGrantId,
+              reason: "grant_revoked",
+              requireGrantInvalid: true,
+            }
+          );
           log.warn({ executionGrantId }, "Grant revoked");
           return NextResponse.json({ error: "Grant revoked" }, { status: 403 });
         }
@@ -375,6 +408,36 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
           );
         }
         throw error;
+      }
+
+      if (grant.userId !== COGNI_SYSTEM_PRINCIPAL_USER_ID) {
+        const liveness =
+          await container.agentAuthority.checkSchedulePrincipalLiveness(
+            grant.userId
+          );
+        if (!liveness.live) {
+          await tryAutoPauseScheduleByGrantId(
+            {
+              scheduleWorkerPort: container.scheduleWorkerPort,
+              scheduleControl: container.scheduleControl,
+              log,
+              reqId: ctx.reqId,
+            },
+            {
+              grantId: executionGrantId,
+              reason: liveness.reason,
+              requireGrantInvalid: false,
+            }
+          );
+          log.warn(
+            { executionGrantId, code: liveness.code, reason: liveness.reason },
+            "Scheduled run refused (principal not live)"
+          );
+          return NextResponse.json(
+            { error: liveness.code, reason: liveness.reason },
+            { status: 403 }
+          );
+        }
       }
 
       const billingAccount =
@@ -523,6 +586,21 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
       return null;
     })();
     if (!modelRef) {
+      if (isGrantRun && executionGrantId) {
+        await tryAutoPauseScheduleByGrantId(
+          {
+            scheduleWorkerPort: container.scheduleWorkerPort,
+            scheduleControl: container.scheduleControl,
+            log,
+            reqId: ctx.reqId,
+          },
+          {
+            grantId: executionGrantId,
+            reason: "invalid_schedule_input",
+            requireGrantInvalid: false,
+          }
+        );
+      }
       return NextResponse.json(
         { error: "modelRef field is required" },
         { status: 400 }
@@ -598,20 +676,46 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
     if (!stateKey) sessionId = `run:${runId}`;
 
     // ONE_RESOLVER (task.0181): an org account is read and charged in the org's own scope only for an actor entitled to it right now; a bound account (story.0038) in its owner's scope.
-    // A suspended account is an EXPLICIT refusal: the run is finalized as failed with its code and the caller gets the 403, never a silent fallback to another payer or scope.
+    // A suspended or disconnected account is an EXPLICIT refusal. Transient 503 (`statement_unavailable`) never finalizes or poisons the slot idempotency record.
     let chargeScopeUserId: string;
+    let billToSource: BillToSource = "own";
+    let payerOwnerUserId: string | null = actorUserId;
     try {
-      chargeScopeUserId = await container.agentAuthority.billToScopeUserFor({
+      const livePayer = await container.agentAuthority.assertPayerLive({
         actorUserId,
         billingAccountId,
         getAccount: (id) =>
           container.serviceAccountService.getBillingAccountById(id),
       });
+      chargeScopeUserId = livePayer.chargeScopeUserId;
+      billToSource = livePayer.source;
+      payerOwnerUserId = livePayer.payerOwnerUserId;
     } catch (error) {
       const refusal = billToRefusalHttp(error);
       if (!refusal) throw error;
-      // The refusal's own code (`org_suspended`, `bill_to_not_allowed`) is in the response body and the run record's message; the stored execution code stays in the closed set.
+      if (refusal.status === 503) {
+        return NextResponse.json(
+          { ok: false, runId, ...(refusal.body as object) },
+          { status: 503 }
+        );
+      }
+      // The refusal's own code (`org_suspended`, `org_disconnected`, `bill_to_not_allowed`) is in the response body and the run record's message; the stored execution code stays in the closed set.
       const refusalName = (refusal.body as { error: string }).error;
+      if (isGrantRun && executionGrantId) {
+        await tryAutoPauseScheduleByGrantId(
+          {
+            scheduleWorkerPort: container.scheduleWorkerPort,
+            scheduleControl: container.scheduleControl,
+            log,
+            reqId: ctx.reqId,
+          },
+          {
+            grantId: executionGrantId,
+            reason: refusalName,
+            requireGrantInvalid: false,
+          }
+        );
+      }
       const code = "internal" as const;
       await container.executionRequestPort
         .finalizeRequest(idempotencyKey, { ok: false, errorCode: code })
@@ -626,22 +730,40 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
       return NextResponse.json({ ok: false, runId, ...(refusal.body as object) }, { status: refusal.status });
     }
     const accountService = container.accountsForUser(toUserId(chargeScopeUserId));
+    const triggerKind = isGrantRun
+      ? "scheduled"
+      : typeof input.triggerSource === "string" &&
+          input.triggerSource.startsWith("webhook")
+        ? "webhook"
+        : "interactive";
 
     // Create preflight credit check closure
     // Per CREDITS_ENFORCED_AT_EXECUTION_PORT: decorator handles all execution paths
     const preflightCheckFn: PreflightCreditCheckFn = async (
-      billingAccountId,
+      preflightBillingAccountId,
       m,
       msgs
     ) => {
-      // CHARGE_TIME_CHECK (task.0181): every model call re-asks the package whether the account may still be charged, so a suspension stops the NEXT call.
-      await container.agentAuthority.assertChargeable(billingAccountId);
-      return preflightCreditCheck({
-        billingAccountId,
-        messages: [...msgs],
-        model: m,
-        accountService,
-      });
+      // CHARGE_TIME_CHECK (task.0181) + node-local free-tier policy (bug.0117).
+      await checkPlatformModelAdmission(
+        {
+          agentAuthority: container.agentAuthority,
+          providerResolver: container.providerResolver,
+          accountsForUser: (uid) => container.accountsForUser(uid),
+          log,
+        },
+        {
+          modelRef: { ...modelRef, modelId: m },
+          billingAccountId: preflightBillingAccountId,
+          balanceScopeUserId: chargeScopeUserId,
+          actorUserId,
+          triggerKind,
+          billToSource,
+          payerOwnerUserId,
+          messages: [...msgs] as Parameters<typeof checkPlatformModelAdmission>[1]["messages"],
+          reqId: ctx.reqId,
+        }
+      );
     };
 
     // The run record names the run's kind (user_immediate, system_scheduled, system_webhook); every run write records it (task.0133).
@@ -882,12 +1004,39 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
         }
       }
     } catch (error) {
-      const errorCode = isInsufficientCreditsPortError(error)
-        ? "insufficient_credits"
-        : "internal";
+      const freeTierDenied = isFreeTierNotEligiblePortError(error);
+      const insufficientCredits = isInsufficientCreditsPortError(error);
+      if (isGrantRun && executionGrantId && (freeTierDenied || insufficientCredits)) {
+        await tryAutoPauseScheduleByGrantId(
+          {
+            scheduleWorkerPort: container.scheduleWorkerPort,
+            scheduleControl: container.scheduleControl,
+            log,
+            reqId: ctx.reqId,
+          },
+          {
+            grantId: executionGrantId,
+            reason: freeTierDenied
+              ? error.code === "negative_balance"
+                ? "negative_balance"
+                : "free_tier_not_eligible"
+              : "insufficient_credits",
+            requireGrantInvalid: false,
+          }
+        );
+      }
+      const errorCode =
+        insufficientCredits || freeTierDenied
+          ? "insufficient_credits"
+          : "internal";
+      const errorMessage = freeTierDenied
+        ? `Refused: ${error.code}`
+        : error instanceof OrgAccountError
+          ? `Refused: ${error.code}`
+          : "Graph execution failed";
 
       log.warn(
-        { runId, graphId, errorCode, err: error },
+        { runId, graphId, errorCode, errorMessage, err: error },
         "Graph execution failed before durable terminal publication"
       );
 
@@ -930,7 +1079,7 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
           SYSTEM_ACTOR,
           runId,
           "error",
-          "Graph execution failed",
+          errorMessage,
           errorCode
         );
       } finally {

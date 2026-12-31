@@ -14,7 +14,8 @@
 import { describe, expect, it } from "vitest";
 
 import { billToRefusalHttp } from "../src/http";
-import { assertOrgChargeable, type BillToDeps, type BillToOrg, billToScopeUserFor, OrgAccountError, type OrgRole, resolveBillTo } from "../src/org-accounts";
+import { assertOrgChargeable, assertPayerLive, type BillToDeps, type BillToOrg, billToScopeUserFor, createPostgresBillToLookups, OrgAccountError, type OrgRole, resolveBillTo } from "../src/org-accounts";
+import { OwnerSourceUnavailableError } from "../src/orgs";
 
 type Account = { id: string; ownerUserId: string };
 const own: Account = { id: "acct-own", ownerUserId: "person" };
@@ -24,7 +25,7 @@ const friend: Account = { id: "acct-friend", ownerUserId: "friend" };
 const legacyOrgAccount: Account = { id: "acct-legacy", ownerUserId: "legacy-org" };
 const org = (status: BillToOrg["status"] = "connected"): BillToOrg => ({ orgUserId: "org-user", billingAccountId: "acct-org", origin: "https://toks5.example.com", status, suspendReason: status === "suspended" ? "abuse" : null });
 
-function deps(over: { org?: BillToOrg; roles?: Record<string, OrgRole>; service?: { userId: string; slug: string }; enabled?: string[]; binding?: string | null; lapsed?: boolean } = {}): BillToDeps<Account> {
+function deps(over: { org?: BillToOrg; roles?: Record<string, OrgRole>; service?: { userId: string; slug: string }; enabled?: string[]; serviceError?: Error; binding?: string | null; lapsed?: boolean } = {}): BillToDeps<Account> {
   const theOrg = over.org ?? org();
   const accounts: Record<string, Account> = { [own.id]: own, [orgAccount.id]: orgAccount, [friend.id]: friend, [legacyOrgAccount.id]: legacyOrgAccount };
   return {
@@ -34,7 +35,10 @@ function deps(over: { org?: BillToOrg; roles?: Record<string, OrgRole>; service?
     isOrgAccount: async (id) => id === orgAccount.id || id === legacyOrgAccount.id,
     orgOfServicePrincipal: async (userId) => (over.service && over.service.userId === userId ? { org: theOrg, service: over.service.slug } : null),
     roleOf: async (userId) => ({ role: over.roles?.[userId] ?? null, adminLapsed: over.lapsed === true }),
-    serviceEnabled: async (_o, slug) => (over.enabled ?? []).includes(slug),
+    serviceEnabled: async (_o, slug) => {
+      if (over.serviceError) throw over.serviceError;
+      return (over.enabled ?? []).includes(slug);
+    },
   };
 }
 
@@ -70,8 +74,18 @@ describe("resolveBillTo", () => {
 
   it("refuses a calling service explicitly when the org disconnected, dropped that service from its statement or is suspended, and never falls through to the service's own account", async () => {
     const service = { userId: "svc", slug: "node-ai" };
-    // Removed from the statement (or the statement is unreadable): the service stops, it is not billed to its own account.
+    // Removed from a readable statement: the service stops, it is not billed to its own account.
     await expect(resolveBillTo(deps({ service, enabled: [] }), { subjectUserId: "svc", own })).rejects.toMatchObject({ code: "org_disconnected" });
+    // Unreadable statement: 503 statement_unavailable, never terminal org_disconnected.
+    const unavailable = new OwnerSourceUnavailableError("unreachable");
+    await expect(resolveBillTo(deps({ service, serviceError: unavailable, lapsed: true }), { subjectUserId: "svc", own })).rejects.toMatchObject({ code: "statement_unavailable" });
+    await expect(billToScopeUserFor(deps({ service, serviceError: unavailable, lapsed: true }), { actorUserId: "svc", billingAccountId: "acct-org" })).rejects.toMatchObject({ code: "statement_unavailable" });
+    await expect(assertPayerLive(deps({ service, serviceError: unavailable, lapsed: true }), { actorUserId: "svc", billingAccountId: "acct-org" })).rejects.toMatchObject({ code: "statement_unavailable" });
+    // createPostgresBillToLookups.serviceEnabled must propagate statement read failures instead of returning false.
+    const lookups = createPostgresBillToLookups((async () => []) as never, undefined, async () => {
+      throw new Error("jwks timeout");
+    });
+    await expect(lookups.serviceEnabled(org(), "node-ai")).rejects.toBeInstanceOf(OwnerSourceUnavailableError);
     // Disconnected: its services stop at the next call.
     await expect(resolveBillTo(deps({ org: org("disconnected"), service, enabled: ["node-ai"] }), { subjectUserId: "svc", own })).rejects.toMatchObject({ code: "org_disconnected" });
     await expect(resolveBillTo(deps({ org: org("suspended"), service, enabled: ["node-ai"] }), { subjectUserId: "svc", own })).rejects.toMatchObject({ code: "org_suspended" });
@@ -119,8 +133,35 @@ describe("billToRefusalHttp", () => {
   });
 });
 
+describe("assertPayerLive and disconnected org guards", () => {
+  it("refuses disconnected org in resolveBillTo (after role check), billToScopeUserFor, and assertOrgChargeable", async () => {
+    // Non-member still gets not_allowed (does not leak org disconnect status)
+    await expect(resolveBillTo(deps({ org: org("disconnected") }), { subjectUserId: "stranger", own, chosenAccountId: "acct-org" })).rejects.toMatchObject({ code: "not_allowed" });
+    await expect(resolveBillTo(deps({ org: org("disconnected"), roles: { person: "spend" } }), { subjectUserId: "person", own, chosenAccountId: "acct-org" })).rejects.toMatchObject({ code: "org_disconnected" });
+    await expect(billToScopeUserFor(deps({ org: org("disconnected"), roles: { person: "spend" } }), { actorUserId: "person", billingAccountId: "acct-org" })).rejects.toMatchObject({ code: "org_disconnected" });
+    const sqlDisconnected = (async () => [{ suspended_at: null, suspend_reason: null, disconnected_at: new Date().toISOString() }]) as unknown as Parameters<typeof assertOrgChargeable>[0];
+    await expect(assertOrgChargeable(sqlDisconnected, "acct-org")).rejects.toMatchObject({ code: "org_disconnected" });
+  });
+
+  it("never falls back silently when org role or payer binding is revoked, and preserves 503 statement_unavailable", async () => {
+    await expect(assertPayerLive(deps(), { actorUserId: "person", billingAccountId: "acct-org" })).rejects.toMatchObject({ code: "not_allowed" });
+    await expect(assertPayerLive(deps({ lapsed: true }), { actorUserId: "person", billingAccountId: "acct-org" })).rejects.toMatchObject({ code: "statement_unavailable" });
+    await expect(assertPayerLive(deps({ binding: null }), { actorUserId: "person", billingAccountId: "acct-friend" })).rejects.toMatchObject({ code: "not_allowed" });
+    expect(await assertPayerLive(deps({ binding: "acct-friend" }), { actorUserId: "person", billingAccountId: "acct-friend" })).toEqual({
+      chargeScopeUserId: "friend",
+      source: "binding",
+      payerOwnerUserId: "friend",
+    });
+    expect(await assertPayerLive(deps({ roles: { person: "spend" } }), { actorUserId: "person", billingAccountId: "acct-org" })).toEqual({
+      chargeScopeUserId: "org-user",
+      source: "org",
+      payerOwnerUserId: "org-user",
+    });
+  });
+});
+
 describe("the charge point", () => {
-  it("reads only the suspension (two columns), not the whole account row, on every model call", async () => {
+  it("reads only the suspension/disconnection status columns, not the whole account row, on every model call", async () => {
     const seen: string[] = [];
     const tag = (rows: Array<Record<string, unknown>>) =>
       (async (strings: TemplateStringsArray) => {

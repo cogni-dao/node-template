@@ -56,6 +56,8 @@ export const GrantValidationErrorCode = z.enum([
 export const InternalValidateGrantErrorSchema = z.object({
   ok: z.literal(false),
   error: GrantValidationErrorCode,
+  /** Optional fine-grained cause (e.g. principal_stopped, schedule_role_revoked, owner_credential_inactive, org_suspended, org_disconnected, bill_to_not_allowed). */
+  reason: z.string().optional(),
 });
 
 export const internalValidateGrantOperation = {

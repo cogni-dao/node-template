@@ -240,7 +240,15 @@ export function createContainerMock(
       runStream: createRunStreamMock(streamOptions),
       executionRequestPort: createExecutionRequestPortMock(),
       // No payer binding: the run bills the caller's own account.
-      agentAuthority: { resolveBillTo: async ({ own }: { own: { ownerUserId?: string } }) => ({ account: own, source: "own", chargeScopeUserId: own.ownerUserId }) },
+      agentAuthority: {
+        resolveBillTo: async ({ own }: { own: { ownerUserId?: string } }) => ({ account: own, source: "own", chargeScopeUserId: own.ownerUserId }),
+        assertChargeable: async () => undefined,
+        principalClass: async () => "human",
+      },
+      providerResolver: {
+        resolve: () => ({ usesPlatformBilling: false, requiresPlatformCredits: async () => false }),
+      },
+      accountsForUser: () => deps.accountService,
       serviceAccountService: { getBillingAccountById: async () => null },
       log: { info: () => undefined },
     }),

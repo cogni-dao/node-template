@@ -36,6 +36,17 @@ const mocks = vi.hoisted(() => ({
 	}),
 	saveThread: vi.fn().mockResolvedValue(undefined),
 	billToScope: vi.fn(),
+	validateGrantForGraph: vi
+		.fn()
+		.mockResolvedValue({
+			userId: "10000000-0000-4000-a000-000000000001",
+			billingAccountId: "20000000-0000-4000-a000-000000000001",
+		}),
+	checkLiveness: vi
+		.fn()
+		.mockResolvedValue({ live: true, principalClass: "human" }),
+	pauseScheduleByGrantId: vi.fn(),
+	temporalPause: vi.fn(),
 }));
 
 vi.mock("@/bootstrap/http", () => ({
@@ -110,19 +121,41 @@ vi.mock("@/bootstrap/container", () => ({
 		accountsForUser: () => ({}),
 		agentAuthority: {
 			billToScopeUserFor: (input: unknown) => mocks.billToScope(input),
+			assertPayerLive: async (input: { actorUserId: string }) => {
+				const chargeScopeUserId = await mocks.billToScope(input);
+				return {
+					chargeScopeUserId,
+					source: "own",
+					payerOwnerUserId: chargeScopeUserId,
+				};
+			},
+			checkSchedulePrincipalLiveness: (...args: unknown[]) =>
+				mocks.checkLiveness(...args),
+			principalClass: async () => "human",
 			assertChargeable: async () => undefined,
 		},
 		executionGrantWorkerPort: {
-			validateGrantForGraph: vi
-				.fn()
-				.mockResolvedValue({ userId: USER_ID, billingAccountId: BILLING_ID }),
+			validateGrantForGraph: (...args: unknown[]) =>
+				mocks.validateGrantForGraph(...args),
+		},
+		scheduleWorkerPort: {
+			pauseScheduleByGrantId: (...args: unknown[]) =>
+				mocks.pauseScheduleByGrantId(...args),
+		},
+		scheduleControl: {
+			pauseSchedule: (...args: unknown[]) => mocks.temporalPause(...args),
 		},
 		serviceAccountService: {
 			getBillingAccountById: vi
 				.fn()
 				.mockResolvedValue({ defaultVirtualKeyId: VIRTUAL_KEY_ID }),
 		},
-		providerResolver: {},
+		providerResolver: {
+			resolve: () => ({
+				usesPlatformBilling: false,
+				requiresPlatformCredits: async () => false,
+			}),
+		},
 		connectionBroker: undefined,
 		runStream: {
 			publish: mocks.publish,
@@ -339,7 +372,7 @@ describe("POST /api/internal/graphs/{graphId}/runs terminal publication", () => 
 			expectedBody: { error: "statement_unavailable" },
 		},
 	])(
-		"an org billing refusal ($code) is explicit ($expectedStatus $expectedError), the run is finalized as failed, no fallback to another scope and nothing executed",
+		"an org billing refusal ($code) is explicit ($expectedStatus $expectedError), no fallback to another scope and nothing executed (transient 503 never finalizes)",
 		async ({ code, reason, expectedStatus, expectedError, expectedBody }) => {
 			const { OrgAccountError } = await import(
 				"@cogni/agent-grants/org-accounts"
@@ -353,21 +386,26 @@ describe("POST /api/internal/graphs/{graphId}/runs terminal publication", () => 
 				ok: false,
 				...expectedBody,
 			});
-			expect(mocks.finalizeRequest).toHaveBeenCalledWith(expect.anything(), {
-				ok: false,
-				errorCode: "internal",
-			});
-			expect(mocks.markRunCompleted).toHaveBeenCalledWith(
-				expect.anything(),
-				RUN_ID,
-				"error",
-				`Refused: ${expectedError}`,
-				"internal",
-			);
-			expect(mocks.publish).toHaveBeenCalledWith(RUN_ID, {
-				type: "error",
-				error: "internal",
-			});
+			if (expectedStatus === 503) {
+				expect(mocks.finalizeRequest).not.toHaveBeenCalled();
+				expect(mocks.markRunCompleted).not.toHaveBeenCalled();
+			} else {
+				expect(mocks.finalizeRequest).toHaveBeenCalledWith(expect.anything(), {
+					ok: false,
+					errorCode: "internal",
+				});
+				expect(mocks.markRunCompleted).toHaveBeenCalledWith(
+					expect.anything(),
+					RUN_ID,
+					"error",
+					`Refused: ${expectedError}`,
+					"internal",
+				);
+				expect(mocks.publish).toHaveBeenCalledWith(RUN_ID, {
+					type: "error",
+					error: "internal",
+				});
+			}
 			expect(mocks.runGraph).not.toHaveBeenCalled();
 		},
 	);
@@ -593,5 +631,249 @@ describe("POST /api/internal/graphs/{graphId}/runs terminal publication", () => 
 		expect(mocks.heartbeatRequest).not.toHaveBeenCalled();
 		expect(mocks.finalizeRequest).not.toHaveBeenCalled();
 		expect(mocks.runGraph).not.toHaveBeenCalled();
+	});
+
+	it("auto-pauses scheduled grants on terminal grant, liveness, and payer 403 refusals, but NEVER on 503 statement_unavailable", async () => {
+		const { GrantExpiredError } = await import("@/ports/server");
+		const { OrgAccountError } = await import(
+			"@cogni/agent-grants/org-accounts"
+		);
+		const grantId = "44444444-4444-4444-8444-444444444444";
+		const postGrant = () =>
+			POST(
+				new NextRequest(
+					"http://localhost/api/internal/graphs/langgraph:default/runs",
+					{
+						method: "POST",
+						headers: {
+							authorization: "Bearer scheduler-secret-value-1234567890",
+							"content-type": "application/json",
+							"idempotency-key": "sched:slot-1",
+						},
+						body: JSON.stringify({
+							executionGrantId: grantId,
+							runId: RUN_ID,
+							input: {
+								messages: [{ role: "user", content: "hello" }],
+								modelRef: { providerKey: "platform", modelId: "test-model" },
+							},
+						}),
+					},
+				),
+				{ params: Promise.resolve({ graphId: "langgraph:default" }) },
+			);
+
+		mocks.pauseScheduleByGrantId.mockResolvedValue({
+			scheduleId: "55555555-5555-4555-8555-555555555555",
+			paused: true,
+		});
+		mocks.temporalPause.mockResolvedValue(undefined);
+		mocks.finalizeRequest.mockResolvedValue(undefined);
+		mocks.publish.mockResolvedValue(undefined);
+
+		// 1. Grant expired -> 403 + auto-pause (requireGrantInvalid: true)
+		mocks.validateGrantForGraph.mockRejectedValueOnce(
+			new GrantExpiredError(grantId, new Date("2026-01-01T00:00:00.000Z")),
+		);
+		expect((await postGrant()).status).toBe(403);
+		expect(mocks.pauseScheduleByGrantId).toHaveBeenLastCalledWith(
+			expect.anything(),
+			grantId,
+			"grant_expired",
+			{ requireGrantInvalid: true },
+		);
+
+		// 2. Principal liveness failed -> 403 + auto-pause (requireGrantInvalid: false)
+		mocks.validateGrantForGraph.mockResolvedValueOnce({
+			userId: USER_ID,
+			billingAccountId: BILLING_ID,
+		});
+		mocks.checkLiveness.mockResolvedValueOnce({
+			live: false,
+			code: "grant_revoked",
+			reason: "principal_stopped",
+			principalClass: "external",
+		});
+		expect((await postGrant()).status).toBe(403);
+		expect(mocks.pauseScheduleByGrantId).toHaveBeenLastCalledWith(
+			expect.anything(),
+			grantId,
+			"principal_stopped",
+			{ requireGrantInvalid: false },
+		);
+
+		// 3. Transient 503 statement_unavailable -> 503, NO auto-pause, NO finalize
+		mocks.pauseScheduleByGrantId.mockClear();
+		mocks.finalizeRequest.mockClear();
+		mocks.validateGrantForGraph.mockResolvedValueOnce({
+			userId: USER_ID,
+			billingAccountId: BILLING_ID,
+		});
+		mocks.checkLiveness.mockResolvedValueOnce({
+			live: true,
+			principalClass: "external",
+		});
+		mocks.billToScope.mockRejectedValueOnce(
+			new OrgAccountError("statement_unavailable", "timeout"),
+		);
+		expect((await postGrant()).status).toBe(503);
+		expect(mocks.pauseScheduleByGrantId).not.toHaveBeenCalled();
+		expect(mocks.finalizeRequest).not.toHaveBeenCalled();
+
+		// 4. Terminal payer refusal (org_suspended) -> 403 + auto-pause (requireGrantInvalid: false)
+		mocks.validateGrantForGraph.mockResolvedValueOnce({
+			userId: USER_ID,
+			billingAccountId: BILLING_ID,
+		});
+		mocks.checkLiveness.mockResolvedValueOnce({
+			live: true,
+			principalClass: "external",
+		});
+		mocks.billToScope.mockRejectedValueOnce(
+			new OrgAccountError("org_suspended", "abuse"),
+		);
+		expect((await postGrant()).status).toBe(403);
+		expect(mocks.pauseScheduleByGrantId).toHaveBeenCalledWith(
+			expect.anything(),
+			grantId,
+			"org_suspended",
+			{ requireGrantInvalid: false },
+		);
+	});
+
+	it("auto-pauses scheduled grants on invalid_schedule_input, free_tier_not_eligible, and insufficient_credits", async () => {
+		const {
+			FreeTierNotEligiblePortError,
+			InsufficientCreditsPortError,
+		} = await import("@/ports");
+		const grantId = "44444444-4444-4444-8444-444444444444";
+		mocks.pauseScheduleByGrantId.mockResolvedValue({
+			scheduleId: "55555555-5555-4555-8555-555555555555",
+			paused: true,
+		});
+		mocks.temporalPause.mockResolvedValue(undefined);
+		mocks.finalizeRequest.mockResolvedValue(undefined);
+		mocks.publish.mockResolvedValue(undefined);
+
+		const call = (input: Record<string, unknown>, slot: string) =>
+			POST(
+				new NextRequest(
+					"http://localhost/api/internal/graphs/langgraph:default/runs",
+					{
+						method: "POST",
+						headers: {
+							authorization: "Bearer scheduler-secret-value-1234567890",
+							"content-type": "application/json",
+							"idempotency-key": `sched:${slot}`,
+						},
+						body: JSON.stringify({
+							executionGrantId: grantId,
+							runId: RUN_ID,
+							input,
+						}),
+					},
+				),
+				{ params: Promise.resolve({ graphId: "langgraph:default" }) },
+			);
+
+		// 1. Missing modelRef -> 400 + auto-pause invalid_schedule_input
+		mocks.validateGrantForGraph.mockResolvedValueOnce({
+			userId: USER_ID,
+			billingAccountId: BILLING_ID,
+		});
+		mocks.checkLiveness.mockResolvedValueOnce({
+			live: true,
+			principalClass: "external",
+		});
+		expect((await call({}, "missing-model")).status).toBe(400);
+		expect(mocks.pauseScheduleByGrantId).toHaveBeenLastCalledWith(
+			expect.anything(),
+			grantId,
+			"invalid_schedule_input",
+			{ requireGrantInvalid: false },
+		);
+
+		// 2. Free-tier refusal -> auto-pause free_tier_not_eligible
+		mocks.validateGrantForGraph.mockResolvedValueOnce({
+			userId: USER_ID,
+			billingAccountId: BILLING_ID,
+		});
+		mocks.checkLiveness.mockResolvedValueOnce({
+			live: true,
+			principalClass: "human",
+		});
+		mocks.runGraph.mockImplementationOnce(() => ({
+			stream: {
+				[Symbol.asyncIterator]: () => ({
+					next: async () => {
+						throw new FreeTierNotEligiblePortError(
+							"schedule_free_tier_not_allowed",
+							"free models denied on schedules",
+						);
+					},
+				}),
+			},
+			final: Promise.resolve({
+				ok: false as const,
+				error: "internal" as const,
+			}),
+		}));
+		expect(
+			(
+				await call(
+					{
+						messages: [{ role: "user", content: "hi" }],
+						modelRef: { providerKey: "platform", modelId: "free" },
+					},
+					"free-tier",
+				)
+			).status,
+		).toBe(200);
+		expect(mocks.pauseScheduleByGrantId).toHaveBeenLastCalledWith(
+			expect.anything(),
+			grantId,
+			"free_tier_not_eligible",
+			{ requireGrantInvalid: false },
+		);
+
+		// 3. Insufficient credits -> auto-pause insufficient_credits
+		mocks.validateGrantForGraph.mockResolvedValueOnce({
+			userId: USER_ID,
+			billingAccountId: BILLING_ID,
+		});
+		mocks.checkLiveness.mockResolvedValueOnce({
+			live: true,
+			principalClass: "human",
+		});
+		mocks.runGraph.mockImplementationOnce(() => ({
+			stream: {
+				[Symbol.asyncIterator]: () => ({
+					next: async () => {
+						throw new InsufficientCreditsPortError(BILLING_ID, 0);
+					},
+				}),
+			},
+			final: Promise.resolve({
+				ok: false as const,
+				error: "internal" as const,
+			}),
+		}));
+		expect(
+			(
+				await call(
+					{
+						messages: [{ role: "user", content: "hi" }],
+						modelRef: { providerKey: "platform", modelId: "paid" },
+					},
+					"no-credits",
+				)
+			).status,
+		).toBe(200);
+		expect(mocks.pauseScheduleByGrantId).toHaveBeenLastCalledWith(
+			expect.anything(),
+			grantId,
+			"insufficient_credits",
+			{ requireGrantInvalid: false },
+		);
 	});
 });

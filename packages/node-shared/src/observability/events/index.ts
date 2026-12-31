@@ -151,6 +151,14 @@ export const EVENT_NAMES = {
 	AGENT_ROLES_REFUSED: "agent.roles.refused",
 	/** A node-admin action passed `requireAdminSession()` (ADMIN_ACTS_IN_ADMIN): the action name and the admin's user id. Never a credential. */
 	ADMIN_ACTION: "admin.action",
+	/** A node admin listed minimized schedule metadata (bug.0117, SOC 2 audit trail): adminUserId, itemCount, onlyOrphaned, enabled, hasCursor. */
+	ADMIN_SCHEDULES_LISTED: "admin.schedules.listed",
+	/** A node admin paused a non-system schedule reversibly (bug.0117, metadata-only plane): scheduleId, adminUserId, reason, temporalPaused. */
+	ADMIN_SCHEDULE_PAUSED: "admin.schedule.paused",
+	/** A non-system schedule was deterministically auto-paused after a terminal grant/principal/payer refusal (bug.0117). */
+	SCHEDULE_GRANT_AUTO_PAUSED: "schedule.grant.auto_paused",
+	/** A platform model request was denied by node-local free-tier or negative-balance policy (bug.0117). */
+	AI_FREE_TIER_REFUSED: "ai.free_tier.refused",
 	/** A human route refused a request that carried an Authorization header; carries one of five fixed scheme names. */
 	HUMAN_PLANE_REFUSED: "human_plane.refused",
 	/** One structured summary per mission-loop cycle on the work-prioritizer slot (story.5108; CatalogEntry.report). */

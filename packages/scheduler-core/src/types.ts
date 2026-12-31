@@ -65,6 +65,10 @@ export interface ScheduleSpec {
   readonly cron: string;
   readonly timezone: string;
   readonly enabled: boolean;
+  readonly pausedAt?: Date | null;
+  readonly pausedBy?: string | null;
+  readonly pausedReason?: string | null;
+  readonly grantExpiresAt?: Date | null;
   readonly nextRunAt: Date | null;
   readonly lastRunAt: Date | null;
   readonly createdAt: Date;

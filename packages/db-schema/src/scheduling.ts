@@ -129,6 +129,14 @@ export const schedules = pgTable(
     temporalScheduleId: text("temporal_schedule_id"),
     /** Pause/resume toggle */
     enabled: boolean("enabled").notNull().default(true),
+    /** Timestamp when the schedule was paused by system auto-pause or a node admin */
+    pausedAt: timestamp("paused_at", { withTimezone: true }),
+    /** User id of the node admin who paused the schedule (null for owner/auto pause) */
+    pausedBy: text("paused_by").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    /** Machine-readable or admin-supplied pause reason */
+    pausedReason: text("paused_reason"),
     /** Next scheduled execution time (null if disabled or no future runs) */
     nextRunAt: timestamp("next_run_at", { withTimezone: true }),
     /** Last execution start time */

@@ -46,17 +46,25 @@ export {
 } from "./schedule-control.port";
 export {
   type CreateScheduleInput,
+  InvalidAdminScheduleCursorError,
   InvalidCronExpressionError,
   InvalidTimezoneError,
+  isInvalidAdminScheduleCursorError,
   isInvalidCronExpressionError,
   isInvalidTimezoneError,
   isScheduleAccessDeniedError,
   isScheduleNotFoundError,
+  isSchedulePrincipalNotLiveError,
+  isSystemScheduleProtectedError,
   ScheduleAccessDeniedError,
+  type ScheduleAdminPort,
+  type ScheduleAdmissionHook,
   ScheduleNotFoundError,
+  SchedulePrincipalNotLiveError,
   type ScheduleSpec,
   type ScheduleUserPort,
   type ScheduleWorkerPort,
+  SystemScheduleProtectedError,
   type UpdateScheduleInput,
 } from "./schedule-manager.port";
 export type {

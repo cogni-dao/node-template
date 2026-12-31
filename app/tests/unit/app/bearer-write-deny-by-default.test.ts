@@ -61,6 +61,8 @@ const MODE_NONE_SELF_AUTHENTICATED: Readonly<Record<string, string>> = {
 		"human plane: refuseNonSession() then the signed-in person, who must be an admin of the org by its signed statement",
 	"admin.orgs.set":
 		"requireAdminSession(): the one admin check, for a session or a bearer",
+	"admin.schedules.pause":
+		"requireAdminSession(): the one admin check, for a session or a bearer",
 	"admin.org-connections.connect":
 		"requireAdminSession(): the one admin check, for a session or a bearer",
 	"admin.org-connections.disconnect":

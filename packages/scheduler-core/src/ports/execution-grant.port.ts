@@ -152,6 +152,13 @@ export interface ExecutionGrantUserPort {
   /** Revokes a grant (soft delete via revoked_at timestamp). */
   revokeGrant: (callerUserId: UserId, grantId: string) => Promise<void>;
 
+  /** Extends a non-revoked grant's `expiresAt` timestamp (owner-scoped). Throws `GrantNotFoundError` or `GrantRevokedError`. */
+  renewGrant: (
+    callerUserId: UserId,
+    grantId: string,
+    expiresAt: Date
+  ) => Promise<ExecutionGrant>;
+
   /**
    * Deletes a grant permanently (hard delete).
    * Used for atomicity cleanup when schedule creation fails.

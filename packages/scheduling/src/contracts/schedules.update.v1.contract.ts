@@ -31,6 +31,10 @@ export const ScheduleUpdateInputSchema = z.object({
   timezone: z.string().min(1).optional(),
   /** Enable/disable toggle */
   enabled: z.boolean().optional(),
+  /** Explicitly renew the non-system execution grant lease (1..30 days). */
+  renewGrant: z.boolean().optional(),
+  /** Optional grant lease duration in days when enabling or renewing (1..30). */
+  grantTtlDays: z.number().int().min(1).max(30).optional(),
 });
 
 export const schedulesUpdateOperation = {

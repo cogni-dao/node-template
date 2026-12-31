@@ -61,7 +61,15 @@ vi.mock("@/bootstrap/container", () => ({
   }),
   getContainer: () => ({
     runStream: { subscribe: mocks.subscribe },
-    agentAuthority: { resolveBillTo: async ({ own }: { own: { ownerUserId?: string } }) => ({ account: own, source: "own", chargeScopeUserId: own.ownerUserId }) },
+    agentAuthority: {
+      resolveBillTo: async ({ own }: { own: { ownerUserId?: string } }) => ({ account: own, source: "own", chargeScopeUserId: own.ownerUserId }),
+      assertChargeable: async () => undefined,
+      principalClass: async () => "human",
+    },
+    providerResolver: {
+      resolve: () => ({ usesPlatformBilling: false, requiresPlatformCredits: async () => false }),
+    },
+    accountsForUser: () => ({ getBalance: async () => 1000 }),
     serviceAccountService: { getBillingAccountById: async () => null },
     log: { info: () => undefined },
     executionRequestPort: {

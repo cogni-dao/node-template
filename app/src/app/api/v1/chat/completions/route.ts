@@ -35,7 +35,11 @@ import { getSessionUser } from "@/app/_lib/auth/session";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import { isAccountsFeatureError } from "@/features/accounts/public";
 import type { AiEvent, StreamFinalResult } from "@/features/ai/public";
-import { isLlmError } from "@/ports";
+import {
+  isFreeTierNotEligiblePortError,
+  isInsufficientCreditsPortError,
+  isLlmError,
+} from "@/ports";
 import {
   EVENT_NAMES,
   logEvent,
@@ -147,6 +151,27 @@ function handleRouteError(
       "The server is temporarily unable to process your request. Please retry.",
       "server_error",
       503
+    );
+  }
+
+  if (isFreeTierNotEligiblePortError(error)) {
+    logRequestWarn(ctx.log, error, error.code.toUpperCase());
+    return openAiError(
+      error.reason,
+      "payment_required",
+      402,
+      error.code,
+      "model"
+    );
+  }
+
+  if (isInsufficientCreditsPortError(error)) {
+    logRequestWarn(ctx.log, error, "INSUFFICIENT_CREDITS");
+    return openAiError(
+      "You exceeded your current quota. Please check your plan and billing details.",
+      "insufficient_quota",
+      429,
+      "insufficient_quota"
     );
   }
 

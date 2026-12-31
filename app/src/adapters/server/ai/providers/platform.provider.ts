@@ -58,6 +58,7 @@ export class PlatformModelProvider implements ModelProviderPort {
   readonly providerKey = "platform" as const;
   readonly usageSource = "litellm" as const;
   readonly requiresConnection = false;
+  readonly usesPlatformBilling = true;
 
   private cache: CacheEntry | null = null;
   // biome-ignore lint/correctness/noUnusedPrivateClassMembers: used via ??= assignment
@@ -86,12 +87,16 @@ export class PlatformModelProvider implements ModelProviderPort {
   }
 
   async requiresPlatformCredits(ref: ModelRef): Promise<boolean> {
+    return !(await this.isCatalogFree(ref));
+  }
+
+  async isCatalogFree(ref: ModelRef): Promise<boolean> {
     try {
       const models = await this.getCachedModels();
       const model = models.find((m) => m.id === ref.modelId);
-      return model ? !model.isFree : true; // Unknown = paid (fail-closed)
+      return model?.isFree === true; // Unknown or cold cache = paid (fail-closed)
     } catch {
-      return true; // Cache unavailable = paid (fail-closed)
+      return false;
     }
   }
 

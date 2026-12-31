@@ -43,6 +43,7 @@ import {
   uiMessagesToMessageDtos,
 } from "@/features/ai/public.server";
 import {
+  isFreeTierNotEligiblePortError,
   isInsufficientCreditsPortError,
   isLlmError,
   ThreadConflictError,
@@ -193,6 +194,14 @@ function handleRouteError(
     return NextResponse.json(
       { error: "Completion identity already exists with different input" },
       { status: 409 }
+    );
+  }
+
+  if (isFreeTierNotEligiblePortError(error)) {
+    logRequestWarn(ctx.log, error, error.code.toUpperCase());
+    return NextResponse.json(
+      { error: error.reason, code: error.code },
+      { status: 402 }
     );
   }
 

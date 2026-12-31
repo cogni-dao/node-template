@@ -117,8 +117,10 @@ import {
 	DrizzleExecutionRequestAdapter,
 	DrizzleGovernanceStatusAdapter,
 	DrizzleGraphRunAdapter,
+	DrizzleScheduleAdminAdapter,
 	DrizzleScheduleRunReader,
 	DrizzleScheduleUserAdapter,
+	DrizzleScheduleWorkerAdapter,
 	DrizzleThreadPersistenceAdapter,
 	EvmRpcOnChainVerifierAdapter,
 	GITHUB_ADAPTER_VERSION,
@@ -196,6 +198,11 @@ import {
 	createSandboxShellCapability,
 	resolveNodeRepo,
 } from "@/bootstrap/capabilities/sandbox-workspace";
+import {
+	checkPlatformModelAdmission,
+	extractModelRef,
+} from "@/bootstrap/ai/free-tier-admission";
+import { assertScheduleResumeLiveness } from "@/bootstrap/scheduling/resume-liveness";
 import { createScheduleCapability } from "@/bootstrap/capabilities/schedule";
 import { createGithubReadVcsCapability } from "@/bootstrap/capabilities/vcs";
 import { createWebSearchCapability } from "@/bootstrap/capabilities/web-search";
@@ -261,6 +268,7 @@ import type {
 	ExecutionRequestPort,
 	GraphRunRepository,
 	ScheduleUserPort,
+	ScheduleWorkerPort,
 	WorkItemsDoltgresPort,
 } from "@/ports/server";
 import {
@@ -328,6 +336,7 @@ export interface Container {
 	graphRunRepository: GraphRunRepository;
 	scheduleRunReader: import("@cogni/scheduler-core").ScheduleRunReader;
 	scheduleManager: ScheduleUserPort;
+	scheduleWorkerPort: ScheduleWorkerPort;
 	/** Metrics capability for AI tools - requires PROMETHEUS_URL to be configured */
 	metricsCapability: MetricsCapability;
 	goalMetrics: MetricService | undefined;
@@ -786,16 +795,130 @@ function createContainer(): Container {
 	const paymentAttemptServiceRepository =
 		new ServiceDrizzlePaymentAttemptRepository(serviceDb);
 
-	// User-facing scheduling (appDb, RLS enforced)
+	// User-facing scheduling (appDb, RLS enforced) with shared admission hook
+	// so BOTH REST routes and core__schedule_manage enforce payer resolution & free-tier rules.
 	const executionGrantPort = new DrizzleExecutionGrantUserAdapter(
 		db,
 		log.child({ component: "DrizzleExecutionGrantUserAdapter" }),
 	);
+	let providerResolverRef: ModelProviderResolverPort | undefined;
+	const accountsForUser = (userId: UserId) =>
+		new UserDrizzleAccountService(db, userId, financialLedger);
+	const admitScheduleCreate = async (params: {
+		callerUserId: UserId;
+		ownBillingAccountId: string;
+		billTo?: string;
+		input: unknown;
+	}): Promise<{ billingAccountId: string }> => {
+		const own = await serviceAccountService.getBillingAccountById(
+			params.ownBillingAccountId,
+		);
+		if (!own) {
+			return { billingAccountId: params.ownBillingAccountId };
+		}
+		const billTo = await agentAuthority.resolveBillTo({
+			subjectUserId: params.callerUserId as string,
+			own,
+			chosenAccountId: params.billTo,
+			getAccount: (id) => serviceAccountService.getBillingAccountById(id),
+		});
+		const modelRef = extractModelRef(params.input);
+		if (modelRef && providerResolverRef) {
+			const balanceScopeUserId =
+				billTo.source === "binding" && billTo.account.ownerUserId
+					? billTo.account.ownerUserId
+					: billTo.chargeScopeUserId;
+			const rawMessages = (params.input as { messages?: unknown })?.messages;
+			const messages = Array.isArray(rawMessages) ? rawMessages : [];
+			await checkPlatformModelAdmission(
+				{
+					agentAuthority,
+					providerResolver: providerResolverRef,
+					accountsForUser,
+					log,
+				},
+				{
+					modelRef,
+					billingAccountId: billTo.account.id,
+					balanceScopeUserId,
+					actorUserId: params.callerUserId as string,
+					triggerKind: "scheduled",
+					billToSource: billTo.source,
+					payerOwnerUserId: billTo.account.ownerUserId,
+					messages,
+				},
+			);
+		}
+		return { billingAccountId: billTo.account.id };
+	};
 	const scheduleManager = new DrizzleScheduleUserAdapter(
 		db,
 		scheduleControl,
 		executionGrantPort,
 		log.child({ component: "DrizzleScheduleUserAdapter" }),
+		{
+			beforeCreate: ({ callerUserId, ownBillingAccountId, billTo, input }) =>
+				admitScheduleCreate({
+					callerUserId,
+					ownBillingAccountId,
+					...(billTo !== undefined ? { billTo } : {}),
+					input,
+				}),
+			beforeResume: async ({ callerUserId, schedule, nextInput }) => {
+				await assertScheduleResumeLiveness(
+					(userId) => agentAuthority.checkSchedulePrincipalLiveness(userId),
+					{ callerUserId: callerUserId as string, scheduleId: schedule.id },
+				);
+				const grantRows = await serviceDb.$client`
+					SELECT billing_account_id
+					FROM execution_grants
+					WHERE id = ${schedule.executionGrantId}::uuid
+					LIMIT 1`;
+				const grantBillingAccountId = grantRows[0]?.billing_account_id;
+				if (typeof grantBillingAccountId !== "string") {
+					return;
+				}
+				const livePayer = await agentAuthority.assertPayerLive({
+					actorUserId: callerUserId as string,
+					billingAccountId: grantBillingAccountId,
+					getAccount: (id) => serviceAccountService.getBillingAccountById(id),
+				});
+				const modelRef = extractModelRef(nextInput);
+				if (modelRef && providerResolverRef) {
+					const rawMessages = (nextInput as { messages?: unknown })?.messages;
+					const messages = Array.isArray(rawMessages) ? rawMessages : [];
+					await checkPlatformModelAdmission(
+						{
+							agentAuthority,
+							providerResolver: providerResolverRef,
+							accountsForUser,
+							log,
+						},
+						{
+							modelRef,
+							billingAccountId: grantBillingAccountId,
+							balanceScopeUserId: livePayer.chargeScopeUserId,
+							actorUserId: callerUserId as string,
+							triggerKind: "scheduled",
+							billToSource: livePayer.source,
+							payerOwnerUserId: livePayer.payerOwnerUserId,
+							messages,
+						},
+					);
+				}
+			},
+		},
+	);
+	const scheduleWorkerPort = new DrizzleScheduleWorkerAdapter(
+		serviceDb,
+		log.child({ component: "DrizzleScheduleWorkerAdapter" }),
+		COGNI_SYSTEM_PRINCIPAL_USER_ID,
+	);
+	const scheduleAdminPort = new DrizzleScheduleAdminAdapter(
+		serviceDb,
+		scheduleControl,
+		log.child({ component: "DrizzleScheduleAdminAdapter" }),
+		COGNI_SYSTEM_PRINCIPAL_USER_ID,
 	);
 
 	// Worker scheduling (serviceDb, BYPASSRLS)
@@ -1463,6 +1586,7 @@ function createContainer(): Container {
 		graphRunRepository,
 		scheduleRunReader: new DrizzleScheduleRunReader(db),
 		scheduleManager,
+		scheduleWorkerPort,
 		metricsCapability,
 		webSearchCapability,
 		repoCapability,
@@ -1476,7 +1600,7 @@ function createContainer(): Container {
 		antigravityLoginStore,
 		serviceAuth,
 		serviceLinks,
-		nodeAdminPort: createNodeAdminPort(agentAuthority),
+		nodeAdminPort: createNodeAdminPort(agentAuthority, scheduleAdminPort),
 		knowledgeStorePort,
 		knowledgeReadCounter,
 		goalMetrics,
@@ -1531,9 +1655,11 @@ function createContainer(): Container {
 				antigravityProvider,
 				openAiCompatibleProvider,
 			];
+			const providerResolver = new ProviderResolver(providers);
+			providerResolverRef = providerResolver;
 			return {
 				modelCatalog: new AggregatingModelCatalog(providers),
-				providerResolver: new ProviderResolver(providers),
+				providerResolver,
 			};
 		})(),
 	};

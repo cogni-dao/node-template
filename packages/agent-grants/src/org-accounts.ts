@@ -434,11 +434,12 @@ export async function removeOrgSpend(tx: SqlTag, input: { org: OrgAccountRow; by
   return { changed };
 }
 
-/** Throws `org_suspended` when this billing account is an org's and suspended. Called at every charge point, so a suspension stops the next call without relying on row-level security. */
+/** Throws `org_suspended` or `org_disconnected` when this billing account is an org's and no longer chargeable. Called at every charge point, so a suspension or disconnect stops the next call without relying on row-level security. */
 export async function assertOrgChargeable(sql: SqlTag, billingAccountId: string): Promise<void> {
   // The charge point reads only what it decides on, not the whole account row.
-  const rows = await sql`SELECT suspended_at, suspend_reason FROM org_accounts WHERE billing_account_id = ${billingAccountId} LIMIT 1`;
+  const rows = await sql`SELECT suspended_at, suspend_reason, disconnected_at FROM org_accounts WHERE billing_account_id = ${billingAccountId} LIMIT 1`;
   if (rows[0]?.suspended_at) throw new OrgAccountError("org_suspended", str(rows[0].suspend_reason) ?? "suspended");
+  if (rows[0]?.disconnected_at) throw new OrgAccountError("org_disconnected", "the org is disconnected");
 }
 
 /**
@@ -799,7 +800,7 @@ export interface BillToDeps<A extends { readonly id: string; readonly ownerUserI
   orgOfServicePrincipal(userId: string): Promise<{ org: BillToOrg; service: string } | null>;
   /** The person's role on the org (`orgRoleOf`). */
   roleOf(userId: string, org: BillToOrg): Promise<{ role: OrgRole | null; adminLapsed: boolean }>;
-  /** Does the org's CURRENT statement enable this service? An unreadable statement is false (the service lapses). */
+  /** Does the org's CURRENT statement enable this service? Throws `OwnerSourceUnavailableError` when the statement cannot be read (transient 503). */
   serviceEnabled(org: BillToOrg, service: string): Promise<boolean>;
 }
 
@@ -813,11 +814,20 @@ export interface BillTo<A> {
   readonly orgUserId?: string;
 }
 
-/** Suspended, disconnected, or a service the org's CURRENT statement no longer enables (or cannot be read) is an explicit refusal. */
+/** Suspended or disconnected is a terminal refusal; a service omitted by a readable statement is `org_disconnected`; an unreadable statement is `statement_unavailable` (503). */
 async function requireServiceBillable<A extends { readonly id: string; readonly ownerUserId?: string | undefined }>(deps: BillToDeps<A>, org: BillToOrg, service: string): Promise<void> {
   if (org.status === "suspended") refuseSuspended(org);
   if (org.status === "disconnected") throw new OrgAccountError("org_disconnected", "the org is disconnected");
-  if (!(await deps.serviceEnabled(org, service))) throw new OrgAccountError("org_disconnected", "the org's statement does not enable this service");
+  let enabled: boolean;
+  try {
+    enabled = await deps.serviceEnabled(org, service);
+  } catch (error) {
+    if (error instanceof OwnerSourceUnavailableError) {
+      throw new OrgAccountError("statement_unavailable", "the org's statement cannot be read");
+    }
+    throw error;
+  }
+  if (!enabled) throw new OrgAccountError("org_disconnected", "the org's statement does not enable this service");
 }
 
 const refuseSuspended = (org: BillToOrg): never => {
@@ -844,6 +854,7 @@ export async function resolveBillTo<A extends { readonly id: string; readonly ow
     // An unreadable statement is not "not allowed": the person may well be an admin, so it is a 503, never a verdict.
     if (!role) throw adminLapsed ? new OrgAccountError("statement_unavailable", "the org's statement cannot be read") : new OrgAccountError("not_allowed", "not allowed to bill this account");
     if (org.status === "suspended") refuseSuspended(org);
+    if (org.status === "disconnected") throw new OrgAccountError("org_disconnected", "the org is disconnected");
     const account = await deps.getAccount(org.billingAccountId);
     if (!account) throw new OrgAccountError("not_allowed", "not allowed to bill this account");
     return { account, source: "org", chargeScopeUserId: org.orgUserId, orgUserId: org.orgUserId };
@@ -941,6 +952,7 @@ export async function billToScopeUserFor<A extends { readonly id: string; readon
   const org = await deps.orgOfAccount(input.billingAccountId);
   if (org) {
     if (org.status === "suspended") refuseSuspended(org);
+    if (org.status === "disconnected") throw new OrgAccountError("org_disconnected", "the org is disconnected");
     const { role, adminLapsed } = await deps.roleOf(input.actorUserId, org);
     if (role) return org.orgUserId;
     const calling = await deps.orgOfServicePrincipal(input.actorUserId);
@@ -957,6 +969,46 @@ export async function billToScopeUserFor<A extends { readonly id: string; readon
   // A binding that names an org's account (a legacy repo-spec org) is refused, never opened.
   if (await deps.isOrgAccount(input.billingAccountId)) throw new OrgAccountError("not_allowed", "a payer binding to an org account is not honored; turn it Off");
   return account.ownerUserId;
+}
+
+/**
+ * Verify that `actorUserId` is still allowed to charge `billingAccountId` right now.
+ * Unlike `billToScopeUserFor`, this NEVER falls back silently to `actorUserId` when an org role,
+ * org service enablement, or `payer_bindings` row was revoked.
+ * Throws `OrgAccountError` with:
+ *   - `org_suspended` / `org_disconnected` / `not_allowed` (terminal 403 refusals)
+ *   - `statement_unavailable` (transient 503 — never auto-pause a schedule on it)
+ */
+export async function assertPayerLive<A extends { readonly id: string; readonly ownerUserId?: string | undefined }>(
+  deps: BillToDeps<A>,
+  input: { actorUserId: string; billingAccountId: string }
+): Promise<{ chargeScopeUserId: string; source: BillToSource; payerOwnerUserId: string | null }> {
+  const org = await deps.orgOfAccount(input.billingAccountId);
+  if (org) {
+    if (org.status === "suspended") refuseSuspended(org);
+    if (org.status === "disconnected") throw new OrgAccountError("org_disconnected", "the org is disconnected");
+    const { role, adminLapsed } = await deps.roleOf(input.actorUserId, org);
+    if (role) return { chargeScopeUserId: org.orgUserId, source: "org", payerOwnerUserId: org.orgUserId };
+    const calling = await deps.orgOfServicePrincipal(input.actorUserId);
+    if (calling && calling.org.orgUserId === org.orgUserId) {
+      await requireServiceBillable(deps, org, calling.service);
+      return { chargeScopeUserId: org.orgUserId, source: "service", payerOwnerUserId: org.orgUserId };
+    }
+    if (adminLapsed) throw new OrgAccountError("statement_unavailable", "the org's statement cannot be read");
+    throw new OrgAccountError("not_allowed", "not allowed to bill this org account");
+  }
+  const account = await deps.getAccount(input.billingAccountId);
+  if (!account?.ownerUserId) throw new OrgAccountError("not_allowed", "billing account not found");
+  if (account.ownerUserId === input.actorUserId) {
+    return { chargeScopeUserId: input.actorUserId, source: "own", payerOwnerUserId: input.actorUserId };
+  }
+  if ((await deps.payerFor(input.actorUserId)) !== input.billingAccountId) {
+    throw new OrgAccountError("not_allowed", "payer binding is no longer active");
+  }
+  if (await deps.isOrgAccount(input.billingAccountId)) {
+    throw new OrgAccountError("not_allowed", "a payer binding to an org account is not honored; turn it Off");
+  }
+  return { chargeScopeUserId: account.ownerUserId, source: "binding", payerOwnerUserId: account.ownerUserId };
 }
 
 /** The SQL-backed lookups of `BillToDeps` (everything but the node's own account read and the payer binding read). */
@@ -989,8 +1041,10 @@ export function createPostgresBillToLookups(
       if (!statementServices) return org.status === "connected";
       try {
         return (await statementServices(org.origin)).includes(service);
-      } catch {
-        return false;
+      } catch (error) {
+        throw error instanceof OwnerSourceUnavailableError
+          ? error
+          : new OwnerSourceUnavailableError("statement unreadable", error);
       }
     },
   };

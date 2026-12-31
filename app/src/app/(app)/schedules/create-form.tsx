@@ -58,7 +58,24 @@ export function CreateScheduleForm({
 	const byoStatuses = useByoConnectionStatuses();
 	const availableAgents = agents.data?.agents ?? [];
 	const selectedAgent = availableAgents.find((a) => a.graphId === agent);
-	const selectedModel = modelRef ?? models.data?.defaultRef;
+	const schedulableModels = useMemo(
+		() =>
+			(models.data?.models ?? []).filter(
+				(m) =>
+					!(m.ref.providerKey === "platform" && !m.requiresPlatformCredits),
+			),
+		[models.data?.models],
+	);
+	const selectedModel =
+		modelRef ??
+		(models.data?.defaultRef &&
+		schedulableModels.some(
+			(m) =>
+				m.ref.providerKey === models.data?.defaultRef?.providerKey &&
+				m.ref.modelId === models.data?.defaultRef?.modelId,
+		)
+			? models.data.defaultRef
+			: schedulableModels[0]?.ref);
 	const handleAgentChange = (nextGraphId: string) => {
 		setAgent(nextGraphId);
 		const nextAgent = availableAgents.find((a) => a.graphId === nextGraphId);
@@ -73,7 +90,7 @@ export function CreateScheduleForm({
 		setModelRef(
 			pickCompatibleModelRef({
 				supportedHarnesses: nextAgent.supportedHarnesses,
-				apiModels: models.data?.models ?? [],
+				apiModels: schedulableModels,
 				connections: byoStatuses.data,
 				chatGptModels: CHATGPT_MODELS,
 			}),
@@ -126,7 +143,7 @@ export function CreateScheduleForm({
 		modelCompatible &&
 		!needsConnection &&
 		!catalogError &&
-		(models.data?.models.length ?? 0) > 0;
+		schedulableModels.length > 0;
 	return (
 		<form
 			className="rounded-lg border bg-card p-6"
@@ -209,13 +226,18 @@ export function CreateScheduleForm({
 				<div className="space-y-2">
 					<p className="font-medium text-sm">Model</p>
 					<ModelPicker
-						models={models.data?.models ?? []}
+						models={schedulableModels}
 						value={selectedModel?.modelId ?? ""}
 						onValueChange={handleModelChange}
-						disabled={models.isLoading || !models.data?.models.length}
+						disabled={models.isLoading || !schedulableModels.length}
 						selectedConnectionId={selectedModel?.connectionId}
 						allowedProviders={allowedProviders}
 					/>
+					<p className="text-muted-foreground text-xs">
+						Scheduled runs require a paid platform model with credits or a
+						connected BYO provider, and use a renewable 30-day authorization
+						lease.
+					</p>
 					{needsConnection && (
 						<p className="text-muted-foreground text-xs">
 							Connect{" "}

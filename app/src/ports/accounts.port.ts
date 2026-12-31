@@ -36,6 +36,34 @@ export class InsufficientCreditsPortError extends Error {
   }
 }
 
+export class FreeTierNotEligiblePortError extends Error {
+  constructor(
+    public readonly code:
+      | "negative_balance"
+      | "schedule_free_tier_not_allowed"
+      | "agent_free_tier_not_eligible"
+      | "free_tier_not_eligible",
+    public readonly reason: string,
+    public readonly billingAccountId: string,
+    public readonly currentBalance: number
+  ) {
+    super(reason);
+    this.name = "FreeTierNotEligiblePortError";
+  }
+}
+
+export function isFreeTierNotEligiblePortError(
+  error: unknown
+): error is FreeTierNotEligiblePortError {
+  return (
+    error instanceof FreeTierNotEligiblePortError ||
+    (error instanceof Error &&
+      error.name === "FreeTierNotEligiblePortError" &&
+      typeof (error as { code?: unknown }).code === "string" &&
+      typeof (error as { reason?: unknown }).reason === "string")
+  );
+}
+
 /**
  * Port-level error thrown by adapters when billing account is not found
  */

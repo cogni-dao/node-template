@@ -17,7 +17,7 @@
  * @public
  */
 
-import { schedules } from "@cogni/db-schema/scheduling";
+import { executionGrants, schedules } from "@cogni/db-schema/scheduling";
 import { type ActorId, type UserId, userActor } from "@cogni/ids";
 import {
   type CreateScheduleInput,
@@ -25,6 +25,7 @@ import {
   InvalidCronExpressionError,
   InvalidTimezoneError,
   ScheduleAccessDeniedError,
+  type ScheduleAdmissionHook,
   type ScheduleControlPort,
   ScheduleNotFoundError,
   type ScheduleSpec,
@@ -32,8 +33,9 @@ import {
   type ScheduleWorkerPort,
   type UpdateScheduleInput,
 } from "@cogni/scheduler-core";
+import { computeScheduleGrantExpiry } from "@cogni/scheduling";
 import cronParser from "cron-parser";
-import { and, eq, isNull, lt, or } from "drizzle-orm";
+import { and, eq, isNull, lt, or, sql } from "drizzle-orm";
 import type { JsonValue } from "type-fest";
 import type { Database, LoggerLike } from "../client";
 import { withTenantScope } from "../tenant-scope";
@@ -75,7 +77,13 @@ function isValidTimezone(timezone: string): boolean {
   }
 }
 
-function toSpec(row: typeof schedules.$inferSelect): ScheduleSpec {
+const DEFAULT_SYSTEM_PRINCIPAL_USER_ID =
+  "00000000-0000-4000-a000-000000000001";
+
+function toSpec(
+  row: typeof schedules.$inferSelect,
+  grantExpiresAt?: Date | null
+): ScheduleSpec {
   return {
     id: row.id,
     ownerUserId: row.ownerUserId,
@@ -85,6 +93,10 @@ function toSpec(row: typeof schedules.$inferSelect): ScheduleSpec {
     cron: row.cron,
     timezone: row.timezone,
     enabled: row.enabled,
+    pausedAt: row.pausedAt ?? null,
+    pausedBy: row.pausedBy ?? null,
+    pausedReason: row.pausedReason ?? null,
+    ...(grantExpiresAt !== undefined ? { grantExpiresAt } : {}),
     nextRunAt: row.nextRunAt,
     lastRunAt: row.lastRunAt,
     createdAt: row.createdAt,
@@ -101,7 +113,8 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
     private readonly db: Database,
     private readonly scheduleControl: ScheduleControlPort,
     private readonly grantPort: ExecutionGrantUserPort,
-    logger?: LoggerLike
+    logger?: LoggerLike,
+    private readonly admissionHook?: ScheduleAdmissionHook
   ) {
     this.logger = logger ?? defaultLogger;
   }
@@ -115,12 +128,28 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
     // Validate cron and timezone first (fail fast)
     const nextRunAt = computeNextRun(input.cron, input.timezone);
 
+    // Shared admission gate (REST + core__schedule_manage) resolves payer and enforces free-tier/balance policy.
+    const admitted = this.admissionHook?.beforeCreate
+      ? await this.admissionHook.beforeCreate({
+          callerUserId,
+          ownBillingAccountId: billingAccountId,
+          ...(input.billTo !== undefined ? { billTo: input.billTo } : {}),
+          graphId: input.graphId,
+          input: input.input,
+        })
+      : { billingAccountId };
+
+    const expiresAt = computeScheduleGrantExpiry({
+      ttlDays: input.grantTtlDays,
+    });
+
     // Create grant OUTSIDE transaction for atomicity cleanup
     // If schedule insert or scheduleControl fails, we hard-delete the grant
     const grant = await this.grantPort.createGrant({
       userId: callerUserId,
-      billingAccountId,
+      billingAccountId: admitted.billingAccountId,
       scopes: [`graph:execute:${input.graphId}`],
+      expiresAt,
     });
 
     let row: typeof schedules.$inferSelect | undefined;
@@ -167,7 +196,7 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
         "Created schedule"
       );
 
-      return toSpec(row);
+      return toSpec(row, grant.expiresAt);
     } catch (error) {
       // Atomicity cleanup: delete DB row if it was created
       if (row) {
@@ -194,10 +223,18 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
   async listSchedules(callerUserId: UserId): Promise<readonly ScheduleSpec[]> {
     const actorId = userActor(callerUserId);
     return withTenantScope(this.db, actorId, async (tx) => {
-      const rows = await tx.query.schedules.findMany({
-        where: eq(schedules.ownerUserId, callerUserId),
-      });
-      return rows.map((row) => toSpec(row));
+      const rows = await tx
+        .select({
+          schedule: schedules,
+          grantExpiresAt: executionGrants.expiresAt,
+        })
+        .from(schedules)
+        .leftJoin(
+          executionGrants,
+          eq(schedules.executionGrantId, executionGrants.id)
+        )
+        .where(eq(schedules.ownerUserId, callerUserId));
+      return rows.map((row) => toSpec(row.schedule, row.grantExpiresAt));
     });
   }
 
@@ -207,10 +244,19 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
   ): Promise<ScheduleSpec | null> {
     const actorId = userActor(callerUserId);
     return withTenantScope(this.db, actorId, async (tx) => {
-      const row = await tx.query.schedules.findFirst({
-        where: eq(schedules.id, scheduleId),
-      });
-      return row ? toSpec(row) : null;
+      const [row] = await tx
+        .select({
+          schedule: schedules,
+          grantExpiresAt: executionGrants.expiresAt,
+        })
+        .from(schedules)
+        .leftJoin(
+          executionGrants,
+          eq(schedules.executionGrantId, executionGrants.id)
+        )
+        .where(eq(schedules.id, scheduleId))
+        .limit(1);
+      return row ? toSpec(row.schedule, row.grantExpiresAt) : null;
     });
   }
 
@@ -229,8 +275,42 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
       throw new ScheduleAccessDeniedError(scheduleId, callerUserId);
     }
 
+    const wantsResumeOrRenew =
+      patch.enabled === true || patch.renewGrant === true;
+
+    // Recompute next_run_at BEFORE renewing the grant so invalid cron/timezone never extends a lease.
+    const newCron = patch.cron ?? existing.cron;
+    const newTimezone = patch.timezone ?? existing.timezone;
+    const newEnabled = patch.enabled ?? existing.enabled;
+    const computedNextRunAt = newEnabled
+      ? computeNextRun(newCron, newTimezone)
+      : null;
+
+    let renewedGrantExpiresAt: Date | null | undefined =
+      existing.grantExpiresAt;
+    if (wantsResumeOrRenew) {
+      if (this.admissionHook?.beforeResume) {
+        await this.admissionHook.beforeResume({
+          callerUserId,
+          schedule: existing,
+          nextInput: patch.input ?? existing.input,
+        });
+      }
+      const nextExpiry = computeScheduleGrantExpiry({
+        ttlDays: patch.grantTtlDays,
+      });
+      const renewed = await this.grantPort.renewGrant(
+        callerUserId,
+        existing.executionGrantId,
+        nextExpiry
+      );
+      renewedGrantExpiresAt = renewed.expiresAt;
+    }
+
     const updates: Partial<typeof schedules.$inferInsert> = {
       updatedAt: new Date(),
+      // Per DB_TIMING_IS_CACHE_ONLY: This is cache-only, Temporal is authoritative
+      nextRunAt: computedNextRunAt,
     };
 
     if (patch.input !== undefined) {
@@ -244,21 +324,14 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
     }
     if (patch.enabled !== undefined) {
       updates.enabled = patch.enabled;
+      if (patch.enabled) {
+        updates.pausedAt = null;
+        updates.pausedBy = null;
+        updates.pausedReason = null;
+      }
     }
 
-    // Recompute next_run_at if cron/timezone/enabled changed
-    // Per DB_TIMING_IS_CACHE_ONLY: This is cache-only, Temporal is authoritative
-    const newCron = patch.cron ?? existing.cron;
-    const newTimezone = patch.timezone ?? existing.timezone;
-    const newEnabled = patch.enabled ?? existing.enabled;
-
-    if (newEnabled) {
-      updates.nextRunAt = computeNextRun(newCron, newTimezone);
-    } else {
-      updates.nextRunAt = null;
-    }
-
-    // Update DB first (scoped)
+    // Update DB first (scoped). Operator pauses are reversible: live authorized funded owners may resume.
     const [row] = await withTenantScope(this.db, actorId, async (tx) => {
       return tx
         .update(schedules)
@@ -274,14 +347,12 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
     // Per CRUD_IS_TEMPORAL_AUTHORITY: Handle enabled state changes
     // Order: DB → scheduleControl (on fail: rollback DB)
     try {
-      if (patch.enabled !== undefined && patch.enabled !== existing.enabled) {
-        if (patch.enabled) {
-          await this.scheduleControl.resumeSchedule(scheduleId);
-          this.logger.info({ scheduleId }, "Resumed schedule");
-        } else {
-          await this.scheduleControl.pauseSchedule(scheduleId);
-          this.logger.info({ scheduleId }, "Paused schedule");
-        }
+      if (patch.enabled === true) {
+        await this.scheduleControl.resumeSchedule(scheduleId);
+        this.logger.info({ scheduleId }, "Resumed schedule");
+      } else if (patch.enabled === false && existing.enabled) {
+        await this.scheduleControl.pauseSchedule(scheduleId);
+        this.logger.info({ scheduleId }, "Paused schedule");
       }
     } catch (error) {
       // Rollback DB changes on scheduleControl failure
@@ -297,6 +368,9 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
             cron: existing.cron,
             timezone: existing.timezone,
             enabled: existing.enabled,
+            pausedAt: existing.pausedAt ?? null,
+            pausedBy: existing.pausedBy ?? null,
+            pausedReason: existing.pausedReason ?? null,
             nextRunAt: existing.nextRunAt,
             updatedAt: existing.updatedAt,
           })
@@ -307,7 +381,7 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
 
     this.logger.info({ scheduleId, patch }, "Updated schedule");
 
-    return toSpec(row);
+    return toSpec(row, renewedGrantExpiresAt);
   }
 
   async deleteSchedule(
@@ -347,7 +421,8 @@ export class DrizzleScheduleWorkerAdapter implements ScheduleWorkerPort {
 
   constructor(
     private readonly db: Database,
-    logger?: LoggerLike
+    logger?: LoggerLike,
+    private readonly systemUserId: string = DEFAULT_SYSTEM_PRINCIPAL_USER_ID
   ) {
     this.logger = logger ?? defaultLogger;
   }
@@ -415,6 +490,48 @@ export class DrizzleScheduleWorkerAdapter implements ScheduleWorkerPort {
       });
       this.logger.info({ count: rows.length }, "Found stale schedules");
       return rows.map((row) => toSpec(row));
+    });
+  }
+
+  async pauseScheduleByGrantId(
+    actorId: ActorId,
+    grantId: string,
+    reason: string,
+    options?: { readonly requireGrantInvalid?: boolean }
+  ): Promise<{ readonly scheduleId: string; readonly paused: boolean } | null> {
+    const requireGrantInvalid = options?.requireGrantInvalid ?? true;
+    return withTenantScope(this.db, actorId, async (tx) => {
+      const condition = requireGrantInvalid
+        ? sql`AND EXISTS (
+            SELECT 1 FROM execution_grants g
+            WHERE g.id = schedules.execution_grant_id
+              AND (g.revoked_at IS NOT NULL OR (g.expires_at IS NOT NULL AND g.expires_at <= now()))
+          )`
+        : sql``;
+      const result = await tx.execute(sql`
+        UPDATE schedules
+        SET enabled = false,
+            next_run_at = NULL,
+            paused_at = now(),
+            paused_by = NULL,
+            paused_reason = ${reason},
+            updated_at = now()
+        WHERE execution_grant_id = ${grantId}
+          AND enabled = true
+          AND temporal_schedule_id IS NULL
+          AND owner_user_id <> ${this.systemUserId}
+          ${condition}
+        RETURNING id
+      `);
+      const rows = (
+        Array.isArray(result)
+          ? result
+          : ((result as { rows?: Array<{ id?: unknown }> }).rows ?? [])
+      ) as Array<{ id?: unknown }>;
+      const id = rows[0]?.id;
+      if (typeof id !== "string") return null;
+      this.logger.info({ scheduleId: id, grantId, reason }, "Auto-paused schedule");
+      return { scheduleId: id, paused: true };
     });
   }
 }

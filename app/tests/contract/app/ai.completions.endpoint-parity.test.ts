@@ -56,7 +56,15 @@ vi.mock("@/bootstrap/container", () => ({
       child: vi.fn().mockReturnThis(),
     },
     clock: { now: () => new Date("2025-01-15T12:00:00.000Z") },
-    agentAuthority: { resolveBillTo: async ({ own }: { own: { ownerUserId?: string } }) => ({ account: own, source: "own", chargeScopeUserId: own.ownerUserId }) },
+    agentAuthority: {
+      resolveBillTo: async ({ own }: { own: { ownerUserId?: string } }) => ({ account: own, source: "own", chargeScopeUserId: own.ownerUserId }),
+      assertChargeable: async () => undefined,
+      principalClass: async () => "human",
+    },
+    providerResolver: {
+      resolve: () => ({ usesPlatformBilling: false, requiresPlatformCredits: async () => false }),
+    },
+    accountsForUser: () => createMockAccountServiceWithDefaults(),
     serviceAccountService: { getBillingAccountById: async () => null },
     runStream: {
       subscribe: async function* () {
@@ -155,7 +163,15 @@ function setupMocks(
       child: vi.fn().mockReturnThis(),
     },
     clock: fakeClock,
-    agentAuthority: { resolveBillTo: async ({ own }: { own: { ownerUserId?: string } }) => ({ account: own, source: "own", chargeScopeUserId: own.ownerUserId }) },
+    agentAuthority: {
+      resolveBillTo: async ({ own }: { own: { ownerUserId?: string } }) => ({ account: own, source: "own", chargeScopeUserId: own.ownerUserId }),
+      assertChargeable: async () => undefined,
+      principalClass: async () => "human",
+    },
+    providerResolver: {
+      resolve: () => ({ usesPlatformBilling: false, requiresPlatformCredits: async () => false }),
+    },
+    accountsForUser: () => createMockAccountServiceWithDefaults(),
     serviceAccountService: { getBillingAccountById: async () => null },
     executionRequestPort,
     runStream,
@@ -200,7 +216,15 @@ function setupMocksWithError(error: Error) {
       child: vi.fn().mockReturnThis(),
     },
     clock: fakeClock,
-    agentAuthority: { resolveBillTo: async ({ own }: { own: { ownerUserId?: string } }) => ({ account: own, source: "own", chargeScopeUserId: own.ownerUserId }) },
+    agentAuthority: {
+      resolveBillTo: async ({ own }: { own: { ownerUserId?: string } }) => ({ account: own, source: "own", chargeScopeUserId: own.ownerUserId }),
+      assertChargeable: async () => undefined,
+      principalClass: async () => "human",
+    },
+    providerResolver: {
+      resolve: () => ({ usesPlatformBilling: false, requiresPlatformCredits: async () => false }),
+    },
+    accountsForUser: () => createMockAccountServiceWithDefaults(),
     serviceAccountService: { getBillingAccountById: async () => null },
     executionRequestPort: createExecutionRequestPortMock(),
     runStream: createRunStreamMock({ responseContent: "" }),

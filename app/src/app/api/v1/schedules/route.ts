@@ -14,6 +14,7 @@
  * @public
  */
 
+import { billToRefusalHttp } from "@cogni/agent-grants/http";
 import { toUserId } from "@cogni/ids";
 import {
 	ScheduleResponseSchema,
@@ -33,11 +34,14 @@ import {
 import { getContainer, resolveAppDb } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
 import {
+	isFreeTierNotEligiblePortError,
+	isInsufficientCreditsPortError,
+} from "@/ports";
+import {
 	InvalidCronExpressionError,
 	InvalidTimezoneError,
 } from "@/ports/server";
 import { getNodeId } from "@/shared/config";
-// Credit gating removed — handled at execution time via PreflightCreditCheckDecorator
 import { logRequestWarn, type RequestContext } from "@/shared/observability";
 
 export const dynamic = "force-dynamic";
@@ -53,6 +57,10 @@ function toResponse(spec: {
 	cron: string;
 	timezone: string;
 	enabled: boolean;
+	pausedAt?: Date | null;
+	pausedBy?: string | null;
+	pausedReason?: string | null;
+	grantExpiresAt?: Date | null;
 	nextRunAt: Date | null;
 	lastRunAt: Date | null;
 	createdAt: Date;
@@ -65,6 +73,10 @@ function toResponse(spec: {
 		cron: spec.cron,
 		timezone: spec.timezone,
 		enabled: spec.enabled,
+		pausedAt: spec.pausedAt?.toISOString() ?? null,
+		pausedReason: spec.pausedReason ?? null,
+		adminPaused: Boolean(spec.pausedBy),
+		grantExpiresAt: spec.grantExpiresAt?.toISOString() ?? null,
 		nextRunAt: spec.nextRunAt?.toISOString() ?? null,
 		lastRunAt: spec.lastRunAt?.toISOString() ?? null,
 		createdAt: spec.createdAt.toISOString(),
@@ -79,6 +91,39 @@ function handleRouteError(
 	ctx: RequestContext,
 	error: unknown,
 ): NextResponse | null {
+	// Bill to refusals (org suspended/disconnected/not allowed/statement unavailable)
+	const billToRefusal = billToRefusalHttp(error);
+	if (billToRefusal) {
+		logRequestWarn(
+			ctx.log,
+			error,
+			(billToRefusal.body as { error: string }).error.toUpperCase(),
+		);
+		return NextResponse.json(billToRefusal.body, {
+			status: billToRefusal.status,
+			headers: billToRefusal.headers,
+		});
+	}
+
+	if (isFreeTierNotEligiblePortError(error)) {
+		logRequestWarn(ctx.log, error, error.code.toUpperCase());
+		return NextResponse.json(
+			{ error: error.reason, code: error.code },
+			{ status: 402 },
+		);
+	}
+
+	if (isInsufficientCreditsPortError(error)) {
+		logRequestWarn(ctx.log, error, "INSUFFICIENT_CREDITS");
+		return NextResponse.json(
+			{
+				error: "Insufficient credits for scheduled run",
+				code: "insufficient_credits",
+			},
+			{ status: 402 },
+		);
+	}
+
 	// Zod validation errors
 	if (error && typeof error === "object" && "issues" in error) {
 		logRequestWarn(ctx.log, error, "VALIDATION_ERROR");
@@ -153,8 +198,8 @@ export const POST = wrapRouteHandlerWithLogging(
 				return billingAccountId;
 			};
 
-			// Credit gating removed from schedule creation — handled at execution time
-			// via PreflightCreditCheckDecorator (same path as chat). Single authority.
+			// Admission (payer resolution, free-tier policy, and negative-balance check) runs inside
+			// DrizzleScheduleUserAdapter's shared admissionHook and again pre-dispatch at execution time.
 
 			// Shared fail-fast harness + cohort gate (same helper as core__schedule_manage).
 			let scheduleInput = input.input;
@@ -220,6 +265,10 @@ export const POST = wrapRouteHandlerWithLogging(
 					input: scheduleInput,
 					cron: input.cron,
 					timezone: input.timezone,
+					...(input.billTo !== undefined ? { billTo: input.billTo } : {}),
+					...(input.grantTtlDays !== undefined
+						? { grantTtlDays: input.grantTtlDays }
+						: {}),
 				},
 			);
 

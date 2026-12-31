@@ -29,7 +29,9 @@ import {
   type AdminOrgRow,
   applyStatement,
   assertOrgChargeable,
+  assertPayerLive as assertPayerLivePure,
   type BillTo,
+  type BillToSource,
   billToScopeUserFor as billToScopeUserForPure,
   claimHolds,
   hasOpenHolds,
@@ -91,6 +93,10 @@ import { type AgentRoutes, authorizeCaller, composeAgentRoutes, type ComposedRou
 import { buildAskView, buildNodeAiView } from "./node-ai";
 import { agentNameKey, isValidAgentName, type RequesterIdentity } from "./names";
 import { createPostgresAgentGrantsStore, type SqlTag } from "./postgres";
+import {
+  checkSchedulePrincipalLiveness,
+  type SchedulePrincipalLivenessResult,
+} from "./schedule-liveness";
 import {
   classifyPrincipal,
   type PrincipalClass,
@@ -380,12 +386,20 @@ export interface AgentToolAuthority extends AgentAuthorityPort {
    * ASCII-printable (`invalid_payment_ref`, never truncated).
    */
   logOrgFunded(input: { orgBillingAccountId: string; actorUserId: string; amountCredits: number; paymentRef: string }): Promise<{ recorded: boolean }>;
-  /** The user whose row-level-security scope reads and charges `billingAccountId` for a run the actor executes (an org's user only for an entitled actor; throws `org_suspended`). */
+  /** The user whose row-level-security scope reads and charges `billingAccountId` for a run the actor executes (an org's user only for an entitled actor; throws `org_suspended` or `org_disconnected`). */
   billToScopeUserFor(input: {
     actorUserId: string;
     billingAccountId: string;
     getAccount: (billingAccountId: string) => Promise<{ readonly id: string; readonly ownerUserId?: string | undefined } | null>;
   }): Promise<string>;
+  /** Strictly verify that `actorUserId` may still charge `billingAccountId` (never falls back silently). Throws `OrgAccountError` (`org_suspended`, `org_disconnected`, `not_allowed`, or transient `statement_unavailable`). */
+  assertPayerLive(input: {
+    actorUserId: string;
+    billingAccountId: string;
+    getAccount: (billingAccountId: string) => Promise<{ readonly id: string; readonly ownerUserId?: string | undefined } | null>;
+  }): Promise<{ chargeScopeUserId: string; source: BillToSource; payerOwnerUserId: string | null }>;
+  /** Verify that the owner of a non-system scheduled grant is still live (`agent_stops`, expiry-aware `schedule:manage`, confirmed `v2` credential continuity). */
+  checkSchedulePrincipalLiveness(userId: string): Promise<SchedulePrincipalLivenessResult>;
 }
 
 export interface AgentToolAuthorityDeps {
@@ -1086,6 +1100,16 @@ export function createAgentToolAuthority(deps: AgentToolAuthorityDeps): AgentToo
         { ...billToLookups, payerFor: (id) => payerFor(createPostgresPayerBindingStore(deps.sql), id), getAccount },
         { actorUserId, billingAccountId }
       ),
+    assertPayerLive: ({ actorUserId, billingAccountId, getAccount }) =>
+      assertPayerLivePure(
+        { ...billToLookups, payerFor: (id) => payerFor(createPostgresPayerBindingStore(deps.sql), id), getAccount },
+        { actorUserId, billingAccountId }
+      ),
+    checkSchedulePrincipalLiveness: (userId) =>
+      checkSchedulePrincipalLiveness(deps.sql, {
+        userId,
+        systemUserIds: deps.systemUserIds,
+      }),
   };
 }
 

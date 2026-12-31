@@ -16,11 +16,21 @@ import type { ApprovalCaller } from "@cogni/agent-grants";
 
 import type { AgentToolAuthority } from "@/bootstrap/agent-authority";
 import type { AdminSession, NodeAdminPort } from "@/ports";
+import type { ScheduleAdminPort } from "@/ports/server";
 
 /** The admin session is the proof of node-admin: it rides in `admin`, and only `requireAdminSession()` can make one. */
 const adminCaller = (session: AdminSession): ApprovalCaller => ({ userId: session.userId, admin: session });
 
-export function createNodeAdminPort(authority: AgentToolAuthority): NodeAdminPort {
+export function createNodeAdminPort(
+  authority: AgentToolAuthority,
+  scheduleAdmin?: ScheduleAdminPort
+): NodeAdminPort {
+  const requireScheduleAdmin = (): ScheduleAdminPort => {
+    if (!scheduleAdmin) {
+      throw new Error("ScheduleAdminPort not configured");
+    }
+    return scheduleAdmin;
+  };
   return {
     listNodeAi: () => authority.listNodeAi(),
     async turnAiPermissionOn(session, { ref, scope }) {
@@ -38,5 +48,13 @@ export function createNodeAdminPort(authority: AgentToolAuthority): NodeAdminPor
     async previewAiRequest(_session, token) {
       return authority.previewAsk({ token, resource: "node" });
     },
+    listSchedules: (_session, query) =>
+      requireScheduleAdmin().listSchedules(query),
+    pauseSchedule: (session, { scheduleId, reason }) =>
+      requireScheduleAdmin().pauseSchedule({
+        scheduleId,
+        adminUserId: session.userId,
+        reason,
+      }),
   };
 }

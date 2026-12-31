@@ -25,6 +25,7 @@ export type PreflightCreditCheckFn = (
  */
 export interface PlatformCreditChecker {
   resolve(providerKey: string): {
+    readonly usesPlatformBilling?: boolean;
     requiresPlatformCredits(ref: ModelRef): Promise<boolean>;
   };
 }

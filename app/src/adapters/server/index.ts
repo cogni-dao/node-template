@@ -19,9 +19,12 @@ export {
 	DrizzleExecutionGrantWorkerAdapter,
 	DrizzleExecutionRequestAdapter,
 	DrizzleGraphRunAdapter,
+	DrizzleScheduleAdminAdapter,
 	DrizzleScheduleRunReader,
 	DrizzleScheduleUserAdapter,
 	DrizzleScheduleWorkerAdapter,
+	InvalidAdminScheduleCursorError,
+	isInvalidAdminScheduleCursorError,
 	type LoggerLike,
 } from "@cogni/db-client";
 export type { EvmOnchainClient } from "@/shared/web3/onchain/evm-onchain-client.interface";
