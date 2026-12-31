@@ -367,7 +367,7 @@ describe("adapter parity and Doltgres revision cache", () => {
 		expect(idx.map((r) => r.id)).toEqual(["mcp-design-guide"]);
 	});
 
-	it("keys on dolt_hashof_table, survives non-knowledge HEAD churn, isolates citations invalidation, supports SWR, falls back on 42883, excludes HTML in SQL, and caps warm revision probes", async () => {
+	it("keys on dolt_hashof('HEAD') + dolt_diff_summary, survives non-knowledge HEAD churn, isolates citations invalidation, supports SWR, falls back on 42883, excludes HTML in SQL, and caps warm revision probes", async () => {
 		const createDeferred = <T = void>() => {
 			let resolve!: (value: T | PromiseLike<T>) => void;
 			let reject!: (reason?: unknown) => void;
@@ -379,9 +379,8 @@ describe("adapter parity and Doltgres revision cache", () => {
 		};
 
 		let head = "head-1";
-		let knowledgeHash = "k-1";
-		let citationsHash = "c-1";
-		let driftDuringLoad = false;
+		const headDiffs = new Map<string, string[]>();
+		let driftMode: "none" | "non-knowledge" | "knowledge" = "none";
 		let failNextSearchLoad = false;
 		let hangRevision = false;
 		let knowledgeLoads = 0;
@@ -397,9 +396,16 @@ describe("adapter parity and Doltgres revision cache", () => {
 		const hungRevPromises: Array<Promise<void>> = [];
 		const executedSql: string[] = [];
 
+		const diffRows = (sqlText: string) => {
+			const match = /dolt_diff_summary\('([^']+)', '([^']+)'\)/.exec(sqlText);
+			const key = match ? `${match[1]}->${match[2]}` : "";
+			const tables = headDiffs.get(key) ?? [];
+			return tables.map((t) => ({ from_table_name: t, to_table_name: t }));
+		};
+
 		const unsafe = vi.fn(async (sqlText: string) => {
 			executedSql.push(sqlText);
-			if (sqlText.includes("dolt_hashof_table(")) {
+			if (sqlText.includes("dolt_hashof('HEAD')")) {
 				if (hangRevision) {
 					activeRevChecks += 1;
 					maxActiveRevChecks = Math.max(maxActiveRevChecks, activeRevChecks);
@@ -414,17 +420,10 @@ describe("adapter parity and Doltgres revision cache", () => {
 						finished.resolve();
 					}
 				}
-				const row: Record<string, unknown> = {};
-				if (sqlText.includes("dolt_hashof_table('knowledge')")) {
-					row.knowledge_hash = knowledgeHash;
-				}
-				if (sqlText.includes("dolt_hashof_table('citations')")) {
-					row.citations_hash = citationsHash;
-				}
-				return [row];
-			}
-			if (sqlText.includes("dolt_hashof('HEAD')")) {
 				return [{ hash: head }];
+			}
+			if (sqlText.includes("dolt_diff_summary(")) {
+				return diffRows(sqlText);
 			}
 			if (sqlText.includes("FROM knowledge WHERE id IN")) {
 				return [
@@ -453,9 +452,20 @@ describe("adapter parity and Doltgres revision cache", () => {
 					nextFailThrown = null;
 					throw err;
 				}
-				if (driftDuringLoad) {
-					driftDuringLoad = false;
-					knowledgeHash = "k-after-drift";
+				if (driftMode !== "none") {
+					const prev = head;
+					const mode = driftMode;
+					driftMode = "none";
+					head =
+						mode === "non-knowledge"
+							? "head-non-knowledge-drift"
+							: "head-knowledge-drift";
+					headDiffs.set(
+						`${prev}->${head}`,
+						mode === "non-knowledge"
+							? ["public.work_items"]
+							: ["public.knowledge"],
+					);
 				}
 				if (isSearchLoad && nextSearchGate) {
 					const gate = nextSearchGate;
@@ -464,9 +474,9 @@ describe("adapter parity and Doltgres revision cache", () => {
 					await gate.release.promise;
 				}
 				const docId =
-					knowledgeHash === "k-after-drift"
+					head === "head-knowledge-drift"
 						? "post-drift-doc"
-						: knowledgeHash === "k-swr-new"
+						: head === "head-swr-new"
 							? "swr-new-doc"
 							: "alpha-doc";
 				if (isSearchLoad) {
@@ -528,8 +538,11 @@ describe("adapter parity and Doltgres revision cache", () => {
 		nextSearchGate = coldGate;
 		const coldA = adapter.searchKnowledgeRanked({ query: "alpha" });
 		const coldB = adapter.searchKnowledgeRanked({ query: "alpha" });
-		await coldGate.entered.promise;
-		coldGate.release.resolve();
+		try {
+			await coldGate.entered.promise;
+		} finally {
+			coldGate.release.resolve();
+		}
 		const [a, b] = await Promise.all([coldA, coldB]);
 		expect(a.items[0]?.id).toBe("alpha-doc");
 		expect(b.items[0]?.id).toBe("alpha-doc");
@@ -541,12 +554,6 @@ describe("adapter parity and Doltgres revision cache", () => {
 				),
 			),
 		).toBe(true);
-
-		// Non-knowledge HEAD churn does NOT invalidate searchIndexCache when table hashes match.
-		head = "head-work-item-commit";
-		const legacyRows = await adapter.searchKnowledge("build-agents", "alpha");
-		expect(legacyRows.map((r) => r.id)).toEqual(["alpha-doc"]);
-		expect(knowledgeLoads).toBe(1);
 
 		// Projected listKnowledgeIndex never runs SELECT * or fetches content.
 		executedSql.length = 0;
@@ -565,15 +572,28 @@ describe("adapter parity and Doltgres revision cache", () => {
 			expect(q).not.toContain("content");
 		}
 
-		// Citations-only hash change invalidates searchIndexCache, NOT indexRowsCache.
-		citationsHash = "c-2";
+		// Non-knowledge HEAD churn (public.work_items) fast-forwards without reloading either cache.
+		headDiffs.set("head-1->head-work-item-commit", ["public.work_items"]);
+		head = "head-work-item-commit";
+		const legacyRows = await adapter.searchKnowledge("build-agents", "alpha");
+		expect(legacyRows.map((r) => r.id)).toEqual(["alpha-doc"]);
+		expect(knowledgeLoads).toBe(1);
+		await adapter.listKnowledgeIndex({ q: "alpha", useWhenOnly: true });
+		expect(indexLoads).toBe(1);
+
+		// Citations-only commit invalidates searchIndexCache, NOT indexRowsCache.
+		headDiffs.set("head-work-item-commit->head-citations-2", [
+			"public.citations",
+		]);
+		head = "head-citations-2";
 		await adapter.searchKnowledgeRanked({ query: "alpha" });
 		expect(knowledgeLoads).toBe(2);
 		await adapter.listKnowledgeIndex({ q: "alpha", useWhenOnly: true });
 		expect(indexLoads).toBe(1);
 
 		// Slow refresh serves warm stale index within grace, then serves fresh once released.
-		knowledgeHash = "k-swr-new";
+		headDiffs.set("head-citations-2->head-swr-new", ["public.knowledge"]);
+		head = "head-swr-new";
 		const swrGate = {
 			entered: createDeferred(),
 			release: createDeferred(),
@@ -597,7 +617,8 @@ describe("adapter parity and Doltgres revision cache", () => {
 		);
 
 		// Failing background refresh serves warm index without throwing and recovers cleanly.
-		knowledgeHash = "k-swr-fail";
+		headDiffs.set("head-swr-new->head-swr-fail", ["public.knowledge"]);
+		head = "head-swr-fail";
 		failNextSearchLoad = true;
 		const failLoadThrown = createDeferred();
 		nextFailThrown = failLoadThrown;
@@ -608,7 +629,6 @@ describe("adapter parity and Doltgres revision cache", () => {
 		expect(warmDuringErr.items[0]?.id).toBe("swr-new-doc");
 		expect(failNextSearchLoad).toBe(false);
 
-		// Wait for the failed refresh to clear `inFlight` before moving to a healthy load.
 		const loadsBeforeRecover = knowledgeLoads;
 		await vi.waitFor(
 			async () => {
@@ -618,7 +638,7 @@ describe("adapter parity and Doltgres revision cache", () => {
 			{ timeout: 2_000, interval: 5 },
 		);
 
-		// Repeated warm timeouts across caches hold at most 1 concurrent revision permit.
+		// Repeated warm timeouts across caches hold exactly 1 concurrent revision permit.
 		hangRevision = true;
 		try {
 			await Promise.all([
@@ -626,7 +646,7 @@ describe("adapter parity and Doltgres revision cache", () => {
 				adapter.listKnowledgeIndex({ q: "alpha", useWhenOnly: true }),
 				adapter.suggestKnowledgeIds("alpha-doc"),
 			]);
-			expect(maxActiveRevChecks).toBeLessThanOrEqual(1);
+			expect(maxActiveRevChecks).toBe(1);
 		} finally {
 			hangRevision = false;
 			while (releaseHungRevisions.length > 0) {
@@ -637,13 +657,15 @@ describe("adapter parity and Doltgres revision cache", () => {
 
 		// Cold adapter: failed load evicts error (re-wrapped as KnowledgeBusyError) and retry succeeds.
 		let coldAttempts = 0;
+		const coldHead = "cold-1";
 		const coldAdapter = new DoltgresKnowledgeStoreAdapter({
 			sql: {
 				unsafe: vi.fn(async (sqlText: string) => {
-					if (sqlText.includes("dolt_hashof_table(")) {
-						return [
-							{ knowledge_hash: knowledgeHash, citations_hash: citationsHash },
-						];
+					if (sqlText.includes("dolt_hashof('HEAD')")) {
+						return [{ hash: coldHead }];
+					}
+					if (sqlText.includes("dolt_diff_summary(")) {
+						return [];
 					}
 					if (sqlText.includes("FROM knowledge")) {
 						coldAttempts += 1;
@@ -652,19 +674,11 @@ describe("adapter parity and Doltgres revision cache", () => {
 							err.name = "PostgresError";
 							throw err;
 						}
-						if (driftDuringLoad) {
-							driftDuringLoad = false;
-							knowledgeHash = "k-after-drift";
-						}
-						const docId =
-							knowledgeHash === "k-after-drift"
-								? "post-drift-doc"
-								: "alpha-doc";
 						return [
 							{
-								id: docId,
+								id: "alpha-doc",
 								domain: "build-agents",
-								title: "Post drift alpha",
+								title: "Alpha doc",
 								content: "Alpha body text.",
 								use_when: "testing alpha",
 								entry_type: "reference",
@@ -684,30 +698,49 @@ describe("adapter parity and Doltgres revision cache", () => {
 		});
 		expect(recovered.items[0]?.id).toBe("alpha-doc");
 
-		// Mid-load table-hash drift triggers exact retry and discards attempt 0.
-		knowledgeHash = "k-drift";
-		driftDuringLoad = true;
-		const beforeDrift = coldAttempts;
-		const coldAdapter2 = new DoltgresKnowledgeStoreAdapter({
+		// Mid-load non-knowledge drift succeeds in 1 attempt; knowledge drift retries once and discards attempt 0.
+		let driftAttempts = 0;
+		let driftHead = "drift-nk-1";
+		const driftDiffs = new Map<string, string[]>();
+		let driftKind: "non-knowledge" | "knowledge" | "none" = "non-knowledge";
+		const driftAdapter = new DoltgresKnowledgeStoreAdapter({
 			sql: {
 				unsafe: vi.fn(async (sqlText: string) => {
-					if (sqlText.includes("dolt_hashof_table(")) {
-						return [
-							{ knowledge_hash: knowledgeHash, citations_hash: citationsHash },
-						];
+					if (sqlText.includes("dolt_hashof('HEAD')")) {
+						return [{ hash: driftHead }];
+					}
+					if (sqlText.includes("dolt_diff_summary(")) {
+						const match = /dolt_diff_summary\('([^']+)', '([^']+)'\)/.exec(
+							sqlText,
+						);
+						const tables = match
+							? (driftDiffs.get(`${match[1]}->${match[2]}`) ?? [])
+							: [];
+						return tables.map((t) => ({
+							from_table_name: t,
+							to_table_name: t,
+						}));
 					}
 					if (sqlText.includes("FROM knowledge")) {
-						coldAttempts += 1;
-						if (driftDuringLoad) {
-							driftDuringLoad = false;
-							knowledgeHash = "k-after-drift";
+						driftAttempts += 1;
+						if (driftKind !== "none") {
+							const prev = driftHead;
+							const kind = driftKind;
+							driftKind = "none";
+							driftHead = kind === "non-knowledge" ? "drift-nk-2" : "drift-k-2";
+							driftDiffs.set(
+								`${prev}->${driftHead}`,
+								kind === "non-knowledge"
+									? ["public.domains"]
+									: ["public.knowledge"],
+							);
 						}
 						return [
 							{
 								id:
-									knowledgeHash === "k-after-drift"
+									driftHead === "drift-k-2"
 										? "post-drift-doc"
-										: "stale",
+										: "alpha-drift-doc",
 								domain: "build-agents",
 								title: "Alpha drift doc",
 								content: "Alpha body text.",
@@ -721,33 +754,42 @@ describe("adapter parity and Doltgres revision cache", () => {
 				options: { max: 5 },
 			} as unknown as Sql,
 		});
-		const afterDrift = await coldAdapter2.searchKnowledgeRanked({
+		await driftAdapter.searchKnowledgeRanked({ query: "alpha" });
+		expect(driftAttempts).toBe(1);
+
+		driftKind = "knowledge";
+		driftHead = "drift-k-1";
+		driftDiffs.set("drift-nk-2->drift-k-1", ["public.knowledge"]);
+		const afterDrift = await driftAdapter.searchKnowledgeRanked({
 			query: "alpha",
 		});
-		expect(coldAttempts).toBe(beforeDrift + 2);
+		expect(driftAttempts).toBe(3);
 		expect(afterDrift.items[0]?.id).toBe("post-drift-doc");
 
-		// SQLSTATE 42883 falls back once to dolt_hashof('HEAD') and stays latched.
+		// SQLSTATE 42883 on dolt_diff_summary latches false once and falls back to rebuilding on HEAD change.
 		const fallbackSql: string[] = [];
+		let fallbackHead = "legacy-1";
+		let fallbackLoads = 0;
 		const fallbackAdapter = new DoltgresKnowledgeStoreAdapter({
 			sql: {
 				unsafe: vi.fn(async (sqlText: string) => {
 					fallbackSql.push(sqlText);
-					if (sqlText.includes("dolt_hashof_table(")) {
+					if (sqlText.includes("dolt_hashof('HEAD')")) {
+						return [{ hash: fallbackHead }];
+					}
+					if (sqlText.includes("dolt_diff_summary(")) {
 						const err = new Error(
-							"function dolt_hashof_table(unknown) does not exist",
+							"function dolt_diff_summary(unknown, unknown) does not exist",
 						) as Error & { code: string };
 						err.name = "PostgresError";
 						err.code = "42883";
 						throw err;
 					}
-					if (sqlText.includes("dolt_hashof('HEAD')")) {
-						return [{ hash: "head-legacy" }];
-					}
 					if (sqlText.includes("FROM knowledge")) {
+						fallbackLoads += 1;
 						return [
 							{
-								id: "legacy-doc",
+								id: fallbackLoads === 1 ? "legacy-doc-1" : "legacy-doc-2",
 								domain: "build-agents",
 								title: "Legacy alpha",
 								content: "Alpha body text.",
@@ -762,14 +804,15 @@ describe("adapter parity and Doltgres revision cache", () => {
 			} as unknown as Sql,
 		});
 		const fb1 = await fallbackAdapter.searchKnowledgeRanked({ query: "alpha" });
+		expect(fb1.items[0]?.id).toBe("legacy-doc-1");
+		fallbackHead = "legacy-2";
 		const fb2 = await fallbackAdapter.searchKnowledgeRanked({ query: "alpha" });
-		expect(fb1.items[0]?.id).toBe("legacy-doc");
-		expect(fb2.items[0]?.id).toBe("legacy-doc");
+		expect(fb2.items[0]?.id).toBe("legacy-doc-2");
+		fallbackHead = "legacy-3";
+		await fallbackAdapter.searchKnowledgeRanked({ query: "alpha" });
 		expect(
-			fallbackSql.filter((q) => q.includes("dolt_hashof_table(")).length,
+			fallbackSql.filter((q) => q.includes("dolt_diff_summary(")).length,
 		).toBe(1);
-		expect(
-			fallbackSql.filter((q) => q.includes("dolt_hashof('HEAD')")).length,
-		).toBeGreaterThanOrEqual(2);
+		expect(fallbackLoads).toBe(3);
 	});
 });

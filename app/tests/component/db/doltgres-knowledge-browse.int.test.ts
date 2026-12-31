@@ -650,7 +650,7 @@ describe("native Doltgres knowledge browsing", () => {
 		expect(await store.listKnowledge("a", { q: "titleneedle" })).toEqual([]);
 	}, 120_000);
 
-	it("supports native dolt_hashof_table cache keys, HTML SQL exclusion, and citation-only invalidation (task.0343)", async () => {
+	it("supports native dolt_diff_summary cache keys, HTML SQL exclusion, citation-only invalidation, and knowledge invalidation (task.0343)", async () => {
 		const wsStatements: string[] = [];
 		const observedWs = new Proxy(sql, {
 			get(target, key) {
@@ -671,7 +671,7 @@ describe("native Doltgres knowledge browsing", () => {
 		);
 		await sql.unsafe("SELECT dolt_commit('-Am', 'seed html visual 0343')");
 
-		// Initial load uses dolt_hashof_table (never falling back to dolt_hashof('HEAD')) and CASE WHEN HTML projection.
+		// Initial load uses dolt_hashof('HEAD') and CASE WHEN HTML projection.
 		wsStatements.length = 0;
 		const htmlByBody = await wsStore.searchKnowledgeRanked({
 			query: "chartSecretZzz999",
@@ -681,11 +681,8 @@ describe("native Doltgres knowledge browsing", () => {
 			query: "Latency visual 0343",
 		});
 		expect(htmlByMeta.items[0]?.id).toBe("html-visual-0343");
-		expect(
-			wsStatements.some((q) => q.includes("dolt_hashof_table('knowledge')")),
-		).toBe(true);
 		expect(wsStatements.some((q) => q.includes("dolt_hashof('HEAD')"))).toBe(
-			false,
+			true,
 		);
 		expect(
 			wsStatements.some((q) =>
@@ -701,7 +698,7 @@ describe("native Doltgres knowledge browsing", () => {
 		});
 		expect(idxWarm.map((r) => r.id)).toEqual(["html-visual-0343"]);
 
-		// Non-knowledge commit (domains table) moves HEAD without reloading knowledge or indexRows.
+		// Non-knowledge commit (domains table) runs dolt_diff_summary and reloads neither cache.
 		await sql.unsafe(
 			"INSERT INTO domains (id,name) VALUES ('non-knowledge-domain-0343','Non Knowledge')",
 		);
@@ -712,15 +709,21 @@ describe("native Doltgres knowledge browsing", () => {
 			q: "latency visual 0343",
 			useWhenOnly: true,
 		});
+		expect(wsStatements.some((q) => q.includes("dolt_diff_summary("))).toBe(
+			true,
+		);
 		expect(wsStatements.some((q) => q.includes("FROM knowledge"))).toBe(false);
 
-		// Citation-only commit invalidates searchIndexCache, NOT indexRowsCache.
+		// Citation-only commit runs dolt_diff_summary, reloads searchIndexCache, NOT indexRowsCache.
 		await sql.unsafe(
 			`INSERT INTO citations (id,citing_id,cited_id,citation_type) VALUES (${literal("html-visual-0343->row-0002:supports")},${literal("html-visual-0343")},${literal(id(2))},${literal("supports")})`,
 		);
 		await sql.unsafe("SELECT dolt_commit('-Am', 'citation only commit 0343')");
 		wsStatements.length = 0;
 		await wsStore.searchKnowledgeRanked({ query: "Latency visual 0343" });
+		expect(wsStatements.some((q) => q.includes("dolt_diff_summary("))).toBe(
+			true,
+		);
 		expect(
 			wsStatements.some((q) => q.includes("CASE WHEN entry_type = 'html'")),
 		).toBe(true);
@@ -729,6 +732,32 @@ describe("native Doltgres knowledge browsing", () => {
 			q: "latency visual 0343",
 			useWhenOnly: true,
 		});
+		expect(wsStatements.some((q) => q.includes("dolt_diff_summary("))).toBe(
+			true,
+		);
 		expect(wsStatements.some((q) => q.includes("FROM knowledge"))).toBe(false);
+
+		// Knowledge commit invalidates BOTH searchIndexCache and indexRowsCache.
+		await sql.unsafe(
+			`INSERT INTO knowledge (id,domain,title,content,entry_type,source_type,use_when) VALUES (${literal("fresh-atom-0343")},${literal("a")},${literal("Fresh atom 0343")},${literal("Fresh body 0343")},${literal("finding")},${literal("human")},${literal("verifying fresh atom 0343")})`,
+		);
+		await sql.unsafe("SELECT dolt_commit('-Am', 'knowledge commit 0343')");
+		wsStatements.length = 0;
+		const freshSearch = await wsStore.searchKnowledgeRanked({
+			query: "Fresh atom 0343",
+		});
+		expect(freshSearch.items[0]?.id).toBe("fresh-atom-0343");
+		expect(wsStatements.some((q) => q.includes("dolt_diff_summary("))).toBe(
+			true,
+		);
+		wsStatements.length = 0;
+		const freshIdx = await wsStore.listKnowledgeIndex({
+			q: "fresh atom 0343",
+			useWhenOnly: true,
+		});
+		expect(freshIdx.map((r) => r.id)).toEqual(["fresh-atom-0343"]);
+		expect(wsStatements.some((q) => q.includes("dolt_diff_summary("))).toBe(
+			true,
+		);
 	}, 120_000);
 });

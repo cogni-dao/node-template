@@ -154,9 +154,6 @@ class ScriptedSql {
 
   async unsafe(query: string): Promise<unknown[]> {
     this.queries.push(query);
-    if (query.includes("dolt_hashof_table(")) {
-      return [{ knowledge_hash: "k-1", citations_hash: "c-1" }];
-    }
     if (query === "SELECT dolt_hashof('HEAD') as hash") {
       return [{ hash: "rev-1" }];
     }

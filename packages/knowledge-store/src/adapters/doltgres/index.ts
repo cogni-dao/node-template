@@ -423,10 +423,16 @@ export interface DoltgresAdapterConfig {
 
 type RevisionTableName = "knowledge" | "citations";
 
+interface RevisionCheckResult {
+  head: string;
+  changed: boolean;
+  checkedFrom: string | null;
+}
+
 interface RevisionMemoCache<T> {
   memo: { revision: string; value: T; gen: number; confirmedAt: number } | null;
   inFlight: { revision: string; startedAt: number; promise: Promise<T> } | null;
-  inFlightRevision: Promise<string> | null;
+  inFlightRevision: Promise<RevisionCheckResult> | null;
   revisionBackoffUntil: number;
   nextGen: number;
 }
@@ -442,13 +448,25 @@ function isSettledPostgresError(
   return error instanceof Error && error.name === "PostgresError";
 }
 
-function isUndefinedTableHashError(error: unknown): boolean {
+function isUndefinedDiffSummaryError(error: unknown): boolean {
   if (!isSettledPostgresError(error)) return false;
   if (error.code === "42883") return true;
   return (
-    /dolt_hashof_table/i.test(error.message) &&
+    /dolt_diff_summary/i.test(error.message) &&
     /does not exist|unknown function|not found/i.test(error.message)
   );
+}
+
+function matchesWatchedTable(
+  rawTableName: unknown,
+  tables: readonly RevisionTableName[]
+): boolean {
+  if (typeof rawTableName !== "string" || !rawTableName) return false;
+  const normalized = rawTableName.toLowerCase();
+  const bare = normalized.includes(".")
+    ? normalized.slice(normalized.lastIndexOf(".") + 1)
+    : normalized;
+  return tables.includes(bare as RevisionTableName);
 }
 
 function toKnowledgeBusyError(error: unknown): KnowledgeBusyError {
@@ -490,7 +508,7 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
   private readonly searchMaxStaleMs: number;
   private readonly browseTotals = new Map<string, number>();
   private readonly hideEdoReads: boolean;
-  private tableHashSupported: boolean | null = null;
+  private diffSummarySupported: boolean | null = null;
   private readonly searchIndexCache =
     createRevisionMemoCache<KnowledgeSearchIndex>();
   private readonly searchIndexNonEdoCache =
@@ -880,39 +898,34 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
     return hash;
   }
 
-  private async readTablesRevision(
+  private async didTablesChange(
     read: (text: string) => Promise<readonly Record<string, unknown>[]>,
+    fromHead: string,
+    toHead: string,
     tables: readonly RevisionTableName[]
-  ): Promise<string> {
-    if (this.tableHashSupported === false) {
-      return this.readHeadRevision(read);
-    }
-    const projection = tables
-      .map((table) => `dolt_hashof_table('${table}') AS ${table}_hash`)
-      .join(", ");
+  ): Promise<boolean> {
+    if (fromHead === toHead) return false;
+    if (this.diffSummarySupported === false) return true;
     let rows: readonly Record<string, unknown>[];
     try {
-      rows = await read(`SELECT ${projection}`);
+      rows = await read(
+        `SELECT from_table_name, to_table_name FROM dolt_diff_summary(${escapeValue(fromHead)}, ${escapeValue(toHead)})`
+      );
     } catch (error) {
-      if (isUndefinedTableHashError(error)) {
-        this.tableHashSupported = false;
-        return this.readHeadRevision(read);
+      if (isSettledPostgresError(error)) {
+        if (isUndefinedDiffSummaryError(error)) {
+          this.diffSummarySupported = false;
+        }
+        return true;
       }
       throw error;
     }
-    const row = rows[0];
-    const hashes: string[] = [];
-    for (const table of tables) {
-      const value = row?.[`${table}_hash`];
-      if (typeof value !== "string" || !value) {
-        throw new KnowledgeBusyError(
-          "Knowledge revision unavailable; retry shortly"
-        );
-      }
-      hashes.push(value);
-    }
-    this.tableHashSupported = true;
-    return `tbl:${hashes.join(":")}`;
+    this.diffSummarySupported = true;
+    return rows.some(
+      (row) =>
+        matchesWatchedTable(row.from_table_name, tables) ||
+        matchesWatchedTable(row.to_table_name, tables)
+    );
   }
 
   private async waitWithinGrace<T>(
@@ -942,17 +955,33 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
   private checkRevisionForCache<T>(
     cache: RevisionMemoCache<T>,
     tables: readonly RevisionTableName[],
+    knownRevision: string | null,
     timeoutMs: number,
     warm: boolean
-  ): Promise<string> {
+  ): Promise<RevisionCheckResult> {
     if (warm && cache.inFlightRevision) return cache.inFlightRevision;
-    const probe = (async () => {
+    const probe = (async (): Promise<RevisionCheckResult> => {
       try {
         return await readBrowseWithinBudget(
           this.readSql,
           timeoutMs,
           undefined,
-          (read) => this.readTablesRevision(read, tables),
+          async (read) => {
+            const head = await this.readHeadRevision(read);
+            if (knownRevision === null) {
+              return { head, changed: true, checkedFrom: null };
+            }
+            if (head === knownRevision) {
+              return { head, changed: false, checkedFrom: knownRevision };
+            }
+            const changed = await this.didTablesChange(
+              read,
+              knownRevision,
+              head,
+              tables
+            );
+            return { head, changed, checkedFrom: knownRevision };
+          },
           warm
             ? {
                 subLane: "search_revision",
@@ -1015,10 +1044,14 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
               const before =
                 attempt === 0
                   ? initialRevision
-                  : await this.readTablesRevision(read, tables);
+                  : await this.readHeadRevision(read);
               const value = await load(read);
-              if ((await this.readTablesRevision(read, tables)) === before) {
-                return { revision: before, value };
+              const after = await this.readHeadRevision(read);
+              if (
+                after === before ||
+                !(await this.didTablesChange(read, before, after, tables))
+              ) {
+                return { revision: after, value };
               }
             }
             throw new KnowledgeBusyError(
@@ -1091,6 +1124,7 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
         this.checkRevisionForCache(
           cache,
           options.tables,
+          warmMemo.revision,
           this.searchRevisionDeadlineMs,
           true
         ),
@@ -1105,8 +1139,13 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
         }
         return cache.memo?.value ?? warmMemo.value;
       }
-      const currentRev = revResult.value;
+      const { head: currentRev, changed, checkedFrom } = revResult.value;
       if (cache.memo && cache.memo.revision === currentRev) {
+        cache.memo.confirmedAt = Date.now();
+        return cache.memo.value;
+      }
+      if (!changed && cache.memo && cache.memo.revision === checkedFrom) {
+        cache.memo.revision = currentRev;
         cache.memo.confirmedAt = Date.now();
         return cache.memo.value;
       }
@@ -1127,13 +1166,19 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
       return settled.ok ? settled.value : (cache.memo?.value ?? warmMemo.value);
     }
 
-    const head = await this.checkRevisionForCache(
+    const { head, changed, checkedFrom } = await this.checkRevisionForCache(
       cache,
       options.tables,
+      cache.memo?.revision ?? null,
       this.graphTimeoutMs,
       false
     );
     if (cache.memo && cache.memo.revision === head) {
+      cache.memo.confirmedAt = Date.now();
+      return cache.memo.value;
+    }
+    if (!changed && cache.memo && cache.memo.revision === checkedFrom) {
+      cache.memo.revision = head;
       cache.memo.confirmedAt = Date.now();
       return cache.memo.value;
     }
