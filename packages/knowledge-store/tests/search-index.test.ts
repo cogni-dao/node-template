@@ -268,6 +268,48 @@ describe("search-index pure engine", () => {
 		expect(suggestKnowledgeIdsFromIndex(index, "a".repeat(300))).toEqual([]);
 	});
 
+	it("skips HTML body tokenization, clears retained HTML content without mutating input, and keeps metadata searchable", () => {
+		const htmlDoc = doc({
+			id: "latency-chart",
+			title: "Latency distribution curve",
+			useWhen: "inspecting p95 latency histogram visual",
+			tags: ["chart", "histogram"],
+			entryType: "html",
+			content:
+				"<script>const htmlSecretTokenXYZ = 'chartjs-payload';</script>".repeat(
+					50,
+				),
+		});
+		const mdDoc = doc({
+			id: "markdown-guide",
+			title: "Plain guide",
+			entryType: "guide",
+			content: "alpha beta gamma delta",
+		});
+		const originalHtmlContent = htmlDoc.content;
+		const index = buildKnowledgeSearchIndex([htmlDoc, mdDoc], []);
+
+		// Input document is never mutated.
+		expect(htmlDoc.content).toBe(originalHtmlContent);
+		// Retained indexed HTML doc clears raw markup so it consumes no heap and never leaks into snippets.
+		expect(index.docsById.get("latency-chart")?.doc.content).toBe("");
+		// avgFieldLens.content ignores HTML docs (4 tokens from mdDoc only, not diluted by HTML doc).
+		expect(index.avgFieldLens.content).toBe(4);
+		// HTML body tokens do NOT match.
+		expect(
+			searchKnowledgeIndex(index, { query: "htmlSecretTokenXYZ" }).items,
+		).toEqual([]);
+		// Metadata (title, useWhen, tags, id) stays searchable with empty snippet.
+		const hit = searchKnowledgeIndex(index, { query: "histogram curve" });
+		expect(hit.items[0]?.id).toBe("latency-chart");
+		expect(hit.items[0]?.snippet).toBe("");
+
+		// All-HTML corpus does not produce NaN avgFieldLens.content.
+		const allHtmlIndex = buildKnowledgeSearchIndex([htmlDoc], []);
+		expect(Number.isFinite(allHtmlIndex.avgFieldLens.content)).toBe(true);
+		expect(allHtmlIndex.avgFieldLens.content).toBe(1);
+	});
+
 	it("honors limit > 20 in searchKnowledge for hasMore pagination probes", async () => {
 		const fake = new FakeKnowledgeStoreAdapter();
 		await fake.registerDomain({ id: "build-agents", name: "Build Agents" });
@@ -325,15 +367,45 @@ describe("adapter parity and Doltgres revision cache", () => {
 		expect(idx.map((r) => r.id)).toEqual(["mcp-design-guide"]);
 	});
 
-	it("caches per HEAD revision, deduplicates in-flight loads, retries on HEAD drift, and evicts errors", async () => {
-		let head = "rev-1";
+	it("keys on dolt_hashof_table, survives non-knowledge HEAD churn, isolates citations invalidation, supports SWR, falls back on 42883, excludes HTML in SQL, and caps warm revision probes", async () => {
+		let head = "head-1";
+		let knowledgeHash = "k-1";
+		let citationsHash = "c-1";
 		let driftDuringLoad = false;
 		let failOnce = false;
+		let hangRevision = false;
+		let failRefresh = false;
+		let slowLoadMs = 10;
 		let knowledgeLoads = 0;
+		let indexLoads = 0;
+		let activeRevChecks = 0;
+		let maxActiveRevChecks = 0;
+		const releaseHungRevisions: Array<() => void> = [];
 		const executedSql: string[] = [];
 
 		const unsafe = vi.fn(async (sqlText: string) => {
 			executedSql.push(sqlText);
+			if (sqlText.includes("dolt_hashof_table(")) {
+				if (hangRevision) {
+					activeRevChecks += 1;
+					maxActiveRevChecks = Math.max(maxActiveRevChecks, activeRevChecks);
+					try {
+						await new Promise<void>((resolve) => {
+							releaseHungRevisions.push(resolve);
+						});
+					} finally {
+						activeRevChecks -= 1;
+					}
+				}
+				const row: Record<string, unknown> = {};
+				if (sqlText.includes("dolt_hashof_table('knowledge')")) {
+					row.knowledge_hash = knowledgeHash;
+				}
+				if (sqlText.includes("dolt_hashof_table('citations')")) {
+					row.citations_hash = citationsHash;
+				}
+				return [row];
+			}
 			if (sqlText.includes("dolt_hashof('HEAD')")) {
 				return [{ hash: head }];
 			}
@@ -353,32 +425,52 @@ describe("adapter parity and Doltgres revision cache", () => {
 				];
 			}
 			if (sqlText.includes("FROM knowledge")) {
-				knowledgeLoads += 1;
-				if (failOnce) {
+				const isSearchLoad = sqlText.includes("CASE WHEN entry_type = 'html'");
+				if (isSearchLoad) knowledgeLoads += 1;
+				else indexLoads += 1;
+				if (failOnce || failRefresh) {
 					failOnce = false;
 					const err = new Error("boom");
 					err.name = "PostgresError";
 					throw err;
 				}
 				if (driftDuringLoad) {
-					// Flip HEAD *during* the projected load so attempt 0 sees a mismatch and must retry.
 					driftDuringLoad = false;
-					head = "rev-after-drift";
+					knowledgeHash = "k-after-drift";
 				}
-				await new Promise((resolve) => setTimeout(resolve, 10));
+				if (slowLoadMs > 0) {
+					await new Promise((resolve) => setTimeout(resolve, slowLoadMs));
+				}
 				const docId =
-					head === "rev-after-drift" ? "post-drift-doc" : "alpha-doc";
-				if (sqlText.includes("content,")) {
+					knowledgeHash === "k-after-drift"
+						? "post-drift-doc"
+						: knowledgeHash === "k-swr-new"
+							? "swr-new-doc"
+							: "alpha-doc";
+				if (isSearchLoad) {
 					return [
 						{
 							id: docId,
 							domain: "build-agents",
 							title:
-								docId === "post-drift-doc" ? "Post drift alpha" : "Alpha doc",
+								docId === "post-drift-doc"
+									? "Post drift alpha"
+									: docId === "swr-new-doc"
+										? "SWR fresh alpha"
+										: "Alpha doc",
 							content: "Alpha body text.",
 							use_when: "testing alpha",
 							entry_type: "reference",
 							tags: '["alpha"]',
+						},
+						{
+							id: "html-visual",
+							domain: "build-agents",
+							title: "Alpha html chart",
+							content: "",
+							use_when: "viewing alpha chart",
+							entry_type: "html",
+							tags: '["visual"]',
 						},
 					];
 				}
@@ -401,9 +493,12 @@ describe("adapter parity and Doltgres revision cache", () => {
 
 		const adapter = new DoltgresKnowledgeStoreAdapter({
 			sql: { unsafe, options: { max: 5 } } as unknown as Sql,
+			searchRevisionDeadlineMs: 40,
+			searchRefreshGraceMs: 25,
+			searchMaxStaleMs: 60_000,
 		});
 
-		// Concurrent calls at rev-1 share one in-flight projected load.
+		// Concurrent cold calls share one in-flight projected load and exclude HTML in SQL.
 		const [a, b] = await Promise.all([
 			adapter.searchKnowledgeRanked({ query: "alpha" }),
 			adapter.searchKnowledgeRanked({ query: "alpha" }),
@@ -411,8 +506,16 @@ describe("adapter parity and Doltgres revision cache", () => {
 		expect(a.items[0]?.id).toBe("alpha-doc");
 		expect(b.items[0]?.id).toBe("alpha-doc");
 		expect(knowledgeLoads).toBe(1);
+		expect(
+			executedSql.some((q) =>
+				q.includes(
+					"CASE WHEN entry_type = 'html' THEN '' ELSE content END AS content",
+				),
+			),
+		).toBe(true);
 
-		// Warm hit on same revision skips knowledge table scan and returns ranked row.
+		// Non-knowledge HEAD churn does NOT invalidate searchIndexCache when table hashes match.
+		head = "head-work-item-commit";
 		const legacyRows = await adapter.searchKnowledge("build-agents", "alpha");
 		expect(legacyRows.map((r) => r.id)).toEqual(["alpha-doc"]);
 		expect(knowledgeLoads).toBe(1);
@@ -424,6 +527,7 @@ describe("adapter parity and Doltgres revision cache", () => {
 			useWhenOnly: true,
 		});
 		expect(idxRows.map((r) => r.id)).toEqual(["alpha-doc"]);
+		expect(indexLoads).toBe(1);
 		const indexQueries = executedSql.filter(
 			(s) => s.includes("FROM knowledge") && !s.includes("WHERE id IN"),
 		);
@@ -433,21 +537,184 @@ describe("adapter parity and Doltgres revision cache", () => {
 			expect(q).not.toContain("content");
 		}
 
-		// New revision + failed load evicts in-flight error so subsequent retry succeeds.
-		head = "rev-err";
-		failOnce = true;
-		await expect(
-			adapter.searchKnowledgeRanked({ query: "alpha" }),
-		).rejects.toThrow();
-		const afterErr = await adapter.searchKnowledgeRanked({ query: "alpha" });
-		expect(afterErr.items[0]?.id).toBe("alpha-doc");
+		// Citations-only hash change invalidates searchIndexCache, NOT indexRowsCache.
+		citationsHash = "c-2";
+		slowLoadMs = 5;
+		await adapter.searchKnowledgeRanked({ query: "alpha" });
+		expect(knowledgeLoads).toBe(2);
+		await adapter.listKnowledgeIndex({ q: "alpha", useWhenOnly: true });
+		expect(indexLoads).toBe(1);
 
-		// HEAD drift *during* load triggers exact retry (attempt 0 discarded, attempt 1 succeeds).
-		head = "rev-drift";
+		// Slow refresh serves warm stale index within grace, then serves fresh once landed.
+		knowledgeHash = "k-swr-new";
+		slowLoadMs = 90;
+		const staleHit = await adapter.searchKnowledgeRanked({ query: "alpha" });
+		expect(staleHit.items[0]?.id).toBe("alpha-doc");
+		await new Promise((resolve) => setTimeout(resolve, 130));
+		const freshHit = await adapter.searchKnowledgeRanked({ query: "alpha" });
+		expect(freshHit.items[0]?.id).toBe("swr-new-doc");
+
+		// Failing background refresh serves warm index without throwing and recovers cleanly.
+		knowledgeHash = "k-swr-fail";
+		failRefresh = true;
+		slowLoadMs = 5;
+		const warmDuringErr = await adapter.searchKnowledgeRanked({
+			query: "alpha",
+		});
+		expect(warmDuringErr.items[0]?.id).toBe("swr-new-doc");
+		await new Promise((resolve) => setTimeout(resolve, 40));
+		failRefresh = false;
+
+		// Repeated warm timeouts across caches hold at most 1 concurrent revision permit.
+		hangRevision = true;
+		// Advance confirmedAt checks cleanly by triggering concurrent warm calls on both caches.
+		await Promise.all([
+			adapter.searchKnowledgeRanked({ query: "alpha" }),
+			adapter.listKnowledgeIndex({ q: "alpha", useWhenOnly: true }),
+			adapter.suggestKnowledgeIds("alpha-doc"),
+		]);
+		expect(maxActiveRevChecks).toBeLessThanOrEqual(1);
+		hangRevision = false;
+		while (releaseHungRevisions.length > 0) {
+			releaseHungRevisions.shift()?.();
+		}
+		await new Promise((resolve) => setTimeout(resolve, 20));
+
+		// Cold adapter: failed load evicts error (re-wrapped as KnowledgeBusyError) and retry succeeds.
+		let coldAttempts = 0;
+		const coldAdapter = new DoltgresKnowledgeStoreAdapter({
+			sql: {
+				unsafe: vi.fn(async (sqlText: string) => {
+					if (sqlText.includes("dolt_hashof_table(")) {
+						return [
+							{ knowledge_hash: knowledgeHash, citations_hash: citationsHash },
+						];
+					}
+					if (sqlText.includes("FROM knowledge")) {
+						coldAttempts += 1;
+						if (coldAttempts === 1) {
+							const err = new Error("boom");
+							err.name = "PostgresError";
+							throw err;
+						}
+						if (driftDuringLoad) {
+							driftDuringLoad = false;
+							knowledgeHash = "k-after-drift";
+						}
+						const docId =
+							knowledgeHash === "k-after-drift"
+								? "post-drift-doc"
+								: "alpha-doc";
+						return [
+							{
+								id: docId,
+								domain: "build-agents",
+								title: "Post drift alpha",
+								content: "Alpha body text.",
+								use_when: "testing alpha",
+								entry_type: "reference",
+							},
+						];
+					}
+					return [];
+				}),
+				options: { max: 5 },
+			} as unknown as Sql,
+		});
+		await expect(
+			coldAdapter.searchKnowledgeRanked({ query: "alpha" }),
+		).rejects.toMatchObject({ name: "KnowledgeBusyError" });
+		const recovered = await coldAdapter.searchKnowledgeRanked({
+			query: "alpha",
+		});
+		expect(recovered.items[0]?.id).toBe("alpha-doc");
+
+		// Mid-load table-hash drift triggers exact retry and discards attempt 0.
+		knowledgeHash = "k-drift";
 		driftDuringLoad = true;
-		const beforeDriftLoads = knowledgeLoads;
-		const afterDrift = await adapter.searchKnowledgeRanked({ query: "alpha" });
-		expect(knowledgeLoads).toBe(beforeDriftLoads + 2);
+		const beforeDrift = coldAttempts;
+		const coldAdapter2 = new DoltgresKnowledgeStoreAdapter({
+			sql: {
+				unsafe: vi.fn(async (sqlText: string) => {
+					if (sqlText.includes("dolt_hashof_table(")) {
+						return [
+							{ knowledge_hash: knowledgeHash, citations_hash: citationsHash },
+						];
+					}
+					if (sqlText.includes("FROM knowledge")) {
+						coldAttempts += 1;
+						if (driftDuringLoad) {
+							driftDuringLoad = false;
+							knowledgeHash = "k-after-drift";
+						}
+						return [
+							{
+								id:
+									knowledgeHash === "k-after-drift"
+										? "post-drift-doc"
+										: "stale",
+								domain: "build-agents",
+								title: "Alpha drift doc",
+								content: "Alpha body text.",
+								use_when: "testing alpha",
+								entry_type: "reference",
+							},
+						];
+					}
+					return [];
+				}),
+				options: { max: 5 },
+			} as unknown as Sql,
+		});
+		const afterDrift = await coldAdapter2.searchKnowledgeRanked({
+			query: "alpha",
+		});
+		expect(coldAttempts).toBe(beforeDrift + 2);
 		expect(afterDrift.items[0]?.id).toBe("post-drift-doc");
+
+		// SQLSTATE 42883 falls back once to dolt_hashof('HEAD') and stays latched.
+		const fallbackSql: string[] = [];
+		const fallbackAdapter = new DoltgresKnowledgeStoreAdapter({
+			sql: {
+				unsafe: vi.fn(async (sqlText: string) => {
+					fallbackSql.push(sqlText);
+					if (sqlText.includes("dolt_hashof_table(")) {
+						const err = new Error(
+							"function dolt_hashof_table(unknown) does not exist",
+						) as Error & { code: string };
+						err.name = "PostgresError";
+						err.code = "42883";
+						throw err;
+					}
+					if (sqlText.includes("dolt_hashof('HEAD')")) {
+						return [{ hash: "head-legacy" }];
+					}
+					if (sqlText.includes("FROM knowledge")) {
+						return [
+							{
+								id: "legacy-doc",
+								domain: "build-agents",
+								title: "Legacy alpha",
+								content: "Alpha body text.",
+								use_when: "testing alpha",
+								entry_type: "reference",
+							},
+						];
+					}
+					return [];
+				}),
+				options: { max: 5 },
+			} as unknown as Sql,
+		});
+		const fb1 = await fallbackAdapter.searchKnowledgeRanked({ query: "alpha" });
+		const fb2 = await fallbackAdapter.searchKnowledgeRanked({ query: "alpha" });
+		expect(fb1.items[0]?.id).toBe("legacy-doc");
+		expect(fb2.items[0]?.id).toBe("legacy-doc");
+		expect(
+			fallbackSql.filter((q) => q.includes("dolt_hashof_table(")).length,
+		).toBe(1);
+		expect(
+			fallbackSql.filter((q) => q.includes("dolt_hashof('HEAD')")).length,
+		).toBeGreaterThanOrEqual(2);
 	});
 });

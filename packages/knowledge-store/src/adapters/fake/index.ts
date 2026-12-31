@@ -418,6 +418,7 @@ export class FakeKnowledgeStoreAdapter implements KnowledgeStorePort {
     useWhenOnly?: boolean;
   }): Promise<KnowledgeIndexEntry[]> {
     const rows: KnowledgeIndexEntry[] = Array.from(this.rows.values())
+      .filter((r) => !this.hideEdoReads || !isEdoEntryType(r.entryType))
       .sort(
         (a, b) => (b.createdAt?.getTime() ?? 0) - (a.createdAt?.getTime() ?? 0)
       )

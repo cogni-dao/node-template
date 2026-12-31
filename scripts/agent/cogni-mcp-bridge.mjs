@@ -22,9 +22,14 @@ const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const REFRESH_STALE_MS = 5 * 60 * 1000;
 const REFRESH_TIMEOUT_MS = 8_000;
 const LIVE_TIMEOUT_MS = 30_000;
+const MAX_INFLIGHT = 6;
 const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 
+let stdoutBroken = false;
+let stdoutQueue = Promise.resolve();
+
 process.stdout.on("error", (err) => {
+	stdoutBroken = true;
 	if (err && err.code === "EPIPE") process.exit(0);
 	throw err;
 });
@@ -249,8 +254,27 @@ function invalidateCache(mcpUrl) {
 }
 
 function writeJsonLine(obj) {
-	if (process.stdout.destroyed) return;
-	process.stdout.write(`${JSON.stringify(obj)}\n`);
+	if (stdoutBroken || process.stdout.destroyed) return stdoutQueue;
+	const line = `${JSON.stringify(obj)}\n`;
+	stdoutQueue = stdoutQueue.then(
+		() =>
+			new Promise((resolve) => {
+				if (stdoutBroken || process.stdout.destroyed) {
+					resolve();
+					return;
+				}
+				try {
+					process.stdout.write(line, (err) => {
+						if (err) stdoutBroken = true;
+						resolve();
+					});
+				} catch {
+					stdoutBroken = true;
+					resolve();
+				}
+			}),
+	);
+	return stdoutQueue;
 }
 
 function handleInert(msg) {
@@ -407,51 +431,42 @@ if (process.argv.includes("--warm")) {
 	process.exit(ok ? 0 : 1);
 }
 
-let writeQueue = Promise.resolve();
+const pendingUpstream = [];
+let inFlightCount = 0;
 let stdinClosed = false;
+let closingStarted = false;
 
-async function handleLiveMessage(rawLine, msg) {
-	const hasId =
-		msg && Object.hasOwn(msg, "id") && msg.id !== null && msg.id !== undefined;
-	const method = msg?.method;
-
-	if (method === "notifications/initialized") {
+function maybeFinishClose() {
+	if (
+		!stdinClosed ||
+		closingStarted ||
+		pendingUpstream.length > 0 ||
+		inFlightCount > 0
+	) {
 		return;
 	}
+	closingStarted = true;
+	Promise.resolve(refreshInFlight || undefined)
+		.catch(() => undefined)
+		.then(() => stdoutQueue)
+		.finally(() => {
+			process.exit(0);
+		});
+}
 
-	if (method === "initialize" && hasId) {
-		const cached = readCache(activeConfig.mcpUrl);
-		if (cached?.initializeResult) {
-			const result = { ...cached.initializeResult };
-			if (
-				msg.params?.protocolVersion &&
-				result.protocolVersion !== msg.params.protocolVersion
-			) {
-				result.protocolVersion = msg.params.protocolVersion;
-			}
-			writeJsonLine({ jsonrpc: "2.0", id: msg.id, result });
-			if (Date.now() - cached.cachedAt > REFRESH_STALE_MS) {
-				scheduleRefresh(activeConfig);
-			}
-			return;
-		}
+function pumpUpstream() {
+	while (inFlightCount < MAX_INFLIGHT && pendingUpstream.length > 0) {
+		const item = pendingUpstream.shift();
+		inFlightCount += 1;
+		forwardUpstream(item).finally(() => {
+			inFlightCount -= 1;
+			pumpUpstream();
+			maybeFinishClose();
+		});
 	}
+}
 
-	if (method === "tools/list" && hasId) {
-		const cached = readCache(activeConfig.mcpUrl);
-		if (cached?.toolsListResult) {
-			writeJsonLine({
-				jsonrpc: "2.0",
-				id: msg.id,
-				result: cached.toolsListResult,
-			});
-			if (Date.now() - cached.cachedAt > REFRESH_STALE_MS) {
-				scheduleRefresh(activeConfig);
-			}
-			return;
-		}
-	}
-
+async function forwardUpstream({ rawLine, msg, hasId, method }) {
 	try {
 		const { error, payloads } = await postUpstream(
 			activeConfig,
@@ -495,6 +510,52 @@ async function handleLiveMessage(rawLine, msg) {
 	}
 }
 
+function handleLiveMessage(rawLine, msg) {
+	const hasId =
+		msg && Object.hasOwn(msg, "id") && msg.id !== null && msg.id !== undefined;
+	const method = msg?.method;
+
+	if (method === "notifications/initialized") {
+		return;
+	}
+
+	if (method === "initialize" && hasId) {
+		const cached = readCache(activeConfig.mcpUrl);
+		if (cached?.initializeResult) {
+			const result = { ...cached.initializeResult };
+			if (
+				msg.params?.protocolVersion &&
+				result.protocolVersion !== msg.params.protocolVersion
+			) {
+				result.protocolVersion = msg.params.protocolVersion;
+			}
+			writeJsonLine({ jsonrpc: "2.0", id: msg.id, result });
+			if (Date.now() - cached.cachedAt > REFRESH_STALE_MS) {
+				scheduleRefresh(activeConfig);
+			}
+			return;
+		}
+	}
+
+	if (method === "tools/list" && hasId) {
+		const cached = readCache(activeConfig.mcpUrl);
+		if (cached?.toolsListResult) {
+			writeJsonLine({
+				jsonrpc: "2.0",
+				id: msg.id,
+				result: cached.toolsListResult,
+			});
+			if (Date.now() - cached.cachedAt > REFRESH_STALE_MS) {
+				scheduleRefresh(activeConfig);
+			}
+			return;
+		}
+	}
+
+	pendingUpstream.push({ rawLine, msg, hasId, method });
+	pumpUpstream();
+}
+
 const rl = readline.createInterface({
 	input: process.stdin,
 	crlfDelay: Infinity,
@@ -512,13 +573,9 @@ rl.on("line", (line) => {
 		handleInert(msg);
 		return;
 	}
-	writeQueue = writeQueue.then(() => handleLiveMessage(trimmed, msg));
+	handleLiveMessage(trimmed, msg);
 });
 rl.on("close", () => {
 	stdinClosed = true;
-	writeQueue
-		.then(() => refreshInFlight || undefined)
-		.finally(() => {
-			if (stdinClosed) process.exit(0);
-		});
+	maybeFinishClose();
 });

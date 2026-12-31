@@ -284,22 +284,29 @@ export function buildKnowledgeSearchIndex(
 	const docsById = new Map<string, IndexedDoc>();
 	const docFreq = new Map<string, number>();
 	const totalLens = { id: 0, title: 0, useWhen: 0, tags: 0, content: 0 };
+	let nonHtmlCount = 0;
 
 	for (const doc of docs) {
-		const idStats = buildFieldStats(doc.id);
-		const titleStats = buildFieldStats(doc.title);
-		const useWhenStats = buildFieldStats(doc.useWhen ?? "");
-		const tagsStats = buildFieldStats((doc.tags ?? []).join(" "));
-		const contentStats = buildFieldStats(doc.content);
+		const isHtml = doc.entryType === "html";
+		const storedDoc =
+			isHtml && doc.content.length > 0 ? { ...doc, content: "" } : doc;
+		if (!isHtml) nonHtmlCount += 1;
+		const idStats = buildFieldStats(storedDoc.id);
+		const titleStats = buildFieldStats(storedDoc.title);
+		const useWhenStats = buildFieldStats(storedDoc.useWhen ?? "");
+		const tagsStats = buildFieldStats((storedDoc.tags ?? []).join(" "));
+		const contentStats: FieldStats = isHtml
+			? { termFreqs: new Map(), length: 0 }
+			: buildFieldStats(storedDoc.content);
 
 		const indexed: IndexedDoc = {
-			doc,
-			idLower: doc.id.toLowerCase(),
-			titleLower: doc.title.toLowerCase(),
-			useWhenLower: (doc.useWhen ?? "").toLowerCase(),
-			idTokens: new Set(tokenizeSlugRaw(doc.id)),
-			titleTokens: new Set(tokenizeSlugRaw(doc.title)),
-			useWhenTokens: new Set(tokenizeSlugRaw(doc.useWhen ?? "")),
+			doc: storedDoc,
+			idLower: storedDoc.id.toLowerCase(),
+			titleLower: storedDoc.title.toLowerCase(),
+			useWhenLower: (storedDoc.useWhen ?? "").toLowerCase(),
+			idTokens: new Set(tokenizeSlugRaw(storedDoc.id)),
+			titleTokens: new Set(tokenizeSlugRaw(storedDoc.title)),
+			useWhenTokens: new Set(tokenizeSlugRaw(storedDoc.useWhen ?? "")),
 			fields: {
 				id: idStats,
 				title: titleStats,
@@ -307,10 +314,10 @@ export function buildKnowledgeSearchIndex(
 				tags: tagsStats,
 				content: contentStats,
 			},
-			prior: docPrior(doc.entryType),
+			prior: docPrior(storedDoc.entryType),
 		};
 		indexedDocs.push(indexed);
-		docsById.set(doc.id, indexed);
+		docsById.set(storedDoc.id, indexed);
 
 		const seenTerms = new Set<string>();
 		for (const field of FIELD_NAMES) {
@@ -325,12 +332,13 @@ export function buildKnowledgeSearchIndex(
 	}
 
 	const count = Math.max(indexedDocs.length, 1);
+	const contentCount = Math.max(nonHtmlCount, 1);
 	const avgFieldLens = {
 		id: Math.max(totalLens.id / count, 1),
 		title: Math.max(totalLens.title / count, 1),
 		useWhen: Math.max(totalLens.useWhen / count, 1),
 		tags: Math.max(totalLens.tags / count, 1),
-		content: Math.max(totalLens.content / count, 1),
+		content: Math.max(totalLens.content / contentCount, 1),
 	};
 
 	const supersededBy = new Map<string, string>();

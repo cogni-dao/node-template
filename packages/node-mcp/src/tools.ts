@@ -297,6 +297,9 @@ const citationEndpointId = z
 	.describe(
 		"Exact atom id, `knowledge:<atom-id>` specRef (lowercase prefix only), or work-item id (e.g. `task.0307`).",
 	);
+/** Default `knowledge_search` result limit to keep responses inline (<8 KB) across harnesses. */
+export const KNOWLEDGE_SEARCH_DEFAULT_LIMIT = 8;
+
 const limit = z
 	.number()
 	.int()
@@ -545,16 +548,23 @@ export const MCP_TOOL_INPUT_SCHEMAS = {
 			.describe(
 				"Optional domain to scope search. Omit to search across all domains; list domains with `knowledge_index`.",
 			),
+		entryTypes: z
+			.array(z.string().min(1).max(64))
+			.max(20)
+			.optional()
+			.describe(
+				"Optional entryType filter (e.g. `['rule', 'guide', 'design']`). Empty or omitted searches all non-EDO types.",
+			),
 		query: z
 			.string()
 			.min(1)
 			.describe(
-				"Search text matched across titles, bodies, and metadata when ranked search is enabled.",
+				"Concise search query (2-6 specific terms work best) matched via BM25F across id, title, useWhen, tags, and markdown body.",
 			),
 		limit: limit
 			.optional()
 			.describe(
-				"Maximum results (1-20, default 20). The node rejects values above 20.",
+				"Maximum results (1-20, default 8). The node rejects values above 20.",
 			),
 	}),
 	knowledge_read: z.object({ id: knowledgeId }),
@@ -814,7 +824,7 @@ export const MCP_TOOL_DESCRIPTIONS: Readonly<Record<NodeMcpToolName, string>> =
 		knowledge_index:
 			"Route to knowledge: id, domain, entryType, useWhen (no bodies). Pass `domain` for fast lookup; avoid unscoped `q` across all domains. Then call knowledge_read(id).",
 		knowledge_search:
-			"Search node knowledge across all domains (or pass `domain` to narrow to one shelf). Returns ids and routing fields (no bodies), limit 1-20 (default 20), hasMore. When ranked search is enabled on the node, also returns snippets and up to 5 1-hop related neighbors. Then call knowledge_read(id).",
+			"BM25F ranked search across all domains (or pass `domain` / `entryTypes` to narrow). Prefer concise 2-6 term queries. Returns top hits (limit 1-20, default 8) with short snippets, hasMore, and up to 5 degree-normalized 1-hop citation neighbors (`related`). Then call knowledge_read(id).",
 		knowledge_read:
 			"One knowledge atom (accepts `id` or `knowledge:<atom-id>`) with its full body and first 5 depth-1 citations. Paginate further edges with knowledge_citations(id, cursor). Counts as a read.",
 		knowledge_citations:

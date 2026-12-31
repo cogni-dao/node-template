@@ -15,11 +15,13 @@
  * Links: src/app/api/v1/knowledge/index/route.ts, packages/node-contracts/src/knowledge.index.v1.contract.ts
  */
 
+import { KnowledgeBusyError } from "@cogni/knowledge-store";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const port = vi.hoisted(() => ({
   listDomains: vi.fn(),
   listKnowledge: vi.fn(),
+  listKnowledgeIndex: undefined as ReturnType<typeof vi.fn> | undefined,
 }));
 const log = vi.hoisted(() => ({
   info: vi.fn(),
@@ -66,6 +68,17 @@ function storedRow(overrides: Record<string, unknown> = {}) {
   };
 }
 
+function indexRow(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "postgres-crash-observability",
+    domain: "build-health",
+    title: "Instrument shared Postgres with bounded evidence",
+    useWhen: "adding enough shared-Postgres evidence to name a crash cause",
+    entryType: "guide",
+    ...overrides,
+  };
+}
+
 function req(query = ""): Request {
   return new Request(
     `https://test.cognidao.org/api/v1/knowledge/index${query}`
@@ -73,24 +86,28 @@ function req(query = ""): Request {
 }
 
 describe("GET /api/v1/knowledge/index — routing projection", () => {
-  // vi.fn() retains both call history and resolved values across tests, so
-  // without this a later assertion reads the previous test's mock.
+  const listKnowledgeIndex = vi.fn();
+
   beforeEach(() => {
     vi.clearAllMocks();
+    port.listKnowledgeIndex = listKnowledgeIndex;
   });
 
-  it("emits the trigger and omits content and title entirely", async () => {
+  it("uses cached projected port.listKnowledgeIndex with limit+1 sentinel and never calls listKnowledge", async () => {
     port.listDomains.mockResolvedValue(["build-health"]);
-    port.listKnowledge.mockResolvedValue([storedRow()]);
+    listKnowledgeIndex.mockResolvedValue([indexRow()]);
 
     const res = await GET(req());
     expect(res.status).toBe(200);
     const raw = await res.text();
 
-    // INDEX_CARRIES_NO_CONTENT — assert on the serialized bytes, not the parsed
-    // object, so a stray field cannot hide behind a type.
-    expect(raw).not.toContain("AAAA");
+    // INDEX_CARRIES_NO_CONTENT — title and content must be absent on the wire.
     expect(raw).not.toContain("Instrument shared Postgres");
+    expect(listKnowledgeIndex).toHaveBeenCalledWith({
+      limit: 501,
+      useWhenOnly: true,
+    });
+    expect(port.listKnowledge).not.toHaveBeenCalled();
 
     const body = JSON.parse(raw) as {
       items: Array<Record<string, unknown>>;
@@ -103,47 +120,79 @@ describe("GET /api/v1/knowledge/index — routing projection", () => {
       "id",
       "useWhen",
     ]);
-    expect(body.items[0].useWhen).toBe(
-      "adding enough shared-Postgres evidence to name a crash cause"
-    );
     expect(body.domains).toEqual(["build-health"]);
     expect(body.total).toBe(1);
   });
 
-  it("is dramatically smaller than the same rows with bodies", async () => {
-    const rows = Array.from({ length: 20 }, (_, i) =>
-      storedRow({ id: `entry-${i}` })
-    );
+  it("preserves truncation detection via total > items.length using limit+1 sentinel", async () => {
     port.listDomains.mockResolvedValue(["build-health"]);
-    port.listKnowledge.mockResolvedValue(rows);
+    listKnowledgeIndex.mockResolvedValue([
+      indexRow({ id: "entry-1" }),
+      indexRow({ id: "entry-2" }),
+      indexRow({ id: "entry-3" }),
+    ]);
 
-    const res = await GET(req());
-    const projected = (await res.text()).length;
-    const withBodies = JSON.stringify(rows).length;
-
-    // 20 rows carrying 4KB bodies each; the projection must be a rounding error
-    // next to them or it is not doing its job.
-    expect(projected).toBeLessThan(withBodies / 20);
+    const res = await GET(req("?limit=2"));
+    expect(res.status).toBe(200);
+    expect(listKnowledgeIndex).toHaveBeenCalledWith({
+      limit: 3,
+      useWhenOnly: true,
+    });
+    const body = (await res.json()) as {
+      items: Array<{ id: string }>;
+      total: number;
+    };
+    expect(body.items.map((r) => r.id)).toEqual(["entry-1", "entry-2"]);
+    expect(body.total).toBe(3);
   });
 
-  it("filters to one shelf when domain is given", async () => {
+  it("returns empty 200 without scanning for an unknown domain", async () => {
     port.listDomains.mockResolvedValue(["build-health", "method"]);
-    port.listKnowledge.mockResolvedValue([storedRow()]);
 
-    await GET(req("?domain=method"));
-    expect(port.listKnowledge).toHaveBeenCalledWith(
-      "method",
-      expect.anything()
+    const res = await GET(req("?domain=nonexistent"));
+    expect(res.status).toBe(200);
+    expect(listKnowledgeIndex).not.toHaveBeenCalled();
+    expect(port.listKnowledge).not.toHaveBeenCalled();
+    expect(await res.json()).toEqual({
+      items: [],
+      domains: ["build-health", "method"],
+      total: 0,
+    });
+  });
+
+  it("forwards domain and q with useWhenOnly: true to listKnowledgeIndex", async () => {
+    port.listDomains.mockResolvedValue(["build-health", "method"]);
+    listKnowledgeIndex.mockResolvedValue([indexRow({ domain: "method" })]);
+
+    const res = await GET(req("?domain=method&q=naming%20a%20crash%20cause"));
+    expect(res.status).toBe(200);
+    expect(listKnowledgeIndex).toHaveBeenCalledWith({
+      domain: "method",
+      q: "naming a crash cause",
+      limit: 501,
+      useWhenOnly: true,
+    });
+    expect(port.listKnowledge).not.toHaveBeenCalled();
+  });
+
+  it("maps KnowledgeBusyError to 503 with Retry-After: 2", async () => {
+    port.listDomains.mockResolvedValue(["build-health"]);
+    listKnowledgeIndex.mockRejectedValue(
+      new KnowledgeBusyError("Knowledge read deadline unavailable")
     );
-    expect(port.listKnowledge).not.toHaveBeenCalledWith(
-      "build-health",
-      expect.anything()
-    );
+
+    const res = await GET(req());
+    expect(res.status).toBe(503);
+    expect(res.headers.get("retry-after")).toBe("2");
+    expect(await res.json()).toEqual({
+      error: "Knowledge read deadline unavailable",
+      retryable: true,
+    });
   });
 
   it("returns a null trigger rather than failing on un-backfilled rows", async () => {
     port.listDomains.mockResolvedValue(["build-health"]);
-    port.listKnowledge.mockResolvedValue([storedRow({ useWhen: null })]);
+    listKnowledgeIndex.mockResolvedValue([indexRow({ useWhen: null })]);
 
     const res = await GET(req());
     expect(res.status).toBe(200);
@@ -151,34 +200,28 @@ describe("GET /api/v1/knowledge/index — routing projection", () => {
     expect(body.items[0].useWhen).toBeNull();
   });
 
+  it("falls back to port.listKnowledge only when listKnowledgeIndex is absent", async () => {
+    port.listKnowledgeIndex = undefined;
+    const rows = Array.from({ length: 20 }, (_, i) =>
+      storedRow({ id: `entry-${i}` })
+    );
+    port.listDomains.mockResolvedValue(["build-health"]);
+    port.listKnowledge.mockResolvedValue(rows);
+
+    const res = await GET(req());
+    expect(res.status).toBe(200);
+    const raw = await res.text();
+    expect(raw).not.toContain("AAAA");
+    expect(raw).not.toContain("Instrument shared Postgres");
+    expect(raw.length).toBeLessThan(JSON.stringify(rows).length / 20);
+    expect(port.listKnowledge).toHaveBeenCalledWith("build-health", {
+      limit: 500,
+    });
+  });
+
   it("rejects an invalid limit instead of silently clamping", async () => {
     const res = await GET(req("?limit=99999"));
     expect(res.status).toBe(400);
-  });
-
-  it("forwards q to the port so the trigger filter is not done here", async () => {
-    // Q_MATCHES_USEWHEN_ONLY — the route must not reimplement matching; the
-    // port owns it (and the Doltgres adapter owns the case-fold), so the index
-    // and any other caller cannot drift on what `q` means.
-    port.listDomains.mockResolvedValue(["build-health"]);
-    port.listKnowledge.mockResolvedValue([storedRow()]);
-
-    const res = await GET(req("?q=naming%20a%20crash%20cause"));
-    expect(res.status).toBe(200);
-    expect(port.listKnowledge).toHaveBeenCalledWith("build-health", {
-      limit: 500,
-      q: "naming a crash cause",
-    });
-  });
-
-  it("omits q entirely when the caller did not ask for one", async () => {
-    port.listDomains.mockResolvedValue(["build-health"]);
-    port.listKnowledge.mockResolvedValue([storedRow()]);
-
-    await GET(req());
-    expect(port.listKnowledge).toHaveBeenCalledWith("build-health", {
-      limit: 500,
-    });
   });
 
   it("rejects an over-long q instead of passing it through", async () => {

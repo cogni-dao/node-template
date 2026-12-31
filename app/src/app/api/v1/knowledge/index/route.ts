@@ -60,21 +60,37 @@ export const GET = wrapRouteHandlerWithLogging(
     const { domain, limit, q } = parsed.data;
 
     let allDomains: string[];
-    let perDomain: Awaited<ReturnType<typeof port.listKnowledge>>[];
+    let all: Array<{
+      id: string;
+      domain: string;
+      entryType?: string | null | undefined;
+      useWhen?: string | null | undefined;
+    }>;
     try {
       allDomains = await port.listDomains();
-      const targets = domain
-        ? allDomains.filter((d) => d === domain)
-        : allDomains;
-
-      // Q_MATCHES_USEWHEN_ONLY: the port filters on `useWhen`, so `total` below
-      // reports matches considered, not shelf size — a caller can still detect a
-      // truncating `limit`.
-      perDomain = await Promise.all(
-        targets.map((d) =>
-          port.listKnowledge(d, { limit, ...(q ? { q } : {}) })
-        )
-      );
+      if (domain && !allDomains.includes(domain)) {
+        all = [];
+      } else if (typeof port.listKnowledgeIndex === "function") {
+        // INDEX_BUILT_BY_OWN_QUERY + Q_MATCHES_USEWHEN_ONLY: request `limit + 1`
+        // as a bounded truncation sentinel so `total > items.length` detects a
+        // truncating `limit` without fetching full bodies.
+        all = await port.listKnowledgeIndex({
+          ...(domain ? { domain } : {}),
+          ...(q ? { q } : {}),
+          limit: limit + 1,
+          useWhenOnly: true,
+        });
+      } else {
+        const targets = domain
+          ? allDomains.filter((d) => d === domain)
+          : allDomains;
+        const perDomain = await Promise.all(
+          targets.map((d) =>
+            port.listKnowledge(d, { limit, ...(q ? { q } : {}) })
+          )
+        );
+        all = perDomain.flat();
+      }
     } catch (e) {
       if (e instanceof KnowledgeBusyError) {
         return NextResponse.json(
@@ -89,7 +105,6 @@ export const GET = wrapRouteHandlerWithLogging(
     // dropped here on purpose — `id` names the subject and `useWhen` names the
     // reader's situation, which is what routing needs. Anything more makes this
     // a second browse endpoint.
-    const all = perDomain.flat();
     const items: KnowledgeIndexRow[] = all.slice(0, limit).map((r) => ({
       id: r.id,
       domain: r.domain,

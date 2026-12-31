@@ -644,3 +644,438 @@ test("install-node-mcp.sh is idempotent, dedups unmarked TOML tables, handles fa
 		fs.rmSync(tmp, { recursive: true, force: true });
 	}
 });
+
+test("live proxy avoids head-of-line blocking when an earlier tools/call stalls", async () => {
+	const tmp = mkTempDir("cogni-mcp-hol-");
+	const cogniHome = mkTempDir("cogni-home-hol-");
+	let releaseFirst = null;
+	const firstArrived = new Promise((resolve) => {
+		releaseFirst = resolve;
+	});
+	const completionOrder = [];
+
+	const mock = await startMockMcpServer(async (msg, _req, res) => {
+		if (msg.id === 1) {
+			await firstArrived;
+			completionOrder.push(1);
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: 1,
+					result: { content: [{ type: "text", text: "slow-released" }] },
+				}),
+			);
+			return;
+		}
+		completionOrder.push(msg.id);
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(
+			JSON.stringify({
+				jsonrpc: "2.0",
+				id: msg.id,
+				result: { content: [{ type: "text", text: "fast-done" }] },
+			}),
+		);
+		releaseFirst();
+	});
+
+	try {
+		writeRepoFixture(tmp, "demo");
+		fs.writeFileSync(
+			path.join(tmp, ".env.cogni"),
+			"COGNI_NODE_API_KEY=hol-secret-1\n",
+			{ mode: 0o600 },
+		);
+
+		const res = await sendRpcLines(
+			[
+				{
+					jsonrpc: "2.0",
+					id: 1,
+					method: "tools/call",
+					params: { name: "slow_tool" },
+				},
+				{
+					jsonrpc: "2.0",
+					id: 2,
+					method: "tools/call",
+					params: { name: "fast_tool" },
+				},
+			],
+			{ cwd: tmp, env: { COGNI_HOME: cogniHome, COGNI_MCP_URL: mock.url } },
+		);
+		assert.equal(res.code, 0, res.stderr);
+		assert.deepEqual(completionOrder, [2, 1]);
+		assert.equal(
+			res.messages.find((m) => m.id === 2).result.content[0].text,
+			"fast-done",
+		);
+		assert.equal(
+			res.messages.find((m) => m.id === 1).result.content[0].text,
+			"slow-released",
+		);
+	} finally {
+		releaseFirst?.();
+		await mock.close();
+		fs.rmSync(tmp, { recursive: true, force: true });
+		fs.rmSync(cogniHome, { recursive: true, force: true });
+	}
+});
+
+test("live proxy caps concurrent upstream tools/call requests at 6 and drains all 10 cleanly", async () => {
+	const tmp = mkTempDir("cogni-mcp-cap-");
+	const cogniHome = mkTempDir("cogni-home-cap-");
+	let inFlight = 0;
+	let maxInFlight = 0;
+	const pending = [];
+	let allSixReached = false;
+
+	const mock = await startMockMcpServer(async (msg, _req, res) => {
+		inFlight += 1;
+		maxInFlight = Math.max(maxInFlight, inFlight);
+		await new Promise((resolve) => {
+			if (!allSixReached) {
+				pending.push(resolve);
+				if (pending.length === 6) {
+					allSixReached = true;
+					setTimeout(() => {
+						while (pending.length > 0) pending.shift()();
+					}, 30);
+				}
+			} else {
+				setTimeout(resolve, 15);
+			}
+		});
+		inFlight -= 1;
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(
+			JSON.stringify({
+				jsonrpc: "2.0",
+				id: msg.id,
+				result: { content: [{ type: "text", text: `ok-${msg.id}` }] },
+			}),
+		);
+	});
+
+	try {
+		writeRepoFixture(tmp, "demo");
+		fs.writeFileSync(
+			path.join(tmp, ".env.cogni"),
+			"COGNI_NODE_API_KEY=cap-secret-1\n",
+			{ mode: 0o600 },
+		);
+
+		const lines = Array.from({ length: 10 }, (_, i) => ({
+			jsonrpc: "2.0",
+			id: i + 1,
+			method: "tools/call",
+			params: { name: "node_whoami" },
+		}));
+		const res = await sendRpcLines(lines, {
+			cwd: tmp,
+			env: { COGNI_HOME: cogniHome, COGNI_MCP_URL: mock.url },
+		});
+		assert.equal(res.code, 0, res.stderr);
+		assert.equal(allSixReached, true);
+		assert.equal(maxInFlight, 6);
+		assert.equal(res.messages.length, 10);
+		for (let i = 1; i <= 10; i += 1) {
+			assert.equal(
+				res.messages.find((m) => m.id === i).result.content[0].text,
+				`ok-${i}`,
+			);
+		}
+	} finally {
+		while (pending.length > 0) pending.shift()();
+		await mock.close();
+		fs.rmSync(tmp, { recursive: true, force: true });
+		fs.rmSync(cogniHome, { recursive: true, force: true });
+	}
+});
+
+test("cached tools/list responds immediately while all 6 upstream slots are saturated", async () => {
+	const tmp = mkTempDir("cogni-mcp-fastpath-");
+	const cogniHome = mkTempDir("cogni-home-fastpath-");
+	let releaseAll = null;
+	const hold = new Promise((resolve) => {
+		releaseAll = resolve;
+	});
+	let saturatedResolve = null;
+	const saturated = new Promise((resolve) => {
+		saturatedResolve = resolve;
+	});
+	let activeToolsCalls = 0;
+
+	const mock = await startMockMcpServer(async (msg, _req, res) => {
+		if (msg.method === "initialize") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: msg.id,
+					result: {
+						protocolVersion: "2025-11-25",
+						capabilities: { tools: {} },
+						serverInfo: { name: "mock-hub", version: "1.0.0" },
+					},
+				}),
+			);
+			return;
+		}
+		if (msg.method === "tools/list") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: msg.id,
+					result: {
+						tools: [{ name: "node_whoami", inputSchema: { type: "object" } }],
+					},
+				}),
+			);
+			return;
+		}
+		activeToolsCalls += 1;
+		if (activeToolsCalls === 6) saturatedResolve();
+		await hold;
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(
+			JSON.stringify({
+				jsonrpc: "2.0",
+				id: msg.id,
+				result: { content: [{ type: "text", text: `done-${msg.id}` }] },
+			}),
+		);
+	});
+
+	try {
+		writeRepoFixture(tmp, "demo");
+		fs.writeFileSync(
+			path.join(tmp, ".env.cogni"),
+			"COGNI_NODE_API_KEY=fastpath-secret-1\n",
+			{ mode: 0o600 },
+		);
+
+		const warmRes = await runBridgeWarm({
+			cwd: tmp,
+			env: { COGNI_HOME: cogniHome, COGNI_MCP_URL: mock.url },
+		});
+		assert.equal(warmRes.code, 0, warmRes.stdout + warmRes.stderr);
+
+		const child = spawn(process.execPath, [BRIDGE_SCRIPT], {
+			cwd: tmp,
+			env: cleanEnv({ COGNI_HOME: cogniHome, COGNI_MCP_URL: mock.url }),
+			stdio: ["pipe", "pipe", "pipe"],
+		});
+		const received = [];
+		let buffer = "";
+		let listReceivedResolve = null;
+		const listReceived = new Promise((resolve) => {
+			listReceivedResolve = resolve;
+		});
+		const closed = new Promise((resolve, reject) => {
+			child.on("error", reject);
+			child.on("close", (code) => resolve(code));
+		});
+		child.stdout.on("data", (chunk) => {
+			buffer += chunk.toString("utf8");
+			const lines = buffer.split(/\r?\n/);
+			buffer = lines.pop() ?? "";
+			for (const line of lines) {
+				if (!line) continue;
+				const parsed = JSON.parse(line);
+				received.push(parsed);
+				if (parsed.id === 99) listReceivedResolve(parsed);
+			}
+		});
+
+		for (let i = 1; i <= 6; i += 1) {
+			child.stdin.write(
+				`${JSON.stringify({
+					jsonrpc: "2.0",
+					id: i,
+					method: "tools/call",
+					params: { name: "slow_tool" },
+				})}\n`,
+			);
+		}
+		await saturated;
+		assert.equal(received.length, 0);
+
+		child.stdin.write(
+			`${JSON.stringify({
+				jsonrpc: "2.0",
+				id: 99,
+				method: "tools/list",
+				params: {},
+			})}\n`,
+		);
+		const listReply = await Promise.race([
+			listReceived,
+			new Promise((_, reject) =>
+				setTimeout(
+					() => reject(new Error("cached tools/list blocked behind upstream")),
+					2000,
+				),
+			),
+		]);
+		assert.equal(listReply.result.tools[0].name, "node_whoami");
+		// None of the 6 upstream calls have finished yet.
+		assert.equal(received.filter((m) => m.id >= 1 && m.id <= 6).length, 0);
+
+		releaseAll();
+		child.stdin.end();
+		const code = await closed;
+		assert.equal(code, 0);
+		assert.equal(received.length, 7);
+	} finally {
+		releaseAll?.();
+		await mock.close();
+		fs.rmSync(tmp, { recursive: true, force: true });
+		fs.rmSync(cogniHome, { recursive: true, force: true });
+	}
+});
+
+test("concurrent upstream error isolation handles HTTP 500, dropped socket, -32601 cache invalidation, and healthy siblings without leaking secrets", async () => {
+	const tmp = mkTempDir("cogni-mcp-iso-");
+	const cogniHome = mkTempDir("cogni-home-iso-");
+	const secretKey = "iso-secret-do-not-leak-7788";
+
+	const mock = await startMockMcpServer((msg, req, res) => {
+		if (msg.method === "initialize") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: msg.id,
+					result: {
+						protocolVersion: "2025-11-25",
+						capabilities: { tools: {} },
+						serverInfo: { name: "mock-hub", version: "1.0.0" },
+					},
+				}),
+			);
+			return;
+		}
+		if (msg.method === "tools/list") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: msg.id,
+					result: {
+						tools: [{ name: "node_whoami", inputSchema: { type: "object" } }],
+					},
+				}),
+			);
+			return;
+		}
+		const toolName = msg.params?.name;
+		if (toolName === "http_500") {
+			res.writeHead(500, { "content-type": "application/json" });
+			res.end(JSON.stringify({ error: `internal ${secretKey}` }));
+			return;
+		}
+		if (toolName === "drop_socket") {
+			req.socket.destroy();
+			return;
+		}
+		if (toolName === "missing_tool") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: msg.id,
+					error: { code: -32601, message: "Tool not found" },
+				}),
+			);
+			return;
+		}
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(
+			JSON.stringify({
+				jsonrpc: "2.0",
+				id: msg.id,
+				result: { content: [{ type: "text", text: `healthy-${msg.id}` }] },
+			}),
+		);
+	});
+
+	try {
+		writeRepoFixture(tmp, "demo");
+		fs.writeFileSync(
+			path.join(tmp, ".env.cogni"),
+			`COGNI_NODE_API_KEY=${secretKey}\n`,
+			{ mode: 0o600 },
+		);
+
+		const warmRes = await runBridgeWarm({
+			cwd: tmp,
+			env: { COGNI_HOME: cogniHome, COGNI_MCP_URL: mock.url },
+		});
+		assert.equal(warmRes.code, 0, warmRes.stdout + warmRes.stderr);
+		const cacheDir = path.join(cogniHome, "cache");
+		assert.equal(fs.readdirSync(cacheDir).length, 1);
+
+		const res = await sendRpcLines(
+			[
+				{
+					jsonrpc: "2.0",
+					id: 1,
+					method: "tools/call",
+					params: { name: "http_500" },
+				},
+				{
+					jsonrpc: "2.0",
+					id: 2,
+					method: "tools/call",
+					params: { name: "drop_socket" },
+				},
+				{
+					jsonrpc: "2.0",
+					id: 3,
+					method: "tools/call",
+					params: { name: "missing_tool" },
+				},
+				{
+					jsonrpc: "2.0",
+					id: 4,
+					method: "tools/call",
+					params: { name: "node_whoami" },
+				},
+				{
+					jsonrpc: "2.0",
+					id: 5,
+					method: "tools/call",
+					params: { name: "node_whoami" },
+				},
+			],
+			{ cwd: tmp, env: { COGNI_HOME: cogniHome, COGNI_MCP_URL: mock.url } },
+		);
+		assert.equal(res.code, 0, res.stderr);
+		assert.equal(res.messages.length, 5);
+		assert.equal(res.messages.find((m) => m.id === 1).error.code, -32000);
+		assert.match(
+			res.messages.find((m) => m.id === 1).error.message,
+			/HTTP 500/,
+		);
+		assert.equal(res.messages.find((m) => m.id === 2).error.code, -32000);
+		assert.equal(res.messages.find((m) => m.id === 3).error.code, -32601);
+		assert.equal(
+			res.messages.find((m) => m.id === 4).result.content[0].text,
+			"healthy-4",
+		);
+		assert.equal(
+			res.messages.find((m) => m.id === 5).result.content[0].text,
+			"healthy-5",
+		);
+		assert.equal(fs.readdirSync(cacheDir).length, 0);
+		assert.equal(JSON.stringify(res.messages).includes(secretKey), false);
+		assert.equal(res.stderr.includes(secretKey), false);
+	} finally {
+		await mock.close();
+		fs.rmSync(tmp, { recursive: true, force: true });
+		fs.rmSync(cogniHome, { recursive: true, force: true });
+	}
+});

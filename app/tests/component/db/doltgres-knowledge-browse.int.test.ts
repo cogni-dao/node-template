@@ -23,6 +23,7 @@ import {
 	Wait,
 } from "testcontainers";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { DoltgresKnowledgeStoreAdapter as WorkspaceDoltgresKnowledgeStoreAdapter } from "../../../../packages/knowledge-store/src/adapters/doltgres/index";
 
 const root = path.resolve(
 	path.dirname(fileURLToPath(import.meta.url)),
@@ -647,5 +648,87 @@ describe("native Doltgres knowledge browsing", () => {
 		).toEqual([id(6)]);
 		expect(await store.listKnowledge("a", { q: "%_literal" })).toEqual([]);
 		expect(await store.listKnowledge("a", { q: "titleneedle" })).toEqual([]);
+	}, 120_000);
+
+	it("supports native dolt_hashof_table cache keys, HTML SQL exclusion, and citation-only invalidation (task.0343)", async () => {
+		const wsStatements: string[] = [];
+		const observedWs = new Proxy(sql, {
+			get(target, key) {
+				if (key !== "unsafe") return Reflect.get(target, key, target);
+				return (...args: Parameters<typeof sql.unsafe>) => {
+					wsStatements.push(args[0]);
+					return Reflect.apply(target.unsafe, target, args);
+				};
+			},
+		});
+		const wsStore = new WorkspaceDoltgresKnowledgeStoreAdapter({
+			sql: observedWs,
+		});
+
+		const htmlBody = `<script>const chartSecretZzz999 = "${"x".repeat(22_000)}";</script>`;
+		await sql.unsafe(
+			`INSERT INTO knowledge (id,domain,title,content,entry_type,source_type,use_when) VALUES (${literal("html-visual-0343")},${literal("a")},${literal("Latency visual 0343")},${literal(htmlBody)},${literal("html")},${literal("human")},${literal("inspecting latency visual 0343")})`,
+		);
+		await sql.unsafe("SELECT dolt_commit('-Am', 'seed html visual 0343')");
+
+		// Initial load uses dolt_hashof_table (never falling back to dolt_hashof('HEAD')) and CASE WHEN HTML projection.
+		wsStatements.length = 0;
+		const htmlByBody = await wsStore.searchKnowledgeRanked({
+			query: "chartSecretZzz999",
+		});
+		expect(htmlByBody.items).toEqual([]);
+		const htmlByMeta = await wsStore.searchKnowledgeRanked({
+			query: "Latency visual 0343",
+		});
+		expect(htmlByMeta.items[0]?.id).toBe("html-visual-0343");
+		expect(
+			wsStatements.some((q) => q.includes("dolt_hashof_table('knowledge')")),
+		).toBe(true);
+		expect(wsStatements.some((q) => q.includes("dolt_hashof('HEAD')"))).toBe(
+			false,
+		);
+		expect(
+			wsStatements.some((q) =>
+				q.includes(
+					"CASE WHEN entry_type = 'html' THEN '' ELSE content END AS content",
+				),
+			),
+		).toBe(true);
+
+		const idxWarm = await wsStore.listKnowledgeIndex({
+			q: "latency visual 0343",
+			useWhenOnly: true,
+		});
+		expect(idxWarm.map((r) => r.id)).toEqual(["html-visual-0343"]);
+
+		// Non-knowledge commit (domains table) moves HEAD without reloading knowledge or indexRows.
+		await sql.unsafe(
+			"INSERT INTO domains (id,name) VALUES ('non-knowledge-domain-0343','Non Knowledge')",
+		);
+		await sql.unsafe("SELECT dolt_commit('-Am', 'non-knowledge commit 0343')");
+		wsStatements.length = 0;
+		await wsStore.searchKnowledgeRanked({ query: "Latency visual 0343" });
+		await wsStore.listKnowledgeIndex({
+			q: "latency visual 0343",
+			useWhenOnly: true,
+		});
+		expect(wsStatements.some((q) => q.includes("FROM knowledge"))).toBe(false);
+
+		// Citation-only commit invalidates searchIndexCache, NOT indexRowsCache.
+		await sql.unsafe(
+			`INSERT INTO citations (id,citing_id,cited_id,citation_type) VALUES (${literal("html-visual-0343->row-0002:supports")},${literal("html-visual-0343")},${literal(id(2))},${literal("supports")})`,
+		);
+		await sql.unsafe("SELECT dolt_commit('-Am', 'citation only commit 0343')");
+		wsStatements.length = 0;
+		await wsStore.searchKnowledgeRanked({ query: "Latency visual 0343" });
+		expect(
+			wsStatements.some((q) => q.includes("CASE WHEN entry_type = 'html'")),
+		).toBe(true);
+		wsStatements.length = 0;
+		await wsStore.listKnowledgeIndex({
+			q: "latency visual 0343",
+			useWhenOnly: true,
+		});
+		expect(wsStatements.some((q) => q.includes("FROM knowledge"))).toBe(false);
 	}, 120_000);
 });

@@ -33,6 +33,7 @@ export {
 	hasAgentContract,
 	isBannedMcpToolName,
 	isSkillEntry,
+	KNOWLEDGE_SEARCH_DEFAULT_LIMIT,
 	MCP_BANNED_TOOL_PREFIXES,
 	MCP_READ_ROUTES,
 	MCP_SERVICE_GATED_WRITE_TOOLS,

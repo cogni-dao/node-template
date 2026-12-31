@@ -68,21 +68,26 @@ import {
 import { DELETE, GET } from "@/app/api/v1/mcp/route";
 
 describe("MCP host ports", () => {
-	it("KnowledgeSearchArgsSchema accepts omitted domain, defaults limit to 20, and rejects 0 or >20", () => {
+	it("KnowledgeSearchArgsSchema accepts omitted domain, entryTypes, defaults limit to 8, and rejects 0 or >20", () => {
 		const cross = KnowledgeSearchArgsSchema.safeParse({
 			query: "review",
 		});
 		expect(cross.success).toBe(true);
 		if (cross.success) {
 			expect(cross.data.domain).toBeUndefined();
-			expect(cross.data.limit).toBe(20);
+			expect(cross.data.entryTypes).toBeUndefined();
+			expect(cross.data.limit).toBe(8);
 		}
 		const def = KnowledgeSearchArgsSchema.safeParse({
 			domain: "meta",
+			entryTypes: ["rule"],
 			query: "review",
 		});
 		expect(def.success).toBe(true);
-		if (def.success) expect(def.data.limit).toBe(20);
+		if (def.success) {
+			expect(def.data.limit).toBe(8);
+			expect(def.data.entryTypes).toEqual(["rule"]);
+		}
 
 		expect(
 			KnowledgeSearchArgsSchema.safeParse({
@@ -725,7 +730,7 @@ describe("MCP host ports", () => {
 				}),
 			};
 			const scoped = await ports.reads.knowledge_search(
-				{ domain: "meta", query: "nothing", limit: 5 },
+				{ domain: "meta", entryTypes: ["rule"], query: "nothing", limit: 5 },
 				callCtx,
 			);
 			expect(scoped).toEqual({
@@ -734,6 +739,7 @@ describe("MCP host ports", () => {
 			});
 			expect(searchKnowledgeRanked).toHaveBeenCalledWith({
 				domain: "meta",
+				entryTypes: ["rule"],
 				query: "nothing",
 				limit: 5,
 			});
