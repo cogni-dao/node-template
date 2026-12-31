@@ -10,6 +10,7 @@ import { MarkdownWorkItemAdapter } from "../../src/adapters/markdown/adapter.js"
 import { toWorkItemId } from "../../src/types.js";
 import { DoltgresWorkItemAdapter } from "../../src/adapters/doltgres/adapter.js";
 import { independentReadPool, makeFakeDoltgresSql } from "./fake-doltgres-sql.js";
+import { DEFAULT_COMPILED_RANK_POLICY } from "../../src/rank-policy.js";
 import {
   decodeCursor,
   encodeCursor,
@@ -22,7 +23,8 @@ describe("order-bound work cursor", () => {
     "retains exact native numeric key %s",
     (key) => {
       const c: WorkItemCursor = {
-        v: 2,
+        v: 3,
+        policyHash: DEFAULT_COMPILED_RANK_POLICY.hash,
         filter: queryIdentity(),
         sortBy: "rankScore",
         sortDirection: "desc",
@@ -43,7 +45,8 @@ describe("order-bound work cursor", () => {
       filter,
     );
     const raw = encodeCursor({
-      v: 2,
+      v: 3,
+      policyHash: DEFAULT_COMPILED_RANK_POLICY.hash,
       filter,
       sortBy: "rankScore",
       sortDirection: "desc",
@@ -67,14 +70,15 @@ describe("order-bound work cursor", () => {
   });
   it("roundtrips a bounded reference to an arbitrarily long project key", () => {
     const key = "proj." + "x".repeat(5000);
-    const cursor: WorkItemCursor = { v: 2, filter: queryIdentity(), sortBy: "projectId", sortDirection: "asc", key: null, keyRef: createHash("sha256").update(key).digest("hex"), id: "task.0001" };
+    const cursor: WorkItemCursor = { v: 3, policyHash: DEFAULT_COMPILED_RANK_POLICY.hash, filter: queryIdentity(), sortBy: "projectId", sortDirection: "asc", key: null, keyRef: createHash("sha256").update(key).digest("hex"), id: "task.0001" };
     const encoded = encodeCursor(cursor);
     expect(encoded.length).toBeLessThan(2048);
     expect(decodeCursor(encoded, undefined, queryIdentity())).toEqual(cursor);
   });
   it("preserves timestamp microseconds rather than a DTO Date", () => {
     const c: WorkItemCursor = {
-      v: 2,
+      v: 3,
+      policyHash: DEFAULT_COMPILED_RANK_POLICY.hash,
       filter: queryIdentity(),
       sortBy: "createdAt",
       sortDirection: "asc",
@@ -100,7 +104,8 @@ describe("order-bound work cursor", () => {
     ])
       expect(() => decodeCursor(raw, undefined, queryIdentity())).toThrow(/restart pagination/);
     const raw = encodeCursor({
-      v: 2,
+      v: 3,
+      policyHash: DEFAULT_COMPILED_RANK_POLICY.hash,
       filter: queryIdentity(),
       sortBy: "rankScore",
       sortDirection: "desc",
@@ -113,6 +118,21 @@ describe("order-bound work cursor", () => {
         { sortBy: "priority", sortDirection: "asc" },
         queryIdentity(),
       ),
+    ).toThrow(/restart pagination/);
+    // Legacy v2 cursor and policyHash mismatch both fail closed.
+    const legacyV2 = Buffer.from(
+      JSON.stringify({
+        v: 2,
+        filter: queryIdentity(),
+        sortBy: "rankScore",
+        sortDirection: "desc",
+        key: "1",
+        id: "task.5042",
+      }),
+    ).toString("base64url");
+    expect(() => decodeCursor(legacyV2, undefined, queryIdentity())).toThrow(/restart pagination/);
+    expect(() =>
+      decodeCursor(raw, { sortBy: "rankScore", sortDirection: "desc" }, queryIdentity(), "0".repeat(64)),
     ).toThrow(/restart pagination/);
   });
 });

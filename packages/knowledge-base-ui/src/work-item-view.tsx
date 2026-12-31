@@ -399,7 +399,7 @@ export function WorkItemView({
             {/* Evaluation (story.5111) */}
             {hasScores(item.scores) && (
               <Field label="Evaluation">
-                <WorkItemScoresRadar scores={item.scores} />
+                <WorkItemScoresRadar scores={item.scores} rankScore={item.rankScore} />
               </Field>
             )}
 

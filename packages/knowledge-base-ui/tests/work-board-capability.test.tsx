@@ -56,6 +56,7 @@ import {
   useWorkBoard,
   WorkBoardToolbar,
   WorkBoardView,
+  WorkItemScoresRadar,
   workBoardTableStateToQuery,
   workItemGlobalFilterFn,
 } from "../src/index.js";
@@ -577,5 +578,63 @@ describe("work board bounded reads", () => {
     await userEvent.click(filterBar().getByRole("button", { name: "Rank" }));
     await waitFor(() => expect(server.fetchBoard).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(cardIds()).toHaveLength(WORK_BOARD_COLUMN_PAGE));
+  });
+
+  it("renders server-evaluated rankScore: null as Unscored without falling back and honors custom rankScore", async () => {
+    const customItems: WorkItemSummary[] = [
+      row({
+        id: "task.0101",
+        type: "task",
+        title: "Custom scored",
+        status: "needs_implement",
+        scores: scores(1),
+        rankScore: 9.5,
+      }),
+      row({
+        id: "task.0102",
+        type: "task",
+        title: "Server unscored",
+        status: "needs_implement",
+        scores: scores(5),
+        rankScore: null,
+      }),
+      row({
+        id: "task.0103",
+        type: "task",
+        title: "Legacy omitted",
+        status: "needs_implement",
+        scores: scores(3),
+      }),
+    ];
+    await mounted(customItems);
+    const cardText = (id: string) =>
+      within(screen.getByRole("button", { name: new RegExp(`^${id}:`) })).getByTitle(
+        "Rank score",
+      ).textContent;
+    expect(cardText("task.0101")).toBe("Rank 9.5");
+    expect(cardText("task.0102")).toBe("Unscored");
+    expect(cardText("task.0103")).toBe(`Rank ${rankScore(scores(3))?.toFixed(1)}`);
+
+    const rankCol = createWorkItemColumns<WorkItemSummary>().find(
+      (col) => col.id === "rankScore",
+    );
+    const accessorFn = (rankCol as { accessorFn?: (row: WorkItemSummary) => unknown }).accessorFn;
+    expect(accessorFn?.(customItems[0]!)).toBe(9.5);
+    expect(accessorFn?.(customItems[1]!)).toBeUndefined();
+    expect(accessorFn?.(customItems[2]!)).toBe(rankScore(scores(3)));
+  });
+
+  it("renders WorkItemScoresRadar null vs omitted rankScore accurately", () => {
+    const full = scores(4);
+    const { rerender } = render(<WorkItemScoresRadar scores={full} rankScore={null} />);
+    expect(screen.getByTestId("rank-score")).toHaveTextContent("—");
+
+    rerender(<WorkItemScoresRadar scores={full} rankScore={12.3} />);
+    expect(screen.getByTestId("rank-score")).toHaveTextContent("12.3");
+
+    rerender(<WorkItemScoresRadar scores={full} />);
+    expect(screen.getByTestId("rank-score")).toHaveTextContent(
+      rankScore(full)!.toFixed(1),
+    );
   });
 });

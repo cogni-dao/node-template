@@ -121,7 +121,12 @@ import {
   type WriteRunKind,
 } from "../../attribution.js";
 import { normalizeWorkItemOrder } from "../../query-order.js";
-import { rankScoreSql } from "../../rank-policy.js";
+import {
+  type CompiledWorkItemRankPolicy,
+  DEFAULT_COMPILED_RANK_POLICY,
+  resolveWorkItemRankPolicy,
+  type WorkItemRankPolicyInput,
+} from "../../rank-policy.js";
 import {
   WORK_SUMMARY_PAGE_MAX,
   WORK_TEXT_SCAN_MAX_ROWS,
@@ -323,6 +328,8 @@ export interface DoltgresWorkItemAdapterOptions {
   readonly prRepos?: readonly string[];
   /** This hub's own origin: a story validation must name it. Unset, a story validation is refused (fail closed). */
   readonly hubOrigin?: string;
+  /** Optional declarative ranking policy governing SQL sort/filter, summary rankScore, cursor binding, and triage requiredAxes. */
+  readonly rankPolicy?: WorkItemRankPolicyInput;
 }
 
 interface OperationContext {
@@ -551,16 +558,54 @@ class DoltMergeOutcomeUnknownError extends WorkItemsBusyError {
   }
 }
 
+/** Preserve raw JSONB array indices so `hasMoves` / `movesMetric` match SQL slots 0..MOVES_MAX-1 without compaction drift. */
+function rawMovesArray(value: unknown): readonly unknown[] | undefined {
+  if (value === null || value === undefined) return undefined;
+  let parsed: unknown = value;
+  if (typeof value === "string") {
+    try {
+      parsed = JSON.parse(value);
+    } catch {
+      return undefined;
+    }
+  }
+  return Array.isArray(parsed) ? parsed : undefined;
+}
+
 /** One projected summary row → the shared summary contract. */
-function rowToSummary(row: Record<string, unknown>): WorkItemSummary {
+function rowToSummary(
+  row: Record<string, unknown>,
+  rankPolicy: CompiledWorkItemRankPolicy = DEFAULT_COMPILED_RANK_POLICY
+): WorkItemSummary {
+  const priority = optionalNumber(row.priority);
+  const estimate = optionalNumber(row.estimate);
+  const scores = optionalScores(row.scores);
+  const moves = parseStoredMoves(row.moves);
+  const rawMoves = rawMovesArray(row.moves);
+  const projectId = optionalString(row.project_id);
+  const labels = [...jsonArrayOf<string>(row.labels)];
+  const type = String(row.type);
+  const status = String(row.status);
+  const evaluatedRank = rankPolicy.evaluate({
+    scores,
+    labels,
+    status,
+    type,
+    moves: rawMoves,
+    priority,
+  });
   return {
-    id: String(row.id), title: String(row.title), type: String(row.type), status: String(row.status),
-    ...(optionalNumber(row.priority) !== undefined && { priority: optionalNumber(row.priority) }),
-    ...(optionalNumber(row.estimate) !== undefined && { estimate: optionalNumber(row.estimate) }),
-    ...(optionalScores(row.scores) !== undefined && { scores: optionalScores(row.scores) }),
-    ...(parseStoredMoves(row.moves) !== undefined && { moves: parseStoredMoves(row.moves) }),
-    ...(optionalString(row.project_id) !== undefined && { projectId: optionalString(row.project_id) }),
-    labels: [...jsonArrayOf<string>(row.labels)],
+    id: String(row.id),
+    title: String(row.title),
+    type,
+    status,
+    ...(priority !== undefined && { priority }),
+    ...(estimate !== undefined && { estimate }),
+    ...(scores !== undefined && { scores }),
+    ...(moves !== undefined && { moves }),
+    ...(projectId !== undefined && { projectId }),
+    rankScore: evaluatedRank ?? null,
+    labels,
     createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at ?? ""),
     updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at ?? "")
   };
@@ -1541,6 +1586,7 @@ export class DoltgresWorkItemAdapter
   private readonly inboxes: InboxStatePort | undefined;
   private readonly prRepos: readonly string[] | undefined;
   private readonly hubOrigin: string | undefined;
+  private readonly rankPolicy: CompiledWorkItemRankPolicy;
   /** PR facts by PR URL, each good for `PR_FACTS_CACHE_MS`; failures by URL for `PR_FACTS_FAILURE_CACHE_MS`. */
   private readonly prFactsCache = new Map<string, { at: number; facts: PrFacts }>();
   private readonly prFactsFailures = new Map<string, number>();
@@ -1593,6 +1639,7 @@ export class DoltgresWorkItemAdapter
     this.inboxes = options.inboxes;
     this.prRepos = options.prRepos;
     this.hubOrigin = options.hubOrigin;
+    this.rankPolicy = resolveWorkItemRankPolicy(options.rankPolicy);
     this.branchTimeoutMs = options.branchTimeoutMs ?? BRANCH_TIMEOUT_MS;
     this.reserveTimeoutMs = options.reserveTimeoutMs ?? RESERVE_TIMEOUT_MS;
     this.settleBaseMs = options.settleBaseMs ?? SETTLE_BASE_MS;
@@ -4051,7 +4098,8 @@ export class DoltgresWorkItemAdapter
     const order = normalizeWorkItemOrder(query);
     const conditions: string[] = [];
     const rankConditions: string[] = [];
-    const rankExpression = order.sortBy === "rankScore" ? "__sort_value" : `(${rankScoreSql()})`;
+    const rankSql = this.rankPolicy.toSql();
+    const rankExpression = order.sortBy === "rankScore" ? "__sort_value" : `(${rankSql})`;
     if (query.ids?.length) {
       conditions.push(
         `id IN (${query.ids.map((id) => escapeValue(id as string)).join(", ")})`
@@ -4102,7 +4150,7 @@ export class DoltgresWorkItemAdapter
       );
     }
     if (query.scored !== undefined) {
-      // Scored == a complete 6-axis score; rankScoreSql() is NULL otherwise.
+      // Scored == final evaluated rankScore is non-NULL and finite under the active policy.
       rankConditions.push(
         `${rankExpression} IS ${query.scored ? "NOT NULL" : "NULL"}`
       );
@@ -4110,11 +4158,11 @@ export class DoltgresWorkItemAdapter
     if (order.sortBy !== "rankScore") conditions.push(...rankConditions);
     const textNeedle = query.text?.toLowerCase();
     const initialCursor = query.cursor
-      ? decodeCursor(query.cursor, order, queryIdentity(query))
+      ? decodeCursor(query.cursor, order, queryIdentity(query), this.rankPolicy.hash)
       : undefined;
     const keyExpression =
       order.sortBy === "rankScore"
-        ? rankScoreSql()
+        ? rankSql
         : {
             priority: "priority",
             rank: "rank",
@@ -4133,7 +4181,8 @@ export class DoltgresWorkItemAdapter
       ? `id, title, type, status, priority, scores, project_id, estimate, labels, moves, created_at, updated_at${textNeedle ? ", summary" : ""}`
       : "work_items.*";
     const nativeCursor = (row: Record<string, unknown>): WorkItemCursor => ({
-      v: 2,
+      v: 3,
+      policyHash: this.rankPolicy.hash,
       filter: queryIdentity(query),
       ...order,
       key: row.__sort_key === null ? null : String(row.__sort_key),
@@ -4217,7 +4266,7 @@ export class DoltgresWorkItemAdapter
         const endCursor = hasMore && last ? (plans[index]?.encodeAfter(last) ?? null) : null;
         return {
           status,
-          items: pageRows.map(rowToSummary),
+          items: pageRows.map((row) => rowToSummary(row, this.rankPolicy)),
           pageInfo: { endCursor, hasMore, rowsScanned: columnRows.length }
         };
       })
@@ -4306,7 +4355,9 @@ export class DoltgresWorkItemAdapter
     const scanTruncated = scan.scannedThrough !== undefined;
     const hasMore = matchedRows.length > limit || scanTruncated;
     const pageRows = matchedRows.slice(0, limit);
-    const items = summary ? pageRows.map(rowToSummary) : pageRows.map(rowToWorkItem);
+    const items = summary
+      ? pageRows.map((row) => rowToSummary(row, this.rankPolicy))
+      : pageRows.map(rowToWorkItem);
     const last = scanTruncated ? scan.scannedThrough : pageRows[pageRows.length - 1];
     const endCursor = hasMore && last ? encodeAfter(last) : null;
     return {
@@ -4825,6 +4876,7 @@ export class DoltgresWorkItemAdapter
       inboxes,
       children,
       hubOrigin: this.hubOrigin,
+      rankPolicy: this.rankPolicy,
     };
     const result = evaluateMove(item, from, to, artifacts, facts);
     if (!result.ok) {

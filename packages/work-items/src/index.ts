@@ -317,7 +317,38 @@ export type {
   WorkQuery,
   WorkRelation,
 } from "./types.js";
-export { toWorkItemId } from "./types.js";
+export { toWorkItemId, WORK_ITEM_TYPES } from "./types.js";
+export type {
+  CompiledWorkItemRankPolicy,
+  RankPolicyEvaluationInput,
+  RankPolicyExpr,
+  RankPolicyLookupKey,
+  RankPolicyLookupTable,
+  RankPolicyMinMaxFn,
+  RankPolicyOperator,
+  RankPolicyPredicate,
+  WeightedRankPolicyInput,
+  WeightedRankPolicyMultiplier,
+  WorkItemRankPolicy,
+  WorkItemRankPolicyInput,
+  WorkItemRankPolicyMetadata,
+  WorkRankPolicyEvent,
+  WorkRankPolicyResult,
+} from "./rank-policy.js";
+export {
+  compileWorkItemRankPolicy,
+  createWeightedRankPolicy,
+  DEFAULT_COMPILED_RANK_POLICY,
+  DEFAULT_REQUIRED_AXES,
+  DEFAULT_WORK_ITEM_RANK_POLICY,
+  describeWorkItemRankPolicy,
+  handleWorkRankPolicyRequest,
+  RANK_POLICY_LIMITS,
+  resolveWorkItemRankPolicy,
+  WORK_RANK_POLICY_EVENTS,
+  WorkItemRankPolicyError,
+  WorkItemRankPolicyMetadataSchema,
+} from "./rank-policy.js";
 export type {
   WorkItemWriteErrorResponse,
   WorkItemWriteOperation,

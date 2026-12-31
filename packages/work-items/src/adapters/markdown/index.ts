@@ -11,7 +11,10 @@
  * @public
  */
 
-export { MarkdownWorkItemAdapter } from "./adapter.js";
+export {
+  MarkdownWorkItemAdapter,
+  type MarkdownWorkItemAdapterOptions,
+} from "./adapter.js";
 export {
   InvalidTransitionError,
   StaleRevisionError,

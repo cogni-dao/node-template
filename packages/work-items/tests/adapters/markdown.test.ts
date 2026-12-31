@@ -209,8 +209,9 @@ describe("MarkdownWorkItemAdapter", () => {
     it("rejects old, malformed, wrong-type and mismatched cursors", async () => {
       const page = await adapter.list({ limit: 2, sortBy: "rank" });
       const payload = JSON.parse(Buffer.from(page.nextCursor!.slice(4), "base64url").toString());
-      const invalid = `md3:${Buffer.from(JSON.stringify({ ...payload, value: "not a number" })).toString("base64url")}`;
-      for (const cursor of ["md2:eyJvZmZzZXQiOjJ9", invalid, `${page.nextCursor}!`, "md3:" + "a".repeat(2049)]) {
+      const invalid = `md4:${Buffer.from(JSON.stringify({ ...payload, value: "not a number" })).toString("base64url")}`;
+      const legacy = `md3:${Buffer.from(JSON.stringify(payload)).toString("base64url")}`;
+      for (const cursor of ["md2:eyJvZmZzZXQiOjJ9", legacy, invalid, `${page.nextCursor}!`, "md4:" + "a".repeat(2049)]) {
         await expect(adapter.list({ limit: 2, sortBy: "rank", cursor })).rejects.toThrow(/invalid_cursor/);
       }
       await expect(adapter.list({ limit: 2, sortBy: "rank", statuses: ["done"], cursor: page.nextCursor })).rejects.toThrow(/invalid_cursor/);

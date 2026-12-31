@@ -267,6 +267,7 @@ const UNMAPPED: Readonly<Record<string, string>> = {
   InvalidCursorError: "read-side: the list routes own it",
   HistoryCursorUnknownError: "read-side: the history read answers it as 400 invalid_input",
   WriteAttributionInvalidError: "host defect (task.0133): the host built a bad attribution, never client input; it surfaces as the node's internal error, like any unmapped error",
+  WorkItemRankPolicyError: "boot/config error: invalid declarative rank policy fails closed at construction, never a work-item write error",
 };
 
 describe("workItemWriteErrorResponse", () => {

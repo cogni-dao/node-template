@@ -45,6 +45,10 @@ import {
   type TRIAGE_VERDICTS,
   type WorkItemArtifact,
 } from "./artifacts.js";
+import {
+  resolveWorkItemRankPolicy,
+  type WorkItemRankPolicyInput,
+} from "./rank-policy.js";
 import { parseSpecRef } from "./spec-refs.js";
 import { isLegacyStatus, statusRank } from "./transitions.js";
 import type { WorkItemStatus, WorkItemType } from "./types.js";
@@ -190,6 +194,8 @@ export interface GateFacts {
   readonly children?: { readonly statuses: readonly string[] } | undefined;
   /** This hub's own origin: a story validation must name it. Unset, a story validation is refused (fail closed). */
   readonly hubOrigin?: string | undefined;
+  /** Optional active ranking policy whose `requiredAxes` govern triage exit checks. */
+  readonly rankPolicy?: WorkItemRankPolicyInput | undefined;
 }
 
 /** What the move found missing: an artifact kind or the fact that was not true. */
@@ -371,9 +377,18 @@ const unavailable = (missing: GateMissing): MoveResult => ({
 const hasGoalLabel = (labels: readonly string[] | undefined) =>
   (labels ?? []).some((label) => label.startsWith("goal:"));
 
-/** Each of the six named axes carries a nonzero score; another axis name never stands in for one. */
-function scoresFilled(item: GateItem): boolean {
-  return TRIAGE_SCORE_AXES.every((axis) => (item.scores?.[axis]?.v ?? 0) > 0);
+/** Each required axis (defaulting to the six standard axes) carries an integer score 1..5. */
+function scoresFilled(
+  item: GateItem,
+  rankPolicy?: WorkItemRankPolicyInput
+): boolean {
+  const required = rankPolicy
+    ? resolveWorkItemRankPolicy(rankPolicy).requiredAxes
+    : TRIAGE_SCORE_AXES;
+  return required.every((axis) => {
+    const v = item.scores?.[axis]?.v;
+    return typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 5;
+  });
 }
 
 /**
@@ -444,7 +459,7 @@ export function evaluateMove(
   const inbox = (contribution: string): InboxFacts | null | undefined =>
     facts.inboxes?.[contribution];
 
-  if (from === "needs_triage") return leaveTriage(item, to, artifacts);
+  if (from === "needs_triage") return leaveTriage(item, to, artifacts, facts.rankPolicy);
 
   const route = routeOf(item, from, artifacts);
   const path = pathOf(item, route, deliverable);
@@ -582,11 +597,12 @@ export function evaluateMove(
   }
 }
 
-/** The exit of needs_triage: a triage artifact, six scores, a goal label, and `moves` or a measurement gap. */
+/** The exit of needs_triage: a triage artifact, required policy scores, a goal label, and `moves` or a measurement gap. */
 function leaveTriage(
   item: GateItem,
   to: WorkItemStatus,
-  artifacts: readonly GateArtifact[]
+  artifacts: readonly GateArtifact[],
+  rankPolicy?: WorkItemRankPolicyInput
 ): MoveResult {
   const routed = Object.values(ROUTE_STAGE);
   if (!routed.includes(to)) return unmet("path");
@@ -594,7 +610,7 @@ function leaveTriage(
   if (!triage || ROUTE_STAGE[triage.verdict] !== to) return unmet("triage");
   const subject = parseArtifactSubject(triage.subject);
   if (subject?.form !== "work" || subject.itemId !== item.id) return unmet("triage");
-  if (!scoresFilled(item)) return unmet("scores");
+  if (!scoresFilled(item, rankPolicy)) return unmet("scores");
   if (!hasGoalLabel(item.labels)) return unmet("goal_label");
   if ((item.moves?.length ?? 0) === 0 && !triage.note?.trim()) return unmet("moves_or_gap");
   return OK;

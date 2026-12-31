@@ -40,6 +40,8 @@ export interface WorkBoardItem {
   readonly labels: readonly string[];
   readonly updatedAt?: string | null | undefined;
   readonly scores?: WorkItemScores | null | undefined;
+  /** `number`: server-evaluated score; `null`: server-evaluated unscored; omitted: fall back to default WSJF. */
+  readonly rankScore?: number | null | undefined;
   readonly projectId?: string | undefined;
   readonly moves?: readonly WorkMetric[] | undefined;
 }
@@ -210,7 +212,10 @@ export function WorkBoard<TItem extends WorkBoardItem>({
                   </p>
                 ) : (
                   cards.map((item) => {
-                    const score = rankScore(item.scores);
+                    const score =
+                      item.rankScore !== undefined
+                        ? item.rankScore
+                        : rankScore(item.scores);
                     return (
                       <div
                         key={item.id}
@@ -230,7 +235,7 @@ export function WorkBoard<TItem extends WorkBoardItem>({
                               className="shrink-0 font-mono text-muted-foreground text-xs"
                               title="Rank score"
                             >
-                              {score === undefined ? "Unscored" : `Rank ${score.toFixed(1)}`}
+                              {score == null ? "Unscored" : `Rank ${score.toFixed(1)}`}
                             </span>
                             <span className="flex items-center gap-2">
                               <TypeIcon type={item.type} />
