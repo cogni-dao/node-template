@@ -586,6 +586,21 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
       return null;
     })();
     if (!modelRef) {
+      if (isGrantRun && executionGrantId) {
+        await tryAutoPauseScheduleByGrantId(
+          {
+            scheduleWorkerPort: container.scheduleWorkerPort,
+            scheduleControl: container.scheduleControl,
+            log,
+            reqId: ctx.reqId,
+          },
+          {
+            grantId: executionGrantId,
+            reason: "invalid_schedule_input",
+            requireGrantInvalid: false,
+          }
+        );
+      }
       return NextResponse.json(
         { error: "modelRef field is required" },
         { status: 400 }
@@ -990,8 +1005,26 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
       }
     } catch (error) {
       const freeTierDenied = isFreeTierNotEligiblePortError(error);
+      const insufficientCredits = isInsufficientCreditsPortError(error);
+      if (isGrantRun && executionGrantId && (freeTierDenied || insufficientCredits)) {
+        await tryAutoPauseScheduleByGrantId(
+          {
+            scheduleWorkerPort: container.scheduleWorkerPort,
+            scheduleControl: container.scheduleControl,
+            log,
+            reqId: ctx.reqId,
+          },
+          {
+            grantId: executionGrantId,
+            reason: freeTierDenied
+              ? "free_tier_not_eligible"
+              : "insufficient_credits",
+            requireGrantInvalid: false,
+          }
+        );
+      }
       const errorCode =
-        isInsufficientCreditsPortError(error) || freeTierDenied
+        insufficientCredits || freeTierDenied
           ? "insufficient_credits"
           : "internal";
       const errorMessage = freeTierDenied

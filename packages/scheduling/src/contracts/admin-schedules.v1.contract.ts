@@ -4,11 +4,11 @@
 /**
  * Module: `@cogni-dao/scheduling/contracts/admin-schedules.v1.contract`
  * Purpose: Metadata-only Zod contracts for admin schedule inspection and pause routes.
- * Scope: Pure schemas — ZERO tenant prompt, message, transcript, or `schedules.input` fields.
+ * Scope: Pure schemas — ZERO tenant prompt, message, transcript, human PII, exact balance, or `schedules.input` fields.
  * Invariants:
- *   - NO_TENANT_CONTENT_EXPOSURE: only operational metadata and modelRef identifiers appear.
+ *   - NO_TENANT_CONTENT_EXPOSURE: only operational metadata, `agentSlug` (never human PII), coarse `fundingState`, and `modelRef` identifiers appear.
  *   - Bounded keyset pagination (`limit` 1..100, default 50).
- *   - Pause requires a non-empty trimmed reason (1..500 chars).
+ *   - Pause requires a non-empty trimmed reason (1..500 chars) and is reversible (Temporal pauseSchedule; grant preserved).
  * Side-effects: none
  * Links: https://node-template.cognidao.org/knowledge/node-admin-actions
  * @public
@@ -24,11 +24,17 @@ export const AdminScheduleOwnerClassSchema = z.enum([
 	"unclassified",
 ]);
 
+export const AdminScheduleFundingStateSchema = z.enum([
+	"funded",
+	"depleted",
+	"unknown",
+]);
+
 export const AdminScheduleItemSchema = z
 	.object({
 		id: z.string().uuid(),
 		ownerUserId: z.string().uuid(),
-		ownerName: z.string().nullable(),
+		agentSlug: z.string().nullable(),
 		ownerClass: AdminScheduleOwnerClassSchema,
 		graphId: z.string(),
 		modelProviderKey: z.string().nullable(),
@@ -46,8 +52,7 @@ export const AdminScheduleItemSchema = z
 		grantId: z.string().uuid().nullable(),
 		grantExpiresAt: z.string().datetime().nullable(),
 		grantRevokedAt: z.string().datetime().nullable(),
-		billingAccountId: z.string().uuid().nullable(),
-		balanceCredits: z.number().nullable(),
+		fundingState: AdminScheduleFundingStateSchema,
 		isOrphaned: z.boolean(),
 		orphanReason: z.string().nullable(),
 		isSystem: z.boolean(),
@@ -84,10 +89,13 @@ export const AdminSchedulePauseResponseSchema = z
 		scheduleId: z.string().uuid(),
 		pausedAt: z.string().datetime(),
 		pausedReason: z.string(),
-		grantRevoked: z.boolean(),
+		temporalPaused: z.boolean(),
 	})
 	.strict();
 
+export type AdminScheduleFundingState = z.infer<
+	typeof AdminScheduleFundingStateSchema
+>;
 export type AdminScheduleOwnerClass = z.infer<
 	typeof AdminScheduleOwnerClassSchema
 >;

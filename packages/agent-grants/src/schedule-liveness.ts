@@ -88,14 +88,16 @@ export async function checkSchedulePrincipalLiveness(
 		return { live: true, principalClass };
 	}
 
+	let hasStops = false;
 	if (principalClass === "internal" || principalClass === "external") {
 		await assertBypassRls(sql);
 
-		if (await hasAgentStopsTable(sql)) {
+		hasStops = await hasAgentStopsTable(sql);
+		if (hasStops) {
 			const stopRows = await sql`
         SELECT 1 AS stopped
         FROM agent_stops
-        WHERE principal_user_id = ${input.userId}
+        WHERE user_id = ${input.userId}
           AND lifted_at IS NULL
         LIMIT 1`;
 			if (stopRows.length > 0) {
@@ -129,7 +131,27 @@ export async function checkSchedulePrincipalLiveness(
 			};
 		}
 
-		const credRows = await sql`
+		// NO_V1_REVIVAL (PR #603 parity): any confirmed credential OR any agent_stops row (even lifted)
+		// means legacy v1 keys are permanently superseded unless a live v2 credential exists.
+		const credRows = hasStops
+			? await sql`
+      SELECT
+        (
+          EXISTS (
+            SELECT 1 FROM agent_credentials
+            WHERE user_id = ${input.userId} AND confirmed_at IS NOT NULL
+          )
+          OR EXISTS (
+            SELECT 1 FROM agent_stops
+            WHERE user_id = ${input.userId}
+          )
+        ) AS ever_confirmed,
+        EXISTS (
+          SELECT 1 FROM agent_credentials c
+          WHERE c.user_id = ${input.userId}
+            AND agent_credential_state(c) IN ('active', 'renew_only')
+        ) AS has_live`
+			: await sql`
       SELECT
         EXISTS (
           SELECT 1 FROM agent_credentials

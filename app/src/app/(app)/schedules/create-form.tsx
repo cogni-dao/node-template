@@ -235,7 +235,8 @@ export function CreateScheduleForm({
 					/>
 					<p className="text-muted-foreground text-xs">
 						Scheduled runs require a paid platform model with credits or a
-						connected BYO provider.
+						connected BYO provider, and use a renewable 30-day authorization
+						lease.
 					</p>
 					{needsConnection && (
 						<p className="text-muted-foreground text-xs">

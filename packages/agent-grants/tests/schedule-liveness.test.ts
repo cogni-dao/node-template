@@ -63,13 +63,18 @@ describe("checkSchedulePrincipalLiveness", () => {
 		});
 	});
 
-	it("denies stopped agent when agent_stops table exists", async () => {
-		const sql = mockSql([
-			{ match: "FROM agent_principals", rows: [{ kind: "external" }] },
-			{ match: "FROM pg_roles", rows: [{ bypass: true }] },
-			{ match: "to_regclass", rows: [{ present: true }] },
-			{ match: "FROM agent_stops", rows: [{ stopped: 1 }] },
-		]);
+	it("denies stopped agent when agent_stops table exists using user_id (PR #603 parity)", async () => {
+		const seen: string[] = [];
+		const sql = (async (strings: TemplateStringsArray) => {
+			const query = strings.join(" ").replace(/\s+/g, " ");
+			seen.push(query);
+			if (query.includes("FROM agent_principals"))
+				return [{ kind: "external" }];
+			if (query.includes("FROM pg_roles")) return [{ bypass: true }];
+			if (query.includes("to_regclass")) return [{ present: true }];
+			if (query.includes("FROM agent_stops")) return [{ stopped: 1 }];
+			return [];
+		}) as unknown as SqlTag;
 		expect(
 			await checkSchedulePrincipalLiveness(sql, {
 				userId: "ext-stopped",
@@ -81,6 +86,42 @@ describe("checkSchedulePrincipalLiveness", () => {
 			reason: "principal_stopped",
 			principalClass: "external",
 		});
+		const stopQuery = seen.find((q) => q.includes("FROM agent_stops")) ?? "";
+		expect(stopQuery).toContain("WHERE user_id =");
+		expect(stopQuery).not.toContain("principal_user_id");
+	});
+
+	it("includes agent_stops in ever_confirmed when agent_stops exists (NO_V1_REVIVAL parity with PR #603)", async () => {
+		const seen: string[] = [];
+		const sql = (async (strings: TemplateStringsArray) => {
+			const query = strings.join(" ").replace(/\s+/g, " ");
+			seen.push(query);
+			if (query.includes("FROM agent_principals"))
+				return [{ kind: "external" }];
+			if (query.includes("FROM pg_roles")) return [{ bypass: true }];
+			if (query.includes("to_regclass")) return [{ present: true }];
+			if (query.includes("lifted_at IS NULL")) return [];
+			if (query.includes("FROM agent_roles")) return [{ ok: 1 }];
+			if (query.includes("ever_confirmed")) {
+				return [{ ever_confirmed: true, has_live: false }];
+			}
+			return [];
+		}) as unknown as SqlTag;
+		expect(
+			await checkSchedulePrincipalLiveness(sql, {
+				userId: "ext-lifted-v1",
+				systemUserIds: [SYS],
+			}),
+		).toEqual({
+			live: false,
+			code: "grant_expired",
+			reason: "owner_credential_inactive",
+			principalClass: "external",
+		});
+		const credQuery = seen.find((q) => q.includes("ever_confirmed")) ?? "";
+		expect(credQuery).toContain("FROM agent_stops");
+		expect(credQuery).toContain("WHERE user_id =");
+		expect(credQuery).not.toContain("principal_user_id");
 	});
 
 	it("denies upgraded external agent with zero live v2 credentials and allows live or legacy v1 agents", async () => {

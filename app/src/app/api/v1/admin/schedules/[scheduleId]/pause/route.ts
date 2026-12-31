@@ -9,7 +9,7 @@
  *   - ADMIN_ACTS_IN_ADMIN: `requireAdminSession` mints `AdminSession`.
  *   - Refuses `cogni_system` and `governance:*` schedules with HTTP 409.
  *   - Never reads or returns `schedules.input`.
- * Side-effects: IO (Temporal deleteSchedule, serviceDb grant revoke + schedule pause, event log)
+ * Side-effects: IO (Temporal pauseSchedule, serviceDb schedule pause, event log)
  * Links: https://node-template.cognidao.org/knowledge/node-admin-actions
  * @public
  */
@@ -75,7 +75,7 @@ export const POST = wrapRouteHandlerWithLogging<{
 				scheduleId: result.scheduleId,
 				adminUserId: admin.session.userId,
 				reason: result.pausedReason,
-				grantRevoked: result.grantRevoked,
+				temporalPaused: result.temporalPaused,
 			});
 			return NextResponse.json(AdminSchedulePauseResponseSchema.parse(result), {
 				status: 200,

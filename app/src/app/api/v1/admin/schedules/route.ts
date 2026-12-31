@@ -23,6 +23,7 @@ import { NextResponse } from "next/server";
 import { requireAdminSession } from "@/app/(admin)/_lib/admin-session";
 import { getContainer } from "@/bootstrap/container";
 import { wrapRouteHandlerWithLogging } from "@/bootstrap/http";
+import { EVENT_NAMES, logEvent } from "@/shared/observability";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -54,6 +55,14 @@ export const GET = wrapRouteHandlerWithLogging(
 				admin.session,
 				parsed.data,
 			);
+			logEvent(ctx.log, EVENT_NAMES.ADMIN_SCHEDULES_LISTED, {
+				reqId: ctx.reqId,
+				adminUserId: admin.session.userId,
+				itemCount: result.items.length,
+				onlyOrphaned: parsed.data.onlyOrphaned ?? null,
+				enabled: parsed.data.enabled ?? null,
+				hasCursor: Boolean(parsed.data.cursor),
+			});
 			return NextResponse.json(AdminSchedulesListResponseSchema.parse(result), {
 				status: 200,
 				headers: NO_STORE,

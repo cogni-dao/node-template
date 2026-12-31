@@ -32,6 +32,8 @@ import { CreateScheduleForm } from "./create-form";
 import {
   agentLabel,
   cadence,
+  formatGrantLease,
+  formatPauseReason,
   scheduleModel,
   schedulePreview,
 } from "./presentation";
@@ -167,6 +169,18 @@ export function SchedulesView() {
             <TableBody>
               {visible.map((schedule) => {
                 const prompt = schedulePreview(schedule.input);
+                const pauseText = !schedule.enabled
+                  ? formatPauseReason(
+                      schedule.pausedReason,
+                      schedule.adminPaused
+                    )
+                  : null;
+                const lease = schedule.enabled
+                  ? formatGrantLease(schedule.grantExpiresAt)
+                  : null;
+                const cannotResume =
+                  !schedule.enabled &&
+                  schedule.pausedReason === "grant_revoked";
                 return (
                   <TableRow key={schedule.id}>
                     <TableCell>
@@ -178,12 +192,26 @@ export function SchedulesView() {
                           {schedule.enabled
                             ? "Enabled"
                             : schedule.adminPaused
-                              ? "Admin paused"
-                              : "Disabled"}
+                              ? "Operator paused"
+                              : "Paused"}
                         </Badge>
-                        {!schedule.enabled && schedule.pausedReason && (
-                          <span className="max-w-xs truncate text-muted-foreground text-xs">
-                            {schedule.pausedReason}
+                        {pauseText && (
+                          <span
+                            className="max-w-xs text-muted-foreground text-xs"
+                            title={pauseText}
+                          >
+                            {pauseText}
+                          </span>
+                        )}
+                        {lease && (
+                          <span
+                            className={
+                              lease.tone === "expired"
+                                ? "text-destructive text-xs"
+                                : "text-muted-foreground text-xs"
+                            }
+                          >
+                            {lease.label}
                           </span>
                         )}
                       </div>
@@ -213,10 +241,31 @@ export function SchedulesView() {
                     </TableCell>
                     <TableCell className="text-right">
                       <div className="flex items-center justify-end gap-2">
+                        {lease?.showRenew && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={mutating}
+                            onClick={() => {
+                              remove.reset();
+                              toggle.mutate({
+                                id: schedule.id,
+                                data: { renewGrant: true },
+                              });
+                            }}
+                          >
+                            Renew 30d
+                          </Button>
+                        )}
                         <Button
                           variant="ghost"
                           size="sm"
-                          disabled={mutating}
+                          disabled={mutating || cannotResume}
+                          title={
+                            cannotResume
+                              ? "Revoked grant — delete and recreate this schedule"
+                              : undefined
+                          }
                           onClick={() => {
                             remove.reset();
                             toggle.mutate({

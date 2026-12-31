@@ -9,7 +9,7 @@ import {
 import { toUserId } from "@cogni/ids";
 import { SYSTEM_ACTOR } from "@cogni/ids/system";
 import {
-	ScheduleAdminPausedError,
+	ScheduleControlNotFoundError,
 	ScheduleNotFoundError,
 	SystemScheduleProtectedError,
 } from "@cogni/scheduler-core";
@@ -157,17 +157,26 @@ describe("DrizzleScheduleUserAdapter lifecycle", () => {
 		expect(spec.grantExpiresAt).toBeInstanceOf(Date);
 	});
 
-	it("blocks owner resume/renew when admin-paused while allowing config edits without resuming", async () => {
-		const updatedSets: unknown[] = [];
+	it("allows a live owner to resume an operator-paused schedule (clearing pausedBy) while config edits never resume", async () => {
+		const updatedSets: Record<string, unknown>[] = [];
 		const tx = makeTxMock(
-			{ ...baseRow, pausedBy: "admin-1", pausedReason: "abuse" },
+			{ ...baseRow, pausedBy: "admin-1", pausedReason: "runaway cron" },
 			updatedSets,
 		);
 		const db = {
 			transaction: async (fn: (t: unknown) => Promise<unknown>) => fn(tx),
 		};
-		const renewGrant = vi.fn();
-		const resumeSchedule = vi.fn();
+		const renewGrant = vi.fn(async (_u, _g, expiresAt: Date) => ({
+			id: GRANT_ID,
+			userId: USER_ID,
+			billingAccountId: "ba-1",
+			scopes: [],
+			expiresAt,
+			revokedAt: null,
+			createdAt: new Date(),
+		}));
+		const resumeSchedule = vi.fn().mockResolvedValue(undefined);
+		const beforeResume = vi.fn().mockResolvedValue(undefined);
 		const adapter = new DrizzleScheduleUserAdapter(
 			db as never,
 			{
@@ -183,16 +192,9 @@ describe("DrizzleScheduleUserAdapter lifecycle", () => {
 				renewGrant,
 				ensureGrant: vi.fn(),
 			} as never,
+			undefined,
+			{ beforeResume },
 		);
-
-		await expect(
-			adapter.updateSchedule(USER_ID, SCHED_ID, { enabled: true }),
-		).rejects.toBeInstanceOf(ScheduleAdminPausedError);
-		await expect(
-			adapter.updateSchedule(USER_ID, SCHED_ID, { renewGrant: true }),
-		).rejects.toBeInstanceOf(ScheduleAdminPausedError);
-		expect(renewGrant).not.toHaveBeenCalled();
-		expect(resumeSchedule).not.toHaveBeenCalled();
 
 		const edited = await adapter.updateSchedule(USER_ID, SCHED_ID, {
 			cron: "30 * * * *",
@@ -200,6 +202,21 @@ describe("DrizzleScheduleUserAdapter lifecycle", () => {
 		expect(edited.enabled).toBe(false);
 		expect(renewGrant).not.toHaveBeenCalled();
 		expect(resumeSchedule).not.toHaveBeenCalled();
+
+		const resumed = await adapter.updateSchedule(USER_ID, SCHED_ID, {
+			enabled: true,
+		});
+		expect(beforeResume).toHaveBeenCalledOnce();
+		expect(renewGrant).toHaveBeenCalledOnce();
+		expect(resumeSchedule).toHaveBeenCalledWith(SCHED_ID);
+		expect(updatedSets[1]).toMatchObject({
+			enabled: true,
+			pausedAt: null,
+			pausedBy: null,
+			pausedReason: null,
+		});
+		expect(resumed.enabled).toBe(true);
+		expect(resumed.pausedBy).toBeNull();
 	});
 
 	it("renews grant, resumes Temporal unconditionally, and rolls back pause columns on Temporal failure", async () => {
@@ -254,7 +271,7 @@ describe("DrizzleScheduleUserAdapter lifecycle", () => {
 		});
 	});
 
-	it("validates cron before renewing grant and rejects concurrent admin pause on resume", async () => {
+	it("validates cron before renewing grant", async () => {
 		const renewGrant = vi.fn(async (_u, _g, expiresAt: Date) => ({
 			id: GRANT_ID,
 			userId: USER_ID,
@@ -291,66 +308,6 @@ describe("DrizzleScheduleUserAdapter lifecycle", () => {
 			}),
 		).rejects.toThrow();
 		expect(renewGrant).not.toHaveBeenCalled();
-
-		// Simulate concurrent admin pause: UPDATE ... WHERE paused_by IS NULL returns 0 rows, re-read shows pausedBy.
-		let reads = 0;
-		const txRace = {
-			execute: vi.fn(async () => []),
-			select: () => ({
-				from: () => ({
-					leftJoin: () => ({
-						where: () => ({
-							limit: async () => {
-								reads += 1;
-								return [
-									{
-										schedule:
-											reads === 1
-												? baseRow
-												: {
-														...baseRow,
-														pausedBy: "admin-1",
-														pausedReason: "abuse",
-													},
-										grantExpiresAt: new Date("2027-01-10T00:00:00.000Z"),
-									},
-								];
-							},
-						}),
-					}),
-				}),
-			}),
-			update: () => ({
-				set: () => ({
-					where: () => ({
-						returning: async () => [],
-					}),
-				}),
-			}),
-		};
-		const resumeSchedule = vi.fn();
-		const adapterRace = new DrizzleScheduleUserAdapter(
-			{
-				transaction: async (fn: (t: unknown) => Promise<unknown>) => fn(txRace),
-			} as never,
-			{
-				createSchedule: vi.fn(),
-				resumeSchedule,
-				pauseSchedule: vi.fn(),
-				deleteSchedule: vi.fn(),
-			} as never,
-			{
-				createGrant: vi.fn(),
-				deleteGrant: vi.fn(),
-				revokeGrant: vi.fn(),
-				renewGrant,
-				ensureGrant: vi.fn(),
-			} as never,
-		);
-		await expect(
-			adapterRace.updateSchedule(USER_ID, SCHED_ID, { enabled: true }),
-		).rejects.toBeInstanceOf(ScheduleAdminPausedError);
-		expect(resumeSchedule).not.toHaveBeenCalled();
 	});
 });
 
@@ -387,20 +344,21 @@ describe("DrizzleScheduleWorkerAdapter and DrizzleScheduleAdminAdapter SQL bound
 		expect(sqlStr).toContain("EXISTS");
 	});
 
-	it("never selects s.input in admin listing SQL and protects cogni_system and governance:* on pause", async () => {
+	it("enforces SOC 2 data minimization, PR #603 agent_stops.user_id + NO_V1_REVIVAL SQL, and reversible pause", async () => {
 		const queries: string[] = [];
 		const db = {
 			execute: vi.fn(async (q: unknown) => {
 				const text = queryText(q);
 				queries.push(text);
-				if (text.includes("to_regclass")) return [{ present: false }];
+				if (text.includes("to_regclass")) return [{ present: true }];
 				return [];
 			}),
 		};
+		const pauseSchedule = vi.fn().mockResolvedValue(undefined);
 		const deleteSchedule = vi.fn().mockResolvedValue(undefined);
 		const admin = new DrizzleScheduleAdminAdapter(
 			db as never,
-			{ deleteSchedule } as never,
+			{ pauseSchedule, deleteSchedule } as never,
 			undefined,
 			SYS_ID,
 		);
@@ -408,17 +366,24 @@ describe("DrizzleScheduleWorkerAdapter and DrizzleScheduleAdminAdapter SQL bound
 		const listSql = queries.find((q) => q.includes("FROM schedules")) ?? "";
 		expect(listSql).not.toMatch(/SELECT\s+\*\s+FROM\s+schedules/i);
 		expect(listSql).not.toMatch(/s\.input\s*,/);
+		expect(listSql).not.toContain("u.name");
+		expect(listSql).not.toContain("owner_name");
+		expect(listSql).not.toContain("AS billing_account_id");
+		expect(listSql).not.toContain("AS balance_credits");
+		expect(listSql).toContain("p.slug AS agent_slug");
+		expect(listSql).toContain("AS funding_state");
+		expect(listSql).toContain("st.user_id = s.owner_user_id");
+		expect(listSql).toContain("st2.user_id = s.owner_user_id");
+		expect(listSql).not.toContain("st.principal_user_id");
 		expect(listSql).toContain(
 			"jsonb_typeof(s.input->'modelRef'->'providerKey') = 'string'",
 		);
 		expect(listSql).toContain(
 			"jsonb_typeof(s.input->'modelRef'->'modelId') = 'string'",
 		);
-		expect(listSql).toContain("s.input->'modelRef'->>'providerKey'");
-		expect(listSql).toContain("s.input->'modelRef'->>'modelId'");
 		expect(listSql).toContain("s.created_at::text AS created_at_cursor");
 
-		// Microsecond precision in cursor must not be truncated to ms.
+		// Microsecond precision in cursor must not be truncated to ms, and minimized fields project cleanly.
 		const microCursor = "2026-12-30 12:34:56.123456+00";
 		const pagedQueries: string[] = [];
 		const pagedDb = {
@@ -430,7 +395,7 @@ describe("DrizzleScheduleWorkerAdapter and DrizzleScheduleAdminAdapter SQL bound
 					{
 						id: SCHED_ID,
 						owner_user_id: USER_ID,
-						owner_name: "u",
+						agent_slug: "agent-a",
 						owner_class: "external",
 						graph_id: "g",
 						model_provider_key: "platform",
@@ -449,8 +414,7 @@ describe("DrizzleScheduleWorkerAdapter and DrizzleScheduleAdminAdapter SQL bound
 						grant_id: GRANT_ID,
 						grant_expires_at: null,
 						grant_revoked_at: null,
-						billing_account_id: null,
-						balance_credits: null,
+						funding_state: "funded",
 						is_system: false,
 						is_orphaned: false,
 						orphan_reason: null,
@@ -458,8 +422,8 @@ describe("DrizzleScheduleWorkerAdapter and DrizzleScheduleAdminAdapter SQL bound
 					{
 						id: "44444444-4444-4444-8444-444444444444",
 						owner_user_id: USER_ID,
-						owner_name: "u",
-						owner_class: "external",
+						agent_slug: null,
+						owner_class: "human",
 						graph_id: "g",
 						model_provider_key: "platform",
 						model_id: "paid",
@@ -477,8 +441,7 @@ describe("DrizzleScheduleWorkerAdapter and DrizzleScheduleAdminAdapter SQL bound
 						grant_id: GRANT_ID,
 						grant_expires_at: null,
 						grant_revoked_at: null,
-						billing_account_id: null,
-						balance_credits: null,
+						funding_state: "depleted",
 						is_system: false,
 						is_orphaned: false,
 						orphan_reason: null,
@@ -488,17 +451,89 @@ describe("DrizzleScheduleWorkerAdapter and DrizzleScheduleAdminAdapter SQL bound
 		};
 		const pagedAdmin = new DrizzleScheduleAdminAdapter(
 			pagedDb as never,
-			{ deleteSchedule } as never,
+			{ pauseSchedule, deleteSchedule } as never,
 			undefined,
 			SYS_ID,
 		);
 		const page1 = await pagedAdmin.listSchedules({ limit: 1 });
+		expect(page1.items[0]?.agentSlug).toBe("agent-a");
+		expect(page1.items[0]?.fundingState).toBe("funded");
+		expect(page1.items[0]).not.toHaveProperty("ownerName");
+		expect(page1.items[0]).not.toHaveProperty("balanceCredits");
+		expect(page1.items[0]).not.toHaveProperty("billingAccountId");
 		expect(page1.nextCursor).toBeTruthy();
 		const decoded = JSON.parse(
 			Buffer.from(page1.nextCursor as string, "base64url").toString("utf8"),
 		) as { createdAt: string; id: string };
 		expect(decoded.createdAt).toBe(microCursor);
 		expect(decoded.id).toBe(SCHED_ID);
+
+		// Reversible operator pause calls Temporal pauseSchedule (never deleteSchedule) and does NOT revoke execution_grants.
+		const pauseTxQueries: string[] = [];
+		const okPauseDb = {
+			execute: vi.fn(async () => [
+				{
+					id: SCHED_ID,
+					owner_user_id: USER_ID,
+					temporal_schedule_id: null,
+				},
+			]),
+			transaction: async (
+				fn: (tx: {
+					execute: (q: unknown) => Promise<unknown[]>;
+				}) => Promise<unknown>,
+			) =>
+				fn({
+					execute: vi.fn(async (q: unknown) => {
+						pauseTxQueries.push(queryText(q));
+						return [
+							{
+								id: SCHED_ID,
+								paused_at: new Date("2026-12-30T01:00:00.000Z"),
+								paused_reason: "runaway cron",
+							},
+						];
+					}),
+				}),
+		};
+		const okPauseAdmin = new DrizzleScheduleAdminAdapter(
+			okPauseDb as never,
+			{ pauseSchedule, deleteSchedule } as never,
+			undefined,
+			SYS_ID,
+		);
+		const pauseRes = await okPauseAdmin.pauseSchedule({
+			scheduleId: SCHED_ID,
+			adminUserId: "admin-1",
+			reason: "runaway cron",
+		});
+		expect(pauseRes).toEqual({
+			ok: true,
+			scheduleId: SCHED_ID,
+			pausedAt: "2026-12-30T01:00:00.000Z",
+			pausedReason: "runaway cron",
+			temporalPaused: true,
+		});
+		expect(pauseSchedule).toHaveBeenCalledWith(SCHED_ID);
+		expect(deleteSchedule).not.toHaveBeenCalled();
+		expect(pauseTxQueries.join(" ")).not.toContain("execution_grants");
+
+		// Missing Temporal handle returns temporalPaused: false and still records DB pause.
+		const missingHandlePause = vi
+			.fn()
+			.mockRejectedValueOnce(new ScheduleControlNotFoundError(SCHED_ID));
+		const missingHandleAdmin = new DrizzleScheduleAdminAdapter(
+			okPauseDb as never,
+			{ pauseSchedule: missingHandlePause, deleteSchedule } as never,
+			undefined,
+			SYS_ID,
+		);
+		const missingHandleRes = await missingHandleAdmin.pauseSchedule({
+			scheduleId: SCHED_ID,
+			adminUserId: "admin-1",
+			reason: "runaway cron",
+		});
+		expect(missingHandleRes.temporalPaused).toBe(false);
 
 		// Concurrent delete during admin pause throws ScheduleNotFoundError atomically inside tx.
 		const txQueries: string[] = [];
@@ -507,7 +542,6 @@ describe("DrizzleScheduleWorkerAdapter and DrizzleScheduleAdminAdapter SQL bound
 				{
 					id: SCHED_ID,
 					owner_user_id: USER_ID,
-					execution_grant_id: GRANT_ID,
 					temporal_schedule_id: null,
 				},
 			]),
@@ -525,7 +559,7 @@ describe("DrizzleScheduleWorkerAdapter and DrizzleScheduleAdminAdapter SQL bound
 		};
 		const vanishAdmin = new DrizzleScheduleAdminAdapter(
 			vanishDb as never,
-			{ deleteSchedule } as never,
+			{ pauseSchedule, deleteSchedule } as never,
 			undefined,
 			SYS_ID,
 		);
@@ -544,15 +578,14 @@ describe("DrizzleScheduleWorkerAdapter and DrizzleScheduleAdminAdapter SQL bound
 				{
 					id: SCHED_ID,
 					owner_user_id: SYS_ID,
-					execution_grant_id: GRANT_ID,
 					temporal_schedule_id: null,
 				},
 			]),
 		};
-		const protectedDeleteSchedule = vi.fn().mockResolvedValue(undefined);
+		const protectedPauseSchedule = vi.fn().mockResolvedValue(undefined);
 		const protectedAdmin = new DrizzleScheduleAdminAdapter(
 			protectedDb as never,
-			{ deleteSchedule: protectedDeleteSchedule } as never,
+			{ pauseSchedule: protectedPauseSchedule, deleteSchedule } as never,
 			undefined,
 			SYS_ID,
 		);
@@ -569,14 +602,13 @@ describe("DrizzleScheduleWorkerAdapter and DrizzleScheduleAdminAdapter SQL bound
 				{
 					id: SCHED_ID,
 					owner_user_id: USER_ID,
-					execution_grant_id: GRANT_ID,
 					temporal_schedule_id: "governance:community",
 				},
 			]),
 		};
 		const govAdmin = new DrizzleScheduleAdminAdapter(
 			govDb as never,
-			{ deleteSchedule: protectedDeleteSchedule } as never,
+			{ pauseSchedule: protectedPauseSchedule, deleteSchedule } as never,
 			undefined,
 			SYS_ID,
 		);
@@ -587,6 +619,6 @@ describe("DrizzleScheduleWorkerAdapter and DrizzleScheduleAdminAdapter SQL bound
 				reason: "stop",
 			}),
 		).rejects.toBeInstanceOf(SystemScheduleProtectedError);
-		expect(protectedDeleteSchedule).not.toHaveBeenCalled();
+		expect(protectedPauseSchedule).not.toHaveBeenCalled();
 	});
 });

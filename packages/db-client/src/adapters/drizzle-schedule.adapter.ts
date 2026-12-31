@@ -25,7 +25,6 @@ import {
   InvalidCronExpressionError,
   InvalidTimezoneError,
   ScheduleAccessDeniedError,
-  ScheduleAdminPausedError,
   type ScheduleAdmissionHook,
   type ScheduleControlPort,
   ScheduleNotFoundError,
@@ -278,12 +277,6 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
 
     const wantsResumeOrRenew =
       patch.enabled === true || patch.renewGrant === true;
-    if (existing.pausedBy != null && wantsResumeOrRenew) {
-      throw new ScheduleAdminPausedError(
-        scheduleId,
-        existing.pausedReason ?? null
-      );
-    }
 
     // Recompute next_run_at BEFORE renewing the grant so invalid cron/timezone never extends a lease.
     const newCron = patch.cron ?? existing.cron;
@@ -333,33 +326,21 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
       updates.enabled = patch.enabled;
       if (patch.enabled) {
         updates.pausedAt = null;
+        updates.pausedBy = null;
         updates.pausedReason = null;
       }
     }
 
-    // Update DB first (scoped); refuse to race past a concurrent admin pause on resume/renew.
+    // Update DB first (scoped). Operator pauses are reversible: live authorized funded owners may resume.
     const [row] = await withTenantScope(this.db, actorId, async (tx) => {
       return tx
         .update(schedules)
         .set(updates)
-        .where(
-          wantsResumeOrRenew
-            ? and(eq(schedules.id, scheduleId), isNull(schedules.pausedBy))
-            : eq(schedules.id, scheduleId)
-        )
+        .where(eq(schedules.id, scheduleId))
         .returning();
     });
 
     if (!row) {
-      if (wantsResumeOrRenew) {
-        const latest = await this.getSchedule(callerUserId, scheduleId);
-        if (latest?.pausedBy != null) {
-          throw new ScheduleAdminPausedError(
-            scheduleId,
-            latest.pausedReason ?? null
-          );
-        }
-      }
       throw new ScheduleNotFoundError(scheduleId);
     }
 
@@ -393,11 +374,7 @@ export class DrizzleScheduleUserAdapter implements ScheduleUserPort {
             nextRunAt: existing.nextRunAt,
             updatedAt: existing.updatedAt,
           })
-          .where(
-            existing.pausedBy == null
-              ? and(eq(schedules.id, scheduleId), isNull(schedules.pausedBy))
-              : eq(schedules.id, scheduleId)
-          );
+          .where(eq(schedules.id, scheduleId));
       });
       throw error;
     }

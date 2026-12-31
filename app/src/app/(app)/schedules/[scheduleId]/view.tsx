@@ -31,7 +31,11 @@ import {
 } from "@/components";
 import { fetchSchedule, fetchScheduleHistory } from "../_api/readHistory";
 import { updateSchedule } from "../_api/updateSchedule";
-import { schedulePrompt } from "../presentation";
+import {
+  formatGrantLease,
+  formatPauseReason,
+  schedulePrompt,
+} from "../presentation";
 
 export function ScheduleDetailView({ scheduleId }: { scheduleId: string }) {
   const client = useQueryClient();
@@ -78,6 +82,14 @@ export function ScheduleDetailView({ scheduleId }: { scheduleId: string }) {
       </div>
     );
   const prompt = schedulePrompt(current.input);
+  const pauseText = !current.enabled
+    ? formatPauseReason(current.pausedReason, current.adminPaused)
+    : null;
+  const lease = current.enabled
+    ? formatGrantLease(current.grantExpiresAt)
+    : null;
+  const cannotResume =
+    !current.enabled && current.pausedReason === "grant_revoked";
   return (
     <main className="mx-auto w-full min-w-0 max-w-5xl space-y-6 p-4 md:p-6">
       <Link
@@ -93,15 +105,40 @@ export function ScheduleDetailView({ scheduleId }: { scheduleId: string }) {
           </h1>
           <p className="mt-2 text-muted-foreground text-sm">
             {current.cron} · {current.timezone}
+            {lease ? ` · ${lease.label}` : ""}
           </p>
         </div>
         <div className="flex items-center gap-3">
           <Badge intent={current.enabled ? "default" : "secondary"}>
-            {current.enabled ? "Active" : "Paused"}
+            {current.enabled
+              ? "Active"
+              : current.adminPaused
+                ? "Operator paused"
+                : "Paused"}
           </Badge>
+          {current.enabled && current.grantExpiresAt && (
+            <Button
+              variant="outline"
+              disabled={toggle.isPending || schedule.isError}
+              onClick={() => {
+                if (schedule.isError) return;
+                toggle.mutate({
+                  id: scheduleId,
+                  data: { renewGrant: true },
+                });
+              }}
+            >
+              Renew 30d
+            </Button>
+          )}
           <Button
             variant="outline"
-            disabled={toggle.isPending || schedule.isError}
+            disabled={toggle.isPending || schedule.isError || cannotResume}
+            title={
+              cannotResume
+                ? "Revoked grant — delete and recreate this schedule"
+                : undefined
+            }
             onClick={() => {
               if (schedule.isError) return;
               toggle.mutate({
@@ -118,6 +155,14 @@ export function ScheduleDetailView({ scheduleId }: { scheduleId: string }) {
           </Button>
         </div>
       </div>
+      {pauseText && (
+        <div
+          role="status"
+          className="rounded-lg border bg-card p-4 text-muted-foreground text-sm"
+        >
+          {pauseText}
+        </div>
+      )}
       {schedule.isError && (
         <div role="alert" className="text-sm">
           <p>Unable to refresh schedule. Showing previously loaded details.</p>

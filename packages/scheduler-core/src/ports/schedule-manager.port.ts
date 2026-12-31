@@ -91,22 +91,6 @@ export function isInvalidCronExpressionError(
 }
 
 /**
- * Port-level error thrown when an owner tries to resume or renew a schedule paused by a node admin.
- */
-export class ScheduleAdminPausedError extends Error {
-  readonly code = "schedule_admin_paused" as const;
-  constructor(
-    public readonly scheduleId: string,
-    public readonly pausedReason: string | null
-  ) {
-    super(
-      `Schedule ${scheduleId} was paused by a node administrator${pausedReason ? `: ${pausedReason}` : ""}`
-    );
-    this.name = "ScheduleAdminPausedError";
-  }
-}
-
-/**
  * Port-level error thrown when an admin tries to pause a protected system or governance schedule.
  */
 export class SystemScheduleProtectedError extends Error {
@@ -131,15 +115,6 @@ export function isInvalidTimezoneError(
   error: unknown
 ): error is InvalidTimezoneError {
   return error instanceof Error && error.name === "InvalidTimezoneError";
-}
-
-export function isScheduleAdminPausedError(
-  error: unknown
-): error is ScheduleAdminPausedError {
-  return (
-    error instanceof ScheduleAdminPausedError ||
-    (error instanceof Error && error.name === "ScheduleAdminPausedError")
-  );
 }
 
 export function isSystemScheduleProtectedError(

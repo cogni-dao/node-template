@@ -4,14 +4,14 @@
 /**
  * Module: `@cogni/db-client/adapters/drizzle-schedule-admin`
  * Purpose: Metadata-only admin adapter over schedules (serviceDb, BYPASSRLS).
- * Scope: Implements `ScheduleAdminPort`. Projects operational columns and `modelRef.{providerKey,modelId}` only.
+ * Scope: Implements `ScheduleAdminPort`. Projects operational columns, `agentSlug`, coarse `fundingState`, and `modelRef.{providerKey,modelId}` only.
  * Invariants:
- *   - NO_TENANT_CONTENT_EXPOSURE: NEVER runs `SELECT *` and NEVER selects or returns `schedules.input`.
+ *   - NO_TENANT_CONTENT_EXPOSURE: NEVER runs `SELECT *`, NEVER selects `schedules.input`, human PII (`users.*`), `billing_account_id`, or exact `balance_credits`.
  *   - Keyset cursor pagination on `(created_at DESC, id DESC)`, bounded `limit` (1..100, default 50, `limit + 1` probe).
  *   - Single SQL query computes `isOrphaned` and `orphanReason` (zero N+1).
  *   - Admin pause refuses `cogni_system` and `governance:*` schedules (`SystemScheduleProtectedError`).
- *   - Admin pause deletes Temporal handle idempotently BEFORE mutating DB, revokes grant via `serviceDb`, and preserves the row.
- * Side-effects: IO (serviceDb reads/writes, Temporal deleteSchedule)
+ *   - Admin pause is reversible: calls Temporal `pauseSchedule` (treating NotFound as `temporalPaused: false`) BEFORE mutating DB, preserves `execution_grants` and DB row.
+ * Side-effects: IO (serviceDb reads/writes, Temporal pauseSchedule)
  * Links: https://node-template.cognidao.org/knowledge/node-admin-actions
  * @public
  */
@@ -19,12 +19,14 @@
 import {
 	InvalidAdminScheduleCursorError,
 	isInvalidAdminScheduleCursorError,
+	isScheduleControlNotFoundError,
 	type ScheduleAdminPort,
 	type ScheduleControlPort,
 	ScheduleNotFoundError,
 	SystemScheduleProtectedError,
 } from "@cogni/scheduler-core";
 import type {
+	AdminScheduleFundingState,
 	AdminScheduleItem,
 	AdminScheduleOwnerClass,
 	AdminSchedulePauseResponse,
@@ -103,12 +105,6 @@ const isoOrNull = (value: unknown): string | null => {
 const strOrNull = (value: unknown): string | null =>
 	typeof value === "string" && value.length > 0 ? value : null;
 
-const numOrNull = (value: unknown): number | null => {
-	if (value === null || value === undefined) return null;
-	const n = typeof value === "number" ? value : Number(value);
-	return Number.isFinite(n) ? n : null;
-};
-
 const agentStopsPresentDbs = new WeakMap<Database, true>();
 
 async function hasAgentStopsTable(db: Database): Promise<boolean> {
@@ -143,10 +139,17 @@ export class DrizzleScheduleAdminAdapter implements ScheduleAdminPort {
 		const stopExpr = hasStops
 			? sql`EXISTS (
           SELECT 1 FROM agent_stops st
-          WHERE st.principal_user_id = s.owner_user_id
+          WHERE st.user_id = s.owner_user_id
             AND st.lifted_at IS NULL
         )`
 			: sql`false`;
+
+		const everStoppedExpr = hasStops
+			? sql`OR EXISTS (
+                SELECT 1 FROM agent_stops st2
+                WHERE st2.user_id = s.owner_user_id
+              )`
+			: sql``;
 
 		const cursorClause = cursor
 			? sql`AND (s.created_at, s.id) < (${cursor.createdAt}::timestamptz, ${cursor.id}::uuid)`
@@ -164,19 +167,19 @@ export class DrizzleScheduleAdminAdapter implements ScheduleAdminPort {
 					? sql`WHERE base.is_orphaned = false`
 					: sql``;
 
-		// Explicit column selection only — NEVER SELECT *, NEVER select s.input.
+		// Explicit column selection only — NEVER SELECT *, NEVER select s.input, users.*, billing_account_id, or exact balance_credits.
 		const res = await this.db.execute(sql`
       WITH base AS (
         SELECT
           s.id,
           s.owner_user_id,
-          CASE WHEN p.kind = 'internal' THEN p.slug ELSE u.name END AS owner_name,
+          p.slug AS agent_slug,
           CASE
             WHEN s.owner_user_id = ${this.systemUserId} THEN 'system'
             WHEN p.kind = 'internal' THEN 'internal'
             WHEN p.kind = 'external' THEN 'external'
             WHEN p.kind IS NOT NULL THEN 'unclassified'
-            WHEN u.id IS NOT NULL THEN 'human'
+            WHEN EXISTS (SELECT 1 FROM users u WHERE u.id = s.owner_user_id) THEN 'human'
             ELSE 'unclassified'
           END AS owner_class,
           s.graph_id,
@@ -206,8 +209,11 @@ export class DrizzleScheduleAdminAdapter implements ScheduleAdminPort {
           g.id AS grant_id,
           g.expires_at AS grant_expires_at,
           g.revoked_at AS grant_revoked_at,
-          b.id AS billing_account_id,
-          b.balance_credits::double precision AS balance_credits,
+          CASE
+            WHEN b.id IS NULL THEN 'unknown'
+            WHEN b.balance_credits > 0 THEN 'funded'
+            ELSE 'depleted'
+          END AS funding_state,
           (s.owner_user_id = ${this.systemUserId} OR COALESCE(s.temporal_schedule_id, '') LIKE 'governance:%') AS is_system,
           CASE
             WHEN s.owner_user_id = ${this.systemUserId} THEN NULL
@@ -225,9 +231,12 @@ export class DrizzleScheduleAdminAdapter implements ScheduleAdminPort {
                 AND (r.expires_at IS NULL OR r.expires_at > now())
             ) THEN 'schedule_role_revoked'
             WHEN p.kind = 'external'
-              AND EXISTS (
-                SELECT 1 FROM agent_credentials c
-                WHERE c.user_id = s.owner_user_id AND c.confirmed_at IS NOT NULL
+              AND (
+                EXISTS (
+                  SELECT 1 FROM agent_credentials c
+                  WHERE c.user_id = s.owner_user_id AND c.confirmed_at IS NOT NULL
+                )
+                ${everStoppedExpr}
               )
               AND NOT EXISTS (
                 SELECT 1 FROM agent_credentials c
@@ -238,7 +247,6 @@ export class DrizzleScheduleAdminAdapter implements ScheduleAdminPort {
           END AS orphan_reason
         FROM schedules s
         LEFT JOIN execution_grants g ON g.id = s.execution_grant_id
-        LEFT JOIN users u ON u.id = s.owner_user_id
         LEFT JOIN agent_principals p ON p.user_id = s.owner_user_id
         LEFT JOIN billing_accounts b ON b.id = g.billing_account_id
         WHERE 1 = 1
@@ -262,7 +270,7 @@ export class DrizzleScheduleAdminAdapter implements ScheduleAdminPort {
 		const items: AdminScheduleItem[] = pageRows.map((row) => ({
 			id: String(row.id),
 			ownerUserId: String(row.owner_user_id),
-			ownerName: strOrNull(row.owner_name),
+			agentSlug: strOrNull(row.agent_slug),
 			ownerClass: String(row.owner_class) as AdminScheduleOwnerClass,
 			graphId: String(row.graph_id),
 			modelProviderKey: strOrNull(row.model_provider_key),
@@ -280,8 +288,10 @@ export class DrizzleScheduleAdminAdapter implements ScheduleAdminPort {
 			grantId: strOrNull(row.grant_id),
 			grantExpiresAt: isoOrNull(row.grant_expires_at),
 			grantRevokedAt: isoOrNull(row.grant_revoked_at),
-			billingAccountId: strOrNull(row.billing_account_id),
-			balanceCredits: numOrNull(row.balance_credits),
+			fundingState: (row.funding_state === "funded" ||
+			row.funding_state === "depleted"
+				? row.funding_state
+				: "unknown") as AdminScheduleFundingState,
 			isOrphaned: row.is_orphaned === true,
 			orphanReason: strOrNull(row.orphan_reason),
 			isSystem: row.is_system === true,
@@ -311,7 +321,7 @@ export class DrizzleScheduleAdminAdapter implements ScheduleAdminPort {
 		}
 
 		const found = await this.db.execute(sql`
-      SELECT id, owner_user_id, execution_grant_id, temporal_schedule_id
+      SELECT id, owner_user_id, temporal_schedule_id
       FROM schedules
       WHERE id = ${input.scheduleId}::uuid
       LIMIT 1
@@ -330,13 +340,21 @@ export class DrizzleScheduleAdminAdapter implements ScheduleAdminPort {
 			throw new SystemScheduleProtectedError(input.scheduleId);
 		}
 
-		// Delete Temporal handle FIRST (idempotent — treats NotFound as ok; throws on Temporal outage before mutating DB).
-		await this.scheduleControl.deleteSchedule(input.scheduleId);
+		// Reversible pause: pause Temporal handle FIRST (treating NotFound as temporalPaused: false;
+		// Temporal outage throws 503 before mutating DB). Execution grant is intentionally preserved.
+		let temporalPaused = true;
+		try {
+			await this.scheduleControl.pauseSchedule(input.scheduleId);
+		} catch (error) {
+			if (isScheduleControlNotFoundError(error)) {
+				temporalPaused = false;
+			} else {
+				throw error;
+			}
+		}
 
-		const grantId = strOrNull(row.execution_grant_id);
-		const { pausedRow, grantRevoked } = await this.db.transaction(
-			async (tx) => {
-				const updated = await tx.execute(sql`
+		const pausedRow = await this.db.transaction(async (tx) => {
+			const updated = await tx.execute(sql`
       UPDATE schedules
       SET enabled = false,
           next_run_at = NULL,
@@ -349,24 +367,12 @@ export class DrizzleScheduleAdminAdapter implements ScheduleAdminPort {
         AND COALESCE(temporal_schedule_id, '') NOT LIKE 'governance:%'
       RETURNING id, paused_at, paused_reason
     `);
-				const paused = rowsOf(updated)[0];
-				if (!paused) {
-					throw new ScheduleNotFoundError(input.scheduleId);
-				}
-
-				let revokedGrant = false;
-				if (grantId) {
-					const revoked = await tx.execute(sql`
-        UPDATE execution_grants
-        SET revoked_at = COALESCE(revoked_at, now())
-        WHERE id = ${grantId}::uuid
-        RETURNING id
-      `);
-					revokedGrant = rowsOf(revoked).length > 0;
-				}
-				return { pausedRow: paused, grantRevoked: revokedGrant };
-			},
-		);
+			const paused = rowsOf(updated)[0];
+			if (!paused) {
+				throw new ScheduleNotFoundError(input.scheduleId);
+			}
+			return paused;
+		});
 		const pausedAt = isoOrNull(pausedRow.paused_at) ?? new Date().toISOString();
 
 		this.logger.info(
@@ -374,7 +380,7 @@ export class DrizzleScheduleAdminAdapter implements ScheduleAdminPort {
 				scheduleId: input.scheduleId,
 				ownerUserId,
 				adminUserId: input.adminUserId,
-				grantRevoked,
+				temporalPaused,
 			},
 			"Admin paused schedule",
 		);
@@ -384,7 +390,7 @@ export class DrizzleScheduleAdminAdapter implements ScheduleAdminPort {
 			scheduleId: input.scheduleId,
 			pausedAt,
 			pausedReason: input.reason,
-			grantRevoked,
+			temporalPaused,
 		};
 	}
 }

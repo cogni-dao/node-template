@@ -32,7 +32,6 @@ import {
   InvalidCronExpressionError,
   InvalidTimezoneError,
   isGrantRevokedError,
-  isScheduleAdminPausedError,
   ScheduleAccessDeniedError,
   ScheduleNotFoundError,
 } from "@/ports/server";
@@ -109,18 +108,6 @@ function handleRouteError(
       status: billToRefusal.status,
       headers: billToRefusal.headers,
     });
-  }
-
-  if (isScheduleAdminPausedError(error)) {
-    logRequestWarn(ctx.log, error, "SCHEDULE_ADMIN_PAUSED");
-    return NextResponse.json(
-      {
-        error: "Schedule was paused by a node administrator",
-        code: "schedule_admin_paused",
-        pausedReason: error.pausedReason,
-      },
-      { status: 403 }
-    );
   }
 
   if (isGrantRevokedError(error)) {

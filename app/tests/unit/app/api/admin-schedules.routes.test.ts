@@ -12,7 +12,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const SCHED_ID = "11111111-1111-4111-8111-111111111111";
 const OWNER_ID = "22222222-2222-4222-8222-222222222222";
 const GRANT_ID = "33333333-3333-4333-8333-333333333333";
-const BA_ID = "44444444-4444-4444-8444-444444444444";
 
 const fake = vi.hoisted(() => ({
 	user: null as { id: string; via: "session" | "bearer" } | null,
@@ -58,7 +57,7 @@ import { GET as listGET } from "@/app/api/v1/admin/schedules/route";
 const validItem = {
 	id: SCHED_ID,
 	ownerUserId: OWNER_ID,
-	ownerName: "agent-alpha",
+	agentSlug: "agent-alpha",
 	ownerClass: "external" as const,
 	graphId: "langgraph:cogni",
 	modelProviderKey: "platform",
@@ -76,8 +75,7 @@ const validItem = {
 	grantId: GRANT_ID,
 	grantExpiresAt: "2027-01-29T00:00:00.000Z",
 	grantRevokedAt: null,
-	billingAccountId: BA_ID,
-	balanceCredits: 0,
+	fundingState: "depleted" as const,
 	isOrphaned: true,
 	orphanReason: "schedule_role_revoked",
 	isSystem: false,
@@ -104,7 +102,7 @@ beforeEach(() => {
 		scheduleId: SCHED_ID,
 		pausedAt: "2026-12-30T01:00:00.000Z",
 		pausedReason: "runaway cron",
-		grantRevoked: true,
+		temporalPaused: true,
 	});
 });
 
@@ -123,7 +121,7 @@ describe("admin schedules routes", () => {
 		expect(pauseRes.status).toBe(403);
 	});
 
-	it("returns metadata-only items with zero input/messages/prompt fields", async () => {
+	it("returns SOC 2 minimized items with zero PII/financial/content fields and emits admin.schedules.listed", async () => {
 		const res = await listGET(
 			req("/api/v1/admin/schedules?limit=25&onlyOrphaned=true"),
 		);
@@ -131,12 +129,37 @@ describe("admin schedules routes", () => {
 		expect(res.headers.get("cache-control")).toBe("no-store");
 		const body = (await res.json()) as { items: Record<string, unknown>[] };
 		expect(body.items).toHaveLength(1);
-		for (const forbidden of ["input", "messages", "prompt", "transcript"]) {
+		for (const forbidden of [
+			"input",
+			"messages",
+			"prompt",
+			"transcript",
+			"ownerName",
+			"email",
+			"walletAddress",
+			"balanceCredits",
+			"billingAccountId",
+		]) {
 			expect(body.items[0]).not.toHaveProperty(forbidden);
 		}
+		expect(body.items[0]).toMatchObject({
+			agentSlug: "agent-alpha",
+			fundingState: "depleted",
+		});
 		expect(fake.listSchedules).toHaveBeenCalledWith(
 			expect.objectContaining({ userId: "admin-1" }),
 			{ limit: 25, onlyOrphaned: true },
+		);
+		expect(fake.log.info).toHaveBeenCalledWith(
+			expect.objectContaining({
+				event: "admin.schedules.listed",
+				adminUserId: "admin-1",
+				itemCount: 1,
+				onlyOrphaned: true,
+				enabled: null,
+				hasCursor: false,
+			}),
+			"admin.schedules.listed",
 		);
 	});
 
@@ -195,6 +218,7 @@ describe("admin schedules routes", () => {
 			expect.objectContaining({
 				event: "admin.schedule.paused",
 				scheduleId: SCHED_ID,
+				temporalPaused: true,
 			}),
 			"admin.schedule.paused",
 		);
