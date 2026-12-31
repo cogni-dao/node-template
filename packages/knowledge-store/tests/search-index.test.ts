@@ -368,19 +368,33 @@ describe("adapter parity and Doltgres revision cache", () => {
 	});
 
 	it("keys on dolt_hashof_table, survives non-knowledge HEAD churn, isolates citations invalidation, supports SWR, falls back on 42883, excludes HTML in SQL, and caps warm revision probes", async () => {
+		const createDeferred = <T = void>() => {
+			let resolve!: (value: T | PromiseLike<T>) => void;
+			let reject!: (reason?: unknown) => void;
+			const promise = new Promise<T>((res, rej) => {
+				resolve = res;
+				reject = rej;
+			});
+			return { promise, resolve, reject };
+		};
+
 		let head = "head-1";
 		let knowledgeHash = "k-1";
 		let citationsHash = "c-1";
 		let driftDuringLoad = false;
-		let failOnce = false;
+		let failNextSearchLoad = false;
 		let hangRevision = false;
-		let failRefresh = false;
-		let slowLoadMs = 10;
 		let knowledgeLoads = 0;
 		let indexLoads = 0;
 		let activeRevChecks = 0;
 		let maxActiveRevChecks = 0;
+		let nextSearchGate: {
+			entered: ReturnType<typeof createDeferred>;
+			release: ReturnType<typeof createDeferred>;
+		} | null = null;
+		let nextFailThrown: ReturnType<typeof createDeferred> | null = null;
 		const releaseHungRevisions: Array<() => void> = [];
+		const hungRevPromises: Array<Promise<void>> = [];
 		const executedSql: string[] = [];
 
 		const unsafe = vi.fn(async (sqlText: string) => {
@@ -389,12 +403,15 @@ describe("adapter parity and Doltgres revision cache", () => {
 				if (hangRevision) {
 					activeRevChecks += 1;
 					maxActiveRevChecks = Math.max(maxActiveRevChecks, activeRevChecks);
+					const finished = createDeferred();
+					hungRevPromises.push(finished.promise);
 					try {
 						await new Promise<void>((resolve) => {
 							releaseHungRevisions.push(resolve);
 						});
 					} finally {
 						activeRevChecks -= 1;
+						finished.resolve();
 					}
 				}
 				const row: Record<string, unknown> = {};
@@ -428,18 +445,23 @@ describe("adapter parity and Doltgres revision cache", () => {
 				const isSearchLoad = sqlText.includes("CASE WHEN entry_type = 'html'");
 				if (isSearchLoad) knowledgeLoads += 1;
 				else indexLoads += 1;
-				if (failOnce || failRefresh) {
-					failOnce = false;
+				if (isSearchLoad && failNextSearchLoad) {
+					failNextSearchLoad = false;
 					const err = new Error("boom");
 					err.name = "PostgresError";
+					nextFailThrown?.resolve();
+					nextFailThrown = null;
 					throw err;
 				}
 				if (driftDuringLoad) {
 					driftDuringLoad = false;
 					knowledgeHash = "k-after-drift";
 				}
-				if (slowLoadMs > 0) {
-					await new Promise((resolve) => setTimeout(resolve, slowLoadMs));
+				if (isSearchLoad && nextSearchGate) {
+					const gate = nextSearchGate;
+					nextSearchGate = null;
+					gate.entered.resolve();
+					await gate.release.promise;
 				}
 				const docId =
 					knowledgeHash === "k-after-drift"
@@ -493,16 +515,22 @@ describe("adapter parity and Doltgres revision cache", () => {
 
 		const adapter = new DoltgresKnowledgeStoreAdapter({
 			sql: { unsafe, options: { max: 5 } } as unknown as Sql,
-			searchRevisionDeadlineMs: 40,
-			searchRefreshGraceMs: 25,
+			searchRevisionDeadlineMs: 1_500,
+			searchRefreshGraceMs: 250,
 			searchMaxStaleMs: 60_000,
 		});
 
 		// Concurrent cold calls share one in-flight projected load and exclude HTML in SQL.
-		const [a, b] = await Promise.all([
-			adapter.searchKnowledgeRanked({ query: "alpha" }),
-			adapter.searchKnowledgeRanked({ query: "alpha" }),
-		]);
+		const coldGate = {
+			entered: createDeferred(),
+			release: createDeferred(),
+		};
+		nextSearchGate = coldGate;
+		const coldA = adapter.searchKnowledgeRanked({ query: "alpha" });
+		const coldB = adapter.searchKnowledgeRanked({ query: "alpha" });
+		await coldGate.entered.promise;
+		coldGate.release.resolve();
+		const [a, b] = await Promise.all([coldA, coldB]);
 		expect(a.items[0]?.id).toBe("alpha-doc");
 		expect(b.items[0]?.id).toBe("alpha-doc");
 		expect(knowledgeLoads).toBe(1);
@@ -539,46 +567,73 @@ describe("adapter parity and Doltgres revision cache", () => {
 
 		// Citations-only hash change invalidates searchIndexCache, NOT indexRowsCache.
 		citationsHash = "c-2";
-		slowLoadMs = 5;
 		await adapter.searchKnowledgeRanked({ query: "alpha" });
 		expect(knowledgeLoads).toBe(2);
 		await adapter.listKnowledgeIndex({ q: "alpha", useWhenOnly: true });
 		expect(indexLoads).toBe(1);
 
-		// Slow refresh serves warm stale index within grace, then serves fresh once landed.
+		// Slow refresh serves warm stale index within grace, then serves fresh once released.
 		knowledgeHash = "k-swr-new";
-		slowLoadMs = 90;
-		const staleHit = await adapter.searchKnowledgeRanked({ query: "alpha" });
-		expect(staleHit.items[0]?.id).toBe("alpha-doc");
-		await new Promise((resolve) => setTimeout(resolve, 130));
-		const freshHit = await adapter.searchKnowledgeRanked({ query: "alpha" });
-		expect(freshHit.items[0]?.id).toBe("swr-new-doc");
+		const swrGate = {
+			entered: createDeferred(),
+			release: createDeferred(),
+		};
+		nextSearchGate = swrGate;
+		try {
+			const staleHit = await adapter.searchKnowledgeRanked({ query: "alpha" });
+			await swrGate.entered.promise;
+			expect(staleHit.items[0]?.id).toBe("alpha-doc");
+		} finally {
+			swrGate.release.resolve();
+		}
+		await vi.waitFor(
+			async () => {
+				const freshHit = await adapter.searchKnowledgeRanked({
+					query: "alpha",
+				});
+				expect(freshHit.items[0]?.id).toBe("swr-new-doc");
+			},
+			{ timeout: 2_000, interval: 5 },
+		);
 
 		// Failing background refresh serves warm index without throwing and recovers cleanly.
 		knowledgeHash = "k-swr-fail";
-		failRefresh = true;
-		slowLoadMs = 5;
+		failNextSearchLoad = true;
+		const failLoadThrown = createDeferred();
+		nextFailThrown = failLoadThrown;
 		const warmDuringErr = await adapter.searchKnowledgeRanked({
 			query: "alpha",
 		});
+		await failLoadThrown.promise;
 		expect(warmDuringErr.items[0]?.id).toBe("swr-new-doc");
-		await new Promise((resolve) => setTimeout(resolve, 40));
-		failRefresh = false;
+		expect(failNextSearchLoad).toBe(false);
+
+		// Wait for the failed refresh to clear `inFlight` before moving to a healthy load.
+		const loadsBeforeRecover = knowledgeLoads;
+		await vi.waitFor(
+			async () => {
+				await adapter.searchKnowledgeRanked({ query: "alpha" });
+				expect(knowledgeLoads).toBeGreaterThan(loadsBeforeRecover);
+			},
+			{ timeout: 2_000, interval: 5 },
+		);
 
 		// Repeated warm timeouts across caches hold at most 1 concurrent revision permit.
 		hangRevision = true;
-		// Advance confirmedAt checks cleanly by triggering concurrent warm calls on both caches.
-		await Promise.all([
-			adapter.searchKnowledgeRanked({ query: "alpha" }),
-			adapter.listKnowledgeIndex({ q: "alpha", useWhenOnly: true }),
-			adapter.suggestKnowledgeIds("alpha-doc"),
-		]);
-		expect(maxActiveRevChecks).toBeLessThanOrEqual(1);
-		hangRevision = false;
-		while (releaseHungRevisions.length > 0) {
-			releaseHungRevisions.shift()?.();
+		try {
+			await Promise.all([
+				adapter.searchKnowledgeRanked({ query: "alpha" }),
+				adapter.listKnowledgeIndex({ q: "alpha", useWhenOnly: true }),
+				adapter.suggestKnowledgeIds("alpha-doc"),
+			]);
+			expect(maxActiveRevChecks).toBeLessThanOrEqual(1);
+		} finally {
+			hangRevision = false;
+			while (releaseHungRevisions.length > 0) {
+				releaseHungRevisions.shift()?.();
+			}
+			await Promise.all(hungRevPromises);
 		}
-		await new Promise((resolve) => setTimeout(resolve, 20));
 
 		// Cold adapter: failed load evicts error (re-wrapped as KnowledgeBusyError) and retry succeeds.
 		let coldAttempts = 0;
