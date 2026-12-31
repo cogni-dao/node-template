@@ -666,6 +666,49 @@ const CASES = [
     expectExit: 1,
     expectMatch: /required check "unit" must be emitted by exactly one job; found 0/,
   },
+  // task.0339. Defect: dropping component_mode or vitest_shard validation lets invalid inputs silently skip or duplicate CI.
+  {
+    name: "validate inputs must enforce component_mode enum",
+    mutate: actionEdit("case \"$COMPONENT_MODE\" in all|vitest|doltgres)", "case \"$COMPONENT_MODE\" in *)"),
+    expectExit: 1,
+    expectMatch: /component_mode is all\|vitest\|doltgres/,
+  },
+  {
+    name: "validate inputs must pass VITEST_SHARD through env",
+    mutate: actionEdit("        VITEST_SHARD: ${{ inputs.vitest_shard }}\n        COMPONENT_MODE:", "        COMPONENT_MODE:"),
+    expectExit: 1,
+    expectMatch: /passing VITEST_SHARD\/COMPONENT_MODE\/DOLTGRES_COMMAND via env/,
+  },
+  {
+    name: "unit tests step must forward VITEST_SHARD",
+    mutate: actionEdit("        UNIT_FILTERS: ${{ steps.scope.outputs.unit_filters }}\n        VITEST_SHARD: ${{ inputs.vitest_shard }}\n", "        UNIT_FILTERS: ${{ steps.scope.outputs.unit_filters }}\n"),
+    expectExit: 1,
+    expectMatch: /unit test VITEST_SHARD env/,
+  },
+  {
+    name: "component tests step must forward VITEST_SHARD",
+    mutate: actionEdit("    - name: Component tests (testcontainers)\n      if: inputs.lane == 'component' && steps.scope.outputs.scope != 'docs-only' && inputs.component_mode != 'doltgres'\n      shell: bash\n      env:\n        VITEST_SHARD: ${{ inputs.vitest_shard }}\n", "    - name: Component tests (testcontainers)\n      if: inputs.lane == 'component' && steps.scope.outputs.scope != 'docs-only' && inputs.component_mode != 'doltgres'\n      shell: bash\n"),
+    expectExit: 1,
+    expectMatch: /component test VITEST_SHARD env/,
+  },
+  {
+    name: "component tests must not forward literal -- to vitest via pnpm test:component",
+    mutate: actionEdit('pnpm run test:component --shard="$VITEST_SHARD"', 'pnpm test:component -- --shard="$VITEST_SHARD"'),
+    expectExit: 1,
+    expectMatch: /component test sharded command|must not use `pnpm test:component -- --shard`/,
+  },
+  {
+    name: "doltgres acceptance must stay skipped under component_mode=vitest",
+    mutate: actionEdit("if: inputs.lane == 'component' && steps.scope.outputs.scope != 'docs-only' && inputs.doltgres_command != '' && inputs.component_mode != 'vitest'", "if: inputs.lane == 'component' && steps.scope.outputs.scope != 'docs-only' && inputs.doltgres_command != ''"),
+    expectExit: 1,
+    expectMatch: /component_mode vitest.*must run exactly/,
+  },
+  {
+    name: "ripgrep install must stay skipped under component_mode=doltgres",
+    mutate: actionEdit("    - name: Install ripgrep\n      if: inputs.lane == 'component' && steps.scope.outputs.scope != 'docs-only' && inputs.component_mode != 'doltgres'", "    - name: Install ripgrep\n      if: inputs.lane == 'component' && steps.scope.outputs.scope != 'docs-only'"),
+    expectExit: 1,
+    expectMatch: /component_mode doltgres.*must run exactly/,
+  },
 ];
 
 let failed = 0;

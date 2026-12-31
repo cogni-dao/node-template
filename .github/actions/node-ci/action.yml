@@ -24,6 +24,12 @@ description: >-
 # PIN: `uses: cogni-dao/node-template/.github/actions/node-ci@<40-char SHA>`. node-template, the
 # reference consumer, uses `./.github/actions/node-ci` so a change here is proven by its own CI.
 #
+# SHARDING (task.0339, opt-in; defaults keep 100% existing single-job behavior): a composite action
+# cannot fan one job across runners, so callers own the matrix behind bare `unit` / `component`
+# gate jobs (`if: always()` asserting `needs.<shard-job>.result == 'success'`). Pass `vitest_shard`
+# (`<k>/<n>`) and, for component runs alongside Doltgres, split with `component_mode: vitest` and
+# `component_mode: doltgres`.
+#
 # SCOPE (task.0127 AFFECTED_ON_PR_FULL_ON_QUEUE): on pull_request, run only what the diff can break;
 # merge_group and push always run everything. Scoping skips STEPS, never the job, so every required
 # context still reports. A classifier error leaves the scope output empty, which every gate reads as full.
@@ -43,19 +49,70 @@ inputs:
       Component lane only. A real-Doltgres acceptance command run after the component tests
       (for example `pnpm --filter @cogni/node-template-app test:doltgres`). Empty skips it.
     default: ""
+  vitest_shard:
+    description: >-
+      Optional Vitest shard `<k>/<n>` (for example `1/3`, `1 <= k <= n`, max 9 digits each).
+      Valid for `unit` and for `component` (`component_mode: vitest`, or `all` without
+      `doltgres_command`). Empty runs unsharded.
+    default: ""
+  component_mode:
+    description: >-
+      Component lane only. `all` (default) runs ripgrep, component tests, and `doltgres_command`
+      sequentially; `vitest` runs ripgrep and component tests only; `doltgres` runs
+      `doltgres_command` only.
+    default: "all"
 
 runs:
   using: composite
   steps:
     # A typo in `lane` would match no lane-gated step, and the required job would pass having run only setup.
+    # Pass every input through env so shell validation never interpolates untrusted text into `run:`.
     - name: Validate inputs
       shell: bash
       env:
         LANE: ${{ inputs.lane }}
         DB_CHECK: ${{ inputs.db_check }}
+        VITEST_SHARD: ${{ inputs.vitest_shard }}
+        COMPONENT_MODE: ${{ inputs.component_mode }}
+        DOLTGRES_COMMAND: ${{ inputs.doltgres_command }}
       run: |
+        export LC_ALL=C
         case "$LANE" in static|unit|component) ;; *) echo "::error::lane must be static|unit|component, got '$LANE'"; exit 1 ;; esac
         case "$DB_CHECK" in true|false) ;; *) echo "::error::db_check must be true|false, got '$DB_CHECK'"; exit 1 ;; esac
+        case "$COMPONENT_MODE" in all|vitest|doltgres) ;; *) echo "::error::component_mode must be all|vitest|doltgres, got '$COMPONENT_MODE'"; exit 1 ;; esac
+        DOLTGRES_TRIMMED="${DOLTGRES_COMMAND//[[:space:]]/}"
+        if [ "$COMPONENT_MODE" != "all" ] && [ "$LANE" != "component" ]; then
+          echo "::error::component_mode '$COMPONENT_MODE' is only valid when lane is component, got '$LANE'"
+          exit 1
+        fi
+        if [ "$COMPONENT_MODE" = "doltgres" ] && [ -z "$DOLTGRES_TRIMMED" ]; then
+          echo "::error::component_mode=doltgres requires a non-empty doltgres_command"
+          exit 1
+        fi
+        if [ -n "$VITEST_SHARD" ]; then
+          if [ "$LANE" != "unit" ] && [ "$LANE" != "component" ]; then
+            echo "::error::vitest_shard is only valid when lane is unit or component, got '$LANE'"
+            exit 1
+          fi
+          if [ "$LANE" = "component" ] && [ "$COMPONENT_MODE" = "doltgres" ]; then
+            echo "::error::vitest_shard cannot be used when component_mode is doltgres"
+            exit 1
+          fi
+          if [ "$LANE" = "component" ] && [ "$COMPONENT_MODE" = "all" ] && [ -n "$DOLTGRES_TRIMMED" ]; then
+            echo "::error::vitest_shard with component_mode=all and doltgres_command would duplicate Doltgres across shards; split with component_mode=vitest and component_mode=doltgres"
+            exit 1
+          fi
+          if [[ "$VITEST_SHARD" == *$'\n'* ]] || ! [[ "$VITEST_SHARD" =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]]; then
+            echo "::error::vitest_shard must match ^[1-9][0-9]*/[1-9][0-9]*$ with no whitespace, got '$VITEST_SHARD'"
+            exit 1
+          fi
+          SHARD_INDEX="${VITEST_SHARD%/*}"
+          SHARD_TOTAL="${VITEST_SHARD#*/}"
+          if [ "${#SHARD_INDEX}" -gt 9 ] || [ "${#SHARD_TOTAL}" -gt 9 ] || [ "$SHARD_INDEX" -lt 1 ] || [ "$SHARD_INDEX" -gt "$SHARD_TOTAL" ]; then
+            echo "::error::vitest_shard must satisfy 1 <= k <= n (max 9 digits each), got '$VITEST_SHARD'"
+            exit 1
+          fi
+        fi
 
     - uses: pnpm/action-setup@c5ba7f7862a0f64c1b1a05fbac13e0b8e86ba08c # v4
 
@@ -171,29 +228,37 @@ runs:
       env:
         CI_SCOPE: ${{ steps.scope.outputs.scope }}
         UNIT_FILTERS: ${{ steps.scope.outputs.unit_filters }}
+        VITEST_SHARD: ${{ inputs.vitest_shard }}
       run: node "${{ github.action_path }}/scripts/run-unit-tests.mjs"
 
     # The repo/ripgrep-adapter component test shells out to `rg`.
     - name: Install ripgrep
-      if: inputs.lane == 'component' && steps.scope.outputs.scope != 'docs-only'
+      if: inputs.lane == 'component' && steps.scope.outputs.scope != 'docs-only' && inputs.component_mode != 'doltgres'
       uses: taiki-e/install-action@735e5933943122c5ac182670a935f54a949265c1 # v2
       with:
         tool: ripgrep
 
     - name: Verify ripgrep
-      if: inputs.lane == 'component' && steps.scope.outputs.scope != 'docs-only'
+      if: inputs.lane == 'component' && steps.scope.outputs.scope != 'docs-only' && inputs.component_mode != 'doltgres'
       shell: bash
       run: rg --version
 
     - name: Component tests (testcontainers)
-      if: inputs.lane == 'component' && steps.scope.outputs.scope != 'docs-only'
+      if: inputs.lane == 'component' && steps.scope.outputs.scope != 'docs-only' && inputs.component_mode != 'doltgres'
       shell: bash
-      run: pnpm test:component
+      env:
+        VITEST_SHARD: ${{ inputs.vitest_shard }}
+      run: |
+        if [ -n "$VITEST_SHARD" ]; then
+          pnpm run test:component --shard="$VITEST_SHARD"
+        else
+          pnpm test:component
+        fi
 
     # Measured (story.0052): run beside the component tests, this lane took 43s longer than alone and
     # the pair finished later than back to back, so the two stay sequential. Its long pole is one test file.
     - name: Doltgres acceptance
-      if: inputs.lane == 'component' && steps.scope.outputs.scope != 'docs-only' && inputs.doltgres_command != ''
+      if: inputs.lane == 'component' && steps.scope.outputs.scope != 'docs-only' && inputs.doltgres_command != '' && inputs.component_mode != 'vitest'
       shell: bash
       env:
         DOLTGRES_COMMAND: ${{ inputs.doltgres_command }}
