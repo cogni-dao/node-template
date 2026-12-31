@@ -6,7 +6,16 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { acquireDoltWriterLocks, DoltWriterAdmissionError } from "./locks.js";
+import {
+  type DoltLocalWriteGate,
+  isDoltLocalWriteGateTimeoutError,
+} from "./local-write-gate.js";
+import {
+  acquireDoltWriterLocks,
+  DoltWriterAdmissionError,
+  LOCK_RETRY_MS,
+  LOCK_WAIT_MS,
+} from "./locks.js";
 import { reconcileAbandonedDoltOperation } from "./branch-mutation.js";
 export interface DoltNativeReservedConnection {
   unsafe(query: string): PromiseLike<readonly Record<string, unknown>[]>;
@@ -16,8 +25,13 @@ export interface DoltNativeWriterPool {
   unsafe(query: string): PromiseLike<readonly Record<string, unknown>[]>;
   reserve(): PromiseLike<DoltNativeReservedConnection>;
 }
+export type DoltNativeBusyReason =
+  | "lock_contended"
+  | "admission_unavailable"
+  | "queue_timeout"
+  | "busy";
 export interface DoltNativeSessionErrors {
-  busy(message: string): Error;
+  busy(message: string, reason?: DoltNativeBusyReason): Error;
   outcomeUnknown(
     operationId: string,
     branch: string,
@@ -35,6 +49,7 @@ export interface DoltNativeWriterGuard {
   readonly baseDatabase: string;
   readonly protocol: "bridge" | "database";
   readonly keys: readonly string[];
+  readonly attempts: number;
   release(): Promise<void>;
 }
 
@@ -65,11 +80,8 @@ export const QUEUE_WAIT_MS = 30_000;
  * Covers the priming query AND the reserve: on an exhausted pool the prime is
  * what hangs, so bounding only the reserve bounds nothing.
  */
-export const ACQUIRE_TIMEOUT_MS = 5_000;
-/** How long to spin for the cross-replica advisory lock. */
-export const LOCK_WAIT_MS = 2_000;
-/** Gap between advisory-lock attempts. */
-export const LOCK_RETRY_MS = 50;
+export const ACQUIRE_TIMEOUT_MS = 10_000;
+export { LOCK_RETRY_MS, LOCK_WAIT_MS };
 
 export interface DoltNativeSessionLogger {
   info(fields: Record<string, unknown>, message: string): void;
@@ -92,6 +104,8 @@ export interface DoltNativeSessionOptions {
   readonly lockRetryMs?: number;
   readonly writerProtocol?: "bridge" | "database";
   readonly queryTimeoutMs?: number;
+  /** Optional shared FIFO gate serializing same-process writers before advisory lock acquisition. */
+  readonly localWriteGate?: DoltLocalWriteGate;
 }
 
 function errorFields(error: unknown): Record<string, unknown> {
@@ -160,6 +174,7 @@ export class DoltNativeSessionExecutor<TPool extends DoltNativeWriterPool> {
   private readonly lockRetryMs: number;
   private readonly writerProtocol: "bridge" | "database";
   private readonly queryTimeoutMs: number;
+  private readonly localWriteGate: DoltLocalWriteGate | undefined;
   private readonly retiredPools = new WeakSet<object>();
   private readonly readClients = new WeakSet<object>();
   private readonly connectionPools = new WeakMap<object, TPool>();
@@ -180,6 +195,7 @@ export class DoltNativeSessionExecutor<TPool extends DoltNativeWriterPool> {
     this.lockRetryMs = options.lockRetryMs ?? LOCK_RETRY_MS;
     this.writerProtocol = options.writerProtocol ?? "bridge";
     this.queryTimeoutMs = options.queryTimeoutMs ?? 30000;
+    this.localWriteGate = options.localWriteGate;
   }
 
   /** Register readers so writer and ordinary read pools cannot alias. */
@@ -224,7 +240,8 @@ export class DoltNativeSessionExecutor<TPool extends DoltNativeWriterPool> {
   ): Promise<T> {
     if (this.heldOperation || this.retiredPools.has(this.sql))
       throw this.errors.busy(
-        "Dolt native writer capacity is retained; retry after settlement"
+        "Dolt native writer capacity is retained; retry after settlement",
+        "busy"
       );
     const leaveQueue = await this.enterQueue(operation);
     const context: NativeOperation = {
@@ -244,7 +261,10 @@ export class DoltNativeSessionExecutor<TPool extends DoltNativeWriterPool> {
     const execution = (async () => {
       try {
         if (this.heldOperation || this.retiredPools.has(this.sql))
-          throw this.errors.busy("Dolt native writer capacity is retained");
+          throw this.errors.busy(
+            "Dolt native writer capacity is retained",
+            "busy"
+          );
         const value = await this.withSession(operation, fn, context, succeed);
         if (options.awaitSettlement && (context.transportUnknown || context.outcomeUncertain))
           throw this.errors.outcomeUnknown(context.operationId, context.branch, context.commitHash);
@@ -273,12 +293,15 @@ export class DoltNativeSessionExecutor<TPool extends DoltNativeWriterPool> {
           context.commitHash
         )
       : this.errors.busy(
-          "Dolt native operation retained after caller deadline; retry after settlement"
+          "Dolt native operation retained after caller deadline; retry after settlement",
+          "busy"
         );
     this.heldOperation = context;
     context.rejectCaller?.(context.abandoned);
     for (const reject of this.queueWaiters)
-      reject(this.errors.busy("Dolt native writer capacity is retained"));
+      reject(
+        this.errors.busy("Dolt native writer capacity is retained", "busy")
+      );
   }
 
   private async awaitNative<T>(
@@ -340,7 +363,7 @@ export class DoltNativeSessionExecutor<TPool extends DoltNativeWriterPool> {
    */
   private async enterQueue(operation: string): Promise<() => void> {
     if (this.queuedOperations >= 32)
-      throw this.errors.busy("Dolt writer queue capacity reached");
+      throw this.errors.busy("Dolt writer queue capacity reached", "busy");
     this.queuedOperations++;
     const predecessor = this.operationTail;
     let releaseTurn: () => void = () => undefined;
@@ -365,7 +388,8 @@ export class DoltNativeSessionExecutor<TPool extends DoltNativeWriterPool> {
             () =>
               reject(
                 this.errors.busy(
-                  "Dolt write queue wait timed out; retry shortly"
+                  "Dolt write queue wait timed out; retry shortly",
+                  "queue_timeout"
                 )
               ),
             this.queueWaitMs
@@ -471,7 +495,31 @@ export class DoltNativeSessionExecutor<TPool extends DoltNativeWriterPool> {
     let native: DoltNativeReservedConnection | undefined;
     let guard: DoltNativeWriterGuard | undefined;
     let connection: DoltNativeWriteConnection | undefined;
+    let releaseLocalGate: (() => void) | undefined;
+    const lockDeadline = Date.now() + this.lockWaitMs;
     try {
+      if (this.localWriteGate) {
+        const gateStartedAt = Date.now();
+        try {
+          releaseLocalGate = await this.localWriteGate.acquire(this.lockWaitMs);
+        } catch (error) {
+          if (isDoltLocalWriteGateTimeoutError(error)) {
+            this.log("warn", operation, "lock.acquire", "error", {
+              reason: "lock_contended",
+              source: "local_write_gate",
+              durationMs: Date.now() - gateStartedAt,
+              lockWaitMs: this.lockWaitMs,
+              protocol: this.writerProtocol,
+              discardSession: false,
+            });
+            throw this.errors.busy(
+              "Dolt writer is busy with another commit; retry in a few seconds",
+              "lock_contended"
+            );
+          }
+          throw error;
+        }
+      }
       native = await this.acquireSession(pool, context);
       const reserved = native;
       connection = {
@@ -499,7 +547,7 @@ export class DoltNativeSessionExecutor<TPool extends DoltNativeWriterPool> {
             context.transportUnknown ||
             (this.retiredPools.has(pool) && !cleanup)
           )
-            throw this.errors.busy("Dolt writer session was retired");
+            throw this.errors.busy("Dolt writer session was retired", "busy");
           const branch = /dolt_checkout\('(?:-b',\s*')?([^']+)'/.exec(
             query
           )?.[1];
@@ -526,11 +574,13 @@ export class DoltNativeSessionExecutor<TPool extends DoltNativeWriterPool> {
       };
       this.connectionPools.set(connection, pool);
       this.connectionOperations.set(connection, context);
+      const lockStartedAt = Date.now();
+      const remainingLockWaitMs = Math.max(0, lockDeadline - lockStartedAt);
       try {
         context.admitting = true;
         guard = await acquireDoltWriterLocks(connection, {
           protocol: this.writerProtocol,
-          lockWaitMs: this.lockWaitMs,
+          lockWaitMs: remainingLockWaitMs,
           lockRetryMs: this.lockRetryMs,
           authorizeRelease: () => {
             if (
@@ -544,10 +594,31 @@ export class DoltNativeSessionExecutor<TPool extends DoltNativeWriterPool> {
         });
       } catch (error) {
         if (context.abandoned) throw context.abandoned;
-        if (error instanceof DoltWriterAdmissionError && error.discardSession)
-          this.quarantine(pool, operation, "lock.acquire", error.reason);
+        const admissionError =
+          error instanceof DoltWriterAdmissionError ? error : undefined;
+        const reason = admissionError?.reason ?? "query_failed";
+        const discardSession = admissionError?.discardSession ?? true;
+        this.log("warn", operation, "lock.acquire", "error", {
+          reason,
+          durationMs: Date.now() - lockStartedAt,
+          lockWaitMs: this.lockWaitMs,
+          protocol: this.writerProtocol,
+          discardSession,
+          ...(admissionError?.attempts !== undefined
+            ? { attempts: admissionError.attempts }
+            : {}),
+        });
+        if (discardSession)
+          this.quarantine(pool, operation, "lock.acquire", reason);
+        if (reason === "lock_contended") {
+          throw this.errors.busy(
+            "Dolt writer is busy with another commit; retry in a few seconds",
+            "lock_contended"
+          );
+        }
         throw this.errors.busy(
-          "Dolt writer admission unavailable; retry before starting a mutation"
+          "Dolt writer admission unavailable; retry before starting a mutation",
+          "admission_unavailable"
         );
       } finally {
         context.admitting = false;
@@ -705,6 +776,7 @@ export class DoltNativeSessionExecutor<TPool extends DoltNativeWriterPool> {
       this.heldOperation = undefined;
       this.retiredPools.delete(pool);
       if (native) native.release();
+      releaseLocalGate?.();
     }
   }
 

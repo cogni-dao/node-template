@@ -385,6 +385,7 @@ export {
   GoalRequiresContributionError,
   HypothesisMissingEvaluateAtError,
   KnowledgeBusyError,
+  type KnowledgeBusyReason,
   type KnowledgeStorePort,
   KnowledgeWriteOutcomeUnknownError,
   KnowledgeWriteScopeRequiredError,

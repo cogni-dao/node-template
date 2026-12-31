@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: LicenseRef-PolyForm-Shield-1.0.0
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  ACQUIRE_TIMEOUT_MS,
   acquireDoltWriterLocks,
   assertDoltWriterLock,
   doltWriterLockKey,
+  LOCK_RETRY_MAX_MS,
+  LOCK_RETRY_MS,
+  LOCK_WAIT_MS,
   type DoltWriterConnection,
 } from "../src/index.js";
 
@@ -195,5 +199,55 @@ describe("one common per-base-database writer protocol", () => {
       })
     ).rejects.toMatchObject({ reason: "identity_unavailable" });
     expect(queries).toHaveLength(1);
+  });
+
+  it("exports 30s default LOCK_WAIT_MS and 10s default ACQUIRE_TIMEOUT_MS", () => {
+    expect(LOCK_WAIT_MS).toBe(30_000);
+    expect(ACQUIRE_TIMEOUT_MS).toBe(10_000);
+    expect(LOCK_RETRY_MS).toBe(50);
+    expect(LOCK_RETRY_MAX_MS).toBe(250);
+  });
+
+  it("tracks attempts and backs off with bounded jitter instead of tight 50ms polling", async () => {
+    vi.useFakeTimers();
+    const randomSpy = vi.spyOn(Math, "random").mockReturnValue(0.5); // jitter factor = 1.0
+    const delays: number[] = [];
+    const origSetTimeout = globalThis.setTimeout;
+    const timeoutSpy = vi
+      .spyOn(globalThis, "setTimeout")
+      .mockImplementation(((fn: TimerHandler, ms?: number, ...args: unknown[]) => {
+        if (typeof ms === "number") delays.push(ms);
+        return origSetTimeout(fn, ms, ...args);
+      }) as typeof setTimeout);
+    try {
+      const e = engine();
+      const first = await acquireDoltWriterLocks(
+        e.connection("a", "knowledge_a"),
+        { protocol: "database" }
+      );
+      expect(first.attempts).toBe(1);
+
+      const contenderPromise = acquireDoltWriterLocks(
+        e.connection("b", "knowledge_a"),
+        { protocol: "database", lockWaitMs: 950, lockRetryMs: 50 }
+      ).catch((error) => error);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      const err = await contenderPromise;
+      expect(err).toMatchObject({
+        name: "DoltWriterAdmissionError",
+        reason: "lock_contended",
+        discardSession: false,
+      });
+      // Expected delays with jitter=1.0: 50, 75, 113, 169, 250 (cap reached)
+      expect(delays.slice(0, 5)).toEqual([50, 75, 113, 169, 250]);
+      expect(err.attempts).toBe(delays.length + 1);
+      expect(err.attempts).toBeLessThan(12);
+      await first.release();
+    } finally {
+      timeoutSpy.mockRestore();
+      randomSpy.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });

@@ -7,10 +7,21 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import {
   acquireDoltWriterLocks,
+  createDoltLocalWriteGate as createAdmissionLocalWriteGate,
   DoltWriterAdmissionError,
   type DoltWriterLock,
+  isDoltLocalWriteGateTimeoutError,
   reconcileAbandonedDoltOperation,
 } from "@cogni-dao/doltgres-admission";
+
+/** Structural FIFO gate shared by same-process Doltgres writers without cross-bundle singletons. */
+export interface DoltLocalWriteGate {
+  acquire(timeoutMs: number): Promise<() => void>;
+}
+/** Create one FIFO local write gate instance. */
+export function createDoltLocalWriteGate(): DoltLocalWriteGate {
+  return createAdmissionLocalWriteGate();
+}
 import type { ReservedSql, Sql } from "postgres";
 import {
   WorkItemDeletionRetiredError,
@@ -157,7 +168,7 @@ const OP_BRANCH_PREFIX = "work-item-op/";
  * its commits stay byte-for-byte intact and inspectable.
  */
 const QUARANTINE_BRANCH_PREFIX = "work-item-quarantine/";
-const LOCK_WAIT_MS = 2_000;
+export const LOCK_WAIT_MS = 30_000;
 const LOCK_RETRY_MS = 50;
 const OPERATION_QUEUE_WAIT_MS = 30_000;
 const QUERY_TIMEOUT_MS = 5_000;
@@ -202,7 +213,7 @@ const BRANCH_HOUSEKEEPING_STAGES = new Set([
   "branch.delete",
   "main.checkout",
 ]);
-const RESERVE_TIMEOUT_MS = 5_000;
+export const RESERVE_TIMEOUT_MS = 10_000;
 /**
  * Writer settlement backoff (bug.0042). A held writer retries its fencing proof
  * on exponential backoff with equal jitter: attempt n waits between half and
@@ -261,6 +272,8 @@ export interface DoltgresWorkItemAdapterOptions {
   readonly logger?: WorkItemLogger;
   readonly lockWaitMs?: number;
   readonly lockRetryMs?: number;
+  /** Optional shared FIFO gate serializing same-process writers before advisory lock acquisition. */
+  readonly localWriteGate?: DoltLocalWriteGate;
   /** Database mode requires proof that no legacy writer serves this database. */
   readonly writerLockProtocol?: "bridge" | "database";
   readonly queueWaitMs?: number;
@@ -1621,6 +1634,7 @@ export class DoltgresWorkItemAdapter
   private readonly readReclaimMs: number;
   /** End times of recent reclaims, oldest first; bounds fresh server sessions (READ_RECLAIM_LIMIT). */
   private readonly readReclaims: number[] = [];
+  private readonly localWriteGate: DoltLocalWriteGate | undefined;
 
   constructor(
     private sql: Sql,
@@ -1630,6 +1644,7 @@ export class DoltgresWorkItemAdapter
     this.idFloor = options.idFloor ?? 1;
     this.lockWaitMs = options.lockWaitMs ?? LOCK_WAIT_MS;
     this.lockRetryMs = options.lockRetryMs ?? LOCK_RETRY_MS;
+    this.localWriteGate = options.localWriteGate;
     this.writerLockProtocol = options.writerLockProtocol ?? "bridge";
     this.queueWaitMs = options.queueWaitMs ?? OPERATION_QUEUE_WAIT_MS;
     this.queryTimeoutMs = options.queryTimeoutMs ?? QUERY_TIMEOUT_MS;
@@ -2330,13 +2345,38 @@ export class DoltgresWorkItemAdapter
     const operationPool = this.sql;
     context.pool = operationPool;
     const reserveStartedAt = Date.now();
+    const lockDeadline = reserveStartedAt + this.lockWaitMs;
+    let lockStartedAt = reserveStartedAt;
     let rawConn: ReservedSql | undefined;
     let connection: WorkItemConnection | undefined;
     let writerLock: DoltWriterLock | undefined;
+    let releaseLocalGate: (() => void) | undefined;
     let reserveTimedOut = false;
     let reserveTimer: ReturnType<typeof setTimeout> | undefined;
     let pendingRecovery = false;
     try {
+      if (this.localWriteGate) {
+        const gateStartedAt = Date.now();
+        try {
+          releaseLocalGate = await this.localWriteGate.acquire(this.lockWaitMs);
+        } catch (error) {
+          if (isDoltLocalWriteGateTimeoutError(error)) {
+            this.logStage("warn", context, "lock.acquire", "error", {
+              reason: "lock_contended",
+              source: "local_write_gate",
+              durationMs: Date.now() - gateStartedAt,
+              lockWaitMs: this.lockWaitMs,
+              protocol: this.writerLockProtocol,
+              discardSession: false,
+            });
+            throw new WorkItemsBusyError(
+              "Work-item writer admission unavailable: lock_contended",
+              "lock_contended"
+            );
+          }
+          throw error;
+        }
+      }
       // postgres.js 3.4.9 does not resolve reserve() on its cold-connection
       // path when fetch_types=false. A real query opens the dedicated
       // connection first; reserve() can then bind that open session.
@@ -2376,7 +2416,8 @@ export class DoltgresWorkItemAdapter
       });
       const conn = this.instrumentConnection(operationPool, rawConn, context);
       connection = conn;
-      const lockStartedAt = Date.now();
+      lockStartedAt = Date.now();
+      const remainingLockWaitMs = Math.max(0, lockDeadline - lockStartedAt);
       this.logStage("info", context, "lock.acquire", "start", {
         protocol: this.writerLockProtocol,
       });
@@ -2384,7 +2425,7 @@ export class DoltgresWorkItemAdapter
       try {
         writerLock = await acquireDoltWriterLocks(conn, {
           protocol: this.writerLockProtocol,
-          lockWaitMs: this.lockWaitMs,
+          lockWaitMs: remainingLockWaitMs,
           lockRetryMs: this.lockRetryMs,
         });
       } finally {
@@ -2395,12 +2436,23 @@ export class DoltgresWorkItemAdapter
         protocol: writerLock.protocol,
         baseDatabase: writerLock.baseDatabase,
         durationMs: Date.now() - lockStartedAt,
+        attempts: writerLock.attempts,
       });
       const reconciliation = options.reconcile ?? "required";
       if (reconciliation !== "skipped") await this.reconcileUnderLock(conn);
       return await fn(conn);
     } catch (error) {
       if (error instanceof DoltWriterAdmissionError) {
+        this.logStage("warn", context, "lock.acquire", "error", {
+          reason: error.reason,
+          durationMs: Date.now() - lockStartedAt,
+          lockWaitMs: this.lockWaitMs,
+          protocol: this.writerLockProtocol,
+          discardSession: error.discardSession,
+          ...(error.attempts !== undefined
+            ? { attempts: error.attempts }
+            : {}),
+        });
         if (error.discardSession) {
           await this.terminateClient(
             operationPool,
@@ -2525,6 +2577,7 @@ export class DoltgresWorkItemAdapter
       if (rawConn && this.sql === operationPool && !this.poisoned) {
         rawConn.release();
       }
+      releaseLocalGate?.();
     }
   }
 

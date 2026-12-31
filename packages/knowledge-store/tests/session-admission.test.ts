@@ -24,10 +24,14 @@ import type { Sql } from "postgres";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildDoltgresClient } from "../src/adapters/doltgres/build-client.js";
 import {
+  ACQUIRE_TIMEOUT_MS,
+  createDoltLocalWriteGate,
   DoltBranchSessionRunner,
+  LOCK_WAIT_MS,
   type DoltWriteConnection,
   type DoltBranchWriterGuard,
 } from "../src/adapters/doltgres/session-admission.js";
+import { createDoltgresMigrationRunner } from "../src/migrations.js";
 import { DoltgresKnowledgeStoreAdapter } from "../src/adapters/doltgres/index.js";
 import type { KnowledgeWriteSession } from "../src/port/knowledge-store.port.js";
 import {
@@ -1110,5 +1114,84 @@ describe("writer runner native ownership", () => {
     await expect(
       runner.run("clean-settlement", async () => "ok")
     ).resolves.toBe("ok");
+  });
+
+  it("exports 30s LOCK_WAIT_MS and 10s ACQUIRE_TIMEOUT_MS while pinning migration runner lockWaitMs to 2s", async () => {
+    expect(LOCK_WAIT_MS).toBe(30_000);
+    expect(ACQUIRE_TIMEOUT_MS).toBe(10_000);
+    const contended = pool({ lock: false });
+    const started = Date.now();
+    const runner = createDoltgresMigrationRunner(contended.client, {
+      writerProtocol: "database",
+      errors: {
+        busy: (m) => new KnowledgeBusyError(m),
+        fault: (m) => new Error(m),
+        outcomeUnknown: (id, branch, hash) =>
+          new KnowledgeWriteOutcomeUnknownError(id, branch, hash),
+      },
+    });
+    await expect(
+      runner.run("mig-1", async () => "nope")
+    ).rejects.toBeInstanceOf(KnowledgeBusyError);
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it("distinguishes lock_contended from admission_unavailable with structured KnowledgeBusyError reasons", async () => {
+    const contended = pool({ lock: false });
+    const contendedRunner = new DoltBranchSessionRunner(contended.client, {
+      writerProtocol: "database",
+      lockWaitMs: 0,
+    });
+    await expect(
+      contendedRunner.run("merge", async () => "nope")
+    ).rejects.toMatchObject({
+      code: "KNOWLEDGE_BUSY",
+      retryable: true,
+      reason: "lock_contended",
+      message:
+        "Knowledge writer is busy with another commit; retry in a few seconds",
+    });
+
+    const badIdentity = pool({
+      query: (q) => (q.includes("current_database") ? Promise.resolve([]) : undefined),
+    });
+    const failedRunner = new DoltBranchSessionRunner(badIdentity.client, {
+      writerProtocol: "database",
+      lockWaitMs: 0,
+    });
+    await expect(
+      failedRunner.run("merge", async () => "nope")
+    ).rejects.toMatchObject({
+      code: "KNOWLEDGE_BUSY",
+      retryable: true,
+      reason: "admission_unavailable",
+      message:
+        "Knowledge writer admission unavailable; retry before starting a mutation",
+    });
+  });
+
+  it("serializes two separate DoltBranchSessionRunner instances via createDoltLocalWriteGate()", async () => {
+    const gate = createDoltLocalWriteGate();
+    const r1 = new DoltBranchSessionRunner(pool().client, {
+      writerProtocol: "database",
+      localWriteGate: gate,
+    });
+    const r2 = new DoltBranchSessionRunner(pool().client, {
+      writerProtocol: "database",
+      localWriteGate: gate,
+    });
+    const events: string[] = [];
+    const p1 = r1.run("first", async () => {
+      events.push("r1:start");
+      await sleep(20);
+      events.push("r1:end");
+    });
+    await sleep(2);
+    const p2 = r2.run("second", async () => {
+      events.push("r2:start");
+      events.push("r2:end");
+    });
+    await Promise.all([p1, p2]);
+    expect(events).toEqual(["r1:start", "r1:end", "r2:start", "r2:end"]);
   });
 });

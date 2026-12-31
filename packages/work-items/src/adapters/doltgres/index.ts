@@ -20,9 +20,13 @@ export {
   WorkItemWriteOutcomeUnknownError,
 } from "../../errors.js";
 export {
+  createDoltLocalWriteGate,
+  type DoltLocalWriteGate,
   DoltgresWorkItemAdapter,
   type DoltgresWorkItemAdapterOptions,
+  LOCK_WAIT_MS,
   OPERATOR_ID_FLOOR,
+  RESERVE_TIMEOUT_MS,
   WORK_TEXT_SCAN_MAX_ROWS,
   WorkItemAlreadyExistsError,
   WorkItemAuthorizationError,

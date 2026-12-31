@@ -1707,9 +1707,15 @@ export {
   WALK_CHAIN_MAX_NODES,
 } from "./edo-resolver.js";
 export {
+  ACQUIRE_TIMEOUT_MS,
   type BranchSessionLogger,
   type BranchSessionOptions,
+  createDoltLocalWriteGate,
   DoltBranchSessionRunner,
+  type DoltLocalWriteGate,
   KNOWLEDGE_BRANCH_LOCK_KEY,
+  LOCK_RETRY_MS,
+  LOCK_WAIT_MS,
+  QUEUE_WAIT_MS,
 } from "./session-admission.js";
 export type { DoltgresAdapterConfig as Config };

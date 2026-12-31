@@ -47,6 +47,23 @@ export {
 } from "./citation-links.js";
 export { cn } from "./cn.js";
 export {
+	buildMergeConflictHandoff,
+	type ClassifiedContributionMergeError,
+	type ContributionMergeErrorKind,
+	type ContributionMergeHandoffItem,
+	ContributionMergeHttpError,
+	type ContributionMergeHttpErrorOptions,
+	classifyContributionMergeError,
+	parseRetryAfterSeconds,
+} from "./contribution-merge-error.js";
+export {
+	type ContributionMergeErrorActionProps,
+	ContributionMergeErrorAlert,
+	ContributionMergeRowError,
+	CopyForAiButton,
+	type CopyForAiButtonProps,
+} from "./contribution-merge-error-ui.js";
+export {
 	type ContributionAuditLike,
 	type ContributionCommitLike,
 	ContributionCommitsList,

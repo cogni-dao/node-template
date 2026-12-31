@@ -141,12 +141,12 @@ describe("GET /api/v1/edo/chain/:id (bug.0130)", () => {
   });
 });
 
-describe("contribution and domain read handlers map KnowledgeBusyError to 503 Retry-After: 2 (bug.0130)", () => {
+describe("contribution and domain read handlers map KnowledgeBusyError to 503 (bug.0130, bug.0137)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  it("maps KnowledgeBusyError on contribution list, getById, listCommits, and diff", async () => {
+  it("maps KnowledgeBusyError on contribution list, getById, listCommits, and diff with Retry-After: 3", async () => {
     const busy = new KnowledgeBusyError("pool busy");
     contribList.mockRejectedValueOnce(busy);
     contribGetById.mockRejectedValueOnce(busy);
@@ -164,8 +164,11 @@ describe("contribution and domain read handlers map KnowledgeBusyError to 503 Re
 
     for (const res of [r1, r2, r3, r4]) {
       expect(res.status).toBe(503);
-      expect(res.headers.get("Retry-After")).toBe("2");
-      expect(await res.json()).toMatchObject({ retryable: true });
+      expect(res.headers.get("Retry-After")).toBe("3");
+      expect(await res.json()).toMatchObject({
+        code: "KNOWLEDGE_BUSY",
+        retryable: true,
+      });
     }
   });
 
