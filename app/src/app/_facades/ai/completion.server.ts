@@ -55,7 +55,7 @@ import {
 // Default graph for requests that don't specify one
 // ─────────────────────────────────────────────────────────────────────────────
 
-const DEFAULT_GRAPH_NAME = "langgraph:default";
+const DEFAULT_GRAPH_NAME = "langgraph:cogni";
 const FIRST_EVENT_DEADLINE_MS = 20_000;
 
 // ─────────────────────────────────────────────────────────────────────────────

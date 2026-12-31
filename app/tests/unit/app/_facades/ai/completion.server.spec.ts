@@ -18,6 +18,7 @@ import {
   createContainerMock,
   createGraphExecutorFactoryMock,
   createMockAiAdapterDeps,
+  createTemporalClientMock,
   setupCompletionFacadeTest,
 } from "@tests/_fixtures/ai/completion-facade-setup";
 import { describe, expect, it, vi } from "vitest";
@@ -140,5 +141,62 @@ describe("completion facade contract", () => {
 
     // If this compiles, the facade signature is correct
     expect(_typeCheck).toBeDefined();
+  });
+
+  it("defaults graphName to langgraph:cogni for both chatCompletion and chatCompletionStream when omitted (bug.0110)", async () => {
+    const start = vi.fn().mockResolvedValue({});
+    const { mockBillingAccount, clock } = setupCompletionFacadeTest();
+    const mockDeps = createMockAiAdapterDeps();
+
+    vi.resetModules();
+    vi.doMock("@/bootstrap/container", () => ({
+      ...createContainerMock(mockDeps),
+      getTemporalWorkflowClient: async () => createTemporalClientMock({ start }),
+    }));
+    vi.doMock("@/bootstrap/graph-executor.factory", () =>
+      createGraphExecutorFactoryMock()
+    );
+    vi.doMock("@/lib/auth/mapping", () => ({
+      getOrCreateBillingAccountForUser: vi
+        .fn()
+        .mockResolvedValue(mockBillingAccount),
+    }));
+
+    const { chatCompletion, chatCompletionStream } = await import(
+      "@/app/_facades/ai/completion.server"
+    );
+    const testCtx: RequestContext = {
+      log: makeNoopLogger(),
+      reqId: "test-req-default-graph",
+      traceId: "00000000000000000000000000000000",
+      routeId: "test.route",
+      clock,
+    };
+
+    await chatCompletion(
+      {
+        messages: [{ role: "user", content: "test" }],
+        modelRef: { providerKey: "platform", modelId: TEST_MODEL_ID },
+        sessionUser: TEST_SESSION_USER_1,
+      },
+      testCtx
+    );
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(start.mock.calls[0]?.[1]?.args?.[0]?.graphId).toBe("langgraph:cogni");
+
+    const streamed = await chatCompletionStream(
+      {
+        messages: [{ role: "user", content: "test" }],
+        modelRef: { providerKey: "platform", modelId: TEST_MODEL_ID },
+        sessionUser: TEST_SESSION_USER_1,
+      },
+      testCtx
+    );
+    for await (const _event of streamed.stream) {
+      // Drain stream
+    }
+    await streamed.final;
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(start.mock.calls[1]?.[1]?.args?.[0]?.graphId).toBe("langgraph:cogni");
   });
 });
