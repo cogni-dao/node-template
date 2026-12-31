@@ -1538,7 +1538,7 @@ describe("knowledge contribution lifecycle, RBAC wording, schema parity, and def
 		expect(noIssues.body.result.structuredContent.action).not.toMatch(/issues/);
 	});
 
-	it("exposes knowledge_citations (remote #13, WebMCP #8), optional domain on knowledge_search, KNOWLEDGE_SEARCH event, and didYouMean-aware 404 defaultAction", async () => {
+	it("exposes knowledge_citations and knowledge_contribution_status (remote #14, WebMCP #8), optional domain on knowledge_search, KNOWLEDGE_SEARCH event, and didYouMean-aware 404 defaultAction", async () => {
 		expect(CORE_MCP_READ_TOOL_NAMES).toHaveLength(14);
 		expect(CORE_MCP_READ_TOOL_NAMES).toContain("knowledge_citations");
 		expect(CORE_MCP_READ_TOOL_NAMES).toContain("knowledge_contribution_status");
@@ -1591,8 +1591,23 @@ describe("knowledge contribution lifecycle, RBAC wording, schema parity, and def
 				query: "context envelope",
 			}).success,
 		).toBe(true);
+		expect(
+			MCP_TOOL_INPUT_SCHEMAS.knowledge_contribution_status.safeParse({
+				ids: ["contrib-1"],
+				includeOpen: false,
+				checkMerge: true,
+			}).success,
+		).toBe(true);
 
 		const { handler, reads } = harness();
+		const statusRes = await callTool(handler, "knowledge_contribution_status", {
+			includeOpen: true,
+		});
+		expect(statusRes.status).toBe(200);
+		expect(reads.knowledge_contribution_status).toHaveBeenCalledWith(
+			{ includeOpen: true },
+			expect.anything(),
+		);
 		vi.mocked(reads.knowledge_read).mockResolvedValueOnce({
 			status: 404,
 			body: {

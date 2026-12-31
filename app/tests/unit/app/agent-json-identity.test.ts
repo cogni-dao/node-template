@@ -222,9 +222,10 @@ describe("agent.json identity", () => {
     });
   });
 
-  it("advertises MCP readTools (13), scope-gated writeTools (5), serviceGatedWriteTools (2), and WebMCP tools (8)", async () => {
+  it("advertises MCP readTools (14), scope-gated writeTools (5), serviceGatedWriteTools (2), and WebMCP tools (8)", async () => {
     const { mcp } = await read();
-    expect(mcp.readTools).toHaveLength(13);
+    expect(mcp.readTools).toHaveLength(14);
+    expect(mcp.readTools).toContain("knowledge_contribution_status");
     expect(mcp.browser.tools).toHaveLength(8);
     expect(mcp.writeTools).toEqual({
       work_item_create: "core__work_item_update",

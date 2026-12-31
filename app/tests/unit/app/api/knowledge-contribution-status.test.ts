@@ -874,4 +874,183 @@ describe("handleBatchStatus", () => {
 			cached: false,
 		});
 	});
+
+	it("does not cache transient changed verdicts across repeat calls (falsifier #2)", async () => {
+		getById.mockResolvedValue(makeRecord("contrib-changed"));
+		previewMerge
+			.mockResolvedValueOnce(
+				makePreview("contrib-changed", {
+					status: "changed",
+					reason: "head_changed",
+					contributionCommit: HEAD_2,
+				}),
+			)
+			.mockResolvedValueOnce(
+				makePreview("contrib-changed", {
+					status: "clean",
+					reason: null,
+					contributionCommit: HEAD_2,
+				}),
+			);
+
+		const res1 = await handleBatchStatus(
+			statusRequest({ ids: ["contrib-changed"] }),
+			session,
+			logger,
+			"req-chg1",
+			"knowledge.contributions.status",
+		);
+		expect((await res1.json()).items[0]).toMatchObject({
+			mergeStatus: "changed",
+			mergeReason: "head_changed",
+			cached: false,
+		});
+
+		const res2 = await handleBatchStatus(
+			statusRequest({ ids: ["contrib-changed"] }),
+			session,
+			logger,
+			"req-chg2",
+			"knowledge.contributions.status",
+		);
+		expect((await res2.json()).items[0]).toMatchObject({
+			mergeStatus: "clean",
+			cached: false,
+		});
+		expect(previewMerge).toHaveBeenCalledTimes(2);
+	});
+
+	it("shares cached verdicts across module reloads via processSingleton and clones conflicts (falsifier #5)", async () => {
+		getById.mockResolvedValue(makeRecord("contrib-singleton"));
+		previewMerge.mockResolvedValueOnce(
+			makePreview("contrib-singleton", {
+				status: "conflicted",
+				conflicts: [
+					{ table: "knowledge", dataConflicts: "2", schemaConflicts: "0" },
+				],
+			}),
+		);
+
+		const res1 = await handleBatchStatus(
+			statusRequest({ ids: ["contrib-singleton"] }),
+			session,
+			logger,
+			"req-sg1",
+			"knowledge.contributions.status",
+		);
+		const json1 = await res1.json();
+		expect(json1.items[0].conflicts[0].dataConflicts).toBe("2");
+		// Mutate returned conflicts to prove cloneConflicts protects the cache entry.
+		json1.items[0].conflicts[0].dataConflicts = "999";
+		json1.items[0].conflicts.push({
+			table: "tampered",
+			dataConflicts: "1",
+			schemaConflicts: "0",
+		});
+
+		// Simulate Next.js 16 / Turbopack evaluating _handlers.ts in a second route graph.
+		vi.resetModules();
+		const reloaded = await import(
+			"@/app/api/v1/knowledge/contributions/_handlers"
+		);
+		const res2 = await reloaded.handleMergeCheck(
+			"contrib-singleton",
+			session,
+			logger,
+			"req-sg2",
+			"knowledge.contributions.merge_check",
+		);
+		expect(res2.status).toBe(200);
+		expect(await res2.json()).toMatchObject({
+			contributionId: "contrib-singleton",
+			status: "conflicted",
+			conflicts: [
+				{ table: "knowledge", dataConflicts: "2", schemaConflicts: "0" },
+			],
+		});
+		expect(previewMerge).toHaveBeenCalledTimes(1);
+		expect(logInfo).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				event: "knowledge.contribution.merge_check",
+				cached: true,
+			}),
+			"knowledge.contribution.merge_check",
+		);
+	});
+
+	it("isolates caller abort during shared singleflight and clears inflight slot (falsifier #7)", async () => {
+		getById.mockResolvedValue(makeRecord("contrib-abort-sf"));
+		let resolvePreview!: (value: ContributionMergePreview) => void;
+		previewMerge.mockImplementationOnce(
+			() =>
+				new Promise<ContributionMergePreview>((resolve) => {
+					resolvePreview = resolve;
+				}),
+		);
+
+		const controllerA = new AbortController();
+		const pA = handleBatchStatus(
+			statusRequest({ ids: ["contrib-abort-sf"] }, controllerA.signal),
+			session,
+			logger,
+			"req-ab-sf-a",
+			"knowledge.contributions.status",
+		);
+		const pB = handleBatchStatus(
+			statusRequest({ ids: ["contrib-abort-sf"] }),
+			session,
+			logger,
+			"req-ab-sf-b",
+			"knowledge.contributions.status",
+		);
+		await new Promise((r) => setTimeout(r, 10));
+		controllerA.abort();
+		resolvePreview(makePreview("contrib-abort-sf"));
+		const [resA, resB] = await Promise.all([pA, pB]);
+		expect(resA.status).toBe(200);
+		expect(resB.status).toBe(200);
+		expect((await resB.json()).items[0]).toMatchObject({
+			contributionId: "contrib-abort-sf",
+			mergeStatus: "clean",
+		});
+		expect(previewMerge).toHaveBeenCalledTimes(1);
+
+		// After mainCommit moves, inflight map must be empty so a new preview runs cleanly.
+		currentCommit.mockResolvedValue(MAIN_B);
+		previewMerge.mockResolvedValueOnce(
+			makePreview("contrib-abort-sf", { mainCommit: MAIN_B }),
+		);
+		const resC = await handleBatchStatus(
+			statusRequest({ ids: ["contrib-abort-sf"] }),
+			session,
+			logger,
+			"req-ab-sf-c",
+			"knowledge.contributions.status",
+		);
+		expect(resC.status).toBe(200);
+		expect((await resC.json()).items[0]).toMatchObject({
+			mainCommit: MAIN_B,
+			mergeStatus: "clean",
+			cached: false,
+		});
+		expect(previewMerge).toHaveBeenCalledTimes(2);
+	});
+
+	it("returns 503 (never not_found) when request aborts mid-metadata fallback (falsifier #7)", async () => {
+		const controller = new AbortController();
+		getById.mockImplementationOnce(async () => {
+			controller.abort();
+			return null;
+		});
+		const res = await handleBatchStatus(
+			statusRequest({ ids: ["contrib-mid-abort"] }, controller.signal),
+			session,
+			logger,
+			"req-mid-abort",
+			"knowledge.contributions.status",
+		);
+		expect(res.status).toBe(503);
+		expect(await res.json()).toEqual({ error: "request aborted" });
+		expect(previewMerge).not.toHaveBeenCalled();
+	});
 });
