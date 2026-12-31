@@ -354,13 +354,24 @@ const SHARD_ENTRY = /^([1-9][0-9]*)\/([1-9][0-9]*)$/;
 
 function jobActionSteps(job) {
   const steps = Array.isArray(job?.steps) ? job.steps : [];
-  return steps.filter((step) => /(^|\/)\.github\/actions\/node-ci(@|$)/.test(String(step?.uses ?? "")));
+  return steps.filter((step) => /(^|\/)\.github\/actions\/node-ci(@|\/|$)/.test(String(step?.uses ?? "")));
 }
 
-function normalizeNeeds(needs) {
-  if (typeof needs === "string" && needs.trim().length > 0) return [needs.trim()];
-  if (Array.isArray(needs)) return needs.map((entry) => String(entry ?? "").trim()).filter(Boolean);
-  return [];
+function parseNeeds(needs) {
+  if (typeof needs === "string") {
+    const trimmed = needs.trim();
+    return trimmed.length > 0 ? [trimmed] : null;
+  }
+  if (Array.isArray(needs)) {
+    if (needs.length === 0) return null;
+    const out = [];
+    for (const entry of needs) {
+      if (typeof entry !== "string" || entry.trim().length === 0) return null;
+      out.push(entry.trim());
+    }
+    return out;
+  }
+  return null;
 }
 
 function isCompleteShardPartition(shards) {
@@ -379,161 +390,65 @@ function isCompleteShardPartition(shards) {
   return seen.size === total;
 }
 
-function stripShellComments(run) {
-  let out = "";
-  let inSingle = false;
-  let inDouble = false;
-  let atWordStart = true;
-  for (let i = 0; i < run.length; i += 1) {
-    const ch = run[i];
-    if (inSingle) {
-      out += ch;
-      if (ch === "'") inSingle = false;
-      atWordStart = false;
-      continue;
-    }
-    if (inDouble) {
-      if (ch === "\\" && i + 1 < run.length) {
-        out += ch + run[i + 1];
-        i += 1;
-        atWordStart = false;
-        continue;
+const SHELL_IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function isSafeGateEchoLine(line, varName) {
+  const safeEchoRe = new RegExp(
+    `^echo "(?:[A-Za-z0-9 _.:,'()-]|\\$${varName}(?![A-Za-z0-9_]))+"$`
+  );
+  return safeEchoRe.test(line);
+}
+
+function parseCanonicalGateRun(run) {
+  if (typeof run !== "string") return null;
+  const lines = run
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith("#"));
+  if (lines.length === 0) return null;
+
+  const checkedVars = new Set();
+  const singleLineRe =
+    /^if \[ "\$([A-Za-z_][A-Za-z0-9_]*)" != "success" \]; then (?:(echo "[^"\n]+"); )?exit 1; fi$/;
+  const openIfRe =
+    /^if \[ "\$([A-Za-z_][A-Za-z0-9_]*)" != "success" \]; then$/;
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+
+    const singleMatch = singleLineRe.exec(line);
+    if (singleMatch) {
+      const [, varName, echoStmt] = singleMatch;
+      if (echoStmt !== undefined && !isSafeGateEchoLine(echoStmt, varName)) {
+        return null;
       }
-      out += ch;
-      if (ch === '"') inDouble = false;
-      atWordStart = false;
-      continue;
-    }
-    if (ch === "\\" && i + 1 < run.length) {
-      out += ch + run[i + 1];
+      checkedVars.add(varName);
       i += 1;
-      atWordStart = false;
       continue;
     }
-    if (ch === "'") {
-      inSingle = true;
-      out += ch;
-      atWordStart = false;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      out += ch;
-      atWordStart = false;
-      continue;
-    }
-    if (ch === "#" && atWordStart) {
-      while (i < run.length && run[i] !== "\n") i += 1;
-      if (i < run.length && run[i] === "\n") {
-        out += "\n";
-        atWordStart = true;
-      }
-      continue;
-    }
-    out += ch;
-    atWordStart = /[\s;|&()]/.test(ch);
-  }
-  return out;
-}
 
-function maskShellQuotes(text) {
-  let out = "";
-  let inSingle = false;
-  let inDouble = false;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (inSingle) {
-      if (ch === "'") {
-        inSingle = false;
-        out += " ";
-      } else {
-        out += ch === "\n" ? "\n" : " ";
-      }
-      continue;
-    }
-    if (inDouble) {
-      if (ch === "\\") {
-        const next = text[i + 1];
-        if (next !== undefined) {
-          out += " ";
-          out += next === "\n" ? "\n" : " ";
-          i += 1;
-        } else {
-          out += " ";
-        }
-        continue;
-      }
-      if (ch === '"') {
-        inDouble = false;
-        out += " ";
-      } else {
-        out += ch === "\n" ? "\n" : " ";
-      }
-      continue;
-    }
-    if (ch === "\\") {
-      const next = text[i + 1];
-      if (next !== undefined) {
-        out += " ";
-        out += next === "\n" ? "\n" : " ";
-        i += 1;
-      } else {
-        out += " ";
-      }
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      out += " ";
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      out += " ";
-      continue;
-    }
-    out += ch;
-  }
-  return out;
-}
+    const openMatch = openIfRe.exec(line);
+    if (!openMatch) return null;
+    const varName = openMatch[1];
+    i += 1;
 
-function hasFailClosedIfBlock(cleaned, maskedCleaned, conditionPattern) {
-  const ifBlockRe = /(^|[;\n])(\s*if\b)([\s\S]*?)\bthen\b([\s\S]*?)\bfi\b/gm;
-  for (const match of maskedCleaned.matchAll(ifBlockRe)) {
-    const condStart = match.index + match[1].length + match[2].length;
-    const rawCond = cleaned.slice(condStart, condStart + match[3].length);
-    const maskedBody = match[4];
-    if (/\bif\b|\belse\b|\belif\b/.test(maskedBody) || /&&|\|\|/.test(maskedBody)) {
-      continue;
+    if (i < lines.length && lines[i].startsWith("echo ")) {
+      if (!isSafeGateEchoLine(lines[i], varName)) return null;
+      i += 1;
     }
-    if (!conditionPattern.test(rawCond)) continue;
-    const exitMatch = /(?:^|[;\n])\s*exit\s+([1-9][0-9]*)\s*(?:$|[;\n])/m.exec(maskedBody);
-    if (exitMatch && Number(exitMatch[1]) % 256 !== 0) {
-      return true;
-    }
-  }
-  return false;
-}
 
-function stepChecksDepResult(step, dep) {
-  if (!step || typeof step.run !== "string") return false;
-  if (Object.hasOwn(step, "if") || Object.hasOwn(step, "continue-on-error")) return false;
-  const cleaned = stripShellComments(step.run);
-  const maskedCleaned = maskShellQuotes(cleaned);
-  if (/\|\|\s*true\b/.test(maskedCleaned)) return false;
-  if (/(?:^|[;\n&|{}()])\s*exit(?:\s+0+\b|\s*(?:$|[;\n&|{}()]))/m.test(maskedCleaned)) return false;
-  const escapedDep = dep.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const envExprRe = new RegExp(`^\\$\\{\\{\\s*needs\\.${escapedDep}\\.result\\s*\\}\\}$`);
-  for (const [key, value] of Object.entries(step.env ?? {})) {
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
-    if (!envExprRe.test(String(value ?? "").trim())) continue;
-    const cmp = `["']?\\$(?:${key}|\\{${key}\\})["']?\\s*!=\\s*["']?success["']?`;
-    const envPattern = new RegExp(
-      `^\\s*(?:\\[\\s*${cmp}\\s*\\]|\\[\\[\\s*${cmp}\\s*\\]\\]|test\\s+${cmp})\\s*;?\\s*$`
-    );
-    if (hasFailClosedIfBlock(cleaned, maskedCleaned, envPattern)) return true;
+    if (i >= lines.length || lines[i] !== "exit 1") return null;
+    i += 1;
+
+    if (i >= lines.length || lines[i] !== "fi") return null;
+    i += 1;
+
+    checkedVars.add(varName);
   }
-  return false;
+
+  return checkedVars;
 }
 
 const seenActionRefs = new Map();
@@ -574,10 +489,13 @@ function validateNodeCiWorkerJob(jobId, job, expectedLane, opts = {}) {
     callers.push(jobId);
     seenActionRefs.set(action.uses, callers);
   }
-  expectEqual(CI_WORKFLOW_PATH, action.with?.lane, expectedLane, `${expectedLane} node-ci lane input`);
+  expectEqual(CI_WORKFLOW_PATH, action.with?.lane, expectedLane, `${jobId} node-ci lane input`);
   expectEqual(CI_WORKFLOW_PATH, action.with?.node_version, "${{ env.NODE_VERSION }}", `${jobId} node-ci node_version input`);
   if (Object.hasOwn(action, "if") || Object.hasOwn(action, "continue-on-error")) {
     fail(CI_WORKFLOW_PATH, `${jobId} node-ci step must not be conditional or continue-on-error: it IS the required check`);
+  }
+  if (expectedLane !== "component" && Object.hasOwn(action.with ?? {}, "component_mode")) {
+    fail(CI_WORKFLOW_PATH, `jobs.${jobId} must not pass component_mode on a ${expectedLane} job`);
   }
   if (opts.sharded) {
     if (job?.strategy?.["fail-fast"] !== false) {
@@ -599,17 +517,30 @@ function validateNodeCiWorkerJob(jobId, job, expectedLane, opts = {}) {
         fail(CI_WORKFLOW_PATH, `jobs.${jobId} must not pass doltgres_command on sharded vitest workers`);
       }
     }
-  }
-  if (opts.doltgresOnly) {
+  } else if (opts.doltgresOnly) {
     if (job?.strategy?.matrix !== undefined) {
       fail(CI_WORKFLOW_PATH, `jobs.${jobId} must not use strategy.matrix on Doltgres acceptance`);
     }
     expectEqual(CI_WORKFLOW_PATH, action.with?.component_mode, "doltgres", `${jobId} node-ci component_mode input`);
-    if (String(action.with?.doltgres_command ?? "").trim() === "") {
-      fail(CI_WORKFLOW_PATH, `jobs.${jobId} must declare a non-empty doltgres_command`);
+    if (typeof action.with?.doltgres_command !== "string" || action.with.doltgres_command.trim() === "") {
+      fail(CI_WORKFLOW_PATH, `jobs.${jobId} must declare a non-empty string doltgres_command`);
     }
     if (Object.hasOwn(action.with ?? {}, "vitest_shard")) {
       fail(CI_WORKFLOW_PATH, `jobs.${jobId} must not pass vitest_shard on Doltgres acceptance`);
+    }
+  } else {
+    if (Object.hasOwn(action.with ?? {}, "vitest_shard")) {
+      fail(CI_WORKFLOW_PATH, `jobs.${jobId} must not pass vitest_shard on an unsharded ${expectedLane} job`);
+    }
+    if (
+      expectedLane === "component" &&
+      action.with?.component_mode !== undefined &&
+      action.with.component_mode !== "all"
+    ) {
+      fail(
+        CI_WORKFLOW_PATH,
+        `jobs.${jobId} must not set component_mode to ${JSON.stringify(action.with.component_mode)} on an unsharded component job (must be unset or "all")`
+      );
     }
   }
   // node-template, the reference consumer, keeps the full gate: schema drift check on, and the
@@ -650,8 +581,29 @@ function validateShardedGateJob(lane, job) {
   if (condition !== "always()") {
     fail(CI_WORKFLOW_PATH, `jobs.${lane} must declare \`if: always()\` when it has \`needs\`; got ${JSON.stringify(job.if)}`);
   }
-  const needsList = normalizeNeeds(job.needs);
-  if (needsList.length === 0 || new Set(needsList).size !== needsList.length) {
+  const workflowShell = ciWorkflow?.defaults?.run?.shell;
+  if (workflowShell !== undefined && workflowShell !== "bash") {
+    fail(
+      CI_WORKFLOW_PATH,
+      `workflow defaults.run.shell must be unset or "bash"; got ${JSON.stringify(workflowShell)}`
+    );
+  }
+  const jobShell = job?.defaults?.run?.shell;
+  if (jobShell !== undefined && jobShell !== "bash") {
+    fail(
+      CI_WORKFLOW_PATH,
+      `jobs.${lane} gate defaults.run.shell must be unset or "bash"; got ${JSON.stringify(jobShell)}`
+    );
+  }
+  if (job.env !== undefined) {
+    if (typeof job.env !== "object" || job.env === null || Array.isArray(job.env)) {
+      fail(CI_WORKFLOW_PATH, `jobs.${lane} gate env must be a mapping`);
+    } else if (Object.hasOwn(job.env, "BASH_ENV")) {
+      fail(CI_WORKFLOW_PATH, `jobs.${lane} gate env must not set BASH_ENV`);
+    }
+  }
+  const needsList = parseNeeds(job.needs);
+  if (!needsList || new Set(needsList).size !== needsList.length) {
     fail(CI_WORKFLOW_PATH, `jobs.${lane}.needs must be a non-empty unique list of worker jobs; got ${JSON.stringify(job.needs)}`);
     return;
   }
@@ -675,7 +627,7 @@ function validateShardedGateJob(lane, job) {
     }
     const depLane = depActions[0]?.with?.lane;
     if (depLane !== lane) {
-      expectEqual(CI_WORKFLOW_PATH, depLane, lane, `${lane} node-ci lane input`);
+      expectEqual(CI_WORKFLOW_PATH, depLane, lane, `${dep} node-ci lane input`);
       continue;
     }
     if (lane === "unit") {
@@ -713,16 +665,90 @@ function validateShardedGateJob(lane, job) {
     fail(CI_WORKFLOW_PATH, `jobs.${lane} gate must define at least one step asserting upstream results`);
     return;
   }
+  const coveredDeps = new Set();
   for (const step of steps) {
-    if (step && Object.hasOwn(step, "continue-on-error")) {
-      fail(CI_WORKFLOW_PATH, `jobs.${lane} gate step must not set continue-on-error`);
+    if (!step || typeof step !== "object" || Array.isArray(step)) {
+      fail(CI_WORKFLOW_PATH, `jobs.${lane} gate step must be a mapping`);
+      continue;
     }
-    if (step && Object.hasOwn(step, "if")) {
+    let stepOk = true;
+    if (Object.hasOwn(step, "continue-on-error")) {
+      fail(CI_WORKFLOW_PATH, `jobs.${lane} gate step must not set continue-on-error`);
+      stepOk = false;
+    }
+    if (Object.hasOwn(step, "if")) {
       fail(CI_WORKFLOW_PATH, `jobs.${lane} gate step must not set \`if\``);
+      stepOk = false;
+    }
+    if (Object.hasOwn(step, "shell")) {
+      fail(CI_WORKFLOW_PATH, `jobs.${lane} gate step must not set \`shell\``);
+      stepOk = false;
+    }
+    if (Object.hasOwn(step, "uses")) {
+      fail(CI_WORKFLOW_PATH, `jobs.${lane} gate step must not invoke actions (\`uses\`)`);
+      stepOk = false;
+    }
+    const boundVars = new Map();
+    if (step.env !== undefined) {
+      if (typeof step.env !== "object" || step.env === null || Array.isArray(step.env)) {
+        fail(CI_WORKFLOW_PATH, `jobs.${lane} gate step env must be a mapping`);
+        stepOk = false;
+      } else {
+        for (const [key, value] of Object.entries(step.env)) {
+          if (key === "BASH_ENV") {
+            fail(CI_WORKFLOW_PATH, `jobs.${lane} gate step env must not set BASH_ENV`);
+            stepOk = false;
+            continue;
+          }
+          if (!SHELL_IDENT.test(key)) {
+            fail(
+              CI_WORKFLOW_PATH,
+              `jobs.${lane} gate step env key ${JSON.stringify(key)} must be a valid shell identifier`
+            );
+            stepOk = false;
+            continue;
+          }
+          const match = /^\$\{\{\s*needs\.([A-Za-z_][A-Za-z0-9_-]*)\.result\s*\}\}$/.exec(
+            String(value ?? "").trim()
+          );
+          if (!match || !needsList.includes(match[1])) {
+            fail(
+              CI_WORKFLOW_PATH,
+              `jobs.${lane} gate step env ${key} must bind \${{ needs.<dep>.result }} for a declared need; got ${JSON.stringify(value)}`
+            );
+            stepOk = false;
+            continue;
+          }
+          boundVars.set(key, match[1]);
+        }
+      }
+    }
+    const checkedVars = parseCanonicalGateRun(step.run);
+    if (!checkedVars) {
+      fail(
+        CI_WORKFLOW_PATH,
+        `jobs.${lane} gate step run must contain only canonical fail-closed \`if [ "$VAR" != "success" ]; then ... exit 1; fi\` blocks`
+      );
+      stepOk = false;
+    } else {
+      for (const varName of checkedVars) {
+        if (!boundVars.has(varName)) {
+          fail(
+            CI_WORKFLOW_PATH,
+            `jobs.${lane} gate step checks unbound variable ${JSON.stringify(varName)} (must be bound in step env as \${{ needs.<dep>.result }})`
+          );
+          stepOk = false;
+        }
+      }
+    }
+    if (stepOk && checkedVars) {
+      for (const varName of checkedVars) {
+        coveredDeps.add(boundVars.get(varName));
+      }
     }
   }
   for (const dep of needsList) {
-    if (!steps.some((step) => stepChecksDepResult(step, dep))) {
+    if (!coveredDeps.has(dep)) {
       fail(
         CI_WORKFLOW_PATH,
         `jobs.${lane} gate must fail closed on needs.${dep}.result (exit 1 unless 'success')`
@@ -766,6 +792,9 @@ if (seenActionRefs.size > 1) {
 // FORK_FREEDOM: CI runs without secrets.
 if (JSON.stringify(ciWorkflow).includes("secrets.")) {
   fail(CI_WORKFLOW_PATH, "ci.yaml must not reference secrets (FORK_FREEDOM)");
+}
+if (Object.hasOwn(ciWorkflow?.env ?? {}, "BASH_ENV")) {
+  fail(CI_WORKFLOW_PATH, "workflow env must not set BASH_ENV");
 }
 
 // task.0127 AFFECTED_ON_PR_FULL_ON_QUEUE: the step-level `if:` expressions in the action ARE the

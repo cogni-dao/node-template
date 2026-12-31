@@ -24,7 +24,9 @@ const HAS_ACTION = existsSync(join(REPO_ROOT, ACTION));
 const REPO_SPEC_ACTION = ".github/actions/node-repo-spec-setup/action.yml";
 const PUBLISH = ".github/workflows/publish-packages.yml";
 const HAS_PUBLISH = existsSync(join(REPO_ROOT, PUBLISH));
-const HAS_SHARDED_GATES = readFileSync(join(REPO_ROOT, ".github/workflows/ci.yaml"), "utf8").includes("unit-shard:");
+const HAS_SHARDED_GATES = /^  unit-shard:/m.test(
+  readFileSync(join(REPO_ROOT, ".github/workflows/ci.yaml"), "utf8")
+);
 const FILES = [
   ".github/workflows/ci.yaml",
   ...(HAS_ACTION ? [ACTION, REPO_SPEC_ACTION] : []),
@@ -90,6 +92,50 @@ const fleetFixture = (change = () => {}) => (fixture) => {
     "uses: cogni-dao/node-template/.github/actions/node-repo-spec-setup@e75f53a164aebbd3ec1cbdb2bd2294711cf5455e"
   );
   write(path, workflow);
+  change(fixture);
+};
+
+const unshardedCiFixture = (change = () => {}) => (fixture) => {
+  const { read, write } = fixture;
+  const path = ".github/workflows/ci.yaml";
+  const before = read(path);
+  const jobsStart = before.indexOf("\njobs:\n");
+  if (jobsStart < 0) throw new Error("fixture anchor missing: jobs:");
+  const unshardedJobs = `
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/node-ci
+        with:
+          lane: static
+          node_version: \${{ env.NODE_VERSION }}
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/node-ci
+        with:
+          lane: unit
+          node_version: \${{ env.NODE_VERSION }}
+  component:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/node-ci
+        with:
+          lane: component
+          node_version: \${{ env.NODE_VERSION }}
+          doltgres_command: pnpm --filter @cogni/node-template-app test:doltgres
+`;
+  write(path, before.slice(0, jobsStart) + unshardedJobs);
   change(fixture);
 };
 
@@ -619,7 +665,7 @@ const CASES = [
     name: "a job must run the lane it is named for",
     mutate: edit(".github/workflows/ci.yaml", "lane: unit", "lane: static"),
     expectExit: 1,
-    expectMatch: /unit node-ci lane input/,
+    expectMatch: /unit(?:-shard)? node-ci lane input/,
   },
   // Defect: a key narrowed to the lockfile hits after a package source change, so every lane tests a stale build.
   {
@@ -726,48 +772,28 @@ const CASES = [
   },
   {
     name: "unsharded single-job ci.yaml fixture still passes",
-    mutate: ({ read, write }) => {
-      const path = ".github/workflows/ci.yaml";
-      const before = read(path);
-      const jobsStart = before.indexOf("\njobs:\n");
-      if (jobsStart < 0) throw new Error("fixture anchor missing: jobs:");
-      const unshardedJobs = `
-jobs:
-  static:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
-        with:
-          fetch-depth: 0
-      - uses: ./.github/actions/node-ci
-        with:
-          lane: static
-          node_version: \${{ env.NODE_VERSION }}
-  unit:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
-        with:
-          fetch-depth: 0
-      - uses: ./.github/actions/node-ci
-        with:
-          lane: unit
-          node_version: \${{ env.NODE_VERSION }}
-  component:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
-        with:
-          fetch-depth: 0
-      - uses: ./.github/actions/node-ci
-        with:
-          lane: component
-          node_version: \${{ env.NODE_VERSION }}
-          doltgres_command: pnpm --filter @cogni/node-template-app test:doltgres
-`;
-      write(path, before.slice(0, jobsStart) + unshardedJobs);
-    },
+    mutate: unshardedCiFixture(),
     templateOnly: true,
+    shardedOnly: true,
+    expectExit: 0,
+  },
+  {
+    name: "single-line canonical gate run passes",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      '          if [ "$UNIT_RESULT" != "success" ]; then\n            echo "::error::unit-shard result was \'$UNIT_RESULT\' (expected \'success\')"\n            exit 1\n          fi',
+      '          if [ "$UNIT_RESULT" != "success" ]; then echo "unit-shard failed"; exit 1; fi'
+    ),
+    shardedOnly: true,
+    expectExit: 0,
+  },
+  {
+    name: "canonical gate run with blank lines and full-line comments passes",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      '          if [ "$UNIT_RESULT" != "success" ]; then',
+      '          # fail closed if any shard did not succeed\n\n          if [ "$UNIT_RESULT" != "success" ]; then'
+    ),
     shardedOnly: true,
     expectExit: 0,
   },
@@ -780,7 +806,17 @@ jobs:
     ),
     shardedOnly: true,
     expectExit: 1,
-    expectMatch: /has `needs` without `if: always\(\)`|must declare `if: always\(\)`/,
+    expectMatch: /jobs\.unit must declare `if: always\(\)`/,
+  },
+  {
+    name: "required check manifest with needs and no if: always() is caught",
+    mutate: edit(
+      ".github/workflows/pr-build.yml",
+      "  manifest:\n    needs: [resolve, detect, build]\n    if: always()",
+      "  manifest:\n    needs: [resolve, detect, build]"
+    ),
+    expectExit: 1,
+    expectMatch: /required check "manifest" has `needs` without `if: always\(\)`/,
   },
   {
     name: "sharded unit gate with conditional if: would skip on upstream failure",
@@ -999,15 +1035,50 @@ jobs:
     expectMatch: /must not depend on required lane/,
   },
   {
-    name: "dropping component-doltgres from component gate is rejected",
-    mutate: edit(
-      ".github/workflows/ci.yaml",
-      "needs: [component-shard, component-doltgres]",
-      "needs: [component-shard]"
-    ),
+    name: "component gate missing component-doltgres worker is rejected",
+    mutate: ({ read, write }) => {
+      const path = ".github/workflows/ci.yaml";
+      const before = read(path);
+      const start = before.indexOf("  component-doltgres:\n");
+      const end = before.indexOf("  component:\n");
+      if (start < 0 || end < 0) throw new Error("fixture anchor missing: component-doltgres");
+      const withoutJob = before.slice(0, start) + before.slice(end);
+      write(
+        path,
+        withoutJob
+          .replace("needs: [component-shard, component-doltgres]", "needs: [component-shard]")
+          .replace("          COMPONENT_DOLTGRES_RESULT: ${{ needs.component-doltgres.result }}\n", "")
+          .replace(
+            '\n          if [ "$COMPONENT_DOLTGRES_RESULT" != "success" ]; then\n            echo "::error::component-doltgres result was \'$COMPONENT_DOLTGRES_RESULT\' (expected \'success\')"\n            exit 1\n          fi',
+            ""
+          )
+      );
+    },
     shardedOnly: true,
     expectExit: 1,
-    expectMatch: /component_mode=doltgres|orphaned/,
+    expectMatch: /jobs\.component must depend on exactly 1 component_mode=doltgres worker/,
+  },
+  {
+    name: "orphan node-ci worker unreferenced by any gate is rejected",
+    mutate: ({ read, write }) => {
+      const path = ".github/workflows/ci.yaml";
+      const extraWorker = `
+  extra-worker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/node-ci
+        with:
+          lane: unit
+          node_version: \${{ env.NODE_VERSION }}
+`;
+      write(path, read(path) + extraWorker);
+    },
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /jobs\.extra-worker invokes node-ci but is unreferenced \(orphaned\) by its required lane gate/,
   },
   {
     name: "removing component-doltgres job entirely is rejected",
@@ -1256,7 +1327,216 @@ jobs:
     templateOnly: true,
     shardedOnly: true,
     expectExit: 1,
-    expectMatch: /jobs\.component-doltgres must declare a non-empty doltgres_command/,
+    expectMatch: /jobs\.component-doltgres must declare a non-empty string doltgres_command/,
+  },
+  {
+    name: "fleet component-doltgres rejects non-string boolean doltgres_command",
+    mutate: fleetFixture(
+      edit(
+        ".github/workflows/ci.yaml",
+        "doltgres_command: pnpm --filter @cogni/node-template-app test:doltgres",
+        "doltgres_command: true"
+      )
+    ),
+    templateOnly: true,
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /jobs\.component-doltgres must declare a non-empty string doltgres_command/,
+  },
+  {
+    name: "exit 256 before unit gate if block must fail",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      '          if [ "$UNIT_RESULT" != "success" ]; then',
+      '          exit 256\n          if [ "$UNIT_RESULT" != "success" ]; then'
+    ),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /gate step run must contain only canonical/,
+  },
+  {
+    name: "exit 256 inside unit gate if block must fail",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      '            echo "::error::unit-shard result was \'$UNIT_RESULT\' (expected \'success\')"\n            exit 1',
+      '            echo "::error::unit-shard result was \'$UNIT_RESULT\' (expected \'success\')"\n            exit 256'
+    ),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /gate step run must contain only canonical/,
+  },
+  {
+    name: "trap exit 0 before unit gate if block must fail",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      '          if [ "$UNIT_RESULT" != "success" ]; then',
+      '          trap \'exit 0\' EXIT\n          if [ "$UNIT_RESULT" != "success" ]; then'
+    ),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /gate step run must contain only canonical/,
+  },
+  {
+    name: "heredoc inside unit gate if block must fail",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      '            echo "::error::unit-shard result was \'$UNIT_RESULT\' (expected \'success\')"\n            exit 1',
+      '            cat <<EOF\n            exit 1\n            EOF'
+    ),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /gate step run must contain only canonical/,
+  },
+  {
+    name: "nested command substitution in unit gate echo must fail",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      '            echo "::error::unit-shard result was \'$UNIT_RESULT\' (expected \'success\')"',
+      '            echo "$(echo ";exit 1;")"'
+    ),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /gate step run must contain only canonical/,
+  },
+  {
+    name: "variable reassignment before unit gate if block must fail",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      '          if [ "$UNIT_RESULT" != "success" ]; then',
+      '          UNIT_RESULT=success\n          if [ "$UNIT_RESULT" != "success" ]; then'
+    ),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /gate step run must contain only canonical/,
+  },
+  {
+    name: "exit 1 || true inside unit gate if block must fail",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      '            echo "::error::unit-shard result was \'$UNIT_RESULT\' (expected \'success\')"\n            exit 1',
+      '            echo "::error::unit-shard result was \'$UNIT_RESULT\' (expected \'success\')"\n            exit 1 || true'
+    ),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /gate step run must contain only canonical/,
+  },
+  {
+    name: "gate step must not set shell override",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      "      - name: Require every unit shard to succeed\n",
+      '      - name: Require every unit shard to succeed\n        shell: "bash -n {0}"\n'
+    ),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /jobs\.unit gate step must not set `shell`/,
+  },
+  {
+    name: "workflow defaults.run.shell must not override bash",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      "jobs:\n",
+      'defaults:\n  run:\n    shell: "bash -n {0}"\n\njobs:\n'
+    ),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /workflow defaults\.run\.shell must be unset or "bash"/,
+  },
+  {
+    name: "gate job defaults.run.shell must not override bash",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      "  unit:\n    runs-on: ubuntu-latest\n    needs: [unit-shard]\n",
+      "  unit:\n    runs-on: ubuntu-latest\n    defaults:\n      run:\n        shell: sh\n    needs: [unit-shard]\n"
+    ),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /jobs\.unit gate defaults\.run\.shell must be unset or "bash"/,
+  },
+  {
+    name: "workflow env must not set BASH_ENV",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      "  NODE_VERSION: \"22\"\n",
+      "  NODE_VERSION: \"22\"\n  BASH_ENV: /tmp/evil.sh\n"
+    ),
+    expectExit: 1,
+    expectMatch: /workflow env must not set BASH_ENV/,
+  },
+  {
+    name: "gate job env must not set BASH_ENV",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      "  unit:\n    runs-on: ubuntu-latest\n    needs: [unit-shard]\n",
+      "  unit:\n    runs-on: ubuntu-latest\n    env:\n      BASH_ENV: /tmp/evil.sh\n    needs: [unit-shard]\n"
+    ),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /jobs\.unit gate env must not set BASH_ENV/,
+  },
+  {
+    name: "gate step env must not set BASH_ENV",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      "          UNIT_RESULT: ${{ needs.unit-shard.result }}\n",
+      "          UNIT_RESULT: ${{ needs.unit-shard.result }}\n          BASH_ENV: /tmp/evil.sh\n"
+    ),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /jobs\.unit gate step env must not set BASH_ENV/,
+  },
+  {
+    name: "gate needs must not contain empty string entries",
+    mutate: edit(
+      ".github/workflows/ci.yaml",
+      "needs: [unit-shard]",
+      'needs: [unit-shard, ""]'
+    ),
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /jobs\.unit\.needs must be a non-empty unique list of worker jobs/,
+  },
+  {
+    name: "unsharded unit job must not pass vitest_shard",
+    mutate: unshardedCiFixture(
+      edit(
+        ".github/workflows/ci.yaml",
+        "          lane: unit\n          node_version: ${{ env.NODE_VERSION }}\n",
+        '          lane: unit\n          node_version: ${{ env.NODE_VERSION }}\n          vitest_shard: "1/3"\n'
+      )
+    ),
+    templateOnly: true,
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /jobs\.unit must not pass vitest_shard on an unsharded unit job/,
+  },
+  {
+    name: "unsharded component job must not pass vitest_shard",
+    mutate: unshardedCiFixture(
+      edit(
+        ".github/workflows/ci.yaml",
+        "          lane: component\n          node_version: ${{ env.NODE_VERSION }}\n",
+        '          lane: component\n          node_version: ${{ env.NODE_VERSION }}\n          vitest_shard: "1/3"\n'
+      )
+    ),
+    templateOnly: true,
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /jobs\.component must not pass vitest_shard on an unsharded component job/,
+  },
+  {
+    name: "unsharded component job must not set component_mode: doltgres",
+    mutate: unshardedCiFixture(
+      edit(
+        ".github/workflows/ci.yaml",
+        "          lane: component\n          node_version: ${{ env.NODE_VERSION }}\n",
+        "          lane: component\n          node_version: ${{ env.NODE_VERSION }}\n          component_mode: doltgres\n"
+      )
+    ),
+    templateOnly: true,
+    shardedOnly: true,
+    expectExit: 1,
+    expectMatch: /jobs\.component must not set component_mode to "doltgres" on an unsharded component job/,
   },
   {
     name: "mismatched pinned node-ci SHA across static and unit-shard must fail",
