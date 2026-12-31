@@ -26,11 +26,12 @@ env:
   POSTHOG_API_KEY: phc_test_key_for_ci
   POSTHOG_HOST: http://localhost:18000
 
-# story.0052: the CI logic is one composite action, .github/actions/node-ci. node-template is its
-# reference consumer and calls it by local path; every other node calls
+# story.0052 / task.0342: the CI logic is one composite action, .github/actions/node-ci.
+# node-template is its reference consumer and calls it by local path; every other node calls
 # `cogni-dao/node-template/.github/actions/node-ci@<full commit SHA>` and keeps only this thin file.
-# The job names below ARE the required status contexts (.cogni/repo-policy.json): a job that runs the
-# action keeps its bare name, which a reusable workflow call would not (it reports `<caller> / <job>`).
+# Unit and component Vitest suites fan out across isolated 3-way shards with Doltgres isolated in
+# its own job, while `static`, `unit`, and `component` keep their bare required status contexts
+# (.cogni/repo-policy.json) via fail-closed gate jobs (`if: always()`).
 jobs:
   static:
     runs-on: ubuntu-latest
@@ -45,9 +46,12 @@ jobs:
           lane: static
           node_version: ${{ env.NODE_VERSION }}
 
-  unit:
+  unit-shard:
     runs-on: ubuntu-latest
-    # No `needs`: every lane does its own install and build, so the three run in parallel.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/3", "2/3", "3/3"]
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
         with:
@@ -58,8 +62,45 @@ jobs:
         with:
           lane: unit
           node_version: ${{ env.NODE_VERSION }}
+          vitest_shard: ${{ matrix.shard }}
 
-  component:
+  unit:
+    runs-on: ubuntu-latest
+    needs: [unit-shard]
+    if: always()
+    steps:
+      - name: Require every unit shard to succeed
+        env:
+          UNIT_RESULT: ${{ needs.unit-shard.result }}
+        run: |
+          if [ "$UNIT_RESULT" != "success" ]; then
+            echo "::error::unit-shard result was '$UNIT_RESULT' (expected 'success')"
+            exit 1
+          fi
+
+  component-shard:
+    runs-on: ubuntu-latest # GitHub-hosted runners provide Docker for testcontainers
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/3", "2/3", "3/3"]
+    env:
+      # Route Docker Hub image substitution through Google's mirror to avoid anonymous Hub 401/429 failures.
+      TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX: mirror.gcr.io/
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+        with:
+          # The classifier diffs a PR against its base, so it needs the merge base history.
+          fetch-depth: 0
+
+      - uses: ./.github/actions/node-ci
+        with:
+          lane: component
+          node_version: ${{ env.NODE_VERSION }}
+          component_mode: vitest
+          vitest_shard: ${{ matrix.shard }}
+
+  component-doltgres:
     runs-on: ubuntu-latest # GitHub-hosted runners provide Docker for testcontainers
     env:
       # Route Docker Hub image substitution through Google's mirror to avoid anonymous Hub 401/429 failures.
@@ -79,6 +120,26 @@ jobs:
         with:
           lane: component
           node_version: ${{ env.NODE_VERSION }}
+          component_mode: doltgres
           # node-template owns @cogni/work-items' Doltgres adapter, so the real engine gates it here and
           # not only in a fork (task.5199). Dolt branch semantics are invisible to the fake-SQL unit tests.
           doltgres_command: pnpm --filter @cogni/node-template-app test:doltgres
+
+  component:
+    runs-on: ubuntu-latest
+    needs: [component-shard, component-doltgres]
+    if: always()
+    steps:
+      - name: Require component shards and Doltgres to succeed
+        env:
+          COMPONENT_SHARD_RESULT: ${{ needs.component-shard.result }}
+          COMPONENT_DOLTGRES_RESULT: ${{ needs.component-doltgres.result }}
+        run: |
+          if [ "$COMPONENT_SHARD_RESULT" != "success" ]; then
+            echo "::error::component-shard result was '$COMPONENT_SHARD_RESULT' (expected 'success')"
+            exit 1
+          fi
+          if [ "$COMPONENT_DOLTGRES_RESULT" != "success" ]; then
+            echo "::error::component-doltgres result was '$COMPONENT_DOLTGRES_RESULT' (expected 'success')"
+            exit 1
+          fi
