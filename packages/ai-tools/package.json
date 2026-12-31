@@ -1,6 +1,6 @@
 {
   "name": "@cogni-dao/ai-tools",
-  "version": "0.45.2",
+  "version": "0.45.3",
   "license": "LicenseRef-PolyForm-Shield-1.0.0",
   "repository": {
     "type": "git",
@@ -43,8 +43,8 @@
     "@cogni-dao/metrics": "workspace:*"
   },
   "peerDependencies": {
-    "@cogni-dao/work-items": "^0.45.2",
-    "@cogni-dao/knowledge-store": "^0.45.2",
-    "@cogni-dao/metrics": "^0.45.2"
+    "@cogni-dao/work-items": "^0.45.3",
+    "@cogni-dao/knowledge-store": "^0.45.3",
+    "@cogni-dao/metrics": "^0.45.3"
   }
 }
