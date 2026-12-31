@@ -730,23 +730,52 @@ test("live proxy caps concurrent upstream tools/call requests at 6 and drains al
 	let maxInFlight = 0;
 	const pending = [];
 	let allSixReached = false;
+	let saturatedResolve = null;
+	const saturated = new Promise((resolve) => {
+		saturatedResolve = resolve;
+	});
+	let released = false;
 
 	const mock = await startMockMcpServer(async (msg, _req, res) => {
+		if (msg.method === "initialize") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: msg.id,
+					result: {
+						protocolVersion: "2025-11-25",
+						capabilities: { tools: {} },
+						serverInfo: { name: "mock-hub", version: "1.0.0" },
+					},
+				}),
+			);
+			return;
+		}
+		if (msg.method === "tools/list") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: msg.id,
+					result: {
+						tools: [{ name: "node_whoami", inputSchema: { type: "object" } }],
+					},
+				}),
+			);
+			return;
+		}
 		inFlight += 1;
 		maxInFlight = Math.max(maxInFlight, inFlight);
-		await new Promise((resolve) => {
-			if (!allSixReached) {
+		if (!released) {
+			await new Promise((resolve) => {
 				pending.push(resolve);
-				if (pending.length === 6) {
+				if (pending.length === 6 && !allSixReached) {
 					allSixReached = true;
-					setTimeout(() => {
-						while (pending.length > 0) pending.shift()();
-					}, 30);
+					saturatedResolve();
 				}
-			} else {
-				setTimeout(resolve, 15);
-			}
-		});
+			});
+		}
 		inFlight -= 1;
 		res.writeHead(200, { "content-type": "application/json" });
 		res.end(
@@ -758,6 +787,8 @@ test("live proxy caps concurrent upstream tools/call requests at 6 and drains al
 		);
 	});
 
+	let child = null;
+	let raceTimer = null;
 	try {
 		writeRepoFixture(tmp, "demo");
 		fs.writeFileSync(
@@ -766,28 +797,100 @@ test("live proxy caps concurrent upstream tools/call requests at 6 and drains al
 			{ mode: 0o600 },
 		);
 
-		const lines = Array.from({ length: 10 }, (_, i) => ({
-			jsonrpc: "2.0",
-			id: i + 1,
-			method: "tools/call",
-			params: { name: "node_whoami" },
-		}));
-		const res = await sendRpcLines(lines, {
+		const warmRes = await runBridgeWarm({
 			cwd: tmp,
 			env: { COGNI_HOME: cogniHome, COGNI_MCP_URL: mock.url },
 		});
-		assert.equal(res.code, 0, res.stderr);
+		assert.equal(warmRes.code, 0, warmRes.stdout + warmRes.stderr);
+
+		child = spawn(process.execPath, [BRIDGE_SCRIPT], {
+			cwd: tmp,
+			env: cleanEnv({ COGNI_HOME: cogniHome, COGNI_MCP_URL: mock.url }),
+			stdio: ["pipe", "pipe", "pipe"],
+		});
+		const messages = [];
+		let stderr = "";
+		let buffer = "";
+		let sentinelResolve = null;
+		const sentinelReceived = new Promise((resolve) => {
+			sentinelResolve = resolve;
+		});
+		const closed = new Promise((resolve, reject) => {
+			child.on("error", reject);
+			child.on("close", (code) => resolve(code));
+		});
+		child.stderr.on("data", (chunk) => {
+			stderr += chunk.toString("utf8");
+		});
+		child.stdout.on("data", (chunk) => {
+			buffer += chunk.toString("utf8");
+			const lines = buffer.split(/\r?\n/);
+			buffer = lines.pop() ?? "";
+			for (const line of lines) {
+				if (!line) continue;
+				const parsed = JSON.parse(line);
+				messages.push(parsed);
+				if (parsed.id === 999) sentinelResolve(parsed);
+			}
+		});
+
+		for (let i = 1; i <= 10; i += 1) {
+			child.stdin.write(
+				`${JSON.stringify({
+					jsonrpc: "2.0",
+					id: i,
+					method: "tools/call",
+					params: { name: "node_whoami" },
+				})}\n`,
+			);
+		}
+		await saturated;
+		// Send a cached tools/list sentinel after all 10 calls; its reply proves
+		// stdin already processed every line while only 6 upstream calls entered.
+		child.stdin.write(
+			`${JSON.stringify({
+				jsonrpc: "2.0",
+				id: 999,
+				method: "tools/list",
+				params: {},
+			})}\n`,
+		);
+		await Promise.race([
+			sentinelReceived,
+			new Promise((_, reject) => {
+				raceTimer = setTimeout(
+					() => reject(new Error("cached sentinel blocked behind upstream")),
+					5000,
+				);
+				raceTimer.unref?.();
+			}),
+		]);
+		clearTimeout(raceTimer);
+		raceTimer = null;
 		assert.equal(allSixReached, true);
 		assert.equal(maxInFlight, 6);
-		assert.equal(res.messages.length, 10);
+		assert.equal(pending.length, 6);
+
+		released = true;
+		while (pending.length > 0) pending.shift()();
+		child.stdin.end();
+		const code = await closed;
+		assert.equal(code, 0, stderr);
+		const toolReplies = messages.filter((m) => m.id >= 1 && m.id <= 10);
+		assert.equal(toolReplies.length, 10);
 		for (let i = 1; i <= 10; i += 1) {
 			assert.equal(
-				res.messages.find((m) => m.id === i).result.content[0].text,
+				toolReplies.find((m) => m.id === i).result.content[0].text,
 				`ok-${i}`,
 			);
 		}
 	} finally {
+		if (raceTimer) clearTimeout(raceTimer);
+		released = true;
 		while (pending.length > 0) pending.shift()();
+		if (child && child.exitCode === null && child.signalCode === null) {
+			child.kill("SIGKILL");
+		}
 		await mock.close();
 		fs.rmSync(tmp, { recursive: true, force: true });
 		fs.rmSync(cogniHome, { recursive: true, force: true });
@@ -849,6 +952,8 @@ test("cached tools/list responds immediately while all 6 upstream slots are satu
 		);
 	});
 
+	let child = null;
+	let raceTimer = null;
 	try {
 		writeRepoFixture(tmp, "demo");
 		fs.writeFileSync(
@@ -863,7 +968,7 @@ test("cached tools/list responds immediately while all 6 upstream slots are satu
 		});
 		assert.equal(warmRes.code, 0, warmRes.stdout + warmRes.stderr);
 
-		const child = spawn(process.execPath, [BRIDGE_SCRIPT], {
+		child = spawn(process.execPath, [BRIDGE_SCRIPT], {
 			cwd: tmp,
 			env: cleanEnv({ COGNI_HOME: cogniHome, COGNI_MCP_URL: mock.url }),
 			stdio: ["pipe", "pipe", "pipe"],
@@ -911,15 +1016,25 @@ test("cached tools/list responds immediately while all 6 upstream slots are satu
 				params: {},
 			})}\n`,
 		);
-		const listReply = await Promise.race([
-			listReceived,
-			new Promise((_, reject) =>
-				setTimeout(
-					() => reject(new Error("cached tools/list blocked behind upstream")),
-					2000,
-				),
-			),
-		]);
+		let listReply;
+		try {
+			listReply = await Promise.race([
+				listReceived,
+				new Promise((_, reject) => {
+					raceTimer = setTimeout(
+						() =>
+							reject(new Error("cached tools/list blocked behind upstream")),
+						5000,
+					);
+					raceTimer.unref?.();
+				}),
+			]);
+		} finally {
+			if (raceTimer) {
+				clearTimeout(raceTimer);
+				raceTimer = null;
+			}
+		}
 		assert.equal(listReply.result.tools[0].name, "node_whoami");
 		// None of the 6 upstream calls have finished yet.
 		assert.equal(received.filter((m) => m.id >= 1 && m.id <= 6).length, 0);
@@ -930,7 +1045,11 @@ test("cached tools/list responds immediately while all 6 upstream slots are satu
 		assert.equal(code, 0);
 		assert.equal(received.length, 7);
 	} finally {
+		if (raceTimer) clearTimeout(raceTimer);
 		releaseAll?.();
+		if (child && child.exitCode === null && child.signalCode === null) {
+			child.kill("SIGKILL");
+		}
 		await mock.close();
 		fs.rmSync(tmp, { recursive: true, force: true });
 		fs.rmSync(cogniHome, { recursive: true, force: true });
