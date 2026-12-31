@@ -4114,6 +4114,89 @@ if (role === 'original') {
 			});
 			await assertParity("overflow-mul", overflowMulPolicy, evalInput);
 
+			const pos1e308 = {
+				kind: "op" as const,
+				op: "/" as const,
+				left: { kind: "const" as const, value: 1e8 },
+				right: { kind: "const" as const, value: 1e-300 },
+			};
+			const neg1e308 = {
+				kind: "op" as const,
+				op: "/" as const,
+				left: { kind: "const" as const, value: -1e8 },
+				right: { kind: "const" as const, value: 1e-300 },
+			};
+			await assertParity(
+				"add-overflow",
+				compileWorkItemRankPolicy({
+					id: "parity-add-overflow",
+					version: 1,
+					requiredAxes: ["goal"],
+					expr: { kind: "op", op: "+", left: pos1e308, right: pos1e308 },
+				}),
+				evalInput,
+			);
+			await assertParity(
+				"add-cancel",
+				compileWorkItemRankPolicy({
+					id: "parity-add-cancel",
+					version: 1,
+					requiredAxes: ["goal"],
+					expr: { kind: "op", op: "+", left: neg1e308, right: pos1e308 },
+				}),
+				evalInput,
+			);
+			await assertParity(
+				"sub-overflow-pos",
+				compileWorkItemRankPolicy({
+					id: "parity-sub-overflow-pos",
+					version: 1,
+					requiredAxes: ["goal"],
+					expr: { kind: "op", op: "-", left: pos1e308, right: neg1e308 },
+				}),
+				evalInput,
+			);
+			await assertParity(
+				"sub-overflow-neg",
+				compileWorkItemRankPolicy({
+					id: "parity-sub-overflow-neg",
+					version: 1,
+					requiredAxes: ["goal"],
+					expr: { kind: "op", op: "-", left: neg1e308, right: pos1e308 },
+				}),
+				evalInput,
+			);
+			await assertParity(
+				"mul-unbounded-zero",
+				compileWorkItemRankPolicy({
+					id: "parity-mul-unbounded-zero",
+					version: 1,
+					requiredAxes: ["goal"],
+					expr: {
+						kind: "op",
+						op: "*",
+						left: pos1e308,
+						right: { kind: "const", value: 0 },
+					},
+				}),
+				evalInput,
+			);
+			await assertParity(
+				"div-neg-max",
+				compileWorkItemRankPolicy({
+					id: "parity-div-neg-max",
+					version: 1,
+					requiredAxes: ["goal"],
+					expr: {
+						kind: "op",
+						op: "/",
+						left: { kind: "const", value: 1 },
+						right: neg1e308,
+					},
+				}),
+				evalInput,
+			);
+
 			const subAndComputedLookup = compileWorkItemRankPolicy({
 				id: "parity-sub-lookup",
 				version: 1,

@@ -661,7 +661,21 @@ function validateExpr(
 const MAX_SAFE_RESULT_MAGNITUDE = 1e308;
 const MAX_SAFE_SQL_DOUBLE = sqlDouble(MAX_SAFE_RESULT_MAGNITUDE);
 const MIN_SAFE_SQL_DOUBLE = sqlDouble(-MAX_SAFE_RESULT_MAGNITUDE);
-const COMPILED_POLICIES = new WeakSet<CompiledWorkItemRankPolicy>();
+// Shared across separate tsup dist bundles (root, doltgres, markdown) and duplicate module copies.
+const COMPILED_POLICIES_KEY = Symbol.for(
+	"cogni.work-items.compiled-rank-policies.v1",
+);
+function getCompiledPoliciesRegistry(): WeakSet<CompiledWorkItemRankPolicy> {
+	const host = globalThis as Record<PropertyKey, unknown>;
+	const existing = host[COMPILED_POLICIES_KEY];
+	if (existing instanceof WeakSet) {
+		return existing as WeakSet<CompiledWorkItemRankPolicy>;
+	}
+	const created = new WeakSet<CompiledWorkItemRankPolicy>();
+	host[COMPILED_POLICIES_KEY] = created;
+	return created;
+}
+const COMPILED_POLICIES = getCompiledPoliciesRegistry();
 
 function validAxisValue(
 	scores: RankPolicyEvaluationInput["scores"],
@@ -961,7 +975,7 @@ function renderExprSql(expr: RankPolicyExpr): SqlRenderResult {
 				return `WHEN ${k} THEN ${sqlDouble(mapped)}`;
 			});
 			const branchSql = branches.join(" ");
-			assertSqlBudget(input.sql.length + branchSql.length + 20);
+			assertSqlBudget(input.sql.length + branchSql.length + 24);
 			return {
 				sql: `(CASE (${input.sql}) ${branchSql} ELSE NULL END)`,
 				lo: Math.min(...values),
@@ -985,7 +999,7 @@ function renderExprSql(expr: RankPolicyExpr): SqlRenderResult {
 					const lo = Math.min(...quotients);
 					const hi = Math.max(...quotients);
 					if (isSafeRange(lo, hi)) {
-						assertSqlBudget(left.sql.length + right.sql.length * 2 + 40);
+						assertSqlBudget(left.sql.length + right.sql.length * 2 + 48);
 						return {
 							sql: `(CASE WHEN (${right.sql}) > 0 THEN ((${left.sql}) / (${right.sql})) ELSE NULL END)`,
 							lo,
@@ -993,9 +1007,10 @@ function renderExprSql(expr: RankPolicyExpr): SqlRenderResult {
 						};
 					}
 				}
-				assertSqlBudget(left.sql.length * 2 + right.sql.length * 4 + 120);
+				// Nested CASE WHEN guarantees evaluation order (Postgres/Doltgres do not guarantee AND/OR short-circuit).
+				assertSqlBudget(left.sql.length * 3 + right.sql.length * 5 + 160);
 				return {
-					sql: `(CASE WHEN (${right.sql}) > 0 AND ((${right.sql}) >= 1 OR ABS(${left.sql}) <= ${MAX_SAFE_SQL_DOUBLE} * (${right.sql})) THEN ((${left.sql}) / (${right.sql})) ELSE NULL END)`,
+					sql: `(CASE WHEN (${right.sql}) > 0 THEN (CASE WHEN (${right.sql}) >= 1 THEN ((${left.sql}) / (${right.sql})) WHEN ABS(${left.sql}) <= ${MAX_SAFE_SQL_DOUBLE} * (${right.sql}) THEN ((${left.sql}) / (${right.sql})) ELSE NULL END) ELSE NULL END)`,
 					...UNBOUNDED,
 				};
 			}
@@ -1022,22 +1037,22 @@ function renderExprSql(expr: RankPolicyExpr): SqlRenderResult {
 				return { sql: `((${left.sql}) ${expr.op} (${right.sql}))`, lo, hi };
 			}
 			if (expr.op === "*") {
-				assertSqlBudget(left.sql.length * 3 + right.sql.length * 4 + 160);
+				assertSqlBudget(left.sql.length * 3 + right.sql.length * 5 + 180);
 				return {
-					sql: `(CASE WHEN (${left.sql}) IS NULL OR (${right.sql}) IS NULL THEN NULL WHEN ABS(${right.sql}) > 1 AND ABS(${left.sql}) > ${MAX_SAFE_SQL_DOUBLE} / ABS(${right.sql}) THEN NULL ELSE ((${left.sql}) * (${right.sql})) END)`,
+					sql: `(CASE WHEN (${left.sql}) IS NULL OR (${right.sql}) IS NULL THEN NULL WHEN ABS(${right.sql}) > 1 THEN (CASE WHEN ABS(${left.sql}) <= ${MAX_SAFE_SQL_DOUBLE} / ABS(${right.sql}) THEN ((${left.sql}) * (${right.sql})) ELSE NULL END) ELSE ((${left.sql}) * (${right.sql})) END)`,
 					...UNBOUNDED,
 				};
 			}
 			if (expr.op === "+") {
-				assertSqlBudget(left.sql.length * 5 + right.sql.length * 4 + 220);
+				assertSqlBudget(left.sql.length * 7 + right.sql.length * 6 + 240);
 				return {
-					sql: `(CASE WHEN (${left.sql}) IS NULL OR (${right.sql}) IS NULL THEN NULL WHEN ((${left.sql}) > 0 AND (${right.sql}) > ${MAX_SAFE_SQL_DOUBLE} - (${left.sql})) OR ((${left.sql}) < 0 AND (${right.sql}) < ${MIN_SAFE_SQL_DOUBLE} - (${left.sql})) THEN NULL ELSE ((${left.sql}) + (${right.sql})) END)`,
+					sql: `(CASE WHEN (${left.sql}) IS NULL OR (${right.sql}) IS NULL THEN NULL WHEN (${left.sql}) > 0 THEN (CASE WHEN (${right.sql}) <= ${MAX_SAFE_SQL_DOUBLE} - (${left.sql}) THEN ((${left.sql}) + (${right.sql})) ELSE NULL END) WHEN (${left.sql}) < 0 THEN (CASE WHEN (${right.sql}) >= ${MIN_SAFE_SQL_DOUBLE} - (${left.sql}) THEN ((${left.sql}) + (${right.sql})) ELSE NULL END) ELSE (${right.sql}) END)`,
 					...UNBOUNDED,
 				};
 			}
-			assertSqlBudget(left.sql.length * 5 + right.sql.length * 4 + 220);
+			assertSqlBudget(left.sql.length * 7 + right.sql.length * 6 + 240);
 			return {
-				sql: `(CASE WHEN (${left.sql}) IS NULL OR (${right.sql}) IS NULL THEN NULL WHEN ((${left.sql}) > 0 AND (${right.sql}) < (${left.sql}) - ${MAX_SAFE_SQL_DOUBLE}) OR ((${left.sql}) < 0 AND (${right.sql}) > (${left.sql}) + ${MAX_SAFE_SQL_DOUBLE}) THEN NULL ELSE ((${left.sql}) - (${right.sql})) END)`,
+				sql: `(CASE WHEN (${left.sql}) IS NULL OR (${right.sql}) IS NULL THEN NULL WHEN (${left.sql}) > 0 THEN (CASE WHEN (${right.sql}) >= (${left.sql}) - ${MAX_SAFE_SQL_DOUBLE} THEN ((${left.sql}) - (${right.sql})) ELSE NULL END) WHEN (${left.sql}) < 0 THEN (CASE WHEN (${right.sql}) <= (${left.sql}) - ${MIN_SAFE_SQL_DOUBLE} THEN ((${left.sql}) - (${right.sql})) ELSE NULL END) ELSE (0 - (${right.sql})) END)`,
 				...UNBOUNDED,
 			};
 		}

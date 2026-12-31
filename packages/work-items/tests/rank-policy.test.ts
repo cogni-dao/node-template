@@ -447,6 +447,14 @@ describe("AST evaluation semantics", () => {
 		expect(policy.evaluate({ scores: { goal: { v: 4 }, ev: { v: 0 } } })).toBe(
 			6.5,
 		);
+		expect(
+			policy.evaluate({
+				scores: {
+					goal: { v: 4 },
+					ev: { v: "bad" as unknown as number },
+				},
+			}),
+		).toBe(6.5);
 		expect(policy.evaluate({ scores: { goal: { v: 4 }, ev: { v: 3 } } })).toBe(
 			7,
 		);
@@ -573,6 +581,76 @@ describe("AST evaluation semantics", () => {
 			mulOverflowPolicy.evaluate({ scores: { goal: { v: 1 } } }),
 		).toBeUndefined();
 		expect(mulOverflowPolicy.toSql()).toContain("1e+308");
+
+		// Nested CASE WHEN eager-evaluation edge cases (+, -, *, /).
+		const pos1e308: WorkItemRankPolicy["expr"] = {
+			kind: "op",
+			op: "/",
+			left: { kind: "const", value: 1e8 },
+			right: { kind: "const", value: 1e-300 },
+		};
+		const neg1e308: WorkItemRankPolicy["expr"] = {
+			kind: "op",
+			op: "/",
+			left: { kind: "const", value: -1e8 },
+			right: { kind: "const", value: 1e-300 },
+		};
+		const checkExpr = (
+			id: string,
+			expr: WorkItemRankPolicy["expr"],
+			expected: number | undefined,
+		) => {
+			const c = compileWorkItemRankPolicy({
+				id,
+				version: 1,
+				requiredAxes: ["goal"],
+				expr,
+			});
+			expect(c.evaluate({ scores: { goal: { v: 1 } } })).toBe(expected);
+			// Guarded op SQL must use nested CASE, never AND/OR short-circuiting.
+			expect(c.toSql()).not.toMatch(/ABS\([^)]+\)\s*>\s*1\s+AND/);
+			expect(c.toSql()).not.toMatch(/>\s*0\s+AND\s+\(/);
+		};
+		checkExpr(
+			"add-overflow",
+			{ kind: "op", op: "+", left: pos1e308, right: pos1e308 },
+			undefined,
+		);
+		checkExpr(
+			"add-cancel",
+			{ kind: "op", op: "+", left: neg1e308, right: pos1e308 },
+			0,
+		);
+		checkExpr(
+			"sub-overflow-pos",
+			{ kind: "op", op: "-", left: pos1e308, right: neg1e308 },
+			undefined,
+		);
+		checkExpr(
+			"sub-overflow-neg",
+			{ kind: "op", op: "-", left: neg1e308, right: pos1e308 },
+			undefined,
+		);
+		checkExpr(
+			"mul-unbounded-zero",
+			{
+				kind: "op",
+				op: "*",
+				left: pos1e308,
+				right: { kind: "const", value: 0 },
+			},
+			0,
+		);
+		checkExpr(
+			"div-neg-max",
+			{
+				kind: "op",
+				op: "/",
+				left: { kind: "const", value: 1 },
+				right: neg1e308,
+			},
+			undefined,
+		);
 
 		// Prototype axis names must never resolve Object.prototype properties.
 		const protoPolicy = compileWorkItemRankPolicy({
@@ -921,5 +999,48 @@ describe("Package integration: DTO, order, gates, merge-readiness, adapters, ins
 			policyVersion: 1,
 			policyHash: customPolicy.hash,
 		});
+	});
+
+	it("accepts root-compiled policies across separate built dist/ adapter entrypoints", async () => {
+		const rootDist = (await import(
+			/* @vite-ignore */ "../dist/index.js"
+		)) as typeof import("../src/index.js");
+		const doltDist = (await import(
+			/* @vite-ignore */ "../dist/adapters/doltgres/index.js"
+		)) as typeof import("../src/adapters/doltgres/index.js");
+		const mdDist = (await import(
+			/* @vite-ignore */ "../dist/adapters/markdown/index.js"
+		)) as typeof import("../src/adapters/markdown/index.js");
+
+		const customCompiled = rootDist.compileWorkItemRankPolicy({
+			id: "cross-dist",
+			version: 1,
+			requiredAxes: ["goal"],
+			expr: { kind: "axis", name: "goal" },
+		});
+		const reader: Sql = makeFakeDoltgresSql(() => [], []);
+		for (const policy of [
+			rootDist.DEFAULT_COMPILED_RANK_POLICY,
+			customCompiled,
+		]) {
+			const doltAdapter = new doltDist.DoltgresWorkItemAdapter(
+				independentReadPool(reader),
+				{ readClient: reader, rankPolicy: policy },
+			);
+			await expect(doltAdapter.list({ limit: 1 })).resolves.toMatchObject({
+				items: [],
+			});
+			const mdDir = await mkdtemp(path.join(os.tmpdir(), "work-cross-dist-"));
+			try {
+				const mdAdapter = new mdDist.MarkdownWorkItemAdapter(mdDir, {
+					rankPolicy: policy,
+				});
+				await expect(mdAdapter.list({ limit: 1 })).resolves.toMatchObject({
+					items: [],
+				});
+			} finally {
+				await rm(mdDir, { recursive: true, force: true });
+			}
+		}
 	});
 });
