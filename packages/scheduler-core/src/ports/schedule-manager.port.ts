@@ -16,10 +16,10 @@
 
 import type { ActorId, UserId } from "@cogni/ids";
 import type {
-  AdminScheduleItem,
-  AdminSchedulePauseResponse,
-  AdminSchedulesListQuery,
-  AdminSchedulesListResponse,
+	AdminScheduleItem,
+	AdminSchedulePauseResponse,
+	AdminSchedulesListQuery,
+	AdminSchedulesListResponse,
 } from "@cogni/scheduling";
 import type { ScheduleSpec } from "../types";
 
@@ -30,133 +30,157 @@ export type { ScheduleSpec } from "../types";
  * Port-level error thrown when schedule is not found.
  */
 export class ScheduleNotFoundError extends Error {
-  constructor(public readonly scheduleId: string) {
-    super(`Schedule not found: ${scheduleId}`);
-    this.name = "ScheduleNotFoundError";
-  }
+	constructor(public readonly scheduleId: string) {
+		super(`Schedule not found: ${scheduleId}`);
+		this.name = "ScheduleNotFoundError";
+	}
 }
 
 /**
  * Port-level error thrown when caller is not authorized to access schedule.
  */
 export class ScheduleAccessDeniedError extends Error {
-  constructor(
-    public readonly scheduleId: string,
-    public readonly callerUserId: string
-  ) {
-    super(`Access denied to schedule ${scheduleId} for user ${callerUserId}`);
-    this.name = "ScheduleAccessDeniedError";
-  }
+	constructor(
+		public readonly scheduleId: string,
+		public readonly callerUserId: string,
+	) {
+		super(`Access denied to schedule ${scheduleId} for user ${callerUserId}`);
+		this.name = "ScheduleAccessDeniedError";
+	}
 }
 
 /**
  * Port-level error thrown when cron expression is invalid.
  */
 export class InvalidCronExpressionError extends Error {
-  constructor(
-    public readonly cron: string,
-    public readonly reason: string
-  ) {
-    super(`Invalid cron expression "${cron}": ${reason}`);
-    this.name = "InvalidCronExpressionError";
-  }
+	constructor(
+		public readonly cron: string,
+		public readonly reason: string,
+	) {
+		super(`Invalid cron expression "${cron}": ${reason}`);
+		this.name = "InvalidCronExpressionError";
+	}
 }
 
 /**
  * Port-level error thrown when timezone is invalid.
  */
 export class InvalidTimezoneError extends Error {
-  constructor(public readonly timezone: string) {
-    super(`Invalid timezone: ${timezone}`);
-    this.name = "InvalidTimezoneError";
-  }
+	constructor(public readonly timezone: string) {
+		super(`Invalid timezone: ${timezone}`);
+		this.name = "InvalidTimezoneError";
+	}
 }
 
 export function isScheduleNotFoundError(
-  error: unknown
+	error: unknown,
 ): error is ScheduleNotFoundError {
-  return error instanceof Error && error.name === "ScheduleNotFoundError";
+	return error instanceof Error && error.name === "ScheduleNotFoundError";
 }
 
 export function isScheduleAccessDeniedError(
-  error: unknown
+	error: unknown,
 ): error is ScheduleAccessDeniedError {
-  return error instanceof Error && error.name === "ScheduleAccessDeniedError";
+	return error instanceof Error && error.name === "ScheduleAccessDeniedError";
 }
 
 export function isInvalidCronExpressionError(
-  error: unknown
+	error: unknown,
 ): error is InvalidCronExpressionError {
-  return error instanceof Error && error.name === "InvalidCronExpressionError";
+	return error instanceof Error && error.name === "InvalidCronExpressionError";
+}
+
+/**
+ * Port-level error thrown when a schedule owner fails principal liveness on resume or renew
+ * (stopped principal, missing/expired `schedule:manage` role, or inactive `v2` credential).
+ */
+export class SchedulePrincipalNotLiveError extends Error {
+	constructor(
+		public readonly scheduleId: string,
+		public readonly code: "grant_revoked" | "grant_expired",
+		public readonly reason: string,
+	) {
+		super(`Schedule owner is not eligible to resume ${scheduleId} (${reason})`);
+		this.name = "SchedulePrincipalNotLiveError";
+	}
 }
 
 /**
  * Port-level error thrown when an admin tries to pause a protected system or governance schedule.
  */
 export class SystemScheduleProtectedError extends Error {
-  readonly code = "system_schedule_protected" as const;
-  constructor(public readonly scheduleId: string) {
-    super(`System or governance schedule ${scheduleId} cannot be paused here`);
-    this.name = "SystemScheduleProtectedError";
-  }
+	readonly code = "system_schedule_protected" as const;
+	constructor(public readonly scheduleId: string) {
+		super(`System or governance schedule ${scheduleId} cannot be paused here`);
+		this.name = "SystemScheduleProtectedError";
+	}
 }
 
 /**
  * Port-level error thrown when an admin schedules pagination cursor is invalid.
  */
 export class InvalidAdminScheduleCursorError extends Error {
-  constructor() {
-    super("Invalid admin schedules cursor");
-    this.name = "InvalidAdminScheduleCursorError";
-  }
+	constructor() {
+		super("Invalid admin schedules cursor");
+		this.name = "InvalidAdminScheduleCursorError";
+	}
 }
 
 export function isInvalidTimezoneError(
-  error: unknown
+	error: unknown,
 ): error is InvalidTimezoneError {
-  return error instanceof Error && error.name === "InvalidTimezoneError";
+	return error instanceof Error && error.name === "InvalidTimezoneError";
+}
+
+export function isSchedulePrincipalNotLiveError(
+	error: unknown,
+): error is SchedulePrincipalNotLiveError {
+	return (
+		error instanceof SchedulePrincipalNotLiveError ||
+		(error instanceof Error && error.name === "SchedulePrincipalNotLiveError")
+	);
 }
 
 export function isSystemScheduleProtectedError(
-  error: unknown
+	error: unknown,
 ): error is SystemScheduleProtectedError {
-  return (
-    error instanceof SystemScheduleProtectedError ||
-    (error instanceof Error && error.name === "SystemScheduleProtectedError")
-  );
+	return (
+		error instanceof SystemScheduleProtectedError ||
+		(error instanceof Error && error.name === "SystemScheduleProtectedError")
+	);
 }
 
 export function isInvalidAdminScheduleCursorError(
-  error: unknown
+	error: unknown,
 ): error is InvalidAdminScheduleCursorError {
-  return (
-    error instanceof InvalidAdminScheduleCursorError ||
-    (error instanceof Error && error.name === "InvalidAdminScheduleCursorError")
-  );
+	return (
+		error instanceof InvalidAdminScheduleCursorError ||
+		(error instanceof Error && error.name === "InvalidAdminScheduleCursorError")
+	);
 }
 
 export interface CreateScheduleInput {
-  /** Originating node ID from repo-spec. Routes execution to correct node. */
-  nodeId: string;
-  graphId: string;
-  input: unknown;
-  cron: string;
-  timezone: string;
-  /** Optional org billing account id chosen by the caller (resolved via admission hook). */
-  billTo?: string;
-  /** Optional non-system execution grant lease in days (1..30, defaults to 30). */
-  grantTtlDays?: number;
+	/** Originating node ID from repo-spec. Routes execution to correct node. */
+	nodeId: string;
+	graphId: string;
+	input: unknown;
+	cron: string;
+	timezone: string;
+	/** Optional org billing account id chosen by the caller (resolved via admission hook). */
+	billTo?: string;
+	/** Optional non-system execution grant lease in days (1..30, defaults to 30). */
+	grantTtlDays?: number;
 }
 
 export interface UpdateScheduleInput {
-  input?: unknown;
-  cron?: string;
-  timezone?: string;
-  enabled?: boolean;
-  /** Explicitly renew the non-system execution grant lease (1..30 days). */
-  renewGrant?: boolean;
-  /** Optional lease duration in days when enabling or renewing (1..30). */
-  grantTtlDays?: number;
+	input?: unknown;
+	cron?: string;
+	timezone?: string;
+	enabled?: boolean;
+	/** Explicitly renew the non-system execution grant lease (1..30 days). */
+	renewGrant?: boolean;
+	/** Optional lease duration in days when enabling or renewing (1..30). */
+	grantTtlDays?: number;
 }
 
 /**
@@ -164,18 +188,18 @@ export interface UpdateScheduleInput {
  * and `core__schedule_manage` enforce the exact same payer resolution and free-tier rules.
  */
 export interface ScheduleAdmissionHook {
-  beforeCreate?: (input: {
-    readonly callerUserId: UserId;
-    readonly ownBillingAccountId: string;
-    readonly billTo?: string;
-    readonly graphId: string;
-    readonly input: unknown;
-  }) => Promise<{ readonly billingAccountId: string }>;
-  beforeResume?: (input: {
-    readonly callerUserId: UserId;
-    readonly schedule: ScheduleSpec;
-    readonly nextInput: unknown;
-  }) => Promise<void>;
+	beforeCreate?: (input: {
+		readonly callerUserId: UserId;
+		readonly ownBillingAccountId: string;
+		readonly billTo?: string;
+		readonly graphId: string;
+		readonly input: unknown;
+	}) => Promise<{ readonly billingAccountId: string }>;
+	beforeResume?: (input: {
+		readonly callerUserId: UserId;
+		readonly schedule: ScheduleSpec;
+		readonly nextInput: unknown;
+	}) => Promise<void>;
 }
 
 /**
@@ -184,40 +208,40 @@ export interface ScheduleAdmissionHook {
  * Function properties (not methods) for contravariant param checking on branded types.
  */
 export interface ScheduleUserPort {
-  /**
-   * Creates schedule with grant and scheduleControl.
-   * Per CRUD_IS_TEMPORAL_AUTHORITY: grant → DB → scheduleControl.
-   */
-  createSchedule: (
-    callerUserId: UserId,
-    billingAccountId: string,
-    input: CreateScheduleInput
-  ) => Promise<ScheduleSpec>;
+	/**
+	 * Creates schedule with grant and scheduleControl.
+	 * Per CRUD_IS_TEMPORAL_AUTHORITY: grant → DB → scheduleControl.
+	 */
+	createSchedule: (
+		callerUserId: UserId,
+		billingAccountId: string,
+		input: CreateScheduleInput,
+	) => Promise<ScheduleSpec>;
 
-  /** Lists schedules owned by caller. */
-  listSchedules: (callerUserId: UserId) => Promise<readonly ScheduleSpec[]>;
+	/** Lists schedules owned by caller. */
+	listSchedules: (callerUserId: UserId) => Promise<readonly ScheduleSpec[]>;
 
-  /** Gets schedule by ID, scoped to caller via RLS. */
-  getSchedule: (
-    callerUserId: UserId,
-    scheduleId: string
-  ) => Promise<ScheduleSpec | null>;
+	/** Gets schedule by ID, scoped to caller via RLS. */
+	getSchedule: (
+		callerUserId: UserId,
+		scheduleId: string,
+	) => Promise<ScheduleSpec | null>;
 
-  /**
-   * Updates schedule. Recomputes next_run_at if cron/timezone/enabled changed.
-   * @throws ScheduleNotFoundError, ScheduleAccessDeniedError
-   */
-  updateSchedule: (
-    callerUserId: UserId,
-    scheduleId: string,
-    patch: UpdateScheduleInput
-  ) => Promise<ScheduleSpec>;
+	/**
+	 * Updates schedule. Recomputes next_run_at if cron/timezone/enabled changed.
+	 * @throws ScheduleNotFoundError, ScheduleAccessDeniedError
+	 */
+	updateSchedule: (
+		callerUserId: UserId,
+		scheduleId: string,
+		patch: UpdateScheduleInput,
+	) => Promise<ScheduleSpec>;
 
-  /**
-   * Deletes schedule and revokes associated grant.
-   * @throws ScheduleNotFoundError, ScheduleAccessDeniedError
-   */
-  deleteSchedule: (callerUserId: UserId, scheduleId: string) => Promise<void>;
+	/**
+	 * Deletes schedule and revokes associated grant.
+	 * @throws ScheduleNotFoundError, ScheduleAccessDeniedError
+	 */
+	deleteSchedule: (callerUserId: UserId, scheduleId: string) => Promise<void>;
 }
 
 /**
@@ -227,39 +251,42 @@ export interface ScheduleUserPort {
  * Function properties (not methods) for contravariant param checking on branded types.
  */
 export interface ScheduleWorkerPort {
-  /** Gets schedule by ID for worker processing. */
-  getScheduleForWorker: (
-    actorId: ActorId,
-    scheduleId: string
-  ) => Promise<ScheduleSpec | null>;
+	/** Gets schedule by ID for worker processing. */
+	getScheduleForWorker: (
+		actorId: ActorId,
+		scheduleId: string,
+	) => Promise<ScheduleSpec | null>;
 
-  /** Updates next_run_at after execution (used by worker). */
-  updateNextRunAt: (
-    actorId: ActorId,
-    scheduleId: string,
-    nextRunAt: Date
-  ) => Promise<void>;
+	/** Updates next_run_at after execution (used by worker). */
+	updateNextRunAt: (
+		actorId: ActorId,
+		scheduleId: string,
+		nextRunAt: Date,
+	) => Promise<void>;
 
-  /** Updates last_run_at when execution starts (used by worker). */
-  updateLastRunAt: (
-    actorId: ActorId,
-    scheduleId: string,
-    lastRunAt: Date
-  ) => Promise<void>;
+	/** Updates last_run_at when execution starts (used by worker). */
+	updateLastRunAt: (
+		actorId: ActorId,
+		scheduleId: string,
+		lastRunAt: Date,
+	) => Promise<void>;
 
-  /** Finds enabled schedules with stale next_run_at (used by reconciler). */
-  findStaleSchedules: (actorId: ActorId) => Promise<readonly ScheduleSpec[]>;
+	/** Finds enabled schedules with stale next_run_at (used by reconciler). */
+	findStaleSchedules: (actorId: ActorId) => Promise<readonly ScheduleSpec[]>;
 
-  /**
-   * Conditionally auto-pause a non-governance, non-system schedule whose grant failed terminally.
-   * Returns `{ scheduleId, paused }` or `null` if no matching schedule exists.
-   */
-  pauseScheduleByGrantId: (
-    actorId: ActorId,
-    grantId: string,
-    reason: string,
-    options?: { readonly requireGrantInvalid?: boolean }
-  ) => Promise<{ readonly scheduleId: string; readonly paused: boolean } | null>;
+	/**
+	 * Conditionally auto-pause a non-governance, non-system schedule whose grant failed terminally.
+	 * Returns `{ scheduleId, paused }` or `null` if no matching schedule exists.
+	 */
+	pauseScheduleByGrantId: (
+		actorId: ActorId,
+		grantId: string,
+		reason: string,
+		options?: { readonly requireGrantInvalid?: boolean },
+	) => Promise<{
+		readonly scheduleId: string;
+		readonly paused: boolean;
+	} | null>;
 }
 
 /**
@@ -267,19 +294,19 @@ export interface ScheduleWorkerPort {
  * Never selects or returns `schedules.input`, messages, prompts, or transcripts.
  */
 export interface ScheduleAdminPort {
-  listSchedules: (
-    query: AdminSchedulesListQuery
-  ) => Promise<AdminSchedulesListResponse>;
-  pauseSchedule: (input: {
-    readonly scheduleId: string;
-    readonly adminUserId: string;
-    readonly reason: string;
-  }) => Promise<AdminSchedulePauseResponse>;
+	listSchedules: (
+		query: AdminSchedulesListQuery,
+	) => Promise<AdminSchedulesListResponse>;
+	pauseSchedule: (input: {
+		readonly scheduleId: string;
+		readonly adminUserId: string;
+		readonly reason: string;
+	}) => Promise<AdminSchedulePauseResponse>;
 }
 
 export type {
-  AdminScheduleItem,
-  AdminSchedulePauseResponse,
-  AdminSchedulesListQuery,
-  AdminSchedulesListResponse,
+	AdminScheduleItem,
+	AdminSchedulePauseResponse,
+	AdminSchedulesListQuery,
+	AdminSchedulesListResponse,
 };

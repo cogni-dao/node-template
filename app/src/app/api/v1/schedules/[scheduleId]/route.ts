@@ -32,6 +32,7 @@ import {
   InvalidCronExpressionError,
   InvalidTimezoneError,
   isGrantRevokedError,
+  isSchedulePrincipalNotLiveError,
   ScheduleAccessDeniedError,
   ScheduleNotFoundError,
 } from "@/ports/server";
@@ -108,6 +109,18 @@ function handleRouteError(
       status: billToRefusal.status,
       headers: billToRefusal.headers,
     });
+  }
+
+  if (isSchedulePrincipalNotLiveError(error)) {
+    logRequestWarn(ctx.log, error, error.reason.toUpperCase());
+    return NextResponse.json(
+      {
+        error: "Schedule owner is not eligible to resume",
+        code: error.code,
+        reason: error.reason,
+      },
+      { status: 403 }
+    );
   }
 
   if (isGrantRevokedError(error)) {

@@ -116,7 +116,7 @@ export function ScheduleDetailView({ scheduleId }: { scheduleId: string }) {
                 ? "Operator paused"
                 : "Paused"}
           </Badge>
-          {current.enabled && current.grantExpiresAt && (
+          {lease !== null && (
             <Button
               variant="outline"
               disabled={toggle.isPending || schedule.isError}

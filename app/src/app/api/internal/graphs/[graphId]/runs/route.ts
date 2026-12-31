@@ -1017,7 +1017,9 @@ export const POST = wrapRouteHandlerWithLogging<RouteParams>(
           {
             grantId: executionGrantId,
             reason: freeTierDenied
-              ? "free_tier_not_eligible"
+              ? error.code === "negative_balance"
+                ? "negative_balance"
+                : "free_tier_not_eligible"
               : "insufficient_credits",
             requireGrantInvalid: false,
           }

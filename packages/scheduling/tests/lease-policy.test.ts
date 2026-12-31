@@ -46,7 +46,7 @@ describe("admin schedule metadata contracts", () => {
 	const validItem = {
 		id: "11111111-1111-4111-8111-111111111111",
 		ownerUserId: "22222222-2222-4222-8222-222222222222",
-		ownerName: "agent-a",
+		agentSlug: "agent-a",
 		ownerClass: "external" as const,
 		graphId: "langgraph:cogni",
 		modelProviderKey: "platform",
@@ -64,16 +64,25 @@ describe("admin schedule metadata contracts", () => {
 		grantId: "33333333-3333-4333-8333-333333333333",
 		grantExpiresAt: "2027-01-29T00:00:00.000Z",
 		grantRevokedAt: null,
-		billingAccountId: "44444444-4444-4444-8444-444444444444",
-		balanceCredits: 100,
+		fundingState: "funded" as const,
 		isOrphaned: false,
 		orphanReason: null,
 		isSystem: false,
 	};
 
-	it("strictly forbids input/messages/prompt fields", () => {
+	it("strictly forbids tenant content, human PII, and exact financial fields", () => {
 		expect(AdminScheduleItemSchema.safeParse(validItem).success).toBe(true);
-		for (const forbidden of ["input", "messages", "prompt", "transcript"]) {
+		for (const forbidden of [
+			"input",
+			"messages",
+			"prompt",
+			"transcript",
+			"ownerName",
+			"email",
+			"walletAddress",
+			"billingAccountId",
+			"balanceCredits",
+		]) {
 			expect(
 				AdminScheduleItemSchema.safeParse({
 					...validItem,

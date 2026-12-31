@@ -198,6 +198,7 @@ import {
 	checkPlatformModelAdmission,
 	extractModelRef,
 } from "@/bootstrap/ai/free-tier-admission";
+import { assertScheduleResumeLiveness } from "@/bootstrap/scheduling/resume-liveness";
 import { createScheduleCapability } from "@/bootstrap/capabilities/schedule";
 import { createGithubReadVcsCapability } from "@/bootstrap/capabilities/vcs";
 import { createWebSearchCapability } from "@/bootstrap/capabilities/web-search";
@@ -854,6 +855,10 @@ function createContainer(): Container {
 					input,
 				}),
 			beforeResume: async ({ callerUserId, schedule, nextInput }) => {
+				await assertScheduleResumeLiveness(
+					(userId) => agentAuthority.checkSchedulePrincipalLiveness(userId),
+					{ callerUserId: callerUserId as string, scheduleId: schedule.id },
+				);
 				const grantRows = await serviceDb.$client`
 					SELECT billing_account_id
 					FROM execution_grants
