@@ -298,7 +298,21 @@ function assertRequiredChecksFailClosed(policy, workflows) {
     const providers = findRequiredCheckProviders(workflows, context);
     if (providers.length !== 1) continue; // already reported by the emitter check
     const [{ path, job }] = providers;
-    if (!Object.hasOwn(job ?? {}, "if")) continue; // no condition: cannot skip
+    const hasNeeds =
+      job?.needs !== undefined &&
+      (Array.isArray(job.needs)
+        ? job.needs.length > 0
+        : String(job.needs).trim().length > 0);
+    if (!Object.hasOwn(job ?? {}, "if")) {
+      if (hasNeeds) {
+        fail(
+          path,
+          `required check ${JSON.stringify(context)} has \`needs\` without \`if: always()\`; ` +
+            "it would SKIP on upstream failure and GitHub scores a skipped required check as SUCCESS."
+        );
+      }
+      continue;
+    }
     const condition = String(job.if).replace(/\s+/g, " ").trim();
     if (condition === "always()") continue;
     if (condition.includes("needs.") && condition.includes(".result")) {
@@ -336,31 +350,131 @@ expectEqual(CI_WORKFLOW_PATH, ciWorkflow?.concurrency?.["cancel-in-progress"], t
 const LANES = ["static", "unit", "component"];
 const CI_ACTION_LOCAL = "./.github/actions/node-ci";
 const CI_ACTION_PINNED = /^cogni-dao\/node-template\/\.github\/actions\/node-ci@[0-9a-f]{40}$/;
+const SHARD_ENTRY = /^([1-9][0-9]*)\/([1-9][0-9]*)$/;
 
-for (const lane of LANES) {
-  const job = ciWorkflow?.jobs?.[lane];
-  if (!job) {
-    fail(CI_WORKFLOW_PATH, `jobs must include ${lane}`);
-    continue;
+function jobActionSteps(job) {
+  const steps = Array.isArray(job?.steps) ? job.steps : [];
+  return steps.filter((step) => /(^|\/)\.github\/actions\/node-ci(@|\/|$)/.test(String(step?.uses ?? "")));
+}
+
+function parseNeeds(needs) {
+  if (typeof needs === "string") {
+    const trimmed = needs.trim();
+    return trimmed.length > 0 ? [trimmed] : null;
   }
-  // The lanes run in PARALLEL: each does its own install and build, so gating one on another
+  if (Array.isArray(needs)) {
+    if (needs.length === 0) return null;
+    const out = [];
+    for (const entry of needs) {
+      if (typeof entry !== "string" || entry.trim().length === 0) return null;
+      out.push(entry.trim());
+    }
+    return out;
+  }
+  return null;
+}
+
+function isCompleteShardPartition(shards) {
+  if (!Array.isArray(shards) || shards.length < 2) return false;
+  const total = shards.length;
+  const seen = new Set();
+  for (const raw of shards) {
+    if (typeof raw !== "string") return false;
+    const match = SHARD_ENTRY.exec(raw);
+    if (!match) return false;
+    const index = Number(match[1]);
+    const denom = Number(match[2]);
+    if (denom !== total || index < 1 || index > total || seen.has(index)) return false;
+    seen.add(index);
+  }
+  return seen.size === total;
+}
+
+const SHELL_IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function isSafeGateEchoLine(line, varName) {
+  const safeEchoRe = new RegExp(
+    `^echo "(?:[A-Za-z0-9 _.:,'()-]|\\$${varName}(?![A-Za-z0-9_]))+"$`
+  );
+  return safeEchoRe.test(line);
+}
+
+function parseCanonicalGateRun(run) {
+  if (typeof run !== "string") return null;
+  const lines = run
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith("#"));
+  if (lines.length === 0) return null;
+
+  const checkedVars = new Set();
+  const singleLineRe =
+    /^if \[ "\$([A-Za-z_][A-Za-z0-9_]*)" != "success" \]; then (?:(echo "[^"\n]+"); )?exit 1; fi$/;
+  const openIfRe =
+    /^if \[ "\$([A-Za-z_][A-Za-z0-9_]*)" != "success" \]; then$/;
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+
+    const singleMatch = singleLineRe.exec(line);
+    if (singleMatch) {
+      const [, varName, echoStmt] = singleMatch;
+      if (echoStmt !== undefined && !isSafeGateEchoLine(echoStmt, varName)) {
+        return null;
+      }
+      checkedVars.add(varName);
+      i += 1;
+      continue;
+    }
+
+    const openMatch = openIfRe.exec(line);
+    if (!openMatch) return null;
+    const varName = openMatch[1];
+    i += 1;
+
+    if (i < lines.length && lines[i].startsWith("echo ")) {
+      if (!isSafeGateEchoLine(lines[i], varName)) return null;
+      i += 1;
+    }
+
+    if (i >= lines.length || lines[i] !== "exit 1") return null;
+    i += 1;
+
+    if (i >= lines.length || lines[i] !== "fi") return null;
+    i += 1;
+
+    checkedVars.add(varName);
+  }
+
+  return checkedVars;
+}
+
+const seenActionRefs = new Map();
+
+function validateNodeCiWorkerJob(jobId, job, expectedLane, opts = {}) {
+  // The workers run in PARALLEL: each does its own install and build, so gating one on another
   // only serialised the fast gate onto the critical path.
   if (Object.hasOwn(job, "needs")) {
-    fail(CI_WORKFLOW_PATH, `jobs.${lane} must run in parallel (no \`needs\`); got ${JSON.stringify(job.needs)}`);
+    fail(CI_WORKFLOW_PATH, `jobs.${jobId} must run in parallel (no \`needs\`); got ${JSON.stringify(job.needs)}`);
   }
-  // A required job that cannot fail reports green whatever its steps did.
+  // A required job or worker that cannot fail reports green whatever its steps did.
   if (Object.hasOwn(job, "continue-on-error")) {
-    fail(CI_WORKFLOW_PATH, `jobs.${lane} must not set continue-on-error: it is a required check`);
+    fail(CI_WORKFLOW_PATH, `jobs.${jobId} must not set continue-on-error: it is a required check`);
+  }
+  if (Object.hasOwn(job, "if")) {
+    fail(CI_WORKFLOW_PATH, `jobs.${jobId} must not declare a job-level \`if\`: it must always run`);
   }
   const steps = Array.isArray(job.steps) ? job.steps : [];
   const checkout = steps.find((step) => String(step?.uses ?? "").startsWith("actions/checkout@"));
   if (checkout?.with?.["fetch-depth"] !== 0) {
-    fail(CI_WORKFLOW_PATH, `${lane} must check out with fetch-depth: 0 (the classifier diffs a PR against its base)`);
+    fail(CI_WORKFLOW_PATH, `${jobId} must check out with fetch-depth: 0 (the classifier diffs a PR against its base)`);
   }
-  const actionSteps = steps.filter((step) => /(^|\/)\.github\/actions\/node-ci(@|$)/.test(String(step?.uses ?? "")));
+  const actionSteps = jobActionSteps(job);
   if (actionSteps.length !== 1) {
-    fail(CI_WORKFLOW_PATH, `${lane} must run the node-ci action exactly once; found ${actionSteps.length}`);
-    continue;
+    fail(CI_WORKFLOW_PATH, `${jobId} must run the node-ci action exactly once; found ${actionSteps.length}`);
+    return null;
   }
   const [action] = actionSteps;
   // A pin is a full commit SHA: a tag or branch is mutable, so a moved ref would change CI under a
@@ -368,21 +482,74 @@ for (const lane of LANES) {
   if (action.uses !== CI_ACTION_LOCAL && !CI_ACTION_PINNED.test(action.uses)) {
     fail(
       CI_WORKFLOW_PATH,
-      `${lane} must call ${CI_ACTION_LOCAL} or cogni-dao/node-template/.github/actions/node-ci@<40-char commit SHA>; got ${JSON.stringify(action.uses)}`
+      `${jobId} must call ${CI_ACTION_LOCAL} or cogni-dao/node-template/.github/actions/node-ci@<40-char commit SHA>; got ${JSON.stringify(action.uses)}`
     );
+  } else {
+    const callers = seenActionRefs.get(action.uses) ?? [];
+    callers.push(jobId);
+    seenActionRefs.set(action.uses, callers);
   }
-  expectEqual(CI_WORKFLOW_PATH, action.with?.lane, lane, `${lane} node-ci lane input`);
-  expectEqual(CI_WORKFLOW_PATH, action.with?.node_version, "${{ env.NODE_VERSION }}", `${lane} node-ci node_version input`);
+  expectEqual(CI_WORKFLOW_PATH, action.with?.lane, expectedLane, `${jobId} node-ci lane input`);
+  expectEqual(CI_WORKFLOW_PATH, action.with?.node_version, "${{ env.NODE_VERSION }}", `${jobId} node-ci node_version input`);
   if (Object.hasOwn(action, "if") || Object.hasOwn(action, "continue-on-error")) {
-    fail(CI_WORKFLOW_PATH, `${lane} node-ci step must not be conditional or continue-on-error: it IS the required check`);
+    fail(CI_WORKFLOW_PATH, `${jobId} node-ci step must not be conditional or continue-on-error: it IS the required check`);
+  }
+  if (expectedLane !== "component" && Object.hasOwn(action.with ?? {}, "component_mode")) {
+    fail(CI_WORKFLOW_PATH, `jobs.${jobId} must not pass component_mode on a ${expectedLane} job`);
+  }
+  if (opts.sharded) {
+    if (job?.strategy?.["fail-fast"] !== false) {
+      fail(CI_WORKFLOW_PATH, `jobs.${jobId} must set strategy.fail-fast: false so every shard reports`);
+    }
+    if (job?.strategy?.matrix?.exclude !== undefined || job?.strategy?.matrix?.include !== undefined) {
+      fail(CI_WORKFLOW_PATH, `jobs.${jobId} must not use strategy.matrix.exclude or include on shards`);
+    }
+    if (!isCompleteShardPartition(job?.strategy?.matrix?.shard)) {
+      fail(
+        CI_WORKFLOW_PATH,
+        `jobs.${jobId} must define a complete shard partition in strategy.matrix.shard (e.g. ["1/3","2/3","3/3"]); got ${JSON.stringify(job?.strategy?.matrix?.shard)}`
+      );
+    }
+    expectEqual(CI_WORKFLOW_PATH, action.with?.vitest_shard, "${{ matrix.shard }}", `${jobId} node-ci vitest_shard input`);
+    if (expectedLane === "component") {
+      expectEqual(CI_WORKFLOW_PATH, action.with?.component_mode, "vitest", `${jobId} node-ci component_mode input`);
+      if (Object.hasOwn(action.with ?? {}, "doltgres_command")) {
+        fail(CI_WORKFLOW_PATH, `jobs.${jobId} must not pass doltgres_command on sharded vitest workers`);
+      }
+    }
+  } else if (opts.doltgresOnly) {
+    if (job?.strategy?.matrix !== undefined) {
+      fail(CI_WORKFLOW_PATH, `jobs.${jobId} must not use strategy.matrix on Doltgres acceptance`);
+    }
+    expectEqual(CI_WORKFLOW_PATH, action.with?.component_mode, "doltgres", `${jobId} node-ci component_mode input`);
+    if (typeof action.with?.doltgres_command !== "string" || action.with.doltgres_command.trim() === "") {
+      fail(CI_WORKFLOW_PATH, `jobs.${jobId} must declare a non-empty string doltgres_command`);
+    }
+    if (Object.hasOwn(action.with ?? {}, "vitest_shard")) {
+      fail(CI_WORKFLOW_PATH, `jobs.${jobId} must not pass vitest_shard on Doltgres acceptance`);
+    }
+  } else {
+    if (Object.hasOwn(action.with ?? {}, "vitest_shard")) {
+      fail(CI_WORKFLOW_PATH, `jobs.${jobId} must not pass vitest_shard on an unsharded ${expectedLane} job`);
+    }
+    if (
+      expectedLane === "component" &&
+      action.with?.component_mode !== undefined &&
+      action.with.component_mode !== "all"
+    ) {
+      fail(
+        CI_WORKFLOW_PATH,
+        `jobs.${jobId} must not set component_mode to ${JSON.stringify(action.with.component_mode)} on an unsharded component job (must be unset or "all")`
+      );
+    }
   }
   // node-template, the reference consumer, keeps the full gate: schema drift check on, and the
   // real-Doltgres acceptance lane it owns. A fleet node sets its own inputs.
   if (action.uses === CI_ACTION_LOCAL) {
-    if (lane === "static" && action.with?.db_check !== undefined && String(action.with.db_check) !== "true") {
+    if (expectedLane === "static" && action.with?.db_check !== undefined && String(action.with.db_check) !== "true") {
       fail(CI_WORKFLOW_PATH, 'static must run db:check in node-template (db_check must be unset or "true")');
     }
-    if (lane === "component") {
+    if (expectedLane === "component" && !opts.sharded) {
       expectEqual(
         CI_WORKFLOW_PATH,
         action.with?.doltgres_command,
@@ -391,11 +558,251 @@ for (const lane of LANES) {
       );
     }
   }
+  return action;
+}
+
+const referencedWorkers = new Set();
+
+function assertSafeBashEnv(env, label) {
+  if (!env || typeof env !== "object" || Array.isArray(env)) return;
+  for (const key of Object.keys(env)) {
+    if (key === "BASH_ENV" || key.startsWith("BASH_FUNC_")) {
+      fail(CI_WORKFLOW_PATH, `${label} must not set ${key}`);
+    }
+  }
+}
+
+function validateShardedGateJob(lane, job) {
+  if (lane === "static") {
+    fail(CI_WORKFLOW_PATH, `jobs.static must run in parallel (no \`needs\`); got ${JSON.stringify(job.needs)}`);
+    return;
+  }
+  if (Object.hasOwn(job, "continue-on-error")) {
+    fail(CI_WORKFLOW_PATH, `jobs.${lane} must not set continue-on-error: it is a required check`);
+  }
+  if (job?.strategy?.matrix !== undefined) {
+    fail(CI_WORKFLOW_PATH, `jobs.${lane} must not use strategy.matrix directly`);
+  }
+  if (jobActionSteps(job).length > 0) {
+    fail(CI_WORKFLOW_PATH, `jobs.${lane} gate must not invoke node-ci directly`);
+  }
+  const condition = Object.hasOwn(job, "if") ? String(job.if).replace(/\s+/g, " ").trim() : "";
+  if (condition !== "always()") {
+    fail(CI_WORKFLOW_PATH, `jobs.${lane} must declare \`if: always()\` when it has \`needs\`; got ${JSON.stringify(job.if)}`);
+  }
+  const workflowShell = ciWorkflow?.defaults?.run?.shell;
+  if (workflowShell !== undefined && workflowShell !== "bash") {
+    fail(
+      CI_WORKFLOW_PATH,
+      `workflow defaults.run.shell must be unset or "bash"; got ${JSON.stringify(workflowShell)}`
+    );
+  }
+  const jobShell = job?.defaults?.run?.shell;
+  if (jobShell !== undefined && jobShell !== "bash") {
+    fail(
+      CI_WORKFLOW_PATH,
+      `jobs.${lane} gate defaults.run.shell must be unset or "bash"; got ${JSON.stringify(jobShell)}`
+    );
+  }
+  if (job.env !== undefined) {
+    if (typeof job.env !== "object" || job.env === null || Array.isArray(job.env)) {
+      fail(CI_WORKFLOW_PATH, `jobs.${lane} gate env must be a mapping`);
+    } else {
+      assertSafeBashEnv(job.env, `jobs.${lane} gate env`);
+    }
+  }
+  const needsList = parseNeeds(job.needs);
+  if (!needsList || new Set(needsList).size !== needsList.length) {
+    fail(CI_WORKFLOW_PATH, `jobs.${lane}.needs must be a non-empty unique list of worker jobs; got ${JSON.stringify(job.needs)}`);
+    return;
+  }
+  let shardedCount = 0;
+  let doltgresCount = 0;
+  for (const dep of needsList) {
+    if (dep === lane || LANES.includes(dep)) {
+      fail(CI_WORKFLOW_PATH, `jobs.${lane} must not depend on required lane ${JSON.stringify(dep)}`);
+      continue;
+    }
+    const depJob = ciWorkflow?.jobs?.[dep];
+    if (!depJob) {
+      fail(CI_WORKFLOW_PATH, `jobs.${lane}.needs references missing job ${JSON.stringify(dep)}`);
+      continue;
+    }
+    referencedWorkers.add(dep);
+    const depActions = jobActionSteps(depJob);
+    if (depActions.length !== 1) {
+      validateNodeCiWorkerJob(dep, depJob, lane);
+      continue;
+    }
+    const depLane = depActions[0]?.with?.lane;
+    if (depLane !== lane) {
+      expectEqual(CI_WORKFLOW_PATH, depLane, lane, `${dep} node-ci lane input`);
+      continue;
+    }
+    if (lane === "unit") {
+      shardedCount += 1;
+      validateNodeCiWorkerJob(dep, depJob, "unit", { sharded: true });
+    } else {
+      const mode = depActions[0]?.with?.component_mode;
+      if (mode === "vitest") {
+        shardedCount += 1;
+        validateNodeCiWorkerJob(dep, depJob, "component", { sharded: true });
+      } else if (mode === "doltgres") {
+        doltgresCount += 1;
+        validateNodeCiWorkerJob(dep, depJob, "component", { doltgresOnly: true });
+      } else {
+        fail(
+          CI_WORKFLOW_PATH,
+          `jobs.${dep} component worker must set component_mode to "vitest" or "doltgres"; got ${JSON.stringify(mode)}`
+        );
+      }
+    }
+  }
+  if (lane === "unit" && shardedCount !== 1) {
+    fail(CI_WORKFLOW_PATH, `jobs.unit must depend on exactly 1 sharded unit worker; found ${shardedCount}`);
+  }
+  if (lane === "component") {
+    if (shardedCount !== 1) {
+      fail(CI_WORKFLOW_PATH, `jobs.component must depend on exactly 1 sharded vitest component worker; found ${shardedCount}`);
+    }
+    if (doltgresCount !== 1) {
+      fail(CI_WORKFLOW_PATH, `jobs.component must depend on exactly 1 component_mode=doltgres worker; found ${doltgresCount}`);
+    }
+  }
+  const steps = Array.isArray(job.steps) ? job.steps : [];
+  if (steps.length === 0) {
+    fail(CI_WORKFLOW_PATH, `jobs.${lane} gate must define at least one step asserting upstream results`);
+    return;
+  }
+  const coveredDeps = new Set();
+  for (const step of steps) {
+    if (!step || typeof step !== "object" || Array.isArray(step)) {
+      fail(CI_WORKFLOW_PATH, `jobs.${lane} gate step must be a mapping`);
+      continue;
+    }
+    let stepOk = true;
+    if (Object.hasOwn(step, "continue-on-error")) {
+      fail(CI_WORKFLOW_PATH, `jobs.${lane} gate step must not set continue-on-error`);
+      stepOk = false;
+    }
+    if (Object.hasOwn(step, "if")) {
+      fail(CI_WORKFLOW_PATH, `jobs.${lane} gate step must not set \`if\``);
+      stepOk = false;
+    }
+    if (Object.hasOwn(step, "shell")) {
+      fail(CI_WORKFLOW_PATH, `jobs.${lane} gate step must not set \`shell\``);
+      stepOk = false;
+    }
+    if (Object.hasOwn(step, "uses")) {
+      fail(CI_WORKFLOW_PATH, `jobs.${lane} gate step must not invoke actions (\`uses\`)`);
+      stepOk = false;
+    }
+    const boundVars = new Map();
+    if (step.env !== undefined) {
+      if (typeof step.env !== "object" || step.env === null || Array.isArray(step.env)) {
+        fail(CI_WORKFLOW_PATH, `jobs.${lane} gate step env must be a mapping`);
+        stepOk = false;
+      } else {
+        for (const [key, value] of Object.entries(step.env)) {
+          if (key === "BASH_ENV" || key.startsWith("BASH_FUNC_")) {
+            fail(CI_WORKFLOW_PATH, `jobs.${lane} gate step env must not set ${key}`);
+            stepOk = false;
+            continue;
+          }
+          if (!SHELL_IDENT.test(key)) {
+            fail(
+              CI_WORKFLOW_PATH,
+              `jobs.${lane} gate step env key ${JSON.stringify(key)} must be a valid shell identifier`
+            );
+            stepOk = false;
+            continue;
+          }
+          const match = /^\$\{\{\s*needs\.([A-Za-z_][A-Za-z0-9_-]*)\.result\s*\}\}$/.exec(
+            String(value ?? "").trim()
+          );
+          if (!match || !needsList.includes(match[1])) {
+            fail(
+              CI_WORKFLOW_PATH,
+              `jobs.${lane} gate step env ${key} must bind \${{ needs.<dep>.result }} for a declared need; got ${JSON.stringify(value)}`
+            );
+            stepOk = false;
+            continue;
+          }
+          boundVars.set(key, match[1]);
+        }
+      }
+    }
+    const checkedVars = parseCanonicalGateRun(step.run);
+    if (!checkedVars) {
+      fail(
+        CI_WORKFLOW_PATH,
+        `jobs.${lane} gate step run must contain only canonical fail-closed \`if [ "$VAR" != "success" ]; then ... exit 1; fi\` blocks`
+      );
+      stepOk = false;
+    } else {
+      for (const varName of checkedVars) {
+        if (!boundVars.has(varName)) {
+          fail(
+            CI_WORKFLOW_PATH,
+            `jobs.${lane} gate step checks unbound variable ${JSON.stringify(varName)} (must be bound in step env as \${{ needs.<dep>.result }})`
+          );
+          stepOk = false;
+        }
+      }
+    }
+    if (stepOk && checkedVars) {
+      for (const varName of checkedVars) {
+        coveredDeps.add(boundVars.get(varName));
+      }
+    }
+  }
+  for (const dep of needsList) {
+    if (!coveredDeps.has(dep)) {
+      fail(
+        CI_WORKFLOW_PATH,
+        `jobs.${lane} gate must fail closed on needs.${dep}.result (exit 1 unless 'success')`
+      );
+    }
+  }
+}
+
+for (const lane of LANES) {
+  const job = ciWorkflow?.jobs?.[lane];
+  if (!job) {
+    fail(CI_WORKFLOW_PATH, `jobs must include ${lane}`);
+    continue;
+  }
+  if (Object.hasOwn(job, "needs") && lane !== "static") {
+    validateShardedGateJob(lane, job);
+  } else {
+    validateNodeCiWorkerJob(lane, job, lane);
+  }
+}
+
+for (const [jobId, job] of Object.entries(ciWorkflow?.jobs ?? {})) {
+  if (LANES.includes(jobId) || referencedWorkers.has(jobId)) continue;
+  if (jobActionSteps(job).length > 0) {
+    fail(
+      CI_WORKFLOW_PATH,
+      `jobs.${jobId} invokes node-ci but is unreferenced (orphaned) by its required lane gate`
+    );
+  }
+}
+
+if (seenActionRefs.size > 1) {
+  const summary = [...seenActionRefs.entries()]
+    .map(([ref, jobs]) => `${ref} (${jobs.join(", ")})`)
+    .join("; ");
+  fail(
+    CI_WORKFLOW_PATH,
+    `all node-ci callers in ci.yaml must pin the same commit SHA; found ${seenActionRefs.size}: ${summary}`
+  );
 }
 // FORK_FREEDOM: CI runs without secrets.
 if (JSON.stringify(ciWorkflow).includes("secrets.")) {
   fail(CI_WORKFLOW_PATH, "ci.yaml must not reference secrets (FORK_FREEDOM)");
 }
+assertSafeBashEnv(ciWorkflow?.env, "workflow env");
 
 // task.0127 AFFECTED_ON_PR_FULL_ON_QUEUE: the step-level `if:` expressions in the action ARE the
 // scoping policy, so pin their behaviour, not their text. Each condition is evaluated against
@@ -632,7 +1039,7 @@ function assertCiAction(actionFile) {
 
 if (existsSync(CI_ACTION_PATH)) {
   assertCiAction(readFileSync(CI_ACTION_PATH, "utf8"));
-} else if (LANES.some((lane) => ciWorkflow?.jobs?.[lane]?.steps?.some((step) => step?.uses === CI_ACTION_LOCAL))) {
+} else if (Object.values(ciWorkflow?.jobs ?? {}).some((job) => jobActionSteps(job).some((step) => step?.uses === CI_ACTION_LOCAL))) {
   fail(CI_ACTION_PATH, "ci.yaml calls the local node-ci action but the action file is missing");
 }
 
