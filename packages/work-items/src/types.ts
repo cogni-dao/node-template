@@ -18,7 +18,8 @@ import type { Tagged } from "type-fest";
 import type { WorkItemDto } from "./contracts.js";
 import type { WorkItemMove } from "./moves.js";
 import type { WorkItemSortBy, WorkItemSortDirection } from "./query-order.js";
-import { rankScore } from "./scores.js";
+import type { WorkItemRankPolicyInput } from "./rank-policy.js";
+import { resolveWorkItemRankPolicy } from "./rank-policy.js";
 
 // ── Identity ──────────────────────────────────────────
 
@@ -30,7 +31,15 @@ export type Revision = string;
 
 // ── Work item type ────────────────────────────────────
 
-export type WorkItemType = "task" | "bug" | "story" | "spike" | "subtask";
+export const WORK_ITEM_TYPES = [
+  "task",
+  "bug",
+  "story",
+  "spike",
+  "subtask",
+] as const;
+
+export type WorkItemType = (typeof WORK_ITEM_TYPES)[number];
 
 // ── Actor eligibility ────────────────────────────────
 // Routing hint for work selection: "safe for autonomous AI handling" (ai),
@@ -169,13 +178,18 @@ export function toWorkItemId(raw: string): WorkItemId {
   return raw as WorkItemId;
 }
 
-export function toWorkItemDto(item: WorkItem): WorkItemDto {
+export function toWorkItemDto(
+  item: WorkItem,
+  rankPolicy?: WorkItemRankPolicyInput
+): WorkItemDto {
   const { actor, moves, ...fields } = item;
+  const computed = resolveWorkItemRankPolicy(rankPolicy).evaluate(item);
   return {
     ...fields,
     ...(actor !== "either" && { actor }),
     ...(moves !== undefined && { moves: moves.map((m) => ({ ...m })) }),
-    rankScore: rankScore(item.scores),
+    // Explicit null marks a server-evaluated unscored item so UI never falls back to default WSJF.
+    rankScore: computed ?? null,
     assignees: item.assignees.map((a) => ({ ...a })),
     externalRefs: item.externalRefs.map((r) => ({ ...r })),
     labels: [...item.labels],

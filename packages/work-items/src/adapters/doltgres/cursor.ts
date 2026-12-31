@@ -2,11 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /** Versioned order-bound keyset. The native SQL projection owns the exact key. */
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../canonical-sha256.js";
 import {
   normalizeWorkItemOrder,
   type WorkItemOrder,
 } from "../../query-order.js";
+import { DEFAULT_COMPILED_RANK_POLICY } from "../../rank-policy.js";
 import type { WorkQuery } from "../../types.js";
 
 export function queryIdentity(query: WorkQuery = {}): string {
@@ -31,8 +32,9 @@ export function queryIdentity(query: WorkQuery = {}): string {
     assignee: query.assignee && (query.assignee.kind === "user" ? { kind: "user", userId: query.assignee.userId } : query.assignee.kind === "agent" ? { kind: "agent", agentId: query.assignee.agentId } : { kind: "system", serviceId: query.assignee.serviceId }),
     relatedTo: query.relatedTo,
   };
-  return createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
+  return sha256Hex(JSON.stringify(normalized));
 }
+const POLICY_HASH_HEX = /^[a-f0-9]{64}$/;
 export class InvalidCursorError extends Error {
   constructor(message = "invalid_cursor: restart pagination without a cursor") {
     super(message);
@@ -40,7 +42,8 @@ export class InvalidCursorError extends Error {
   }
 }
 export type WorkItemCursor = WorkItemOrder & {
-  v: 2;
+  v: 3;
+  policyHash: string;
   filter: string;
   key: string | null;
   keyRef?: string;
@@ -53,14 +56,17 @@ export function decodeCursor(
   raw: string,
   order: WorkItemOrder | undefined,
   filter: string,
+  policyHash: string = DEFAULT_COMPILED_RANK_POLICY.hash,
 ): WorkItemCursor {
   try {
     if (!raw || raw.length > 2048 || !/^[A-Za-z0-9_-]+$/.test(raw))
       throw new Error();
     const value = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
     if (
-      !value ||
-      value.v !== 2 ||
+      value?.v !== 3 ||
+      typeof value.policyHash !== "string" ||
+      !POLICY_HASH_HEX.test(value.policyHash) ||
+      value.policyHash !== policyHash ||
       typeof value.filter !== "string" ||
       value.filter !== filter ||
       typeof value.id !== "string" ||
@@ -101,7 +107,8 @@ export function decodeCursor(
         throw new Error();
     }
     return {
-      v: 2,
+      v: 3,
+      policyHash: value.policyHash,
       filter: value.filter,
       ...normalized,
       key: value.key,

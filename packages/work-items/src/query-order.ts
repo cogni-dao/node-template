@@ -2,7 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Cogni-DAO
 
 /** Shared work query ordering; unknown keys last, id ASC resolves every tie. */
-import { rankScore } from "./scores.js";
+import {
+  resolveWorkItemRankPolicy,
+  type WorkItemRankPolicyInput,
+} from "./rank-policy.js";
 import type { WorkItem } from "./types.js";
 
 export const WORK_ITEM_SORT_FIELDS = [
@@ -44,8 +47,18 @@ export function normalizeWorkItemOrder(
 
 export type WorkItemOrderKey = { value: string | number | undefined; id: string };
 
-export function workItemOrderKey(item: WorkItem, order: WorkItemOrder): WorkItemOrderKey {
-  return { value: order.sortBy === "rankScore" ? rankScore(item.scores) : item[order.sortBy], id: item.id };
+export function workItemOrderKey(
+  item: WorkItem,
+  order: WorkItemOrder,
+  rankPolicy?: WorkItemRankPolicyInput
+): WorkItemOrderKey {
+  return {
+    value:
+      order.sortBy === "rankScore"
+        ? resolveWorkItemRankPolicy(rankPolicy).evaluate(item)
+        : item[order.sortBy],
+    id: item.id,
+  };
 }
 
 export function compareWorkItemKeys(a: WorkItemOrderKey, b: WorkItemOrderKey, order: WorkItemOrder): number {
@@ -57,6 +70,19 @@ export function compareWorkItemKeys(a: WorkItemOrderKey, b: WorkItemOrderKey, or
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
-export function compareWorkItems(a: WorkItem, b: WorkItem, order: WorkItemOrder): number {
-  return compareWorkItemKeys(workItemOrderKey(a, order), workItemOrderKey(b, order), order);
+export function compareWorkItems(
+  a: WorkItem,
+  b: WorkItem,
+  order: WorkItemOrder,
+  rankPolicy?: WorkItemRankPolicyInput
+): number {
+  const compiled =
+    order.sortBy === "rankScore"
+      ? resolveWorkItemRankPolicy(rankPolicy)
+      : undefined;
+  return compareWorkItemKeys(
+    workItemOrderKey(a, order, compiled),
+    workItemOrderKey(b, order, compiled),
+    order
+  );
 }

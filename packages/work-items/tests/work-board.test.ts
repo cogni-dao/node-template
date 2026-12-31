@@ -16,6 +16,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 
+import { DEFAULT_COMPILED_RANK_POLICY } from "../src/rank-policy.js";
 import {
   decodeCursor,
   encodeCursor,
@@ -179,7 +180,8 @@ function fixtureReader(perStatus: number) {
         endCursor:
           hasMore && last
             ? encodeCursor({
-                v: 2,
+                v: 3,
+                policyHash: DEFAULT_COMPILED_RANK_POLICY.hash,
                 filter: identity,
                 sortBy: "rankScore",
                 sortDirection: "desc",

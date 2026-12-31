@@ -46,8 +46,12 @@ import type {
   WorkQuery,
   WorkRelation
 } from "../../types.js";
+import {
+  type CompiledWorkItemRankPolicy,
+  resolveWorkItemRankPolicy,
+  type WorkItemRankPolicyInput,
+} from "../../rank-policy.js";
 import { toWorkItemId } from "../../types.js";
-import { rankScore } from "../../scores.js";
 import {
   InvalidTransitionError,
   StaleRevisionError,
@@ -206,7 +210,11 @@ function assertContained(resolved: string, parent: string): void {
 
 // ── Query helpers ────────────────────────────────────
 
-function matchesQuery(item: WorkItem, query: WorkQuery): boolean {
+function matchesQuery(
+  item: WorkItem,
+  query: WorkQuery,
+  rankPolicy: CompiledWorkItemRankPolicy
+): boolean {
   if (
     query.ids?.length &&
     !query.ids.some((qid) => (qid as string) === (item.id as string))
@@ -230,7 +238,7 @@ function matchesQuery(item: WorkItem, query: WorkQuery): boolean {
     (!item.projectId || !query.projectIds.includes(item.projectId))
   )
     return false;
-  const score = rankScore(item.scores);
+  const score = rankPolicy.evaluate(item);
   if (
     query.rankMin !== undefined &&
     (score === undefined || score < query.rankMin)
@@ -271,8 +279,8 @@ function matchesQuery(item: WorkItem, query: WorkQuery): boolean {
     if (!item.labels.some((label) => label.startsWith(prefix))) return false;
   }
   if (query.scored !== undefined) {
-    // Scores are Doltgres-only, so a markdown item is always unscored.
-    if ((rankScore(item.scores) !== undefined) !== query.scored) return false;
+    // Scores are Doltgres-only, so a markdown item is always unscored under the default policy.
+    if ((score !== undefined) !== query.scored) return false;
   }
   if (query.text) {
     const t = query.text.toLowerCase();
@@ -284,11 +292,22 @@ function matchesQuery(item: WorkItem, query: WorkQuery): boolean {
 
 // ── Pagination cursor ────────────────────────────────
 
-const MARKDOWN_CURSOR_PREFIX = "md3:";
-function encodeMarkdownCursor(item: WorkItem, order: WorkItemOrder, query: WorkQuery): string {
-  const key = workItemOrderKey(item, order);
+const MARKDOWN_CURSOR_PREFIX = "md4:";
+const POLICY_HASH_HEX = /^[a-f0-9]{64}$/;
+function encodeMarkdownCursor(
+  item: WorkItem,
+  order: WorkItemOrder,
+  query: WorkQuery,
+  rankPolicy: CompiledWorkItemRankPolicy
+): string {
+  const key = workItemOrderKey(item, order, rankPolicy);
   const encode = (payload: object) => MARKDOWN_CURSOR_PREFIX + Buffer.from(JSON.stringify(payload)).toString("base64url");
-  const common = { id: key.id, ...order, filter: queryIdentity(query) };
+  const common = {
+    id: key.id,
+    ...order,
+    filter: queryIdentity(query),
+    policyHash: rankPolicy.hash,
+  };
   if (typeof key.value === "string") {
     if (key.value.length <= 1024) {
       const cursor = encode({ value: key.value, ...common });
@@ -298,7 +317,13 @@ function encodeMarkdownCursor(item: WorkItem, order: WorkItemOrder, query: WorkQ
   }
   return encode({ value: key.value ?? null, ...common });
 }
-function decodeMarkdownCursor(cursor: string | undefined, order: WorkItemOrder, query: WorkQuery, entries: FileEntry[]): WorkItemOrderKey | undefined {
+function decodeMarkdownCursor(
+  cursor: string | undefined,
+  order: WorkItemOrder,
+  query: WorkQuery,
+  entries: FileEntry[],
+  rankPolicy: CompiledWorkItemRankPolicy
+): WorkItemOrderKey | undefined {
   if (cursor === undefined) return undefined;
   try {
     if (!cursor.startsWith(MARKDOWN_CURSOR_PREFIX) || cursor.length > 2048 || !/^[A-Za-z0-9_-]+$/.test(cursor.slice(MARKDOWN_CURSOR_PREFIX.length))) throw new Error();
@@ -306,13 +331,22 @@ function decodeMarkdownCursor(cursor: string | undefined, order: WorkItemOrder, 
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
     const value = parsed as Record<string, unknown>;
     const numeric = ["rankScore", "priority", "rank", "estimate"].includes(order.sortBy);
-    if (typeof value.id !== "string" || !value.id || value.id.length > 512 ||
-      value.filter !== queryIdentity(query) || value.sortBy !== order.sortBy || value.sortDirection !== order.sortDirection) throw new Error();
+    if (
+      typeof value.id !== "string" ||
+      !value.id ||
+      value.id.length > 512 ||
+      typeof value.policyHash !== "string" ||
+      !POLICY_HASH_HEX.test(value.policyHash) ||
+      value.policyHash !== rankPolicy.hash ||
+      value.filter !== queryIdentity(query) ||
+      value.sortBy !== order.sortBy ||
+      value.sortDirection !== order.sortDirection
+    ) throw new Error();
     if (value.keyRef !== undefined) {
       if (numeric || value.value !== undefined || typeof value.keyRef !== "string" || !/^[a-f0-9]{64}$/.test(value.keyRef)) throw new Error();
       const entry = entries.find((candidate) => candidate.item.id === value.id);
       if (!entry) throw new Error();
-      const key = workItemOrderKey(entry.item, order);
+      const key = workItemOrderKey(entry.item, order, rankPolicy);
       if (typeof key.value !== "string" || createHash("sha256").update(key.value).digest("hex") !== value.keyRef) throw new Error();
       return key;
     }
@@ -323,10 +357,22 @@ function decodeMarkdownCursor(cursor: string | undefined, order: WorkItemOrder, 
 
 // ── Adapter class ────────────────────────────────────
 
+export interface MarkdownWorkItemAdapterOptions {
+  /** Optional declarative ranking policy governing sort/filter and cursor `policyHash`. */
+  readonly rankPolicy?: WorkItemRankPolicyInput;
+}
+
 export class MarkdownWorkItemAdapter
   implements WorkItemQueryPort, WorkItemCommandPort
 {
-  constructor(private readonly workDir: string) {}
+  private readonly rankPolicy: CompiledWorkItemRankPolicy;
+
+  constructor(
+    private readonly workDir: string,
+    options: MarkdownWorkItemAdapterOptions = {}
+  ) {
+    this.rankPolicy = resolveWorkItemRankPolicy(options.rankPolicy);
+  }
 
   // ── QueryPort ──────────────────────────────────────
 
@@ -343,21 +389,24 @@ export class MarkdownWorkItemAdapter
     let items = entries.map((e) => e.item);
 
     if (query) {
-      items = items.filter((item) => matchesQuery(item, query));
+      items = items.filter((item) => matchesQuery(item, query, this.rankPolicy));
     }
 
     const order = normalizeWorkItemOrder(query);
-    items.sort((a, b) => compareWorkItems(a, b, order));
+    items.sort((a, b) => compareWorkItems(a, b, order, this.rankPolicy));
 
     // NO_SILENT_TRUNCATION: a page cut short by `limit` returns `nextCursor`, so a
     // caller that walks pages (e.g. a complete backlog snapshot) never mistakes the
     // first page for the whole backlog.
-    const boundary = decodeMarkdownCursor(query?.cursor, order, query ?? {}, entries);
-    const rest = boundary ? items.filter((item) => compareWorkItemKeys(workItemOrderKey(item, order), boundary, order) > 0) : items;
-    if (query?.limit && rest.length > query.limit) {
+    const boundary = decodeMarkdownCursor(query?.cursor, order, query ?? {}, entries, this.rankPolicy);
+    const rest = boundary
+      ? items.filter((item) => compareWorkItemKeys(workItemOrderKey(item, order, this.rankPolicy), boundary, order) > 0)
+      : items;
+    const lastItem = query?.limit ? rest[query.limit - 1] : undefined;
+    if (query?.limit && rest.length > query.limit && lastItem) {
       return {
         items: rest.slice(0, query.limit),
-        nextCursor: encodeMarkdownCursor(rest[query.limit - 1]!, order, query)
+        nextCursor: encodeMarkdownCursor(lastItem, order, query, this.rankPolicy)
       };
     }
     return { items: rest };

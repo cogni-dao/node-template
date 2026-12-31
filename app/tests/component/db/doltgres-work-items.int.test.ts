@@ -23,7 +23,22 @@ import {
 	WORK_TEXT_SCAN_MAX_ROWS,
 	type WorkItem,
 } from "@cogni/work-items";
-import { rankScoreSql } from "../../../../packages/work-items/src/rank-policy";
+import {
+	compileWorkItemRankPolicy,
+	createWeightedRankPolicy,
+	DEFAULT_COMPILED_RANK_POLICY,
+	DEFAULT_WORK_ITEM_RANK_POLICY,
+	rankScoreSql,
+} from "../../../../packages/work-items/src/rank-policy";
+import {
+	DoltgresWorkItemAdapter as WorkspaceDoltgresWorkItemAdapter,
+} from "../../../../packages/work-items/src/adapters/doltgres/adapter";
+import {
+	InvalidCursorError as WorkspaceInvalidCursorError,
+	encodeCursor as workspaceEncodeCursor,
+	queryIdentity as workspaceQueryIdentity,
+} from "../../../../packages/work-items/src/adapters/doltgres/cursor";
+import { evaluateMove as workspaceEvaluateMove } from "../../../../packages/work-items/src/gates";
 import { acquireDoltWriterLocks } from "@cogni-dao/doltgres-admission";
 import postgres, { type Sql } from "postgres";
 import {
@@ -115,7 +130,7 @@ describe("Doltgres 0.57.3 work-item acceptance", () => {
 
 	// A seed/protocol failure must never touch the legacy writer, namespace or
 	// allocator floor. Both fixtures use this container, but separate migrated DBs.
-	async function summaryDatabase(suffix: "precision" | "growth" | "board") {
+	async function summaryDatabase(suffix: "precision" | "growth" | "board" | "rank-policy") {
 		const slug = `node-template-work-items-summary-${suffix}`;
 		const name = `knowledge_${slug.replaceAll("-", "_")}`;
 		const bootstrap = postgres(dbUrl, { max: 1, fetch_types: false });
@@ -3822,4 +3837,344 @@ if (role === 'original') {
 			await Promise.all([fresh, blocker].map((c) => c.end({ timeout: 0 })));
 		}
 	}, 30_000);
+
+	it("WorkItemRankPolicy proves exact TS === Doltgres 0.57.3 SQL parity across AST nodes, predicates, malformed JSONB, pagination, and gates", async () => {
+		const url = await summaryDatabase("rank-policy");
+		const writer = postgres(url, { max: 1, fetch_types: false });
+		const reader = postgres(url, { max: 1, fetch_types: false });
+		try {
+			interface SeedRow {
+				id: string;
+				type: string;
+				status: string;
+				priority: number | null;
+				scores: unknown;
+				labels: unknown;
+				moves: unknown;
+			}
+			const full = (o: Partial<Record<string, unknown>> = {}) => ({
+				goal: { v: 4 },
+				time: { v: 3 },
+				unblocks: { v: 4 },
+				ease: { v: 4 },
+				confidence: { v: 4 },
+				agent: { v: 4 },
+				...o,
+			});
+			const rows: SeedRow[] = [
+				{
+					id: "task.8001",
+					type: "task",
+					status: "needs_implement",
+					priority: 1,
+					scores: full({ ev: { v: 5 } }),
+					labels: ["goal:g1", "p0_hot", "wild%card!bang", "it's"],
+					moves: [
+						{ metricId: "m-slot0", direction: "up", baselineObservationId: null },
+						{ metricId: "m-slot1", direction: "down", baselineObservationId: null },
+						{ metricId: "m-slot2", direction: null, baselineObservationId: "fleet-train-lag" },
+					],
+				},
+				{
+					id: "bug.8002",
+					type: "bug",
+					status: "needs_design",
+					priority: null,
+					scores: full({ ease: { v: 5 }, ev: { v: 0 } }),
+					labels: ["p0Xhot", "goal:g1"],
+					moves: [{ metricId: "fleet-train-lag", direction: "down", baselineObservationId: null }],
+				},
+				{
+					id: "story.8003",
+					type: "story",
+					status: "needs_implement",
+					priority: 5,
+					scores: { goal: { v: 3 }, time: { v: 2 }, unblocks: { v: 1 }, ease: { v: "4" }, confidence: { v: true }, agent: { v: 4 } },
+					labels: { not: "an-array", fake: "p0_hot" },
+					moves: { not: "an-array" },
+				},
+				{
+					id: "spike.8004",
+					type: "spike",
+					status: "needs_research",
+					priority: 3,
+					scores: { goal: { v: 4 } },
+					labels: [],
+					moves: [null],
+				},
+				{
+					id: "subtask.8005",
+					type: "subtask",
+					status: "needs_implement",
+					priority: 2,
+					scores: full({ ease: { v: 1 }, goal: { v: 2 } }),
+					labels: ["goal:g1"],
+					moves: [{ metricId: "fleet-train-lag", direction: "invalid-dir", baselineObservationId: null }],
+				},
+				{
+					id: "task.8006",
+					type: "task",
+					status: "needs_implement",
+					priority: 4,
+					scores: null,
+					labels: "not-an-array",
+					moves: [],
+				},
+				{
+					id: "task.8007",
+					type: "task",
+					status: "needs_implement",
+					priority: null,
+					scores: full({ ease: { v: 2 }, time: { v: 0 } }),
+					labels: ["wildXcard!bang"],
+					moves: null,
+				},
+				{
+					id: "task.8008",
+					type: "task",
+					status: "needs_implement",
+					priority: 2,
+					scores: { goal: { v: 3 }, time: { v: 5 }, ease: { v: 3 } },
+					labels: ["it's", "p0_hot"],
+					moves: [{ metricId: "other-metric", direction: "up", baselineObservationId: null }],
+				},
+			];
+
+			for (const row of rows) {
+				await writer.unsafe(
+					`INSERT INTO work_items (id, type, title, status, node, priority, scores, labels, moves) VALUES (${literal(row.id)}, ${literal(row.type)}, ${literal(`rank ${row.id}`)}, ${literal(row.status)}, 'rank-policy', ${row.priority === null ? "NULL" : row.priority}, ${row.scores === null ? "NULL" : `${literal(JSON.stringify(row.scores))}::jsonb`}, ${`${literal(JSON.stringify(row.labels))}::jsonb`}, ${row.moves === null ? "NULL" : `${literal(JSON.stringify(row.moves))}::jsonb`})`,
+				);
+			}
+			await commitSummarySeed(writer);
+
+			const assertParity = async (
+				label: string,
+				compiled: ReturnType<typeof compileWorkItemRankPolicy>,
+				toInput: (row: SeedRow) => Parameters<typeof compiled.evaluate>[0],
+			) => {
+				const sqlRows = (await reader.unsafe(
+					`SELECT id, (${compiled.toSql()}) AS score FROM work_items ORDER BY id ASC`,
+				)) as Array<{ id: string; score: number | string | null }>;
+				expect(sqlRows.length, label).toBe(rows.length);
+				const byId = new Map(sqlRows.map((r) => [String(r.id), r.score]));
+				for (const row of rows) {
+					const tsValue = compiled.evaluate(toInput(row));
+					const rawSql = byId.get(row.id);
+					if (tsValue === undefined) {
+						expect(rawSql, `${label} ${row.id} expected NULL`).toBeNull();
+					} else {
+						expect(rawSql, `${label} ${row.id} expected finite number`).not.toBeNull();
+						expect(Number(rawSql), `${label} ${row.id}`).toBeCloseTo(tsValue, 10);
+					}
+				}
+			};
+
+			const evalInput = (r: SeedRow) => ({
+				scores:
+					r.scores && typeof r.scores === "object"
+						? (r.scores as Record<string, { v: number }>)
+						: undefined,
+				labels: Array.isArray(r.labels) ? (r.labels as string[]) : undefined,
+				status: r.status,
+				type: r.type,
+				moves: Array.isArray(r.moves) ? (r.moves as unknown[]) : undefined,
+				priority: r.priority,
+			});
+
+			// 1. Default policy bit-for-bit parity.
+			await assertParity("default", DEFAULT_COMPILED_RANK_POLICY, evalInput);
+			expect(rankScoreSql(DEFAULT_WORK_ITEM_RANK_POLICY)).toBe(DEFAULT_COMPILED_RANK_POLICY.toSql());
+
+			// 2. Custom-axis fallback + LIKE wildcards + single quotes + slots 0..2 + invalid direction + [null] + NULL priority under NOT.
+			const predicatePolicy = compileWorkItemRankPolicy(
+				createWeightedRankPolicy({
+					id: "parity-predicates",
+					version: 1,
+					requiredAxes: ["goal"],
+					numeratorWeights: { goal: 2, ev: 1 },
+					numeratorFallbacks: { ev: 2.5 },
+					easeFallback: 4,
+					confidenceScale: false,
+					multipliers: [
+						{
+							when: {
+								kind: "and",
+								predicates: [
+									{ kind: "hasLabel", label: "p0_hot" },
+									{ kind: "statusIn", statuses: ["needs_implement", "needs_design"] },
+									{ kind: "typeIn", types: ["task", "bug", "subtask"] },
+								],
+							},
+							factor: 2,
+						},
+						{ when: { kind: "hasLabel", label: "wild%card!bang" }, factor: 3 },
+						{ when: { kind: "hasLabel", label: "it's" }, factor: 5 },
+						{ when: { kind: "movesMetric", metricId: "m-slot2" }, factor: 7 },
+						{ when: { kind: "movesMetric", metricId: "fleet-train-lag" }, factor: 11 },
+						{ when: { kind: "hasMoves" }, factor: 13 },
+						{
+							when: {
+								kind: "or",
+								predicates: [
+									{ kind: "priorityLte", value: 1 },
+									{ kind: "not", predicate: { kind: "priorityLte", value: 5 } },
+								],
+							},
+							factor: 17,
+						},
+					],
+				}),
+			);
+			await assertParity("predicates", predicatePolicy, evalInput);
+
+			// 3. Safe division <= 0, lookup misses, and NULL-propagating binary minmax.
+			const safeDivPolicy = compileWorkItemRankPolicy({
+				id: "parity-safe-div",
+				version: 1,
+				requiredAxes: ["goal"],
+				expr: {
+					kind: "op",
+					op: "/",
+					left: { kind: "axis", name: "goal" },
+					right: { kind: "axis", name: "time", fallback: 0 },
+				},
+			});
+			await assertParity("safe-div", safeDivPolicy, evalInput);
+
+			const negDivPolicy = compileWorkItemRankPolicy({
+				id: "parity-neg-div",
+				version: 1,
+				requiredAxes: ["goal"],
+				expr: {
+					kind: "op",
+					op: "/",
+					left: { kind: "axis", name: "goal" },
+					right: { kind: "axis", name: "time", fallback: -2 },
+				},
+			});
+			await assertParity("neg-div", negDivPolicy, evalInput);
+
+			const lookupMinmaxPolicy = compileWorkItemRankPolicy({
+				id: "parity-lookup-minmax",
+				version: 1,
+				requiredAxes: ["goal"],
+				expr: {
+					kind: "minmax",
+					fn: "min",
+					left: {
+						kind: "lookup",
+						input: { kind: "axis", name: "goal" },
+						table: { "2": 20, "4": 40 },
+					},
+					right: {
+						kind: "minmax",
+						fn: "max",
+						left: { kind: "axis", name: "time" },
+						right: { kind: "const", value: 3 },
+					},
+				},
+			});
+			await assertParity("lookup-minmax", lookupMinmaxPolicy, evalInput);
+
+			// 4. scored filter semantics when requiredAxes exist but safe division returns NULL.
+			const adapter = new WorkspaceDoltgresWorkItemAdapter(writer, {
+				readClient: reader,
+				readConnectionBudget: 2,
+				queryTimeoutMs: 5000,
+				logger: stageLogger,
+				rankPolicy: safeDivPolicy,
+			});
+			const scoredPage = await adapter.listSummaries({ scored: true, limit: 20 });
+			const unscoredPage = await adapter.listSummaries({ scored: false, limit: 20 });
+			expect(scoredPage.items.map((i) => i.id)).not.toContain("spike.8004");
+			expect(unscoredPage.items.map((i) => i.id)).toContain("spike.8004");
+			expect(unscoredPage.items.find((i) => i.id === "spike.8004")?.rankScore).toBeNull();
+			expect(unscoredPage.items.map((i) => i.id)).toContain("task.8007");
+			expect(scoredPage.items.every((i) => typeof i.rankScore === "number")).toBe(true);
+
+			// 5. NULL-last keyset pagination + v3 cursor policyHash mismatch rejection.
+			const seenIds: string[] = [];
+			let cursor: string | undefined;
+			do {
+				const page = await adapter.listSummaries({
+					sortBy: "rankScore",
+					sortDirection: "desc",
+					limit: 2,
+					...(cursor ? { cursor } : {}),
+				});
+				seenIds.push(...page.items.map((i) => i.id));
+				cursor = page.nextCursor;
+			} while (cursor);
+			expect(seenIds.length).toBe(rows.length);
+			// All scored rows precede NULL rows.
+			const firstNullIdx = seenIds.findIndex((id) =>
+				unscoredPage.items.some((u) => u.id === id),
+			);
+			if (firstNullIdx >= 0) {
+				expect(
+					seenIds
+						.slice(firstNullIdx)
+						.every((id) => unscoredPage.items.some((u) => u.id === id)),
+				).toBe(true);
+			}
+			const wrongHashCursor = workspaceEncodeCursor({
+				v: 3,
+				policyHash: DEFAULT_COMPILED_RANK_POLICY.hash,
+				filter: workspaceQueryIdentity({}),
+				sortBy: "rankScore",
+				sortDirection: "desc",
+				key: null,
+				id: "task.8001",
+			});
+			await expect(
+				adapter.listSummaries({ cursor: wrongHashCursor }),
+			).rejects.toThrow(WorkspaceInvalidCursorError);
+
+			// 6. Custom requiredAxes triage gate parity.
+			const triageArtifact = {
+				id: "wia-t1",
+				itemId: "spike.8004",
+				kind: "triage" as const,
+				subject: "work:spike.8004",
+				verdict: "design" as const,
+				rows: undefined,
+				note: "gap",
+				itemRevision: 1,
+				seq: 1,
+				author: "agent",
+			};
+			expect(
+				workspaceEvaluateMove(
+					{
+						id: "spike.8004",
+						type: "spike",
+						labels: ["goal:g1"],
+						scores: { goal: { v: 4 } },
+						statusRevision: 0,
+					},
+					"needs_triage",
+					"needs_design",
+					[triageArtifact],
+					{ rankPolicy: safeDivPolicy },
+				),
+			).toEqual({ ok: true });
+			expect(
+				workspaceEvaluateMove(
+					{
+						id: "spike.8004",
+						type: "spike",
+						labels: ["goal:g1"],
+						scores: { goal: { v: 4 } },
+						statusRevision: 0,
+					},
+					"needs_triage",
+					"needs_design",
+					[triageArtifact],
+					{ rankPolicy: DEFAULT_COMPILED_RANK_POLICY },
+				),
+			).toMatchObject({ ok: false, missing: "scores" });
+		} finally {
+			await Promise.all([writer.end({ timeout: 5 }), reader.end({ timeout: 5 })]);
+		}
+	}, 60_000);
 });

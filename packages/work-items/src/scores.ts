@@ -17,11 +17,13 @@
  * @public
  */
 
+import {
+  WORK_ITEM_SCORE_AXIS_ID,
+  WORK_ITEM_SCORES_MAX_AXES,
+} from "./rank-policy.js";
 import type { WorkItemScore, WorkItemScores } from "./types.js";
 
-/** Axis ids are config (hub `work-item-scores-design`), never a closed enum. */
-export const WORK_ITEM_SCORE_AXIS_ID = /^[a-z][a-z0-9_]{0,31}$/;
-export const WORK_ITEM_SCORES_MAX_AXES = 12;
+export { WORK_ITEM_SCORE_AXIS_ID, WORK_ITEM_SCORES_MAX_AXES };
 export const WORK_ITEM_SCORE_MIN = 0;
 export const WORK_ITEM_SCORE_MAX = 5;
 /** v ≥ this needs an evidence URL (SCORE_NEEDS_EVIDENCE). */

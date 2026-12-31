@@ -248,7 +248,7 @@ describe("evaluateMergeReadiness", () => {
     );
   });
 
-  it("ignores triage note from a wrong subject when checking moves_or_gap and computes rankScore when null", () => {
+  it("ignores triage note from a wrong subject when checking moves_or_gap and computes rankScore when omitted", () => {
     const artifacts = passingArtifacts();
     artifacts[0] = makeArtifact({
       id: "art-1",
@@ -259,7 +259,7 @@ describe("evaluateMergeReadiness", () => {
       note: "Wrong item note must not satisfy moves_or_gap.",
     });
     const receipt = evaluateMergeReadiness({
-      item: makeItem({ moves: [], rankScore: null }),
+      item: makeItem({ moves: [], rankScore: undefined }),
       artifacts,
       facts: { nodeId: NODE_ID, prUrl: PR_URL, headSha: HEAD_SHA },
     });
@@ -269,6 +269,60 @@ describe("evaluateMergeReadiness", () => {
       expect.arrayContaining(["triage_missing", "moves_or_gap_missing"])
     );
     expect(typeof receipt.evaluation.rankScore).toBe("number");
+  });
+
+  it("preserves explicit rankScore: null and honors facts.rankPolicy when omitted", () => {
+    const customPolicy = {
+      id: "goal-double",
+      version: 1,
+      requiredAxes: ["goal"],
+      expr: {
+        kind: "op" as const,
+        op: "*" as const,
+        left: { kind: "axis" as const, name: "goal" },
+        right: { kind: "const" as const, value: 2 },
+      },
+    };
+    const explicitNull = evaluateMergeReadiness({
+      item: makeItem({ rankScore: null }),
+      artifacts: passingArtifacts(),
+      facts: {
+        nodeId: NODE_ID,
+        prUrl: PR_URL,
+        headSha: HEAD_SHA,
+        rankPolicy: customPolicy,
+      },
+    });
+    expect(explicitNull.evaluation.rankScore).toBeNull();
+
+    const customComputed = evaluateMergeReadiness({
+      item: makeItem({ scores: { goal: { v: 4 } }, rankScore: undefined }),
+      artifacts: passingArtifacts(),
+      facts: {
+        nodeId: NODE_ID,
+        prUrl: PR_URL,
+        headSha: HEAD_SHA,
+        rankPolicy: customPolicy,
+      },
+    });
+    expect(customComputed.evaluation.rankScore).toBe(8);
+    expect(customComputed.missing.map((m) => m.code)).not.toContain(
+      "scores_incomplete"
+    );
+
+    const missingCustomAxis = evaluateMergeReadiness({
+      item: makeItem({ scores: { time: { v: 3 } }, rankScore: undefined }),
+      artifacts: passingArtifacts(),
+      facts: {
+        nodeId: NODE_ID,
+        prUrl: PR_URL,
+        headSha: HEAD_SHA,
+        rankPolicy: customPolicy,
+      },
+    });
+    expect(missingCustomAxis.missing.map((m) => m.code)).toContain(
+      "scores_incomplete"
+    );
   });
 
   it("accepts a triage note as satisfying moves_or_gap when moves is empty", () => {

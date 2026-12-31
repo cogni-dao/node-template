@@ -107,7 +107,16 @@ export function createWorkItemColumns<TItem extends WorkItemRow>(
       meta: { headerTitle: "Pri" },
     }),
 
-    col.accessor((row) => rankScore(row.scores ?? undefined), {
+    col.accessor(
+      (row) => {
+        const value =
+          row.rankScore !== undefined
+            ? row.rankScore
+            : rankScore(row.scores ?? undefined);
+        // Map server-evaluated null -> undefined so TanStack sortUndefined: "last" keeps unscored rows last.
+        return value === null ? undefined : value;
+      },
+      {
       id: "rankScore",
       header: ({ column }) => <WorkRankControls column={column} />,
       size: 220,

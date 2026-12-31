@@ -80,14 +80,18 @@ const fmt = (xy: [number, number]) => `${xy[0].toFixed(1)},${xy[1].toFixed(1)}`;
 
 export interface WorkItemScoresRadarProps {
   readonly scores: Scores;
+  /** `number`: server-evaluated score; `null`: server-evaluated unscored; omitted: fall back to default WSJF. */
+  readonly rankScore?: number | null | undefined;
 }
 
 export function WorkItemScoresRadar({
   scores,
+  rankScore: rankScoreProp,
 }: WorkItemScoresRadarProps): ReactElement {
   const axes = axesFor(scores);
   const n = axes.length;
-  const rank = rankScore(scores);
+  const rank =
+    rankScoreProp !== undefined ? rankScoreProp : rankScore(scores);
   const queue = scoreQueue(scores);
 
   const rings = [1, 2, 3, 4, 5].map((step) =>
@@ -107,7 +111,7 @@ export function WorkItemScoresRadar({
         <span className="bg-muted inline-flex items-center gap-1.5 rounded-md px-2 py-0.5">
           <span className="text-muted-foreground">Rank score</span>
           <span className="font-mono font-medium" data-testid="rank-score">
-            {rank === undefined ? "—" : rank.toFixed(1)}
+            {rank == null ? "—" : rank.toFixed(1)}
           </span>
         </span>
         <span

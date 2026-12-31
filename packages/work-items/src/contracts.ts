@@ -168,7 +168,8 @@ export const WorkItemDtoSchema = z.object({
 	status: z.string(),
 	priority: z.number().optional(),
 	rank: z.number().optional(),
-	rankScore: z.number().optional(),
+	/** `number`: evaluated score; `null`: server-evaluated unscored; omitted: legacy server. */
+	rankScore: z.number().nullable().optional(),
 	estimate: z.number().optional(),
 	scores: WorkItemScoresDtoSchema.optional(),
 	// Absent = no declaration; `[]` = declared to move nothing (the edit reason says why).
@@ -220,6 +221,7 @@ export const WorkItemSummarySchema = WorkItemDtoSchema.pick({
 	type: true,
 	status: true,
 	priority: true,
+	rankScore: true,
 	scores: true,
 	projectId: true,
 	estimate: true,
