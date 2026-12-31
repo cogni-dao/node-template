@@ -25,13 +25,38 @@ function makeLogger() {
 }
 
 describe("KnowledgeSearchArgsSchema", () => {
-	it("accepts omitted domain, defaults limit to 20, and enforces bounds", () => {
+	it("accepts omitted domain, defaults limit to 8, validates entryTypes, and enforces bounds", () => {
 		const cross = KnowledgeSearchArgsSchema.safeParse({ query: "syntropy" });
 		expect(cross.success).toBe(true);
 		if (cross.success) {
 			expect(cross.data.domain).toBeUndefined();
-			expect(cross.data.limit).toBe(20);
+			expect(cross.data.limit).toBe(8);
+			expect(cross.data.entryTypes).toBeUndefined();
 		}
+		expect(
+			KnowledgeSearchArgsSchema.safeParse({
+				query: "x",
+				entryTypes: ["rule", "guide"],
+			}).success,
+		).toBe(true);
+		expect(
+			KnowledgeSearchArgsSchema.safeParse({
+				query: "x",
+				entryTypes: [],
+			}).success,
+		).toBe(true);
+		expect(
+			KnowledgeSearchArgsSchema.safeParse({
+				query: "x",
+				entryTypes: Array.from({ length: 21 }, (_, i) => `t${i}`),
+			}).success,
+		).toBe(false);
+		expect(
+			KnowledgeSearchArgsSchema.safeParse({
+				query: "x",
+				entryTypes: [""],
+			}).success,
+		).toBe(false);
 		expect(
 			KnowledgeSearchArgsSchema.safeParse({ query: "x", limit: 0 }).success,
 		).toBe(false);
@@ -69,7 +94,11 @@ describe("createKnowledgeSearchPort", () => {
 		});
 
 		const res = await port(
-			{ query: "secret user query text", limit: 5 },
+			{
+				query: "secret user query text",
+				entryTypes: ["rule", "secret-entry-type"],
+				limit: 5,
+			},
 			dummyCtx,
 		);
 		expect(res.status).toBe(200);
@@ -77,6 +106,11 @@ describe("createKnowledgeSearchPort", () => {
 			items: [{ id: "knowledge-syntropy-protocol", score: 42 }],
 			related: [{ id: "review-knowledge-contribution", via: "x" }],
 			hasMore: true,
+		});
+		expect(store.searchKnowledgeRanked).toHaveBeenCalledWith({
+			query: "secret user query text",
+			entryTypes: ["rule", "secret-entry-type"],
+			limit: 5,
 		});
 		expect(store.searchKnowledge).not.toHaveBeenCalled();
 		expect(log.info).toHaveBeenCalledTimes(1);
@@ -94,6 +128,66 @@ describe("createKnowledgeSearchPort", () => {
 			zeroResults: false,
 		});
 		expect(JSON.stringify(fields)).not.toContain("secret user query text");
+		expect(JSON.stringify(fields)).not.toContain("secret-entry-type");
+	});
+
+	it("omits empty entryTypes array on ranked search and filters truthfully in legacy fallback", async () => {
+		const rankedStore: KnowledgeSearchStoreLike = {
+			searchKnowledgeRanked: vi.fn(async () => ({
+				items: [],
+				related: [],
+				hasMore: false,
+			})),
+			searchKnowledge: vi.fn(async () => []),
+			listDomains: vi.fn(async () => []),
+		};
+		const rankedPort = createKnowledgeSearchPort({
+			getStore: () => rankedStore,
+		});
+		await rankedPort({ query: "hello", entryTypes: [] }, dummyCtx);
+		expect(rankedStore.searchKnowledgeRanked).toHaveBeenCalledWith({
+			query: "hello",
+			limit: 8,
+		});
+
+		const legacyRows = Array.from({ length: 100 }, (_, i) => ({
+			id: `row-${i}`,
+			domain: "meta",
+			entryType: i === 0 ? "rule" : "finding",
+			title: `Hit ${i}`,
+		}));
+		const legacyStore: KnowledgeSearchStoreLike = {
+			listDomains: vi.fn(async () => ["meta"]),
+			searchKnowledge: vi.fn(async () => legacyRows),
+		};
+		const legacyPort = createKnowledgeSearchPort({
+			getStore: () => legacyStore,
+		});
+		const scoped = await legacyPort(
+			{ domain: "meta", query: "hit", entryTypes: ["rule"], limit: 5 },
+			dummyCtx,
+		);
+		expect(legacyStore.searchKnowledge).toHaveBeenCalledWith("meta", "hit", {
+			limit: 100,
+		});
+		expect(scoped.status).toBe(200);
+		expect(
+			(
+				scoped.body as { items: Array<{ id: string }>; hasMore: boolean }
+			).items.map((r) => r.id),
+		).toEqual(["row-0"]);
+		expect((scoped.body as { hasMore: boolean }).hasMore).toBe(true);
+
+		const cross = await legacyPort(
+			{ query: "hit", entryTypes: ["rule"], limit: 5 },
+			dummyCtx,
+		);
+		expect(
+			(
+				cross.body as { items: Array<{ id: string }>; hasMore: boolean }
+			).items.map((r) => r.id),
+		).toEqual(["row-0"]);
+		expect((cross.body as { hasMore: boolean }).hasMore).toBe(true);
 	});
 
 	it("emits zeroResults: true on empty ranked search", async () => {

@@ -27,6 +27,7 @@ export const EVENT_NAMES = {
   IDENTITY_WALLET_BIND_COMPLETE: "identity.wallet.bind.complete",
   WORK_EXPECTATIONS_READ: "work.expectations.read",
   KNOWLEDGE_BROWSE_COMPLETE: "knowledge.browse.complete",
+  KNOWLEDGE_INDEX_SUCCESS: "knowledge.index_success",
   KNOWLEDGE_OVERVIEW_COMPLETE: "knowledge.overview.complete",
   KNOWLEDGE_CONTRIBUTION_MERGE_CHECK: "knowledge.contribution.merge_check",
   KNOWLEDGE_CONTRIBUTION_STATUS_COMPLETE: "knowledge.contribution.status_complete",

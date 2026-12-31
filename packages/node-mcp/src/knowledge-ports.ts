@@ -9,8 +9,8 @@
  *   and outer-request header stripping for in-process GET/POST delegation.
  * Scope: Pure leaf helpers over caller-supplied store ports and logger. Never imports Next.js, DB, or `p-limit`.
  * Invariants:
- *   - BOUNDED_MCP_READS: `knowledge_search` caps `limit` at `1..20` (default `20`) and preserves truthful `hasMore`.
- *   - NO_SECRETS_IN_LOGS: emits `NODE_MCP_EVENTS.KNOWLEDGE_SEARCH` with counts, booleans, and durationMs only (zero query text).
+ *   - BOUNDED_MCP_READS: `knowledge_search` caps `limit` at `1..20` (default `8`) and preserves truthful `hasMore`.
+ *   - NO_SECRETS_IN_LOGS: emits `NODE_MCP_EVENTS.KNOWLEDGE_SEARCH` with counts, booleans, and durationMs only (zero query text or entryTypes values).
  *   - FAIL_OPEN_HINTS: `attachDidYouMean` never turns a 404 into a 500 and filters suggestions to bounded slugs (`<= 3`, `<= 64` chars).
  * Side-effects: IO only through injected `getStore` and `log` callbacks.
  * Links: https://node-template.cognidao.org/knowledge/node-mcp-design
@@ -19,18 +19,25 @@
 
 import { z } from "zod";
 import { NODE_MCP_EVENTS } from "./events";
-import { normalizeKnowledgeId } from "./tools";
+import { KNOWLEDGE_SEARCH_DEFAULT_LIMIT, normalizeKnowledgeId } from "./tools";
 import type {
 	NodeMcpLogger,
 	NodeMcpReadPort,
 	NodeMcpToolResult,
 } from "./types";
 
-/** Shared Zod input schema for the `knowledge_search` host port (`domain` optional for cross-domain search). */
+/** Shared Zod input schema for the `knowledge_search` host port (`domain` and `entryTypes` optional). */
 export const KnowledgeSearchArgsSchema = z.object({
 	domain: z.string().min(1).max(64).optional(),
+	entryTypes: z.array(z.string().min(1).max(64)).max(20).optional(),
 	query: z.string().min(1).max(320),
-	limit: z.number().int().min(1).max(20).optional().default(20),
+	limit: z
+		.number()
+		.int()
+		.min(1)
+		.max(20)
+		.optional()
+		.default(KNOWLEDGE_SEARCH_DEFAULT_LIMIT),
 });
 
 export interface KnowledgeSearchRowLike {
@@ -54,6 +61,7 @@ export interface KnowledgeSearchStoreLike {
 		| ((input: {
 				query: string;
 				domain?: string;
+				entryTypes?: string[];
 				limit?: number;
 		  }) => Promise<KnowledgeSearchRankedResultLike>)
 		| undefined;
@@ -214,6 +222,7 @@ export function createKnowledgeSearchPort(
 	return async (args) => {
 		const parsed = KnowledgeSearchArgsSchema.safeParse({
 			domain: args.domain,
+			entryTypes: args.entryTypes,
 			query: args.query,
 			limit: args.limit,
 		});
@@ -231,6 +240,10 @@ export function createKnowledgeSearchPort(
 			};
 		}
 		const { domain, query, limit } = parsed.data;
+		const entryTypes =
+			parsed.data.entryTypes && parsed.data.entryTypes.length > 0
+				? parsed.data.entryTypes
+				: undefined;
 		const startedAt = Date.now();
 		const emit = (resultCount: number) => {
 			deps.log?.info(
@@ -251,6 +264,7 @@ export function createKnowledgeSearchPort(
 			const res = await store.searchKnowledgeRanked({
 				query,
 				...(domain !== undefined ? { domain } : {}),
+				...(entryTypes !== undefined ? { entryTypes } : {}),
 				limit,
 			});
 			const items = Array.isArray(res.items) ? res.items : [];
@@ -265,6 +279,11 @@ export function createKnowledgeSearchPort(
 			};
 		}
 
+		const entryTypeSet = entryTypes ? new Set(entryTypes) : null;
+		const fetchLimit = entryTypeSet ? Math.max(limit + 1, 100) : limit + 1;
+		const matchesEntryType = (row: KnowledgeSearchRowLike): boolean =>
+			!entryTypeSet || entryTypeSet.has(row.entryType ?? "finding");
+
 		let items: Array<{
 			id: string;
 			domain: string;
@@ -276,22 +295,25 @@ export function createKnowledgeSearchPort(
 
 		if (domain !== undefined) {
 			const rows = await store.searchKnowledge(domain, query, {
-				limit: limit + 1,
+				limit: fetchLimit,
 			});
-			items = rows.slice(0, limit).map((r) => ({
+			const filtered = rows.filter(matchesEntryType);
+			items = filtered.slice(0, limit).map((r) => ({
 				id: r.id,
 				domain: r.domain,
 				entryType: r.entryType ?? "finding",
 				title: r.title,
 				useWhen: r.useWhen ?? null,
 			}));
-			hasMore = rows.length > limit;
+			hasMore =
+				filtered.length > limit ||
+				(entryTypeSet !== null && rows.length >= fetchLimit);
 		} else {
 			const domains = await store.listDomains();
 			const perDomain = await mapWithConcurrency(domains, concurrency, (d) =>
-				store.searchKnowledge(d, query, { limit: limit + 1 }),
+				store.searchKnowledge(d, query, { limit: fetchLimit }),
 			);
-			let anyDomainHasMore = false;
+			let anyDomainTruncated = false;
 			const deduped = new Map<
 				string,
 				{
@@ -303,8 +325,11 @@ export function createKnowledgeSearchPort(
 				}
 			>();
 			for (const rows of perDomain) {
-				if (rows.length > limit) anyDomainHasMore = true;
+				if (entryTypeSet ? rows.length >= fetchLimit : rows.length > limit) {
+					anyDomainTruncated = true;
+				}
 				for (const r of rows) {
+					if (!matchesEntryType(r)) continue;
 					if (!deduped.has(r.id)) {
 						deduped.set(r.id, {
 							id: r.id,
@@ -321,7 +346,7 @@ export function createKnowledgeSearchPort(
 				compareFallbackMatch(a, b, queryLower),
 			);
 			items = sorted.slice(0, limit);
-			hasMore = sorted.length > limit || anyDomainHasMore;
+			hasMore = sorted.length > limit || anyDomainTruncated;
 		}
 
 		emit(items.length);

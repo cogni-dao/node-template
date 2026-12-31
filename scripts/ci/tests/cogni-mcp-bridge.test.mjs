@@ -644,3 +644,879 @@ test("install-node-mcp.sh is idempotent, dedups unmarked TOML tables, handles fa
 		fs.rmSync(tmp, { recursive: true, force: true });
 	}
 });
+
+test("live proxy avoids head-of-line blocking when an earlier tools/call stalls", async () => {
+	const tmp = mkTempDir("cogni-mcp-hol-");
+	const cogniHome = mkTempDir("cogni-home-hol-");
+	let releaseFirst = null;
+	const firstArrived = new Promise((resolve) => {
+		releaseFirst = resolve;
+	});
+	const completionOrder = [];
+
+	const mock = await startMockMcpServer(async (msg, _req, res) => {
+		if (msg.id === 1) {
+			await firstArrived;
+			completionOrder.push(1);
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: 1,
+					result: { content: [{ type: "text", text: "slow-released" }] },
+				}),
+			);
+			return;
+		}
+		completionOrder.push(msg.id);
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(
+			JSON.stringify({
+				jsonrpc: "2.0",
+				id: msg.id,
+				result: { content: [{ type: "text", text: "fast-done" }] },
+			}),
+		);
+		releaseFirst();
+	});
+
+	try {
+		writeRepoFixture(tmp, "demo");
+		fs.writeFileSync(
+			path.join(tmp, ".env.cogni"),
+			"COGNI_NODE_API_KEY=hol-secret-1\n",
+			{ mode: 0o600 },
+		);
+
+		const res = await sendRpcLines(
+			[
+				{
+					jsonrpc: "2.0",
+					id: 1,
+					method: "tools/call",
+					params: { name: "slow_tool" },
+				},
+				{
+					jsonrpc: "2.0",
+					id: 2,
+					method: "tools/call",
+					params: { name: "fast_tool" },
+				},
+			],
+			{ cwd: tmp, env: { COGNI_HOME: cogniHome, COGNI_MCP_URL: mock.url } },
+		);
+		assert.equal(res.code, 0, res.stderr);
+		assert.deepEqual(completionOrder, [2, 1]);
+		assert.equal(
+			res.messages.find((m) => m.id === 2).result.content[0].text,
+			"fast-done",
+		);
+		assert.equal(
+			res.messages.find((m) => m.id === 1).result.content[0].text,
+			"slow-released",
+		);
+	} finally {
+		releaseFirst?.();
+		await mock.close();
+		fs.rmSync(tmp, { recursive: true, force: true });
+		fs.rmSync(cogniHome, { recursive: true, force: true });
+	}
+});
+
+test("live proxy caps concurrent upstream tools/call requests at 6 and drains all 10 cleanly", async () => {
+	const tmp = mkTempDir("cogni-mcp-cap-");
+	const cogniHome = mkTempDir("cogni-home-cap-");
+	let inFlight = 0;
+	let maxInFlight = 0;
+	const pending = [];
+	let allSixReached = false;
+	let saturatedResolve = null;
+	const saturated = new Promise((resolve) => {
+		saturatedResolve = resolve;
+	});
+	let released = false;
+
+	const mock = await startMockMcpServer(async (msg, _req, res) => {
+		if (msg.method === "initialize") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: msg.id,
+					result: {
+						protocolVersion: "2025-11-25",
+						capabilities: { tools: {} },
+						serverInfo: { name: "mock-hub", version: "1.0.0" },
+					},
+				}),
+			);
+			return;
+		}
+		if (msg.method === "tools/list") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: msg.id,
+					result: {
+						tools: [{ name: "node_whoami", inputSchema: { type: "object" } }],
+					},
+				}),
+			);
+			return;
+		}
+		inFlight += 1;
+		maxInFlight = Math.max(maxInFlight, inFlight);
+		if (!released) {
+			await new Promise((resolve) => {
+				pending.push(resolve);
+				if (pending.length === 6 && !allSixReached) {
+					allSixReached = true;
+					saturatedResolve();
+				}
+			});
+		}
+		inFlight -= 1;
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(
+			JSON.stringify({
+				jsonrpc: "2.0",
+				id: msg.id,
+				result: { content: [{ type: "text", text: `ok-${msg.id}` }] },
+			}),
+		);
+	});
+
+	let child = null;
+	let raceTimer = null;
+	try {
+		writeRepoFixture(tmp, "demo");
+		fs.writeFileSync(
+			path.join(tmp, ".env.cogni"),
+			"COGNI_NODE_API_KEY=cap-secret-1\n",
+			{ mode: 0o600 },
+		);
+
+		const warmRes = await runBridgeWarm({
+			cwd: tmp,
+			env: { COGNI_HOME: cogniHome, COGNI_MCP_URL: mock.url },
+		});
+		assert.equal(warmRes.code, 0, warmRes.stdout + warmRes.stderr);
+
+		child = spawn(process.execPath, [BRIDGE_SCRIPT], {
+			cwd: tmp,
+			env: cleanEnv({ COGNI_HOME: cogniHome, COGNI_MCP_URL: mock.url }),
+			stdio: ["pipe", "pipe", "pipe"],
+		});
+		const messages = [];
+		let stderr = "";
+		let buffer = "";
+		let sentinelResolve = null;
+		const sentinelReceived = new Promise((resolve) => {
+			sentinelResolve = resolve;
+		});
+		const closed = new Promise((resolve, reject) => {
+			child.on("error", reject);
+			child.on("close", (code) => resolve(code));
+		});
+		child.stderr.on("data", (chunk) => {
+			stderr += chunk.toString("utf8");
+		});
+		child.stdout.on("data", (chunk) => {
+			buffer += chunk.toString("utf8");
+			const lines = buffer.split(/\r?\n/);
+			buffer = lines.pop() ?? "";
+			for (const line of lines) {
+				if (!line) continue;
+				const parsed = JSON.parse(line);
+				messages.push(parsed);
+				if (parsed.id === 999) sentinelResolve(parsed);
+			}
+		});
+
+		for (let i = 1; i <= 10; i += 1) {
+			child.stdin.write(
+				`${JSON.stringify({
+					jsonrpc: "2.0",
+					id: i,
+					method: "tools/call",
+					params: { name: "node_whoami" },
+				})}\n`,
+			);
+		}
+		await saturated;
+		// Send a cached tools/list sentinel after all 10 calls; its reply proves
+		// stdin already processed every line while only 6 upstream calls entered.
+		child.stdin.write(
+			`${JSON.stringify({
+				jsonrpc: "2.0",
+				id: 999,
+				method: "tools/list",
+				params: {},
+			})}\n`,
+		);
+		await Promise.race([
+			sentinelReceived,
+			new Promise((_, reject) => {
+				raceTimer = setTimeout(
+					() => reject(new Error("cached sentinel blocked behind upstream")),
+					5000,
+				);
+				raceTimer.unref?.();
+			}),
+		]);
+		clearTimeout(raceTimer);
+		raceTimer = null;
+		assert.equal(allSixReached, true);
+		assert.equal(maxInFlight, 6);
+		assert.equal(pending.length, 6);
+
+		released = true;
+		while (pending.length > 0) pending.shift()();
+		child.stdin.end();
+		const code = await closed;
+		assert.equal(code, 0, stderr);
+		const toolReplies = messages.filter((m) => m.id >= 1 && m.id <= 10);
+		assert.equal(toolReplies.length, 10);
+		for (let i = 1; i <= 10; i += 1) {
+			assert.equal(
+				toolReplies.find((m) => m.id === i).result.content[0].text,
+				`ok-${i}`,
+			);
+		}
+	} finally {
+		if (raceTimer) clearTimeout(raceTimer);
+		released = true;
+		while (pending.length > 0) pending.shift()();
+		if (child && child.exitCode === null && child.signalCode === null) {
+			child.kill("SIGKILL");
+		}
+		await mock.close();
+		fs.rmSync(tmp, { recursive: true, force: true });
+		fs.rmSync(cogniHome, { recursive: true, force: true });
+	}
+});
+
+test("cached tools/list responds immediately while all 6 upstream slots are saturated", async () => {
+	const tmp = mkTempDir("cogni-mcp-fastpath-");
+	const cogniHome = mkTempDir("cogni-home-fastpath-");
+	let releaseAll = null;
+	const hold = new Promise((resolve) => {
+		releaseAll = resolve;
+	});
+	let saturatedResolve = null;
+	const saturated = new Promise((resolve) => {
+		saturatedResolve = resolve;
+	});
+	let activeToolsCalls = 0;
+
+	const mock = await startMockMcpServer(async (msg, _req, res) => {
+		if (msg.method === "initialize") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: msg.id,
+					result: {
+						protocolVersion: "2025-11-25",
+						capabilities: { tools: {} },
+						serverInfo: { name: "mock-hub", version: "1.0.0" },
+					},
+				}),
+			);
+			return;
+		}
+		if (msg.method === "tools/list") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: msg.id,
+					result: {
+						tools: [{ name: "node_whoami", inputSchema: { type: "object" } }],
+					},
+				}),
+			);
+			return;
+		}
+		activeToolsCalls += 1;
+		if (activeToolsCalls === 6) saturatedResolve();
+		await hold;
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(
+			JSON.stringify({
+				jsonrpc: "2.0",
+				id: msg.id,
+				result: { content: [{ type: "text", text: `done-${msg.id}` }] },
+			}),
+		);
+	});
+
+	let child = null;
+	let raceTimer = null;
+	try {
+		writeRepoFixture(tmp, "demo");
+		fs.writeFileSync(
+			path.join(tmp, ".env.cogni"),
+			"COGNI_NODE_API_KEY=fastpath-secret-1\n",
+			{ mode: 0o600 },
+		);
+
+		const warmRes = await runBridgeWarm({
+			cwd: tmp,
+			env: { COGNI_HOME: cogniHome, COGNI_MCP_URL: mock.url },
+		});
+		assert.equal(warmRes.code, 0, warmRes.stdout + warmRes.stderr);
+
+		child = spawn(process.execPath, [BRIDGE_SCRIPT], {
+			cwd: tmp,
+			env: cleanEnv({ COGNI_HOME: cogniHome, COGNI_MCP_URL: mock.url }),
+			stdio: ["pipe", "pipe", "pipe"],
+		});
+		const received = [];
+		let buffer = "";
+		let listReceivedResolve = null;
+		const listReceived = new Promise((resolve) => {
+			listReceivedResolve = resolve;
+		});
+		const closed = new Promise((resolve, reject) => {
+			child.on("error", reject);
+			child.on("close", (code) => resolve(code));
+		});
+		child.stdout.on("data", (chunk) => {
+			buffer += chunk.toString("utf8");
+			const lines = buffer.split(/\r?\n/);
+			buffer = lines.pop() ?? "";
+			for (const line of lines) {
+				if (!line) continue;
+				const parsed = JSON.parse(line);
+				received.push(parsed);
+				if (parsed.id === 99) listReceivedResolve(parsed);
+			}
+		});
+
+		for (let i = 1; i <= 6; i += 1) {
+			child.stdin.write(
+				`${JSON.stringify({
+					jsonrpc: "2.0",
+					id: i,
+					method: "tools/call",
+					params: { name: "slow_tool" },
+				})}\n`,
+			);
+		}
+		await saturated;
+		assert.equal(received.length, 0);
+
+		child.stdin.write(
+			`${JSON.stringify({
+				jsonrpc: "2.0",
+				id: 99,
+				method: "tools/list",
+				params: {},
+			})}\n`,
+		);
+		let listReply;
+		try {
+			listReply = await Promise.race([
+				listReceived,
+				new Promise((_, reject) => {
+					raceTimer = setTimeout(
+						() =>
+							reject(new Error("cached tools/list blocked behind upstream")),
+						5000,
+					);
+					raceTimer.unref?.();
+				}),
+			]);
+		} finally {
+			if (raceTimer) {
+				clearTimeout(raceTimer);
+				raceTimer = null;
+			}
+		}
+		assert.equal(listReply.result.tools[0].name, "node_whoami");
+		// None of the 6 upstream calls have finished yet.
+		assert.equal(received.filter((m) => m.id >= 1 && m.id <= 6).length, 0);
+
+		releaseAll();
+		child.stdin.end();
+		const code = await closed;
+		assert.equal(code, 0);
+		assert.equal(received.length, 7);
+	} finally {
+		if (raceTimer) clearTimeout(raceTimer);
+		releaseAll?.();
+		if (child && child.exitCode === null && child.signalCode === null) {
+			child.kill("SIGKILL");
+		}
+		await mock.close();
+		fs.rmSync(tmp, { recursive: true, force: true });
+		fs.rmSync(cogniHome, { recursive: true, force: true });
+	}
+});
+
+test("concurrent upstream error isolation handles HTTP 500, dropped socket, -32601 cache invalidation, and healthy siblings without leaking secrets", async () => {
+	const tmp = mkTempDir("cogni-mcp-iso-");
+	const cogniHome = mkTempDir("cogni-home-iso-");
+	const secretKey = "iso-secret-do-not-leak-7788";
+
+	const mock = await startMockMcpServer((msg, req, res) => {
+		if (msg.method === "initialize") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: msg.id,
+					result: {
+						protocolVersion: "2025-11-25",
+						capabilities: { tools: {} },
+						serverInfo: { name: "mock-hub", version: "1.0.0" },
+					},
+				}),
+			);
+			return;
+		}
+		if (msg.method === "tools/list") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: msg.id,
+					result: {
+						tools: [{ name: "node_whoami", inputSchema: { type: "object" } }],
+					},
+				}),
+			);
+			return;
+		}
+		const toolName = msg.params?.name;
+		if (toolName === "http_500") {
+			res.writeHead(500, { "content-type": "application/json" });
+			res.end(JSON.stringify({ error: `internal ${secretKey}` }));
+			return;
+		}
+		if (toolName === "drop_socket") {
+			req.socket.destroy();
+			return;
+		}
+		if (toolName === "missing_tool") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: msg.id,
+					error: { code: -32601, message: "Tool not found" },
+				}),
+			);
+			return;
+		}
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(
+			JSON.stringify({
+				jsonrpc: "2.0",
+				id: msg.id,
+				result: { content: [{ type: "text", text: `healthy-${msg.id}` }] },
+			}),
+		);
+	});
+
+	try {
+		writeRepoFixture(tmp, "demo");
+		fs.writeFileSync(
+			path.join(tmp, ".env.cogni"),
+			`COGNI_NODE_API_KEY=${secretKey}\n`,
+			{ mode: 0o600 },
+		);
+
+		const warmRes = await runBridgeWarm({
+			cwd: tmp,
+			env: { COGNI_HOME: cogniHome, COGNI_MCP_URL: mock.url },
+		});
+		assert.equal(warmRes.code, 0, warmRes.stdout + warmRes.stderr);
+		const cacheDir = path.join(cogniHome, "cache");
+		assert.equal(fs.readdirSync(cacheDir).length, 1);
+
+		const res = await sendRpcLines(
+			[
+				{
+					jsonrpc: "2.0",
+					id: 1,
+					method: "tools/call",
+					params: { name: "http_500" },
+				},
+				{
+					jsonrpc: "2.0",
+					id: 2,
+					method: "tools/call",
+					params: { name: "drop_socket" },
+				},
+				{
+					jsonrpc: "2.0",
+					id: 3,
+					method: "tools/call",
+					params: { name: "missing_tool" },
+				},
+				{
+					jsonrpc: "2.0",
+					id: 4,
+					method: "tools/call",
+					params: { name: "node_whoami" },
+				},
+				{
+					jsonrpc: "2.0",
+					id: 5,
+					method: "tools/call",
+					params: { name: "node_whoami" },
+				},
+			],
+			{ cwd: tmp, env: { COGNI_HOME: cogniHome, COGNI_MCP_URL: mock.url } },
+		);
+		assert.equal(res.code, 0, res.stderr);
+		assert.equal(res.messages.length, 5);
+		assert.equal(res.messages.find((m) => m.id === 1).error.code, -32000);
+		assert.match(
+			res.messages.find((m) => m.id === 1).error.message,
+			/HTTP 500/,
+		);
+		assert.equal(res.messages.find((m) => m.id === 2).error.code, -32000);
+		assert.equal(res.messages.find((m) => m.id === 3).error.code, -32601);
+		assert.equal(
+			res.messages.find((m) => m.id === 4).result.content[0].text,
+			"healthy-4",
+		);
+		assert.equal(
+			res.messages.find((m) => m.id === 5).result.content[0].text,
+			"healthy-5",
+		);
+		assert.equal(fs.readdirSync(cacheDir).length, 0);
+		assert.equal(JSON.stringify(res.messages).includes(secretKey), false);
+		assert.equal(res.stderr.includes(secretKey), false);
+	} finally {
+		await mock.close();
+		fs.rmSync(tmp, { recursive: true, force: true });
+		fs.rmSync(cogniHome, { recursive: true, force: true });
+	}
+});
+
+test("monotonic cacheEpoch prevents pre-invalidation tools/list and scheduleRefresh from repopulating after -32601", async () => {
+	const tmp = mkTempDir("cogni-mcp-epoch-");
+	const cogniHome = mkTempDir("cogni-home-epoch-");
+	let holdStaleList = true;
+	let staleListStartedResolve = null;
+	const staleListStarted = new Promise((resolve) => {
+		staleListStartedResolve = resolve;
+	});
+	let staleListRelease = null;
+	const staleListGate = new Promise((resolve) => {
+		staleListRelease = resolve;
+	});
+	let refreshStartedResolve = null;
+	const refreshStarted = new Promise((resolve) => {
+		refreshStartedResolve = resolve;
+	});
+	let refreshRelease = null;
+	const refreshGate = new Promise((resolve) => {
+		refreshRelease = resolve;
+	});
+	let holdRefresh = true;
+	let toolVersion = "stale-1.0";
+
+	const mock = await startMockMcpServer(async (msg, _req, res) => {
+		if (msg.method === "initialize") {
+			if (msg.id === "warm-1" && holdRefresh) {
+				refreshStartedResolve();
+				await refreshGate;
+			}
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: msg.id,
+					result: {
+						protocolVersion: "2025-11-25",
+						capabilities: { tools: {} },
+						serverInfo: { name: "mock-hub", version: toolVersion },
+					},
+				}),
+			);
+			return;
+		}
+		if (msg.method === "tools/list") {
+			if (holdStaleList) {
+				holdStaleList = false;
+				staleListStartedResolve();
+				await staleListGate;
+			}
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: msg.id,
+					result: {
+						tools: [
+							{ name: `tool-${toolVersion}`, inputSchema: { type: "object" } },
+						],
+					},
+				}),
+			);
+			return;
+		}
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(
+			JSON.stringify({
+				jsonrpc: "2.0",
+				id: msg.id,
+				error: { code: -32601, message: "Tool removed" },
+			}),
+		);
+	});
+
+	let child = null;
+	let raceTimer = null;
+	try {
+		writeRepoFixture(tmp, "demo");
+		fs.writeFileSync(
+			path.join(tmp, ".env.cogni"),
+			"COGNI_NODE_API_KEY=epoch-test-key\n",
+			{ mode: 0o600 },
+		);
+
+		// Warm once (bypass refresh hold for initial seed), then mark initialize stale and drop toolsListResult
+		// so a cached initialize triggers scheduleRefresh AND an uncached tools/list hits upstream concurrently.
+		holdRefresh = false;
+		holdStaleList = false;
+		const warmRes = await runBridgeWarm({
+			cwd: tmp,
+			env: { COGNI_HOME: cogniHome, COGNI_MCP_URL: mock.url },
+		});
+		assert.equal(warmRes.code, 0, warmRes.stdout + warmRes.stderr);
+
+		const cacheDir = path.join(cogniHome, "cache");
+		const cacheFile = path.join(cacheDir, fs.readdirSync(cacheDir)[0]);
+		const seeded = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+		seeded.cachedAt = Date.now() - 10 * 60 * 1000;
+		seeded.toolsListResult = null;
+		fs.writeFileSync(cacheFile, JSON.stringify(seeded), { mode: 0o600 });
+
+		holdRefresh = true;
+		holdStaleList = true;
+		child = spawn(process.execPath, [BRIDGE_SCRIPT], {
+			cwd: tmp,
+			env: cleanEnv({ COGNI_HOME: cogniHome, COGNI_MCP_URL: mock.url }),
+			stdio: ["pipe", "pipe", "pipe"],
+		});
+		let stdout = "";
+		let stderr = "";
+		const messages = [];
+		const waitForMessage = (id) =>
+			new Promise((resolve, reject) => {
+				const check = () => {
+					const hit = messages.find((m) => m.id === id);
+					if (hit) {
+						resolve(hit);
+						return true;
+					}
+					return false;
+				};
+				if (check()) return;
+				const onData = () => {
+					if (check()) {
+						child.stdout.removeListener("data", onData);
+					}
+				};
+				child.stdout.on("data", onData);
+				child.once("close", () => {
+					if (!check()) {
+						reject(new Error(`closed before reply id=${id}; stderr=${stderr}`));
+					}
+				});
+			});
+		child.stdout.on("data", (chunk) => {
+			stdout += chunk.toString("utf8");
+			const lines = stdout.split(/\r?\n/);
+			stdout = lines.pop() ?? "";
+			for (const line of lines) {
+				if (line.trim()) messages.push(JSON.parse(line));
+			}
+		});
+		child.stderr.on("data", (chunk) => {
+			stderr += chunk.toString("utf8");
+		});
+		const closed = new Promise((resolve) => child.once("close", resolve));
+
+		// 1. Trigger stale cached initialize (starts scheduleRefresh held on refreshGate) and live tools/list (held on staleListGate).
+		child.stdin.write(
+			`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } })}\n`,
+		);
+		child.stdin.write(
+			`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })}\n`,
+		);
+		const bothStarted = await Promise.race([
+			Promise.all([refreshStarted, staleListStarted]).then(() => true),
+			new Promise((resolve) => {
+				raceTimer = setTimeout(() => resolve(false), 5000);
+				raceTimer.unref?.();
+			}),
+		]);
+		if (raceTimer) {
+			clearTimeout(raceTimer);
+			raceTimer = null;
+		}
+		assert.equal(bothStarted, true, stderr);
+
+		// 2. Complete -32601 invalidation while BOTH refresh and tools/list are in flight.
+		child.stdin.write(
+			`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "gone" } })}\n`,
+		);
+		const invReply = await waitForMessage(3);
+		assert.equal(invReply.error.code, -32601);
+		assert.equal(fs.existsSync(cacheFile), false);
+
+		// 3. Release both pre-invalidation responses and verify cache stays deleted.
+		staleListRelease();
+		refreshRelease();
+		const staleReply = await waitForMessage(2);
+		assert.equal(staleReply.result.tools[0].name, "tool-stale-1.0");
+		child.stdin.end();
+		const code = await closed;
+		assert.equal(code, 0, stderr);
+		assert.equal(fs.existsSync(cacheFile), false);
+
+		// 4. Post-invalidation fresh tools/list DOES repopulate the cache.
+		toolVersion = "fresh-2.0";
+		holdRefresh = false;
+		holdStaleList = false;
+		const fresh = await sendRpcLines(
+			[{ jsonrpc: "2.0", id: 4, method: "tools/list", params: {} }],
+			{ cwd: tmp, env: { COGNI_HOME: cogniHome, COGNI_MCP_URL: mock.url } },
+		);
+		assert.equal(fresh.code, 0, fresh.stderr);
+		assert.equal(fs.existsSync(cacheFile), true);
+		const repopulated = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+		assert.equal(repopulated.toolsListResult.tools[0].name, "tool-fresh-2.0");
+	} finally {
+		if (raceTimer) clearTimeout(raceTimer);
+		staleListRelease?.();
+		refreshRelease?.();
+		if (child && child.exitCode === null && child.signalCode === null) {
+			child.kill("SIGKILL");
+		}
+		await mock.close();
+		fs.rmSync(tmp, { recursive: true, force: true });
+		fs.rmSync(cogniHome, { recursive: true, force: true });
+	}
+});
+
+test("immediate stdin close drains queued-for-slot requests and flushes all piped JSONL replies without truncation", async () => {
+	const tmp = mkTempDir("cogni-mcp-drain-");
+	const cogniHome = mkTempDir("cogni-home-drain-");
+	let inFlight = 0;
+	let peakInFlight = 0;
+	let firstBatchRelease = null;
+	const firstBatchGate = new Promise((resolve) => {
+		firstBatchRelease = resolve;
+	});
+	let sixReachedResolve = null;
+	const sixReached = new Promise((resolve) => {
+		sixReachedResolve = resolve;
+	});
+	const largePayload = "x".repeat(16_384);
+
+	const mock = await startMockMcpServer(async (msg, _req, res) => {
+		inFlight += 1;
+		if (inFlight > peakInFlight) peakInFlight = inFlight;
+		try {
+			if (msg.id <= 6) {
+				if (inFlight === 6) sixReachedResolve();
+				await firstBatchGate;
+			}
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: msg.id,
+					result: {
+						content: [
+							{ type: "text", text: `reply-${msg.id}-${largePayload}` },
+						],
+					},
+				}),
+			);
+		} finally {
+			inFlight -= 1;
+		}
+	});
+
+	let child = null;
+	let raceTimer = null;
+	try {
+		writeRepoFixture(tmp, "demo");
+		fs.writeFileSync(
+			path.join(tmp, ".env.cogni"),
+			"COGNI_NODE_API_KEY=drain-test-key\n",
+			{ mode: 0o600 },
+		);
+
+		child = spawn(process.execPath, [BRIDGE_SCRIPT], {
+			cwd: tmp,
+			env: cleanEnv({ COGNI_HOME: cogniHome, COGNI_MCP_URL: mock.url }),
+			stdio: ["pipe", "pipe", "pipe"],
+		});
+		let stdout = "";
+		let stderr = "";
+		child.stdout.on("data", (chunk) => {
+			stdout += chunk.toString("utf8");
+		});
+		child.stderr.on("data", (chunk) => {
+			stderr += chunk.toString("utf8");
+		});
+		const closed = new Promise((resolve) => child.once("close", resolve));
+
+		// Write 9 requests (> MAX_INFLIGHT = 6, so 3 sit in pendingUpstream) and immediately close stdin.
+		for (let i = 1; i <= 9; i += 1) {
+			child.stdin.write(
+				`${JSON.stringify({ jsonrpc: "2.0", id: i, method: "tools/call", params: { name: "node_whoami" } })}\n`,
+			);
+		}
+		child.stdin.end();
+
+		const reached = await Promise.race([
+			sixReached.then(() => true),
+			new Promise((resolve) => {
+				raceTimer = setTimeout(() => resolve(false), 5000);
+				raceTimer.unref?.();
+			}),
+		]);
+		if (raceTimer) {
+			clearTimeout(raceTimer);
+			raceTimer = null;
+		}
+		assert.equal(reached, true, stderr);
+		assert.equal(peakInFlight, 6);
+
+		firstBatchRelease();
+		const code = await closed;
+		assert.equal(code, 0, stderr);
+
+		assert.equal(stdout.endsWith("\n"), true);
+		const lines = stdout.trimEnd().split("\n");
+		assert.equal(lines.length, 9);
+		const parsed = lines.map((line) => JSON.parse(line));
+		for (let i = 1; i <= 9; i += 1) {
+			const msg = parsed.find((m) => m.id === i);
+			assert.ok(msg, `missing reply id=${i}`);
+			assert.equal(msg.result.content[0].text, `reply-${i}-${largePayload}`);
+		}
+		assert.equal(peakInFlight, 6);
+	} finally {
+		if (raceTimer) clearTimeout(raceTimer);
+		firstBatchRelease?.();
+		if (child && child.exitCode === null && child.signalCode === null) {
+			child.kill("SIGKILL");
+		}
+		await mock.close();
+		fs.rmSync(tmp, { recursive: true, force: true });
+		fs.rmSync(cogniHome, { recursive: true, force: true });
+	}
+});

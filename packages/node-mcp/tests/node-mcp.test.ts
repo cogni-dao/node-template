@@ -1588,9 +1588,21 @@ describe("knowledge contribution lifecycle, RBAC wording, schema parity, and def
 		expect(
 			MCP_TOOL_INPUT_SCHEMAS.knowledge_search.safeParse({
 				domain: "build-agents",
+				entryTypes: ["rule", "design"],
 				query: "context envelope",
+				limit: 8,
 			}).success,
 		).toBe(true);
+		expect(
+			MCP_TOOL_INPUT_SCHEMAS.knowledge_search.safeParse({
+				entryTypes: [""],
+				query: "context envelope",
+			}).success,
+		).toBe(false);
+		expect(MCP_TOOL_DESCRIPTIONS.knowledge_search).toMatch(/BM25F/);
+		expect(MCP_TOOL_DESCRIPTIONS.knowledge_search).toMatch(/1-hop/);
+		expect(MCP_TOOL_DESCRIPTIONS.knowledge_search).toMatch(/2-6 term/);
+		expect(MCP_TOOL_DESCRIPTIONS.knowledge_search).toMatch(/default 8/);
 		expect(
 			MCP_TOOL_INPUT_SCHEMAS.knowledge_contribution_status.safeParse({
 				ids: ["contrib-1"],

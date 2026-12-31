@@ -114,6 +114,14 @@ describe("FakeKnowledgeStoreAdapter — default EDO read filter", () => {
       types(await store.listKnowledge("strategy", { includeEdo: true }))
     ).toEqual([...ALL_TYPES].sort());
   });
+
+  it("listKnowledgeIndex excludes EDO rows when edoReads is hidden", async () => {
+    const store = await seededFake();
+    expect(types(await store.listKnowledgeIndex({ domain: "strategy" }))).toEqual([
+      "finding",
+      "skill",
+    ]);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -152,7 +160,18 @@ class ScriptedSql {
     if (query.startsWith("SELECT citing_id, cited_id, citation_type FROM citations")) {
       return [];
     }
-    if (query.startsWith("SELECT id, domain, entry_type, title, use_when, tags, content, created_at FROM knowledge")) {
+    if (
+      query.startsWith(
+        "SELECT id, domain, entry_type, title, use_when, tags, CASE WHEN entry_type = 'html' THEN '' ELSE content END AS content, created_at FROM knowledge"
+      )
+    ) {
+      return this.visible(query);
+    }
+    if (
+      query.startsWith(
+        "SELECT id, domain, entry_type, title, use_when FROM knowledge"
+      )
+    ) {
       return this.visible(query);
     }
     if (query.startsWith("SELECT id FROM knowledge WHERE domain")) {
@@ -199,6 +218,9 @@ function doltgresOver(table: Row[]) {
 const EXCLUDE_SQL =
   "entry_type NOT IN ('event', 'hypothesis', 'decision', 'outcome')";
 
+const SEARCH_INDEX_SELECT_PREFIX =
+  "SELECT id, domain, entry_type, title, use_when, tags, CASE WHEN entry_type = 'html' THEN '' ELSE content END AS content, created_at FROM knowledge";
+
 describe("DoltgresKnowledgeStoreAdapter — default EDO read filter", () => {
   it("searchKnowledge pushes the EDO exclusion into SQL and hydrates only matched ids", async () => {
     const { adapter, fake } = doltgresOver(makeRows(12, ALL_TYPES));
@@ -207,10 +229,10 @@ describe("DoltgresKnowledgeStoreAdapter — default EDO read filter", () => {
       new Set(["finding", "skill"])
     );
     const indexScan = fake.queries.find((q) =>
-      q.startsWith("SELECT id, domain, entry_type, title, use_when, tags, content, created_at FROM knowledge")
+      q.startsWith(SEARCH_INDEX_SELECT_PREFIX)
     );
     expect(indexScan).toBe(
-      `SELECT id, domain, entry_type, title, use_when, tags, content, created_at FROM knowledge WHERE ${EXCLUDE_SQL} ORDER BY created_at DESC`
+      `${SEARCH_INDEX_SELECT_PREFIX} WHERE ${EXCLUDE_SQL} ORDER BY created_at DESC`
     );
     const hydrates = fake.queries.filter((q) =>
       q.startsWith("SELECT * FROM knowledge WHERE id IN (")
@@ -230,7 +252,7 @@ describe("DoltgresKnowledgeStoreAdapter — default EDO read filter", () => {
       new Set(ALL_TYPES)
     );
     const indexScan = fake.queries.find((q) =>
-      q.startsWith("SELECT id, domain, entry_type, title, use_when, tags, content, created_at FROM knowledge")
+      q.startsWith(SEARCH_INDEX_SELECT_PREFIX)
     );
     expect(indexScan).not.toContain("entry_type NOT IN");
   });
@@ -310,6 +332,25 @@ describe("DoltgresKnowledgeStoreAdapter — default EDO read filter", () => {
     ).toEqual(new Set(ALL_TYPES));
     expect(opt.fake.queries[0]).not.toContain("entry_type NOT IN");
   });
+
+  it("listKnowledgeIndex pushes EDO exclusion into SQL when edoReads is hidden", async () => {
+    const def = doltgresOver(makeRows(12, ALL_TYPES));
+    expect(
+      new Set(
+        (await def.adapter.listKnowledgeIndex({ domain: "strategy" })).map(
+          (r) => r.entryType
+        )
+      )
+    ).toEqual(new Set(["finding", "skill"]));
+    expect(
+      def.fake.queries.some(
+        (q) =>
+          q.startsWith(
+            "SELECT id, domain, entry_type, title, use_when FROM knowledge"
+          ) && q.includes(EXCLUDE_SQL)
+      )
+    ).toBe(true);
+  });
 });
 
 describe("edoReads default is visible", () => {
@@ -322,6 +363,7 @@ describe("edoReads default is visible", () => {
       writerSession: new DoltBranchSessionRunner(sql),
     });
     await adapter.listKnowledge("strategy");
+    await adapter.listKnowledgeIndex({ domain: "strategy" });
     await adapter.searchKnowledge("strategy", "mission");
     for (const q of fake.queries) expect(q).not.toContain("entry_type NOT IN");
 
@@ -338,5 +380,8 @@ describe("edoReads default is visible", () => {
       });
     });
     expect(types(await store.listKnowledge("strategy"))).toEqual(["decision"]);
+    expect(types(await store.listKnowledgeIndex({ domain: "strategy" }))).toEqual([
+      "decision",
+    ]);
   });
 });

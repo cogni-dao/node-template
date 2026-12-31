@@ -22,9 +22,15 @@ const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const REFRESH_STALE_MS = 5 * 60 * 1000;
 const REFRESH_TIMEOUT_MS = 8_000;
 const LIVE_TIMEOUT_MS = 30_000;
+const MAX_INFLIGHT = 6;
 const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 
+let stdoutBroken = false;
+let stdoutQueue = Promise.resolve();
+let cacheEpoch = 0;
+
 process.stdout.on("error", (err) => {
+	stdoutBroken = true;
 	if (err && err.code === "EPIPE") process.exit(0);
 	throw err;
 });
@@ -204,7 +210,8 @@ function readCache(mcpUrl) {
 	}
 }
 
-function writeCacheAtomic(mcpUrl, patch) {
+function writeCacheAtomic(mcpUrl, patch, expectedEpoch = cacheEpoch) {
+	if (expectedEpoch !== cacheEpoch) return false;
 	let tmp = null;
 	let created = false;
 	try {
@@ -213,9 +220,14 @@ function writeCacheAtomic(mcpUrl, patch) {
 		const p = cachePathFor(mcpUrl);
 		let existing = {};
 		try {
-			if (fs.existsSync(p))
-				existing = JSON.parse(fs.readFileSync(p, "utf8")) || {};
+			if (fs.existsSync(p)) {
+				const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+				if (parsed && parsed.mcpUrl === mcpUrl) {
+					existing = parsed;
+				}
+			}
 		} catch {}
+		if (expectedEpoch !== cacheEpoch) return false;
 		const next = {
 			mcpUrl,
 			cachedAt: Date.now(),
@@ -231,26 +243,95 @@ function writeCacheAtomic(mcpUrl, patch) {
 		});
 		created = true;
 		fs.chmodSync(tmp, 0o600);
+		if (expectedEpoch !== cacheEpoch) {
+			try {
+				fs.unlinkSync(tmp);
+			} catch {}
+			return false;
+		}
 		fs.renameSync(tmp, p);
+		return true;
 	} catch {
 		if (created && tmp) {
 			try {
 				fs.unlinkSync(tmp);
 			} catch {}
 		}
+		return false;
 	}
 }
 
 function invalidateCache(mcpUrl) {
+	cacheEpoch += 1;
 	try {
 		const p = cachePathFor(mcpUrl);
 		if (fs.existsSync(p)) fs.unlinkSync(p);
 	} catch {}
 }
 
+function flushStdout() {
+	if (stdoutBroken || process.stdout.destroyed || !process.stdout.writable) {
+		return Promise.resolve();
+	}
+	return new Promise((resolve) => {
+		let settled = false;
+		const done = () => {
+			if (settled) return;
+			settled = true;
+			process.stdout.removeListener("error", done);
+			process.stdout.removeListener("close", done);
+			process.stdout.removeListener("drain", onDrain);
+			resolve();
+		};
+		const writeSentinel = () => {
+			if (
+				stdoutBroken ||
+				process.stdout.destroyed ||
+				!process.stdout.writable
+			) {
+				done();
+				return;
+			}
+			try {
+				process.stdout.write("", () => done());
+			} catch {
+				stdoutBroken = true;
+				done();
+			}
+		};
+		const onDrain = () => writeSentinel();
+		process.stdout.once("error", done);
+		process.stdout.once("close", done);
+		if (process.stdout.writableNeedDrain) {
+			process.stdout.once("drain", onDrain);
+		} else {
+			writeSentinel();
+		}
+	});
+}
+
 function writeJsonLine(obj) {
-	if (process.stdout.destroyed) return;
-	process.stdout.write(`${JSON.stringify(obj)}\n`);
+	if (stdoutBroken || process.stdout.destroyed) return stdoutQueue;
+	const line = `${JSON.stringify(obj)}\n`;
+	stdoutQueue = stdoutQueue.then(
+		() =>
+			new Promise((resolve) => {
+				if (stdoutBroken || process.stdout.destroyed) {
+					resolve();
+					return;
+				}
+				try {
+					process.stdout.write(line, (err) => {
+						if (err) stdoutBroken = true;
+						resolve();
+					});
+				} catch {
+					stdoutBroken = true;
+					resolve();
+				}
+			}),
+	);
+	return stdoutQueue;
 }
 
 function handleInert(msg) {
@@ -328,6 +409,7 @@ async function postUpstream(cfg, rawLine, timeoutMs = LIVE_TIMEOUT_MS) {
 let refreshInFlight = null;
 function scheduleRefresh(cfg) {
 	if (refreshInFlight) return refreshInFlight;
+	const refreshEpoch = cacheEpoch;
 	refreshInFlight = (async () => {
 		try {
 			const initReq = JSON.stringify({
@@ -341,6 +423,7 @@ function scheduleRefresh(cfg) {
 				},
 			});
 			const initRes = await postUpstream(cfg, initReq, REFRESH_TIMEOUT_MS);
+			if (refreshEpoch !== cacheEpoch) return false;
 			const initResult = initRes.payloads.find((p) => p?.result)?.result;
 			const listReq = JSON.stringify({
 				jsonrpc: "2.0",
@@ -349,14 +432,19 @@ function scheduleRefresh(cfg) {
 				params: {},
 			});
 			const listRes = await postUpstream(cfg, listReq, REFRESH_TIMEOUT_MS);
+			if (refreshEpoch !== cacheEpoch) return false;
 			const listResult = listRes.payloads.find((p) => p?.result)?.result;
 			if (initResult && listResult) {
-				writeCacheAtomic(cfg.mcpUrl, {
-					initializeResult: initResult,
-					toolsListResult: listResult,
-				});
+				return writeCacheAtomic(
+					cfg.mcpUrl,
+					{
+						initializeResult: initResult,
+						toolsListResult: listResult,
+					},
+					refreshEpoch,
+				);
 			}
-			return Boolean(initResult && listResult);
+			return false;
 		} catch {
 			return false;
 		} finally {
@@ -407,10 +495,96 @@ if (process.argv.includes("--warm")) {
 	process.exit(ok ? 0 : 1);
 }
 
-let writeQueue = Promise.resolve();
+const pendingUpstream = [];
+let inFlightCount = 0;
 let stdinClosed = false;
+let closingStarted = false;
 
-async function handleLiveMessage(rawLine, msg) {
+function maybeFinishClose() {
+	if (
+		!stdinClosed ||
+		closingStarted ||
+		pendingUpstream.length > 0 ||
+		inFlightCount > 0
+	) {
+		return;
+	}
+	closingStarted = true;
+	Promise.resolve(refreshInFlight || undefined)
+		.catch(() => undefined)
+		.then(() => stdoutQueue)
+		.then(() => flushStdout())
+		.finally(() => {
+			process.exit(0);
+		});
+}
+
+function pumpUpstream() {
+	while (inFlightCount < MAX_INFLIGHT && pendingUpstream.length > 0) {
+		const item = pendingUpstream.shift();
+		inFlightCount += 1;
+		forwardUpstream(item).finally(() => {
+			inFlightCount -= 1;
+			pumpUpstream();
+			maybeFinishClose();
+		});
+	}
+}
+
+async function forwardUpstream({ rawLine, msg, hasId, method }) {
+	const reqEpoch = cacheEpoch;
+	try {
+		const { error, payloads } = await postUpstream(
+			activeConfig,
+			rawLine,
+			LIVE_TIMEOUT_MS,
+		);
+		if (error) {
+			if (hasId) {
+				writeJsonLine({
+					jsonrpc: "2.0",
+					id: msg.id,
+					error: {
+						code: -32000,
+						message: `cogni-mcp-bridge upstream error (${error})`,
+					},
+				});
+			}
+			return;
+		}
+		for (const p of payloads) {
+			if (method === "initialize" && p?.result) {
+				writeCacheAtomic(
+					activeConfig.mcpUrl,
+					{ initializeResult: p.result },
+					reqEpoch,
+				);
+			} else if (method === "tools/list" && p?.result) {
+				writeCacheAtomic(
+					activeConfig.mcpUrl,
+					{ toolsListResult: p.result },
+					reqEpoch,
+				);
+			} else if (method === "tools/call" && p?.error?.code === -32601) {
+				invalidateCache(activeConfig.mcpUrl);
+			}
+			writeJsonLine(p);
+		}
+	} catch (err) {
+		if (hasId) {
+			writeJsonLine({
+				jsonrpc: "2.0",
+				id: msg.id,
+				error: {
+					code: -32000,
+					message: `cogni-mcp-bridge upstream error (${err?.name || "fetch_failed"})`,
+				},
+			});
+		}
+	}
+}
+
+function handleLiveMessage(rawLine, msg) {
 	const hasId =
 		msg && Object.hasOwn(msg, "id") && msg.id !== null && msg.id !== undefined;
 	const method = msg?.method;
@@ -452,47 +626,8 @@ async function handleLiveMessage(rawLine, msg) {
 		}
 	}
 
-	try {
-		const { error, payloads } = await postUpstream(
-			activeConfig,
-			rawLine,
-			LIVE_TIMEOUT_MS,
-		);
-		if (error) {
-			if (hasId) {
-				writeJsonLine({
-					jsonrpc: "2.0",
-					id: msg.id,
-					error: {
-						code: -32000,
-						message: `cogni-mcp-bridge upstream error (${error})`,
-					},
-				});
-			}
-			return;
-		}
-		for (const p of payloads) {
-			if (method === "initialize" && p?.result) {
-				writeCacheAtomic(activeConfig.mcpUrl, { initializeResult: p.result });
-			} else if (method === "tools/list" && p?.result) {
-				writeCacheAtomic(activeConfig.mcpUrl, { toolsListResult: p.result });
-			} else if (method === "tools/call" && p?.error?.code === -32601) {
-				invalidateCache(activeConfig.mcpUrl);
-			}
-			writeJsonLine(p);
-		}
-	} catch (err) {
-		if (hasId) {
-			writeJsonLine({
-				jsonrpc: "2.0",
-				id: msg.id,
-				error: {
-					code: -32000,
-					message: `cogni-mcp-bridge upstream error (${err?.name || "fetch_failed"})`,
-				},
-			});
-		}
-	}
+	pendingUpstream.push({ rawLine, msg, hasId, method });
+	pumpUpstream();
 }
 
 const rl = readline.createInterface({
@@ -512,13 +647,9 @@ rl.on("line", (line) => {
 		handleInert(msg);
 		return;
 	}
-	writeQueue = writeQueue.then(() => handleLiveMessage(trimmed, msg));
+	handleLiveMessage(trimmed, msg);
 });
 rl.on("close", () => {
 	stdinClosed = true;
-	writeQueue
-		.then(() => refreshInFlight || undefined)
-		.finally(() => {
-			if (stdinClosed) process.exit(0);
-		});
+	maybeFinishClose();
 });

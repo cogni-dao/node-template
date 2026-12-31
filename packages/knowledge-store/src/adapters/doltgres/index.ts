@@ -407,12 +407,84 @@ export interface DoltgresAdapterConfig {
   browseTimeoutMs?: number;
   /** One whole-graph snapshot deadline, including admission and every native read. Default 30s. */
   graphTimeoutMs?: number;
+  /** Warm revision-hash check deadline before serving the cached index stale. Default 1.5s. */
+  searchRevisionDeadlineMs?: number;
+  /** Short wait for an in-flight index rebuild before serving the warm index stale. Default 500ms. */
+  searchRefreshGraceMs?: number;
+  /** Maximum age of an unconfirmed cached search/index snapshot before callers wait cold. Default 900s. */
+  searchMaxStaleMs?: number;
   /**
    * SCHEMA_REFINED_BY_READ_FILTER. `visible` (default) keeps every row in list
    * and search reads. `hidden` excludes EDO machinery rows (event, hypothesis,
    * decision, outcome) from them unless the call passes `includeEdo: true`.
    */
   edoReads?: "visible" | "hidden";
+}
+
+type RevisionTableName = "knowledge" | "citations";
+
+interface RevisionCheckResult {
+  head: string;
+  changed: boolean;
+  checkedFrom: string | null;
+}
+
+interface RevisionMemoCache<T> {
+  memo: { revision: string; value: T; gen: number; confirmedAt: number } | null;
+  inFlight: { revision: string; startedAt: number; promise: Promise<T> } | null;
+  inFlightRevision: Promise<RevisionCheckResult> | null;
+  revisionBackoffUntil: number;
+  nextGen: number;
+}
+
+const DEFAULT_SEARCH_REVISION_DEADLINE_MS = 1_500;
+const DEFAULT_SEARCH_REFRESH_GRACE_MS = 500;
+const DEFAULT_SEARCH_MAX_STALE_MS = 900_000;
+const UNSETTLED_REVISION_BACKOFF_MULTIPLIER = 4;
+
+function isSettledPostgresError(
+  error: unknown
+): error is Error & { code?: unknown } {
+  return error instanceof Error && error.name === "PostgresError";
+}
+
+function isUndefinedDiffSummaryError(error: unknown): boolean {
+  if (!isSettledPostgresError(error)) return false;
+  if (error.code === "42883") return true;
+  return (
+    /dolt_diff_summary/i.test(error.message) &&
+    /does not exist|unknown function|not found/i.test(error.message)
+  );
+}
+
+function matchesWatchedTable(
+  rawTableName: unknown,
+  tables: readonly RevisionTableName[]
+): boolean {
+  if (typeof rawTableName !== "string" || !rawTableName) return false;
+  const normalized = rawTableName.toLowerCase();
+  const bare = normalized.includes(".")
+    ? normalized.slice(normalized.lastIndexOf(".") + 1)
+    : normalized;
+  return tables.includes(bare as RevisionTableName);
+}
+
+function toKnowledgeBusyError(error: unknown): KnowledgeBusyError {
+  if (error instanceof KnowledgeBusyError) return error;
+  return new KnowledgeBusyError(
+    "Knowledge read deadline or capacity unavailable; retry shortly",
+    "read_budget"
+  );
+}
+
+function createRevisionMemoCache<T>(): RevisionMemoCache<T> {
+  return {
+    memo: null,
+    inFlight: null,
+    inFlightRevision: null,
+    revisionBackoffUntil: 0,
+    nextGen: 0,
+  };
 }
 
 /** Exact browse totals remembered per (revision, filters); Next windows never recount. */
@@ -431,23 +503,18 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
   private scopeOpen = false;
   private readonly browseTimeoutMs: number;
   private readonly graphTimeoutMs: number;
+  private readonly searchRevisionDeadlineMs: number;
+  private readonly searchRefreshGraceMs: number;
+  private readonly searchMaxStaleMs: number;
   private readonly browseTotals = new Map<string, number>();
   private readonly hideEdoReads: boolean;
-  private readonly searchIndexCache: {
-    memo: { revision: string; value: KnowledgeSearchIndex; gen: number } | null;
-    inFlight: { revision: string; promise: Promise<KnowledgeSearchIndex> } | null;
-    nextGen: number;
-  } = { memo: null, inFlight: null, nextGen: 0 };
-  private readonly searchIndexNonEdoCache: {
-    memo: { revision: string; value: KnowledgeSearchIndex; gen: number } | null;
-    inFlight: { revision: string; promise: Promise<KnowledgeSearchIndex> } | null;
-    nextGen: number;
-  } = { memo: null, inFlight: null, nextGen: 0 };
-  private readonly indexRowsCache: {
-    memo: { revision: string; value: KnowledgeIndexEntry[]; gen: number } | null;
-    inFlight: { revision: string; promise: Promise<KnowledgeIndexEntry[]> } | null;
-    nextGen: number;
-  } = { memo: null, inFlight: null, nextGen: 0 };
+  private diffSummarySupported: boolean | null = null;
+  private readonly searchIndexCache =
+    createRevisionMemoCache<KnowledgeSearchIndex>();
+  private readonly searchIndexNonEdoCache =
+    createRevisionMemoCache<KnowledgeSearchIndex>();
+  private readonly indexRowsCache =
+    createRevisionMemoCache<KnowledgeIndexEntry[]>();
 
   constructor(config: DoltgresAdapterConfig) {
     this.hideEdoReads = config.edoReads === "hidden";
@@ -457,6 +524,24 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
     this.graphTimeoutMs = config.graphTimeoutMs ?? 30_000;
     if (!Number.isFinite(this.graphTimeoutMs) || this.graphTimeoutMs <= 0)
       throw new Error("graphTimeoutMs must be finite and positive");
+    this.searchRevisionDeadlineMs =
+      config.searchRevisionDeadlineMs ?? DEFAULT_SEARCH_REVISION_DEADLINE_MS;
+    if (
+      !Number.isFinite(this.searchRevisionDeadlineMs) ||
+      this.searchRevisionDeadlineMs <= 0
+    )
+      throw new Error("searchRevisionDeadlineMs must be finite and positive");
+    this.searchRefreshGraceMs =
+      config.searchRefreshGraceMs ?? DEFAULT_SEARCH_REFRESH_GRACE_MS;
+    if (
+      !Number.isFinite(this.searchRefreshGraceMs) ||
+      this.searchRefreshGraceMs <= 0
+    )
+      throw new Error("searchRefreshGraceMs must be finite and positive");
+    this.searchMaxStaleMs =
+      config.searchMaxStaleMs ?? DEFAULT_SEARCH_MAX_STALE_MS;
+    if (!Number.isFinite(this.searchMaxStaleMs) || this.searchMaxStaleMs <= 0)
+      throw new Error("searchMaxStaleMs must be finite and positive");
     this.sql = config.sql;
     this.readSql = config.sql;
     this.writerSession = config.writerSession;
@@ -813,12 +898,196 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
     return hash;
   }
 
+  private async didTablesChange(
+    read: (text: string) => Promise<readonly Record<string, unknown>[]>,
+    fromHead: string,
+    toHead: string,
+    tables: readonly RevisionTableName[]
+  ): Promise<boolean> {
+    if (fromHead === toHead) return false;
+    if (this.diffSummarySupported === false) return true;
+    let rows: readonly Record<string, unknown>[];
+    try {
+      rows = await read(
+        `SELECT from_table_name, to_table_name FROM dolt_diff_summary(${escapeValue(fromHead)}, ${escapeValue(toHead)})`
+      );
+    } catch (error) {
+      if (isSettledPostgresError(error)) {
+        if (isUndefinedDiffSummaryError(error)) {
+          this.diffSummarySupported = false;
+        }
+        return true;
+      }
+      throw error;
+    }
+    this.diffSummarySupported = true;
+    return rows.some(
+      (row) =>
+        matchesWatchedTable(row.from_table_name, tables) ||
+        matchesWatchedTable(row.to_table_name, tables)
+    );
+  }
+
+  private async waitWithinGrace<T>(
+    promise: Promise<T>,
+    graceMs: number
+  ): Promise<{ ok: true; value: T } | { ok: false }> {
+    if (graceMs <= 0) return { ok: false };
+    return await new Promise<{ ok: true; value: T } | { ok: false }>(
+      (resolve) => {
+        let settled = false;
+        const finish = (outcome: { ok: true; value: T } | { ok: false }) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(outcome);
+        };
+        const timer = setTimeout(() => finish({ ok: false }), graceMs);
+        timer.unref?.();
+        promise.then(
+          (value) => finish({ ok: true, value }),
+          () => finish({ ok: false })
+        );
+      }
+    );
+  }
+
+  private checkRevisionForCache<T>(
+    cache: RevisionMemoCache<T>,
+    tables: readonly RevisionTableName[],
+    knownRevision: string | null,
+    timeoutMs: number,
+    warm: boolean
+  ): Promise<RevisionCheckResult> {
+    if (warm && cache.inFlightRevision) return cache.inFlightRevision;
+    const probe = (async (): Promise<RevisionCheckResult> => {
+      try {
+        return await readBrowseWithinBudget(
+          this.readSql,
+          timeoutMs,
+          undefined,
+          async (read) => {
+            const head = await this.readHeadRevision(read);
+            if (knownRevision === null) {
+              return { head, changed: true, checkedFrom: null };
+            }
+            if (head === knownRevision) {
+              return { head, changed: false, checkedFrom: knownRevision };
+            }
+            const changed = await this.didTablesChange(
+              read,
+              knownRevision,
+              head,
+              tables
+            );
+            return { head, changed, checkedFrom: knownRevision };
+          },
+          warm
+            ? {
+                subLane: "search_revision",
+                subLaneWidth: 1,
+                subLaneMaxWaiting: 1,
+                rethrowQueryErrors: true,
+              }
+            : { rethrowQueryErrors: true }
+        );
+      } catch (error) {
+        if (warm) {
+          const backoffMs = isSettledPostgresError(error)
+            ? this.searchRevisionDeadlineMs
+            : UNSETTLED_REVISION_BACKOFF_MULTIPLIER *
+              this.searchRevisionDeadlineMs;
+          cache.revisionBackoffUntil = Math.max(
+            cache.revisionBackoffUntil,
+            Date.now() + backoffMs
+          );
+        }
+        throw toKnowledgeBusyError(error);
+      }
+    })();
+    if (warm) {
+      cache.inFlightRevision = probe;
+      const clearProbe = () => {
+        if (cache.inFlightRevision === probe) {
+          cache.inFlightRevision = null;
+        }
+      };
+      void probe.then(clearProbe, clearProbe);
+    }
+    return probe;
+  }
+
+  private startRevisionLoad<T>(
+    cache: RevisionMemoCache<T>,
+    tables: readonly RevisionTableName[],
+    subLane: string,
+    initialRevision: string,
+    load: (
+      read: (text: string) => Promise<readonly Record<string, unknown>[]>
+    ) => Promise<T>
+  ): { revision: string; startedAt: number; promise: Promise<T> } {
+    const gen = ++cache.nextGen;
+    const startedAt = Date.now();
+    let inflightEntry: {
+      revision: string;
+      startedAt: number;
+      promise: Promise<T>;
+    } | null = null;
+    const promise = (async (): Promise<T> => {
+      try {
+        const loaded = await readBrowseWithinBudget(
+          this.readSql,
+          this.graphTimeoutMs,
+          undefined,
+          async (read) => {
+            for (let attempt = 0; attempt < GRAPH_SNAPSHOT_ATTEMPTS; attempt++) {
+              const before =
+                attempt === 0
+                  ? initialRevision
+                  : await this.readHeadRevision(read);
+              const value = await load(read);
+              const after = await this.readHeadRevision(read);
+              if (
+                after === before ||
+                !(await this.didTablesChange(read, before, after, tables))
+              ) {
+                return { revision: after, value };
+              }
+            }
+            throw new KnowledgeBusyError(
+              "Knowledge changed during search index read; retry shortly"
+            );
+          },
+          {
+            subLane,
+            subLaneWidth: 1,
+            rethrowQueryErrors: true,
+          }
+        );
+        if (!cache.memo || gen > cache.memo.gen) {
+          cache.memo = { ...loaded, gen, confirmedAt: Date.now() };
+        }
+        return loaded.value;
+      } catch (error) {
+        throw toKnowledgeBusyError(error);
+      } finally {
+        if (cache.inFlight === inflightEntry) {
+          cache.inFlight = null;
+        }
+      }
+    })();
+
+    inflightEntry = { revision: initialRevision, startedAt, promise };
+    cache.inFlight = inflightEntry;
+    // Prevent unhandled rejections when warm callers serve stale while a background refresh fails;
+    // keep `inflightEntry.promise` raw so cold callers still observe rejections.
+    void promise.catch(() => undefined);
+    return inflightEntry;
+  }
+
   private async getRevisionMemo<T>(
-    cache: {
-      memo: { revision: string; value: T; gen: number } | null;
-      inFlight: { revision: string; promise: Promise<T> } | null;
-      nextGen: number;
-    },
+    cache: RevisionMemoCache<T>,
+    options: { tables: readonly RevisionTableName[]; subLane: string },
     load: (
       read: (text: string) => Promise<readonly Record<string, unknown>[]>
     ) => Promise<T>
@@ -829,53 +1098,100 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
           (await this.sql.unsafe(text)) as readonly Record<string, unknown>[]
       );
     }
-    const head = await readBrowseWithinBudget(
-      this.readSql,
+
+    const warmMemo =
+      cache.memo && Date.now() - cache.memo.confirmedAt <= this.searchMaxStaleMs
+        ? cache.memo
+        : null;
+    if (warmMemo) {
+      if (cache.inFlight) {
+        const remaining = Math.max(
+          0,
+          this.searchRefreshGraceMs - (Date.now() - cache.inFlight.startedAt)
+        );
+        const settled = await this.waitWithinGrace(
+          cache.inFlight.promise,
+          remaining
+        );
+        return settled.ok
+          ? settled.value
+          : (cache.memo?.value ?? warmMemo.value);
+      }
+      if (Date.now() < cache.revisionBackoffUntil) {
+        return cache.memo?.value ?? warmMemo.value;
+      }
+      const revResult = await this.waitWithinGrace(
+        this.checkRevisionForCache(
+          cache,
+          options.tables,
+          warmMemo.revision,
+          this.searchRevisionDeadlineMs,
+          true
+        ),
+        this.searchRevisionDeadlineMs
+      );
+      if (!revResult.ok) {
+        if (Date.now() >= cache.revisionBackoffUntil) {
+          cache.revisionBackoffUntil =
+            Date.now() +
+            UNSETTLED_REVISION_BACKOFF_MULTIPLIER *
+              this.searchRevisionDeadlineMs;
+        }
+        return cache.memo?.value ?? warmMemo.value;
+      }
+      const { head: currentRev, changed, checkedFrom } = revResult.value;
+      if (cache.memo && cache.memo.revision === currentRev) {
+        cache.memo.confirmedAt = Date.now();
+        return cache.memo.value;
+      }
+      if (!changed && cache.memo && cache.memo.revision === checkedFrom) {
+        cache.memo.revision = currentRev;
+        cache.memo.confirmedAt = Date.now();
+        return cache.memo.value;
+      }
+      const entry =
+        cache.inFlight ??
+        this.startRevisionLoad(
+          cache,
+          options.tables,
+          options.subLane,
+          currentRev,
+          load
+        );
+      const remaining = Math.max(
+        0,
+        this.searchRefreshGraceMs - (Date.now() - entry.startedAt)
+      );
+      const settled = await this.waitWithinGrace(entry.promise, remaining);
+      return settled.ok ? settled.value : (cache.memo?.value ?? warmMemo.value);
+    }
+
+    const { head, changed, checkedFrom } = await this.checkRevisionForCache(
+      cache,
+      options.tables,
+      cache.memo?.revision ?? null,
       this.graphTimeoutMs,
-      undefined,
-      async (read) => this.readHeadRevision(read)
+      false
     );
-    if (cache.memo && cache.memo.revision === head) return cache.memo.value;
+    if (cache.memo && cache.memo.revision === head) {
+      cache.memo.confirmedAt = Date.now();
+      return cache.memo.value;
+    }
+    if (!changed && cache.memo && cache.memo.revision === checkedFrom) {
+      cache.memo.revision = head;
+      cache.memo.confirmedAt = Date.now();
+      return cache.memo.value;
+    }
     if (cache.inFlight && cache.inFlight.revision === head) {
       return cache.inFlight.promise;
     }
-
-    const gen = ++cache.nextGen;
-    let inflightEntry: { revision: string; promise: Promise<T> } | null = null;
-    const promise = (async (): Promise<T> => {
-      try {
-        const loaded = await readBrowseWithinBudget(
-          this.readSql,
-          this.graphTimeoutMs,
-          undefined,
-          async (read) => {
-            for (let attempt = 0; attempt < GRAPH_SNAPSHOT_ATTEMPTS; attempt++) {
-              const before =
-                attempt === 0 ? head : await this.readHeadRevision(read);
-              const value = await load(read);
-              if ((await this.readHeadRevision(read)) === before) {
-                return { revision: before, value };
-              }
-            }
-            throw new KnowledgeBusyError(
-              "Knowledge changed during search index read; retry shortly"
-            );
-          }
-        );
-        if (!cache.memo || gen > cache.memo.gen) {
-          cache.memo = { ...loaded, gen };
-        }
-        return loaded.value;
-      } finally {
-        if (cache.inFlight === inflightEntry) {
-          cache.inFlight = null;
-        }
-      }
-    })();
-
-    inflightEntry = { revision: head, promise };
-    cache.inFlight = inflightEntry;
-    return promise;
+    return this.startRevisionLoad(
+      cache,
+      options.tables,
+      options.subLane,
+      head,
+      load
+    ).promise;
   }
 
   private async getSearchIndex(
@@ -885,57 +1201,71 @@ export class DoltgresKnowledgeStoreAdapter implements KnowledgeStorePort {
     const cache = excludeEdo
       ? this.searchIndexNonEdoCache
       : this.searchIndexCache;
-    return this.getRevisionMemo(cache, async (read) => {
-      // Projected SQL with no ILIKE/LOWER() on TEXT (Doltgres panics on *val.TextStorage).
-      // When `edoReads: "hidden"` and `!includeEdo`, push plain `entry_type NOT IN` into SQL
-      // so EDO machinery content is never read into the index.
-      const whereClause = excludeEdo ? ` WHERE ${EXCLUDE_EDO_SQL}` : "";
-      const docRows = await read(
-        `SELECT id, domain, entry_type, title, use_when, tags, content, created_at FROM knowledge${whereClause} ORDER BY created_at DESC`
-      );
-      const citationRows = await read(
-        "SELECT citing_id, cited_id, citation_type FROM citations ORDER BY citing_id, cited_id, citation_type"
-      );
-      const docs: KnowledgeSearchDocument[] = docRows.map((row) => {
-        const parsedTime = row.created_at
-          ? new Date(String(row.created_at)).getTime()
-          : 0;
-        return {
-          id: String(row.id),
-          domain: String(row.domain),
-          title: String(row.title),
-          content: String(row.content ?? ""),
-          useWhen: (row.use_when as string | null) ?? null,
-          entryType: (row.entry_type as string | null) ?? "finding",
-          tags: parseTagsColumn(row.tags),
-          createdAtMs: Number.isFinite(parsedTime) ? parsedTime : 0,
-        };
-      });
-      const citations: KnowledgeSearchCitationEdge[] = citationRows.map(
-        (row) => ({
-          citingId: String(row.citing_id),
-          citedId: String(row.cited_id),
-          citationType: String(row.citation_type),
-        })
-      );
-      return buildKnowledgeSearchIndex(docs, citations);
-    });
+    return this.getRevisionMemo(
+      cache,
+      { tables: ["knowledge", "citations"], subLane: "search_index" },
+      async (read) => {
+        // Projected SQL with no ILIKE/LOWER() on TEXT (Doltgres panics on *val.TextStorage).
+        // Exclude raw HTML/JS visual bodies in SQL so they are never transferred or tokenized.
+        // When `edoReads: "hidden"` and `!includeEdo`, push plain `entry_type NOT IN` into SQL
+        // so EDO machinery content is never read into the index.
+        const whereClause = excludeEdo ? ` WHERE ${EXCLUDE_EDO_SQL}` : "";
+        const docRows = await read(
+          `SELECT id, domain, entry_type, title, use_when, tags, CASE WHEN entry_type = 'html' THEN '' ELSE content END AS content, created_at FROM knowledge${whereClause} ORDER BY created_at DESC`
+        );
+        const citationRows = await read(
+          "SELECT citing_id, cited_id, citation_type FROM citations ORDER BY citing_id, cited_id, citation_type"
+        );
+        const docs: KnowledgeSearchDocument[] = docRows.map((row) => {
+          const parsedTime = row.created_at
+            ? new Date(String(row.created_at)).getTime()
+            : 0;
+          const entryType = (row.entry_type as string | null) ?? "finding";
+          return {
+            id: String(row.id),
+            domain: String(row.domain),
+            title: String(row.title),
+            content: entryType === "html" ? "" : String(row.content ?? ""),
+            useWhen: (row.use_when as string | null) ?? null,
+            entryType,
+            tags: parseTagsColumn(row.tags),
+            createdAtMs: Number.isFinite(parsedTime) ? parsedTime : 0,
+          };
+        });
+        const citations: KnowledgeSearchCitationEdge[] = citationRows.map(
+          (row) => ({
+            citingId: String(row.citing_id),
+            citedId: String(row.cited_id),
+            citationType: String(row.citation_type),
+          })
+        );
+        return buildKnowledgeSearchIndex(docs, citations);
+      }
+    );
   }
 
   private async getIndexRows(): Promise<KnowledgeIndexEntry[]> {
-    return this.getRevisionMemo(this.indexRowsCache, async (read) => {
-      // Projected metadata columns only; never SELECT * or content (INDEX_BUILT_BY_OWN_QUERY).
-      const rows = await read(
-        "SELECT id, domain, entry_type, title, use_when FROM knowledge ORDER BY created_at DESC"
-      );
-      return rows.map((row) => ({
-        id: String(row.id),
-        domain: String(row.domain),
-        entryType: (row.entry_type as string | null) ?? "finding",
-        title: String(row.title),
-        useWhen: (row.use_when as string | null) ?? null,
-      }));
-    });
+    return this.getRevisionMemo(
+      this.indexRowsCache,
+      { tables: ["knowledge"], subLane: "knowledge_index" },
+      async (read) => {
+        // Projected metadata columns only; never SELECT * or content (INDEX_BUILT_BY_OWN_QUERY).
+        // Match `listKnowledge` EDO visibility when `edoReads: "hidden"`.
+        const whereClause = this.hideEdoReads
+          ? ` WHERE ${EXCLUDE_EDO_SQL}`
+          : "";
+        const rows = await read(
+          `SELECT id, domain, entry_type, title, use_when FROM knowledge${whereClause} ORDER BY created_at DESC`
+        );
+        return rows.map((row) => ({
+          id: String(row.id),
+          domain: String(row.domain),
+          entryType: (row.entry_type as string | null) ?? "finding",
+          title: String(row.title),
+          useWhen: (row.use_when as string | null) ?? null,
+        }));
+      }
+    );
   }
 
   async searchKnowledgeRanked(
