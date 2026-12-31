@@ -17,6 +17,8 @@ export interface DoltgresMigrationPool extends DoltgresMigrationConnection {
 }
 export interface DoltgresMigrationOptions {
   readonly writerProtocol: "bridge" | "database";
+  /** Override lock wait; defaults to 2s so initContainers fail fast on live contention. */
+  readonly lockWaitMs?: number;
   readonly errors: {
     busy(message: string): Error;
     fault(message: string): Error;
@@ -50,7 +52,11 @@ export function createDoltgresMigrationRunner(
   pool: DoltgresMigrationPool,
   options: DoltgresMigrationOptions
 ): DoltgresMigrationRunner {
-  const executor = new DoltNativeSessionExecutor(pool, options);
+  // Keep migration initContainers failing fast on contention instead of inheriting the 30s runtime wait.
+  const executor = new DoltNativeSessionExecutor(pool, {
+    ...options,
+    lockWaitMs: options.lockWaitMs ?? 2_000,
+  });
   return {
     async run<T>(
       operationId: string,

@@ -9,7 +9,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
 import { describe, expect, it, vi } from "vitest";
 import {
+  createDoltLocalWriteGate,
+  DoltLocalWriteGateTimeoutError,
   DoltNativeSessionExecutor,
+  MAX_LOCAL_GATE_WAITERS,
   runDoltBranchMutation,
   type DoltWriterConnection,
 } from "../src/index.js";
@@ -316,5 +319,174 @@ describe("native executor module identity", () => {
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
+  });
+});
+
+describe("DoltLocalWriteGate and lock diagnostics", () => {
+  it("serializes two separate executors with separate max:1 pools in strict FIFO order and releases on throw", async () => {
+    const gate = createDoltLocalWriteGate();
+    const order: string[] = [];
+    let active = 0;
+    let peak = 0;
+    const makeExecutor = () => {
+      const f = engine();
+      const release = vi.fn();
+      const pool = {
+        unsafe: async () => [],
+        reserve: async () => ({ ...f.connection, release }),
+      };
+      return {
+        release,
+        executor: new DoltNativeSessionExecutor(pool, {
+          errors,
+          writerProtocol: "database",
+          localWriteGate: gate,
+        }),
+      };
+    };
+    const knowledge = makeExecutor();
+    const workItems = makeExecutor();
+
+    const first = knowledge.executor.run("knowledge.first", async () => {
+      active++;
+      peak = Math.max(peak, active);
+      order.push("k1:start");
+      await new Promise((r) => setTimeout(r, 25));
+      order.push("k1:end");
+      active--;
+      throw new Error("boom inside critical section");
+    });
+    await new Promise((r) => setTimeout(r, 2));
+    const second = workItems.executor.run("work.second", async () => {
+      active++;
+      peak = Math.max(peak, active);
+      order.push("w2:start");
+      await new Promise((r) => setTimeout(r, 10));
+      order.push("w2:end");
+      active--;
+      return "w2-ok";
+    });
+    await new Promise((r) => setTimeout(r, 2));
+    const third = knowledge.executor.run("knowledge.third", async () => {
+      active++;
+      peak = Math.max(peak, active);
+      order.push("k3:start");
+      order.push("k3:end");
+      active--;
+      return "k3-ok";
+    });
+
+    await expect(first).rejects.toThrow("boom inside critical section");
+    await expect(second).resolves.toBe("w2-ok");
+    await expect(third).resolves.toBe("k3-ok");
+    expect(peak).toBe(1);
+    expect(order).toEqual([
+      "k1:start",
+      "k1:end",
+      "w2:start",
+      "w2:end",
+      "k3:start",
+      "k3:end",
+    ]);
+  });
+
+  it("times out a waiter without releasing the holder or deadlocking subsequent callers, and enforces waiter cap", async () => {
+    const gate = createDoltLocalWriteGate();
+    const releaseFirst = await gate.acquire(100);
+    // Double release must be idempotent after we release below.
+    await expect(gate.acquire(15)).rejects.toBeInstanceOf(
+      DoltLocalWriteGateTimeoutError
+    );
+    const pendingSecond = gate.acquire(200);
+    releaseFirst();
+    releaseFirst();
+    const releaseSecond = await pendingSecond;
+    // Third caller waits while second holds — proves double release didn't break exclusivity.
+    await expect(gate.acquire(0)).rejects.toBeInstanceOf(
+      DoltLocalWriteGateTimeoutError
+    );
+    const extras = Array.from({ length: MAX_LOCAL_GATE_WAITERS }, () =>
+      gate.acquire(500)
+    );
+    await expect(gate.acquire(500)).rejects.toThrow(/queue capacity/);
+    releaseSecond();
+    for (const p of extras) {
+      const rel = await p;
+      rel();
+    }
+  });
+
+  it("emits structured warn log and distinct busy message/reason on lock_contended vs admission failure", async () => {
+    const warn = vi.fn();
+    const logger = { info: vi.fn(), warn, error: vi.fn() };
+    const busy = vi.fn((message: string, reason?: string) =>
+      Object.assign(new Error(message), { reason })
+    );
+    const contendedPool = {
+      unsafe: async () => [],
+      reserve: async () => ({
+        unsafe: async (query: string) => {
+          if (query.includes("current_database()"))
+            return [{ dolt_writer_database: "knowledge_poly" }];
+          if (query.includes("pg_try_advisory_lock"))
+            return [{ pg_try_advisory_lock: false }];
+          return [];
+        },
+        release: vi.fn(),
+      }),
+    };
+    const contendedExec = new DoltNativeSessionExecutor(contendedPool, {
+      errors: { ...errors, busy },
+      logger,
+      writerProtocol: "database",
+      lockWaitMs: 0,
+    });
+    await expect(contendedExec.run("contrib.merge", async () => "no")).rejects.toMatchObject({
+      message: "Dolt writer is busy with another commit; retry in a few seconds",
+      reason: "lock_contended",
+    });
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        stage: "lock.acquire",
+        state: "error",
+        reason: "lock_contended",
+        lockWaitMs: 0,
+        protocol: "database",
+        discardSession: false,
+        attempts: 1,
+      }),
+      expect.any(String)
+    );
+
+    warn.mockClear();
+    const failedPool = {
+      unsafe: async () => [],
+      reserve: async () => ({
+        unsafe: async () => [],
+        release: vi.fn(),
+      }),
+    };
+    const failedExec = new DoltNativeSessionExecutor(failedPool, {
+      errors: { ...errors, busy },
+      logger,
+      writerProtocol: "database",
+      lockWaitMs: 0,
+    });
+    await expect(failedExec.run("contrib.merge", async () => "no")).rejects.toMatchObject({
+      message:
+        "Dolt writer admission unavailable; retry before starting a mutation",
+      reason: "admission_unavailable",
+    });
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        stage: "lock.acquire",
+        state: "error",
+        reason: "identity_unavailable",
+        lockWaitMs: 0,
+        protocol: "database",
+        discardSession: false,
+      }),
+      expect.any(String)
+    );
   });
 });

@@ -5,11 +5,22 @@
  * Preserves the public knowledge API while delegating native lifetime to one bundled helper realm.
  */
 import type { Sql } from "postgres";
-import { DoltNativeSessionExecutor } from "@cogni-dao/doltgres-admission";
+import {
+  createDoltLocalWriteGate as createAdmissionLocalWriteGate,
+  DoltNativeSessionExecutor,
+} from "@cogni-dao/doltgres-admission";
 import {
   KnowledgeBusyError,
   KnowledgeWriteOutcomeUnknownError,
 } from "../../port/knowledge-store.port.js";
+/** Structural FIFO gate shared by same-process Doltgres writers without cross-bundle singletons. */
+export interface DoltLocalWriteGate {
+  acquire(timeoutMs: number): Promise<() => void>;
+}
+/** Create one FIFO local write gate instance. */
+export function createDoltLocalWriteGate(): DoltLocalWriteGate {
+  return createAdmissionLocalWriteGate();
+}
 export interface DoltWriteConnection {
   unsafe(
     query: string
@@ -19,6 +30,7 @@ export interface DoltBranchWriterGuard {
   readonly baseDatabase: string;
   readonly protocol: "bridge" | "database";
   readonly keys: readonly string[];
+  readonly attempts: number;
   release(): Promise<void>;
 }
 
@@ -33,9 +45,9 @@ export const QUEUE_WAIT_MS = 30_000;
  * Covers the priming query AND the reserve: on an exhausted pool the prime is
  * what hangs, so bounding only the reserve bounds nothing.
  */
-export const ACQUIRE_TIMEOUT_MS = 5_000;
+export const ACQUIRE_TIMEOUT_MS = 10_000;
 /** How long to spin for the cross-replica advisory lock. */
-export const LOCK_WAIT_MS = 2_000;
+export const LOCK_WAIT_MS = 30_000;
 /** Gap between advisory-lock attempts. */
 export const LOCK_RETRY_MS = 50;
 
@@ -53,6 +65,8 @@ export interface BranchSessionOptions {
   readonly lockRetryMs?: number;
   readonly writerProtocol?: "bridge" | "database";
   readonly queryTimeoutMs?: number;
+  /** Optional shared FIFO gate serializing same-process writers before advisory lock acquisition. */
+  readonly localWriteGate?: DoltLocalWriteGate;
   /**
    * Legacy configuration accepted for source compatibility. Automatic client
    * replacement is disabled: a closed client cannot prove native work ended.
@@ -91,7 +105,8 @@ export class DoltBranchSessionRunner {
     this.executor = new DoltNativeSessionExecutor(sql, {
       ...options,
       errors: {
-        busy: (message) => new KnowledgeBusyError(messageForKnowledge(message)),
+        busy: (message, reason) =>
+          new KnowledgeBusyError(messageForKnowledge(message), reason),
         outcomeUnknown: (operationId, branch, commitHash) =>
           new KnowledgeWriteOutcomeUnknownError(
             operationId,

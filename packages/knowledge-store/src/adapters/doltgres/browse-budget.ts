@@ -40,7 +40,8 @@ const MAX_TOTAL_WAITING = 32;
 const DEFAULT_SUB_LANE_MAX_WAITING = 8;
 const unavailable = () =>
   new KnowledgeBusyError(
-    "Knowledge read deadline or capacity unavailable; retry shortly"
+    "Knowledge read deadline or capacity unavailable; retry shortly",
+    "read_budget"
   );
 
 /** Unknown transport outcomes retain their permit for this many deadlines, then release. */

@@ -2341,7 +2341,8 @@ export class DoltgresKnowledgeContributionAdapter
         const head = rec.headCommit ?? rec.baseCommit;
         if (!head.trim() || !rec.baseCommit.trim()) {
           throw new ContributionConflictError(
-            "Contribution authorization diff is unproven"
+            "Contribution authorization diff is unproven",
+            "CONTRIBUTION_MERGE_FAILED"
           );
         }
         const kRows = await query(
@@ -2365,7 +2366,8 @@ export class DoltgresKnowledgeContributionAdapter
         ids.some((id) => typeof id !== "string" || !id.trim())
       ) {
         throw new ContributionConflictError(
-          "Contribution authorization diff is unproven"
+          "Contribution authorization diff is unproven",
+          "CONTRIBUTION_MERGE_FAILED"
         );
       }
       for (const id of ids) knowledgeIds.add(id as string);
@@ -2389,14 +2391,16 @@ export class DoltgresKnowledgeContributionAdapter
           !citationType.trim()
         ) {
           throw new ContributionConflictError(
-            "Contribution authorization diff is unproven"
+            "Contribution authorization diff is unproven",
+            "CONTRIBUTION_MERGE_FAILED"
           );
         }
         citations.push({ citingId, citedId, citationType });
       }
       if (citations.length === before) {
         throw new ContributionConflictError(
-          "Contribution authorization diff is unproven"
+          "Contribution authorization diff is unproven",
+          "CONTRIBUTION_MERGE_FAILED"
         );
       }
     }
@@ -2453,7 +2457,10 @@ export class DoltgresKnowledgeContributionAdapter
             !input.expectedHeadCommit.trim() ||
             (await currentHash(conn, rec.branch)) !== input.expectedHeadCommit
           ) {
-            throw new ContributionConflictError(MERGE_HEAD_MOVED_MESSAGE);
+            throw new ContributionConflictError(
+              MERGE_HEAD_MOVED_MESSAGE,
+              "CONTRIBUTION_HEAD_MOVED"
+            );
           }
         }
 
@@ -2484,10 +2491,12 @@ export class DoltgresKnowledgeContributionAdapter
           // Doltgres throws on a conflicted merge (@autocommit rollback). Map it
           // to the human conflict message; anything else to the generic failure.
           const msg = e instanceof Error ? e.message : String(e);
+          const isConflict = /conflict/i.test(msg);
           throw new ContributionConflictError(
-            /conflict/i.test(msg)
-              ? MERGE_CONFLICT_MESSAGE
-              : MERGE_FAILED_MESSAGE
+            isConflict ? MERGE_CONFLICT_MESSAGE : MERGE_FAILED_MESSAGE,
+            isConflict
+              ? "CONTRIBUTION_MERGE_CONFLICT"
+              : "CONTRIBUTION_MERGE_FAILED"
           );
         }
 
@@ -2503,7 +2512,10 @@ export class DoltgresKnowledgeContributionAdapter
           } catch {
             // Best-effort cleanup; the session runner also checks out main.
           }
-          throw new ContributionConflictError(MERGE_CONFLICT_MESSAGE);
+          throw new ContributionConflictError(
+            MERGE_CONFLICT_MESSAGE,
+            "CONTRIBUTION_MERGE_CONFLICT"
+          );
         }
 
         // Doltgres returns an empty hash on an already-merged ("everything up-to-date")

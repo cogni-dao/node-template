@@ -4,6 +4,13 @@
 /** Common Doltgres writer protocol over a caller-owned, reserved, bounded session. */
 import { createHash } from "node:crypto";
 
+/** Default time to wait for cross-replica Dolt writer advisory locks. */
+export const LOCK_WAIT_MS = 30_000;
+/** Initial delay between advisory-lock attempts. */
+export const LOCK_RETRY_MS = 50;
+/** Upper bound on advisory-lock retry delay before clamping to remaining wait budget. */
+export const LOCK_RETRY_MAX_MS = 250;
+
 export interface DoltWriterConnection {
   unsafe(query: string): PromiseLike<readonly Record<string, unknown>[]>;
 }
@@ -13,10 +20,13 @@ export interface DoltWriterLock {
   readonly baseDatabase: string;
   readonly protocol: DoltWriterProtocol;
   readonly keys: readonly string[];
+  readonly attempts: number;
   /** Exactly-once release; uncertainty requires caller-owned session destruction. */
   release(): Promise<void>;
 }
 export class DoltWriterAdmissionError extends Error {
+  readonly attempts?: number;
+
   constructor(
     readonly reason:
       | "identity_unavailable"
@@ -25,10 +35,11 @@ export class DoltWriterAdmissionError extends Error {
       | "release_uncertain"
       | "guard_invalid",
     readonly discardSession: boolean,
-    options?: { cause?: unknown }
+    options?: { cause?: unknown; attempts?: number }
   ) {
     super(`Dolt writer admission failed: ${reason}`);
     this.name = "DoltWriterAdmissionError";
+    if (options?.attempts !== undefined) this.attempts = options.attempts;
     if (options?.cause !== undefined)
       Object.defineProperty(this, "cause", { value: options.cause });
   }
@@ -97,8 +108,8 @@ export async function acquireDoltWriterLocks(
   const protocol = options.protocol ?? "bridge";
   if (protocol !== "bridge" && protocol !== "database")
     throw new DoltWriterAdmissionError("identity_unavailable", false);
-  const lockWaitMs = options.lockWaitMs ?? 2_000;
-  const lockRetryMs = options.lockRetryMs ?? 50;
+  const lockWaitMs = options.lockWaitMs ?? LOCK_WAIT_MS;
+  const lockRetryMs = options.lockRetryMs ?? LOCK_RETRY_MS;
   if (
     !Number.isFinite(lockWaitMs) ||
     lockWaitMs < 0 ||
@@ -148,8 +159,12 @@ export async function acquireDoltWriterLocks(
     const keys =
       protocol === "bridge" ? ["5001001", "5001002", scopedKey] : [scopedKey];
     const deadline = Date.now() + lockWaitMs;
+    const maxRetryMs = Math.max(lockRetryMs, LOCK_RETRY_MAX_MS);
+    let attempts = 0;
     for (const key of keys) {
+      let retry = 0;
       for (;;) {
+        attempts++;
         const locked = booleanResult(
           await connection.unsafe(`SELECT pg_try_advisory_lock(${key})`),
           "pg_try_advisory_lock"
@@ -159,19 +174,27 @@ export async function acquireDoltWriterLocks(
           break;
         }
         if (Date.now() >= deadline)
-          throw new DoltWriterAdmissionError("lock_contended", false);
-        await new Promise((resolve) =>
-          setTimeout(
-            resolve,
-            Math.min(lockRetryMs, Math.max(0, deadline - Date.now()))
-          )
+          throw new DoltWriterAdmissionError("lock_contended", false, {
+            attempts,
+          });
+        const baseDelay = Math.min(
+          maxRetryMs,
+          Math.round(lockRetryMs * 1.5 ** retry)
         );
+        retry++;
+        const jittered = Math.min(
+          maxRetryMs,
+          Math.max(1, Math.round(baseDelay * (0.85 + Math.random() * 0.3)))
+        );
+        const waitMs = Math.min(jittered, Math.max(0, deadline - Date.now()));
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
       }
     }
     guard = Object.freeze({
       baseDatabase,
       protocol,
       keys: Object.freeze(keys),
+      attempts,
       release,
     });
     guards.set(guard, { connection, active: true });

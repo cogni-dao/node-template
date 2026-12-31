@@ -739,7 +739,8 @@ export function createContributionService(
         )
       ) {
         throw new ContributionConflictError(
-          "Contribution authorization diff is unproven"
+          "Contribution authorization diff is unproven",
+          "CONTRIBUTION_MERGE_FAILED"
         );
       }
       // MERGE_IS_NODE_ADMIN (bug.0044): a signed-in human is not enough. Every

@@ -94,6 +94,13 @@ export interface WorkEdoPage {
   truncated: boolean;
 }
 
+export type KnowledgeBusyReason =
+  | "lock_contended"
+  | "admission_unavailable"
+  | "queue_timeout"
+  | "read_budget"
+  | "busy";
+
 /**
  * Knowledge write admission or bounded Browse/Overview reads are unavailable; retry is safe.
  *
@@ -104,10 +111,15 @@ export interface WorkEdoPage {
 export class KnowledgeBusyError extends Error {
   readonly code = "KNOWLEDGE_BUSY" as const;
   readonly retryable = true as const;
+  readonly reason?: KnowledgeBusyReason;
 
-  constructor(message = "Knowledge write plane is busy; retry shortly") {
+  constructor(
+    message = "Knowledge write plane is busy; retry shortly",
+    reason?: KnowledgeBusyReason,
+  ) {
     super(message);
     this.name = "KnowledgeBusyError";
+    if (reason !== undefined) this.reason = reason;
   }
 }
 

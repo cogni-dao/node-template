@@ -109,20 +109,31 @@ function mapError(e: unknown): NextResponse {
   // Admission control refused, reserved, or lock-contended: nothing was
   // applied, so this is retryable capacity pressure, never a client conflict.
   // 409 here would tell an agent its write was rejected on the merits.
-  if (e instanceof KnowledgeBusyError)
+  if (e instanceof KnowledgeBusyError) {
+    const busyReason =
+      "reason" in e && typeof e.reason === "string" ? e.reason : undefined;
     return NextResponse.json(
-      { error: e.message, retryable: true },
-      { status: 503, headers: { "Retry-After": "2" } }
+      {
+        error: e.message,
+        code: e.code,
+        ...(busyReason ? { reason: busyReason } : {}),
+        retryable: true,
+      },
+      { status: 503, headers: { "Retry-After": "3" } }
     );
+  }
   if (e instanceof ContributionForbiddenError)
     return NextResponse.json({ error: e.message }, { status: 403 });
   if (e instanceof ContributionNotFoundError)
     return NextResponse.json({ error: e.message }, { status: 404 });
   if (e instanceof ContributionStateError)
-    return NextResponse.json({ error: e.message }, { status: 409 });
+    return NextResponse.json(
+      { error: e.message, code: "CONTRIBUTION_INVALID_STATE" },
+      { status: 409 }
+    );
   if (e instanceof ContributionConflictError)
     return NextResponse.json(
-      { error: e.message, ...(e.code ? { code: e.code } : {}) },
+      { error: e.message, code: e.code ?? "CONTRIBUTION_MERGE_CONFLICT" },
       { status: 409 }
     );
   if (e instanceof ContributionQuotaError)
