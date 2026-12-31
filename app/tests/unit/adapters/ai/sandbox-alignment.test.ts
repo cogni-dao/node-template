@@ -916,7 +916,7 @@ describe("createNodeMcpServer sandbox RBAC and runAttribution", () => {
 		const devNames: string[] = devList.result.tools.map(
 			(t: { name: string }) => t.name,
 		);
-		expect(devNames).toHaveLength(18);
+		expect(devNames).toHaveLength(19);
 		expect(devNames).not.toContain("knowledge_contribution_close");
 		expect(devNames).not.toContain("knowledge_contribution_merge");
 
@@ -929,7 +929,7 @@ describe("createNodeMcpServer sandbox RBAC and runAttribution", () => {
 			},
 			"tools/list",
 		);
-		expect(revList.result.tools).toHaveLength(14);
+		expect(revList.result.tools).toHaveLength(15);
 		expect(
 			revList.result.tools.some(
 				(t: { name: string }) => t.name === "work_item_artifact_record",
@@ -945,7 +945,7 @@ describe("createNodeMcpServer sandbox RBAC and runAttribution", () => {
 				},
 				"tools/list",
 			);
-			expect(unregList.result.tools).toHaveLength(13);
+			expect(unregList.result.tools).toHaveLength(14);
 		}
 
 		const devInit = await callSandboxRpc(

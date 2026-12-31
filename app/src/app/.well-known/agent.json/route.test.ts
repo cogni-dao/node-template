@@ -38,6 +38,12 @@ describe("GET /.well-known/agent.json", () => {
     expect(body.endpoints.workItemMergeReadiness).toBe(
       "https://node.example/api/v1/work/items/{id}/merge-readiness"
     );
+    expect(body.endpoints.knowledgeContributionMergeCheck).toBe(
+      "https://node.example/api/v1/knowledge/contributions/{id}/merge-check"
+    );
+    expect(body.endpoints.knowledgeContributionStatus).toBe(
+      "https://node.example/api/v1/knowledge/contributions/status"
+    );
     expect(body.actions.createWorkItem).toMatchObject({
       method: "POST",
       endpoint: "https://node.example/api/v1/work/items",
@@ -90,7 +96,8 @@ describe("GET /.well-known/agent.json", () => {
       stateless: true,
       auth: { type: "bearer" },
     });
-    expect(body.mcp.readTools).toHaveLength(12);
+    expect(body.mcp.readTools).toHaveLength(14);
+    expect(body.mcp.readTools).toContain("knowledge_contribution_status");
     expect(body.mcp.writeTools).toEqual({
       work_item_create: "core__work_item_update",
       work_item_update: "core__work_item_update",
@@ -102,7 +109,7 @@ describe("GET /.well-known/agent.json", () => {
       knowledge_contribution_close: "owner_or_node_admin",
       knowledge_contribution_merge: "node_admin",
     });
-    expect(body.mcp.browser.tools).toHaveLength(7);
+    expect(body.mcp.browser.tools).toHaveLength(8);
     // MCP_EXPLICIT_ALLOWLIST: nothing banned is advertised.
     expect(JSON.stringify(body.mcp)).not.toMatch(/core__(sandbox_shell|repo_|web_search|knowledge_write|vcs_|schedule_manage|account_credits_read)/);
   });
