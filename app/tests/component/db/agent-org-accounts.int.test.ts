@@ -33,7 +33,7 @@ import {
   suspendOrg,
 } from "@cogni/agent-grants/org-accounts";
 import { listOrgConnections } from "@cogni/agent-grants/org-connect";
-import { servicePrincipalId } from "@cogni/agent-grants/service-auth";
+import { findServicePrincipal, servicePrincipalId } from "@cogni/agent-grants/service-auth";
 import type { OrgStatement } from "@cogni/agent-grants/org-statement";
 import postgres, { type Sql, type TransactionSql } from "postgres";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -298,16 +298,20 @@ describe("org accounts (real Postgres, service role)", () => {
     });
   });
 
-  it("finds a calling service's org by one indexed read, and a service the statement dropped no longer maps", async () => {
+  it("finds a calling service's org by one indexed read, provisions its external principal immediately without manual enrollment, and drops removed services", async () => {
     await rolledBack(async (tx, sql) => {
       await applyStatement(sql, statement({ services: ["node-ai", "other"] }), "connect");
       const lookups = createPostgresBillToLookups(sql, undefined, undefined);
       const ai = await servicePrincipalId({ issuer: ORIGIN, service: "node-ai" });
+      const other = await servicePrincipalId({ issuer: ORIGIN, service: "other" });
+      expect(await findServicePrincipal(sql, { issuer: ORIGIN, service: "node-ai" })).toBe(ai);
+      expect(await findServicePrincipal(sql, { issuer: ORIGIN, service: "other" })).toBe(other);
+      expect(await tx`SELECT 1 FROM agent_credentials WHERE user_id = ANY(${[ai, other]}::text[])`).toHaveLength(0);
       expect(await lookups.orgOfServicePrincipal(ai)).toMatchObject({ service: "node-ai", org: { origin: ORIGIN } });
       expect(await lookups.orgOfServicePrincipal(await person(tx))).toBeNull();
       await applyStatement(sql, statement({ version: 1_800_000_100, services: ["other"] }), "refresh");
       expect(await lookups.orgOfServicePrincipal(ai)).toBeNull();
-      expect(await lookups.orgOfServicePrincipal(await servicePrincipalId({ issuer: ORIGIN, service: "other" }))).not.toBeNull();
+      expect(await lookups.orgOfServicePrincipal(other)).not.toBeNull();
     });
   });
 

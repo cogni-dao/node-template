@@ -28,7 +28,7 @@ import { ensureOrg, isCanonicalOrgOrigin, type OrgOwners, OwnerSourceUnavailable
 import type { OrgStatement } from "./org-statement";
 import type { SqlTag } from "./postgres";
 import type { RunPayerDeps } from "./payer";
-import { ensureServicePrincipal, type ReplayStore, servicePrincipalId } from "./service-auth";
+import { ensureServicePrincipal, type ReplayStore } from "./service-auth";
 
 /** The one service slug an org's connect call is signed as. */
 export const ORG_CONNECT_SERVICE = "org-connect";
@@ -232,8 +232,8 @@ export async function applyStatement(tx: SqlTag, statement: OrgStatement, mode: 
   // NODE_ID_IS_UNIQUE: another origin already holds this node id. The unique index is the last word under a race; both answer `node_id_taken`.
   const taken = await tx`SELECT 1 AS taken FROM org_accounts WHERE node_id = ${statement.nodeId} AND org_user_id <> ${orgUserId} LIMIT 1`;
   if (taken.length > 0) throw new OrgAccountError("node_id_taken", "another origin already holds this node id");
-  // The service rows change only when the service list does: a refresh with the same list writes nothing.
-  if (!current || !sameList(current.services, statement.services)) await syncServicePrincipals(tx, orgUserId, statement);
+  // The service rows change when connecting (self-heals pre-fix orgs) or when the service list does: an unchanged refresh writes nothing.
+  if (!current || mode === "connect" || !sameList(current.services, statement.services)) await syncServicePrincipals(tx, orgUserId, statement);
   try {
     if (!current) {
       await tx`
@@ -283,12 +283,15 @@ export async function applyStatement(tx: SqlTag, statement: OrgStatement, mode: 
   };
 }
 
-/** One indexed row per (org, enabled service): the service principal's id, so a calling service is found by one primary-key read. Removed services lose their row. */
+/** One indexed row per (org, enabled service): ensure each external service principal exists (`users` + `agent_principals`) so the first signed service call succeeds without manual enrollment, then sync `org_service_principals`. Removed services lose their row. */
 async function syncServicePrincipals(tx: SqlTag, orgUserId: string, statement: OrgStatement): Promise<void> {
   const services = [...statement.services];
   await tx`DELETE FROM org_service_principals WHERE org_user_id = ${orgUserId} AND service <> ALL(${services}::text[])`;
   if (services.length === 0) return;
-  const ids = await Promise.all(services.map((service) => servicePrincipalId({ issuer: statement.origin, service })));
+  const ids: string[] = [];
+  for (const service of services) {
+    ids.push(await ensureServicePrincipal(tx, { issuer: statement.origin, service }));
+  }
   await tx`
     INSERT INTO org_service_principals (service_user_id, org_user_id, service)
     SELECT t.id, ${orgUserId}, t.service FROM unnest(${ids}::text[], ${services}::text[]) AS t(id, service)
