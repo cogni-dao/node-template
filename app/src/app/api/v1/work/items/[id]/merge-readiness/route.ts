@@ -136,6 +136,9 @@ export const GET = wrapRouteHandlerWithLogging<{
             }
           : {}),
         resolveWorkAuthor: (itemId) => resolveWorkAuthor(container.doltgresWorkItems, itemId),
+        ...(container.workItemRankPolicy !== undefined
+          ? { rankPolicy: container.workItemRankPolicy }
+          : {}),
       },
       id,
       { prUrl: params.get("prUrl"), headSha: params.get("headSha") }

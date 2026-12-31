@@ -53,6 +53,8 @@ export const EVENT_NAMES = {
 	// The single-item read (story.0085): one terminal event per GET from the package route core; ids, parts and codes only.
 	WORK_ITEMS_GET_SUCCESS: "work.items.get_success",
 	WORK_ITEMS_GET_REFUSED: "work.items.get_refused",
+	// Active work-item ranking policy inspection (`GET /api/v1/work/rank-policy`, task.0341): one terminal event per GET.
+	WORK_RANK_POLICY_GET_SUCCESS: "work.rank_policy.get_success",
 	// A node run wrote with no run record to name (the record was missing, had no kind, or could not be read; task.0133): the write still happens as the principal, with no Run line. One warn per such write, with runId when known.
 	WORK_ITEMS_ATTRIBUTION_RUN_MISSING: "work.items.attribution_run_missing",
 	// The work-items store's own signals (task.0122): a stage that ran slow or failed (a stage that was fast is a debug line, never info), the status gate's PR read failing, a retired flag written.

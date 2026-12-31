@@ -41,6 +41,7 @@ describe("work-items event names", () => {
     "work.items.artifact_refused",
     "work.items.artifacts_read",
     "work.items.envelope_degraded",
+    "work.rank_policy.get_success",
     "adapter.work_items.pr_repo_unpinned",
     "adapter.work_items.pr_repo_ignored",
     "agent.route_denied",
