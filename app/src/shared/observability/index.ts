@@ -28,6 +28,8 @@ export const EVENT_NAMES = {
   WORK_EXPECTATIONS_READ: "work.expectations.read",
   KNOWLEDGE_BROWSE_COMPLETE: "knowledge.browse.complete",
   KNOWLEDGE_OVERVIEW_COMPLETE: "knowledge.overview.complete",
+  KNOWLEDGE_CONTRIBUTION_MERGE_CHECK: "knowledge.contribution.merge_check",
+  KNOWLEDGE_CONTRIBUTION_STATUS_COMPLETE: "knowledge.contribution.status_complete",
   DB_POOL_CONFIGURED: "adapter.db_pool.configured",
   // Sandbox cleanup tick (story.0064): one per tick, at most every 5 minutes while the tool is used.
   // Fields: reaped, workspaces, diskUsedPct, memCurrent, memMax; or error_code on failure.

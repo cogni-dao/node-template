@@ -65,6 +65,7 @@ import { GET as cognition } from "../cognition/route";
 import { GET as knowledgeGet } from "../knowledge/[id]/route";
 import {
 	handleAppendCommit as appendContributionCommit,
+	handleBatchStatus as batchContributionStatus,
 	handleClose as closeContribution,
 	handleCreate as createContribution,
 	handleDiff as diffContribution,
@@ -260,6 +261,23 @@ export function nodeMcpPorts(
 			work_item_read: viaRoute("work_item_read"),
 			goal_list: viaRoute("goal_list"),
 			knowledge_contribution_list: viaRoute("knowledge_contribution_list"),
+			knowledge_contribution_status: async (args, { request }) => {
+				const response = await batchContributionStatus(
+					contributionPostRequest(
+						request,
+						"/api/v1/knowledge/contributions/status",
+						args,
+					),
+					sessionUser,
+					ctx.log,
+					ctx.reqId,
+					"mcp.knowledge_contribution_status",
+				);
+				return {
+					status: response.status,
+					body: await response.json().catch(() => null),
+				};
+			},
 			knowledge_contribution_read: async (args) => {
 				const contributionId = String(args.id ?? "");
 				const include = Array.isArray(args.include) ? args.include : [];

@@ -13,6 +13,7 @@ const mockKnowledgeGet = vi.fn();
 const mockCitationsGet = vi.fn();
 const mockHandleWorkItemCreate = vi.fn();
 const mockContributionsList = vi.fn();
+const mockHandleBatchStatus = vi.fn();
 const mockHandleGetById = vi.fn();
 const mockHandleDiff = vi.fn();
 const mockHandleListCommits = vi.fn();
@@ -41,6 +42,7 @@ vi.mock("@/app/api/v1/knowledge/contributions/route", () => ({
 }));
 
 vi.mock("@/app/api/v1/knowledge/contributions/_handlers", () => ({
+	handleBatchStatus: (...args: unknown[]) => mockHandleBatchStatus(...args),
 	handleGetById: (...args: unknown[]) => mockHandleGetById(...args),
 	handleDiff: (...args: unknown[]) => mockHandleDiff(...args),
 	handleListCommits: (...args: unknown[]) => mockHandleListCommits(...args),
@@ -835,6 +837,73 @@ describe("MCP host ports", () => {
 					didYouMean: ["node-template-architect"],
 				},
 			});
+		});
+
+		it("delegates knowledge_contribution_status directly to handleBatchStatus with stripped headers, signal, and mcp routeId", async () => {
+			mockHandleBatchStatus.mockResolvedValueOnce(
+				NextResponse.json(
+					{
+						checkedAt: "2026-12-31T08:00:00.000Z",
+						mainCommit: null,
+						truncated: false,
+						summary: {
+							total: 1,
+							openClean: 0,
+							openConflicted: 0,
+							openOther: 0,
+							merged: 1,
+							closed: 0,
+							notFound: 0,
+						},
+						items: [],
+					},
+					{ status: 200 },
+				),
+			);
+			const ports = nodeMcpPorts(sessionUser, ctx);
+			const controller = new AbortController();
+			const callCtx = {
+				caller: { userId: "user-1", via: "bearer" as const },
+				request: new Request("https://node.internal/api/v1/mcp", {
+					method: "POST",
+					headers: {
+						authorization: "Bearer tok",
+						"content-type": "application/json",
+						"mcp-session-id": "outer-session",
+					},
+					signal: controller.signal,
+				}),
+			};
+			const res = await ports.reads.knowledge_contribution_status(
+				{ ids: ["contrib-1"], includeOpen: false },
+				callCtx,
+			);
+			expect(res.status).toBe(200);
+			expect(mockHandleBatchStatus).toHaveBeenCalledTimes(1);
+			const [reqArg, userArg, logArg, reqIdArg, routeIdArg] =
+				mockHandleBatchStatus.mock.calls[0];
+			expect((reqArg as Request).method).toBe("POST");
+			expect((reqArg as Request).url).toBe(
+				"https://node.internal/api/v1/knowledge/contributions/status",
+			);
+			expect((reqArg as Request).headers.get("content-type")).toBe(
+				"application/json",
+			);
+			expect((reqArg as Request).headers.get("authorization")).toBe(
+				"Bearer tok",
+			);
+			expect((reqArg as Request).headers.get("mcp-session-id")).toBeNull();
+			expect((reqArg as Request).signal.aborted).toBe(false);
+			controller.abort();
+			expect((reqArg as Request).signal.aborted).toBe(true);
+			expect(await (reqArg as Request).json()).toEqual({
+				ids: ["contrib-1"],
+				includeOpen: false,
+			});
+			expect(userArg).toBe(sessionUser);
+			expect(logArg).toBe(ctx.log);
+			expect(reqIdArg).toBe(ctx.reqId);
+			expect(routeIdArg).toBe("mcp.knowledge_contribution_status");
 		});
 	});
 });
