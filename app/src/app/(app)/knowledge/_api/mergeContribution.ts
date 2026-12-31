@@ -9,6 +9,11 @@
  * @internal
  */
 
+import {
+  ContributionMergeHttpError,
+  parseRetryAfterSeconds,
+} from "@cogni/knowledge-base-ui";
+
 export interface MergeResult {
   contributionId: string;
   commitHash: string;
@@ -29,10 +34,34 @@ export async function mergeContribution(
     }
   );
   if (!response.ok) {
-    const error = await response.json().catch(() => ({
-      error: "Failed to merge contribution",
-    }));
-    throw new Error(error.error || `HTTP ${response.status}`);
+    const body = (await response.json().catch(() => null)) as Record<
+      string,
+      unknown
+    > | null;
+    const message =
+      typeof body?.error === "string" && body.error.trim() !== ""
+        ? body.error
+        : `HTTP ${response.status}`;
+    const code =
+      typeof body?.code === "string" && body.code.trim() !== ""
+        ? body.code
+        : typeof body?.errorCode === "string" && body.errorCode.trim() !== ""
+          ? body.errorCode
+          : undefined;
+    const reason =
+      typeof body?.reason === "string" && body.reason.trim() !== ""
+        ? body.reason
+        : undefined;
+    throw new ContributionMergeHttpError({
+      status: response.status,
+      message,
+      code,
+      reason,
+      retryable: body?.retryable === true,
+      retryAfterSeconds: parseRetryAfterSeconds(
+        response.headers.get("Retry-After")
+      ),
+    });
   }
   return response.json() as Promise<MergeResult>;
 }

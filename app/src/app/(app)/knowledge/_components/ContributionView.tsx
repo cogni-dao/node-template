@@ -14,7 +14,10 @@
 
 "use client";
 
-import { ContributionCommitsList } from "@cogni/knowledge-base-ui";
+import {
+	ContributionCommitsList,
+	ContributionMergeErrorAlert,
+} from "@cogni/knowledge-base-ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft } from "lucide-react";
 import Link from "next/link";
@@ -27,16 +30,16 @@ import { fetchContributionCommits } from "../_api/fetchContributionCommits";
 import { mergeContribution } from "../_api/mergeContribution";
 import { ContributionActions } from "./ContributionActions";
 import { ContributionDiff, diffHasHtmlEntry } from "./ContributionDiff";
-import { CopyForAiButton } from "./CopyForAiButton";
 import { CopyLinkButton } from "./CopyLinkButton";
 import { RelativeTime } from "./RelativeTime";
 
 export function ContributionView({ id }: { readonly id: string }) {
 	const queryClient = useQueryClient();
-	const [actionError, setActionError] = useState<{
-		readonly kind: "merge" | "reject";
-		readonly message: string;
-	} | null>(null);
+	const [actionError, setActionError] = useState<
+		| { readonly kind: "merge"; readonly error: unknown }
+		| { readonly kind: "reject"; readonly message: string }
+		| null
+	>(null);
 	const [htmlForId, setHtmlForId] = useState<string | null>(null);
 	const hasHtml = htmlForId === id;
 
@@ -69,8 +72,7 @@ export function ContributionView({ id }: { readonly id: string }) {
 		mutationFn: (contributionId: string) => mergeContribution(contributionId),
 		onMutate: () => setActionError(null),
 		onSuccess: invalidateContribution,
-		onError: (error) =>
-			setActionError({ kind: "merge", message: errorMessage(error) }),
+		onError: (error) => setActionError({ kind: "merge", error }),
 	});
 
 	const closeMutation = useMutation({
@@ -147,21 +149,23 @@ export function ContributionView({ id }: { readonly id: string }) {
 						/>
 					</div>
 
-					{actionError && (
+					{actionError?.kind === "merge" && (
+						<ContributionMergeErrorAlert
+							item={query.data}
+							error={actionError.error}
+							busy={mergeMutation.isPending}
+							onRetry={() => mergeMutation.mutate(query.data.contributionId)}
+							onRefresh={() => {
+								setActionError(null);
+								invalidateContribution();
+							}}
+						/>
+					)}
+					{actionError?.kind === "reject" && (
 						<Alert variant="destructive">
-							<AlertTitle>
-								{actionError.kind === "reject"
-									? "Couldn't reject"
-									: "Couldn't merge"}
-							</AlertTitle>
+							<AlertTitle>Couldn't reject</AlertTitle>
 							<AlertDescription className="flex flex-col items-start gap-2">
 								<span>{actionError.message}</span>
-								{actionError.kind === "merge" && (
-									<CopyForAiButton
-										item={query.data}
-										reason={actionError.message}
-									/>
-								)}
 							</AlertDescription>
 						</Alert>
 					)}

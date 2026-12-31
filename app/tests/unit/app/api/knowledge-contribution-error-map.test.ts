@@ -48,11 +48,9 @@ describe("knowledge contributions error mapping (bug.0137)", () => {
 	});
 
 	it("maps KnowledgeBusyError on merge, getById, and list to 503 with code, reason, retryable, and Retry-After: 3", async () => {
-		const busy = Object.assign(
-			new KnowledgeBusyError(
-				"Knowledge writer is busy with another commit; retry in a few seconds",
-			),
-			{ reason: "lock_contended" },
+		const busy = new KnowledgeBusyError(
+			"Knowledge writer is busy with another commit; retry in a few seconds",
+			"lock_contended",
 		);
 		merge.mockRejectedValueOnce(busy);
 		getById.mockRejectedValueOnce(busy);

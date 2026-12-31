@@ -110,13 +110,11 @@ function mapError(e: unknown): NextResponse {
   // applied, so this is retryable capacity pressure, never a client conflict.
   // 409 here would tell an agent its write was rejected on the merits.
   if (e instanceof KnowledgeBusyError) {
-    const busyReason =
-      "reason" in e && typeof e.reason === "string" ? e.reason : undefined;
     return NextResponse.json(
       {
         error: e.message,
         code: e.code,
-        ...(busyReason ? { reason: busyReason } : {}),
+        ...(e.reason ? { reason: e.reason } : {}),
         retryable: true,
       },
       { status: 503, headers: { "Retry-After": "3" } }

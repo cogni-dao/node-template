@@ -114,7 +114,8 @@ export interface WorkItemCapabilityDeps {
   };
 }
 
-const toWorkItemInfo = toWorkItemDto;
+const toWorkItemInfo = (item: Parameters<typeof toWorkItemDto>[0]) =>
+  toWorkItemDto(item);
 
 /** The patch `set` without explicit-undefined keys (the route facade drops them the same way). */
 const definedOnly = (set: object): object =>
